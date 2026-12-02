@@ -27,8 +27,8 @@ Blocker benannt. Lieferung: lokal auf `dev` committen, nicht pushen.
 | „Als bezahlt markiert" zeigte die Summe aller Zahlungen unter der Beschriftung „kein Zahlungseingang" | `app.js` Kennzahlen, `stats.go` | neu `paid_flagged_active` | erledigt (`f61bc10`) |
 | Person: Saldo als zusammengesetzter Balken (offene Rechnungen älteste zuerst, nicht verrechnet), Gleichung Miete + Zusatzkosten − Eingegangen = Saldo | `routes.person` | `/persons/:id/stats` (`balance`, `invoiced_open`), `/persons/:id/invoices` (`open_amount`) | erledigt |
 | Person: Rechnungen nach Jahr gruppiert, abgeschlossene Jahre eingeklappt | `routes.person` Rechnungen | `/persons/:id/invoices` | erledigt |
-| Gefährt: Kosten mit Leitzahl, Monatszeilen, Prognose | `routes.vehicle` | neu `GET /api/vehicles/{id}/months` (`e521e9e`) | Server erledigt, Oberfläche offen |
-| Gefährt: Maße als Kennzahlenstreifen | `routes.vehicle` | Gefährt-Felder | offen |
+| Gefährt: Kosten mit Leitzahl, Stammdaten als Streifen, Monatszeilen, Prognose/Szenario | `routes.vehicle` | neu `GET /api/vehicles/{id}/months` (`e521e9e`) | erledigt |
+| Gefährt: Maße als Kennzahlenstreifen (eigene Messung, sonst Tarif-Standard „nicht gemessen“) | `routes.vehicle` | `length_m` … `weight_t`, Tarif-`default_*` | erledigt |
 | Register + Dossier ab 1200 px für Personen, Gefährte, Rechnungen | Listen- und Detailrouten | – | offen |
 | Tarife und übrige Seiten im selben Stil | jeweilige Routen | – | offen |
 | Planer-Rahmen | `routes.hall` | – | offen |
@@ -52,6 +52,13 @@ Blocker benannt. Lieferung: lokal auf `dev` committen, nicht pushen.
   ohne diese Bedienung. Der Saldo-Balken erscheint nur, wenn die offenen
   Rechnungen den Saldo nicht übersteigen; sonst nennt ein Satz die nicht
   zugeordneten Zahlungen. „Zahlung erfassen“ steht zusätzlich in der Saldokarte.
+- Gefährt: Monatszeilen ohne Rechnungsnummer je Monat. Echte Rechnungen fassen
+  offene Posten zusammen und sind nicht eins zu eins einem Monat zugeordnet; die
+  Zuordnung bleibt auf der Rechnungsseite. Kurz-weg-Pausen sind in den Beträgen
+  enthalten, aber nicht als eigenes Segment gezeichnet (der Endpunkt liefert keine
+  Pausentage je Monat). Die Zusatzkosten bleiben eine eigene Karte mit ihren
+  Bearbeiten- und Löschen-Knöpfen; oben steht nur ihre Summe. Ältere Monate als die
+  letzten sechs sind eingeklappt.
 - Jahresansicht als waagrechte Balken mit Werten daneben (wie im Entwurf); sie hat
   deshalb keinen schwebenden Wert.
 - Alles, was der Entwurf nicht zeigte, bleibt erhalten: Pauschalen, Bearbeiten und

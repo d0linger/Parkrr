@@ -101,7 +101,7 @@ for (const role of ['admin', 'reader']) {
       await open(page, 'vehicles/1');
       expect(fetchedStates.length, 'each state must fetch its current fixture').toBeGreaterThan(previousFetches);
       expect(fetchedStates.at(-1)).toBe(archived);
-      await expect(page.locator('#page .balance a[href="#/persons/1"]')).toHaveText('Demo Berger 1');
+      await expect(page.locator('#page .facts a[href="#/persons/1"]')).toHaveText('Demo Berger 1');
       if (archived) {
         await expect(page.locator('.record-side').getByRole('heading', { name: 'Archiviert', exact: true })).toBeVisible();
         await expect(page.locator('.record-side').getByRole('radiogroup')).toHaveCount(0);

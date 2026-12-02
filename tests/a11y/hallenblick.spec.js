@@ -1,0 +1,179 @@
+// Hallenblick (Dezember 2026): Übersicht, Personen- und Gefährtseite nach dem gewählten
+// Entwurf. Synthetische Antworten, kein Backend, keine Betreiberdaten. Die Summen sind von
+// Hand gerechnet und müssen in der Oberfläche exakt wieder herauskommen.
+const { test, expect } = require('@playwright/test');
+const AxeBuilder = require('@axe-core/playwright').default;
+const { mockUI, origin } = require('./helpers/ui-fixture');
+const { overrides } = require('./helpers/overhaul-fixture');
+
+test.use({ serviceWorkers: 'block' });
+test.beforeEach(async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-12-10T12:00:00Z'));
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.addInitScript(() => { localStorage.setItem('parkrr-veh', '0'); });
+});
+
+const cents = text => Math.round(Number(String(text).replace(/[^\d,-]/g, '').replace(',', '.')) * 100);
+const seasonal = [612.4, 598.1, 455.2, 310.54, 0, 0, 0, 0, 0, 456.29, 519.17, 61.45];
+const overview = {
+  year: 2026, current_year: 2026, available_years: [2025, 2026], has_year_data: true, previous_year_has_data: true,
+  total_persons: 8, active_vehicles: 10, total_vehicles: 18, total_categories: 6, outstanding_total: 526.91,
+  accrued_this_year: 3013.15, accrued_prev_year: 1154.23, accrued_prev_full: 1501.29, paid_total: 2486.24, paid_flagged_active: 4,
+  payments_this_year: 2486.24, payments_total: 3987.53, revenue_by_month: seasonal, charges_by_month: [0, 15, 15, 90, 0, 0, 0, 0, 0, 25, 15, 45],
+  status_counts: { reserved: 2, stored: 8, collected: 8 },
+  top_outstanding: [{ person_id: 2, name: 'Demo Brandstätter', outstanding: 268.22 }, { person_id: 4, name: 'Demo Egger', outstanding: 150.81 }],
+};
+const inv = (id, number, issued, due, total, paid, status) => ({ id, person_id: 1, number, issued_on: issued, due_on: due, total,
+  paid_amount: paid, open_amount: Math.round((total - paid) * 100) / 100, status, kleinunternehmer: true, positions: [] });
+const invoices = [inv(34, '2026-0034', '2026-12-01', '2026-12-15', 130, 0, 'offen'), inv(30, '2026-0030', '2026-11-01', '2026-11-15', 96.29, 0, 'offen'),
+  inv(26, '2026-0026', '2026-05-01', '2026-05-15', 153.33, 153.33, 'bezahlt'), inv(7, '2025-0007', '2025-12-01', '2025-12-15', 130, 130, 'bezahlt')];
+// 1.072,84 + 70,00 − 874,62 = 268,22 = 96,29 (überfällig) + 130,00 + 41,93 (noch nicht verrechnet)
+const stats = { person_name: 'Demo Brandstätter', year: 2026, balance: 268.22, total_accrued: 1072.84, total_charges: 70, total_paid: 874.62,
+  payments_year: 673.33, payments_total: 874.62, invoiced_open: 226.29, agreements: [], recurring_charges: [], years: [], monthly_accrued: Array(12).fill(0) };
+// 60 €/Monat ab 15. Oktober: 60·17/31 = 32,90 + 60,00 + 60·10/31 = 19,35 = 112,25; Rest 60·21/31 = 40,65
+const months = { vehicle_id: 1, as_of: '2026-12-10', flat_rate: false, accrued: 112.25, months: [
+  { month: '2026-10', from: '2026-10-15', to: '2026-10-31', days: 17, days_in_month: 31, cost: 32.9, running: false },
+  { month: '2026-11', from: '2026-11-01', to: '2026-11-30', days: 30, days_in_month: 30, cost: 60, running: false },
+  { month: '2026-12', from: '2026-12-01', to: '2026-12-10', days: 10, days_in_month: 31, cost: 19.35, running: true }],
+  rest: { kind: 'forecast', from: '2026-12-11', until: '2026-12-31', total: 40.65, months: [{ month: '2026-12', cost: 40.65 }] } };
+const fleet = overrides['/vehicles'].map((v, i) => i ? v : { ...v, accrued_cost: 112.25, end_date: null, reserved_from: null });
+
+async function open(page, route, extra = {}, { role = 'admin', width = 1440 } = {}) {
+  await page.setViewportSize({ width, height: 900 });
+  const requests = await mockUI(page, { role, overrides: { ...overrides, '/overview': overview, '/vehicles': fleet,
+    '/persons/1/stats': stats, '/persons/1/invoices': invoices, '/vehicles/1/months': months, ...extra } });
+  await page.goto(origin + '/#/' + route);
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+  return requests;
+}
+const noWrites = requests => expect(requests.filter(r => r.method !== 'GET').map(r => r.path)).toEqual([]);
+const seriousAxe = async (page, include) => (await new AxeBuilder({ page }).include(include).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze())
+  .violations.filter(v => ['serious', 'critical'].includes(v.impact)).map(v => v.id);
+
+test('overview: one lead figure, marker pips, period brackets with their sums, status as one bar', async ({ page }) => {
+  const requests = await open(page, 'dashboard');
+  const kpis = page.locator('.dash-kpis');
+  await expect(kpis.locator('.kfig-lead .kfig-v')).toHaveText(/3\.013,15/);
+  await expect(kpis.locator('.kfig-flag .pips')).toHaveAttribute('aria-label', '4 von 10 aktiven Gefährten als bezahlt markiert');
+  await expect(kpis.locator('.kfig-flag .pips i.on')).toHaveCount(4);
+  // Jänner bis April 612,40 + 598,10 + 455,20 + 310,54 = 1.976,24; Oktober bis Dezember 456,29 + 519,17 + 61,45 = 1.036,91 (bisher)
+  const chart = page.locator('.revenue-chart');
+  await expect(chart.locator('.revenue-span-range')).toHaveText(['Jän.–Apr.', 'Okt.–Dez.']);
+  await expect(chart.locator('.revenue-span-label')).toHaveText([/^1\.976,24\s*€$/, /^1\.036,91\s*€ bisher$/]);
+  await expect(chart.locator('.revenue-gap')).toHaveText('kein Umsatz');
+  await expect(chart.locator('.revenue-caption')).toContainText(/davon Zusatzkosten · 205,00\s*€ im Jahr/);
+  await expect(chart.locator('.revenue-bar-now')).toHaveCount(2);
+  const plot = chart.getByRole('group', { name: /Pfeiltasten wechseln/ });
+  await plot.focus();
+  await plot.press('End');
+  await expect(chart.locator('.revenue-readout')).toContainText('Dezember');
+  await expect(chart.locator('.revenue-readout .is-lead')).toContainText(/61,45\s*€ Aufgelaufen/);
+  await expect(page.locator('.sbar')).toHaveAttribute('aria-label', '10 aktive Gefährte: 2 reserviert, 8 eingelagert');
+  await expect(page.locator('.sbar .sb')).toHaveText(['2', '8']);
+  await page.locator('.dash-status .st-row', { hasText: 'abgeholt' }).click();
+  await expect(page).toHaveURL(/#\/vehicles\?status=collected&archived=1$/);
+  noWrites(requests);
+});
+
+test('overview: a year-round business gets no brackets', async ({ page }) => {
+  await open(page, 'dashboard', { '/overview': { ...overview, revenue_by_month: [...Array(11).fill(400), 120] } });
+  await expect(page.locator('.revenue-chart .revenue-bar-actual')).toHaveCount(12);
+  await expect(page.locator('.revenue-span, .revenue-gap')).toHaveCount(0);
+});
+
+for (const [width, theme] of [[1440, 'light'], [390, 'dark']]) {
+  test(`person balance is one composed whole that adds up to the balance at ${width}px ${theme}`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme: theme, reducedMotion: 'reduce' });
+    const requests = await open(page, 'persons/1', {}, { width });
+    const card = page.locator('.bal-card');
+    await expect(card.locator('.bal-hero-num')).toHaveText(/268,22/);
+    // Älteste offene Rechnung zuerst, die überfällige schraffiert, dann der unverrechnete Rest.
+    const legend = card.locator('.cleg li');
+    await expect(legend).toHaveCount(3);
+    await expect(legend.nth(0)).toContainText('Rechnung 2026-0030');
+    await expect(legend.nth(0)).toContainText('überfällig seit 15.11.2026');
+    await expect(legend.nth(1)).toContainText('Rechnung 2026-0034');
+    await expect(legend.nth(2)).toContainText('Noch nicht verrechnet');
+    const parts = await card.locator('.cleg b').allTextContents();
+    expect(parts.map(cents)).toEqual([9629, 13000, 4193]);
+    expect(parts.map(cents).reduce((a, b) => a + b)).toBe(26822);
+    await expect(card.locator('.cbar .cb')).toHaveCount(3);
+    await expect(card.locator('.cbar .cb.is-late')).toHaveCount(1);
+    // Die Gleichung: Miete + Zusatzkosten − Eingegangen = Saldo
+    const figs = await card.locator('.bal-figs .fig-v').allTextContents();
+    expect(figs.map(cents)).toEqual([107284, 7000, 87462, 26822]);
+    await expect(card.locator('.fig-op')).toHaveText(['+', '−', '=']);
+    await legend.nth(0).getByRole('link').click();
+    await expect(page).toHaveURL(/#\/invoices\/30$/);
+    await page.goBack();
+    await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+    // Rechnungen nach Jahr; das abgeschlossene Vorjahr ist eingeklappt.
+    await expect(page.locator('.inv-year .inv-year-h').first()).toContainText('2026');
+    const fold = page.locator('details.inv-year-fold');
+    await expect(fold).toHaveCount(1);
+    await expect(fold.locator('summary')).toContainText(/2025.*1 Rechnung · 130,00\s*€ · nichts offen/);
+    expect(await seriousAxe(page, '.bal-card')).toEqual([]);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    noWrites(requests);
+  });
+}
+
+test('person balance: open invoices above the balance draw no bar and say why', async ({ page }) => {
+  await open(page, 'persons/1', { '/persons/1/stats': { ...stats, balance: 150, total_paid: 992.84, payments_total: 992.84 } });
+  const card = page.locator('.bal-card');
+  await expect(card.locator('.cbar')).toHaveCount(0);
+  await expect(card).toContainText('weil Zahlungen noch keiner Rechnung zugeordnet sind');
+});
+
+test('vehicle: rent per month adds up to the accrued figure, the rest of the year is labelled', async ({ page }) => {
+  const requests = await open(page, 'vehicles/1');
+  const record = page.locator('.veh-record');
+  await expect(record.locator('.dfig-lead .dfig-v')).toHaveText(/112,25/);
+  await expect(record.locator('.dfig-lead .dfig-n')).toHaveText(/davon 19,35\s*€ im laufenden Monat/);
+  const rows = record.locator('.vm-row');
+  await expect(rows).toHaveCount(3);
+  const values = (await rows.locator('.vm-v').allTextContents()).map(cents);
+  expect(values).toEqual([3290, 6000, 1935]);
+  expect(values.reduce((a, b) => a + b)).toBe(cents(await record.locator('.dfig-lead .dfig-v').textContent()));
+  await expect(rows.nth(0)).toContainText('17 von 31 Tagen');
+  await expect(rows.nth(1)).toContainText('ganzer Monat');
+  await expect(rows.nth(2)).toContainText(/läuft, noch nicht abgeschlossen · Prognose bis 31\.12\.: \+40,65\s*€/);
+  await expect(rows.nth(2).locator('.vm-now')).toHaveCount(1);
+  await expect(rows.nth(2).locator('.vm-fc')).toHaveCount(1);
+  await expect(record.locator('.vm-legend')).toContainText('laufender Monat');
+  await expect(page.locator('.veh-dims .specs dd')).toHaveText(['6,0 m', '2,4 m', '2,7 m', '3,00 t']);
+  expect(await seriousAxe(page, '.veh-record')).toEqual([]);
+  noWrites(requests);
+});
+
+test('vehicle: a failed month read is said, never shown as no rent', async ({ page }) => {
+  await open(page, 'vehicles/1', { '/vehicles/1/months': route => route.fulfill({ status: 503, json: { error: 'nicht verfügbar' } }) });
+  const record = page.locator('.veh-record');
+  await expect(record.locator('.dfig-lead .dfig-v')).toHaveText(/112,25/);
+  await expect(record.locator('.vm-row')).toHaveCount(0);
+  await expect(record).toContainText('Die Monatswerte konnten nicht geladen werden.');
+});
+
+test('vehicle: a reservation shows its scenario', async ({ page }) => {
+  await open(page, 'vehicles/1', { '/vehicles/1/months': { vehicle_id: 1, as_of: '2026-12-10', flat_rate: false, accrued: 0, months: [],
+    rest: { kind: 'reservation', from: '2026-12-18', until: '2026-12-31', total: 20.32, months: [{ month: '2026-12', cost: 20.32 }] } } });
+  const row = page.locator('.veh-record .vm-row');
+  await expect(row).toHaveCount(1);
+  await expect(row.locator('.vm-v')).toContainText('–');
+  await expect(row).toContainText(/Szenario ab Ankunft bis 31\.12\.: 20,32\s*€/);
+  await expect(row.locator('.vm-res')).toHaveCount(1);
+});
+
+test('vehicle: a flat-rate vehicle shows no months of its own', async ({ page }) => {
+  await open(page, 'vehicles/1', { '/vehicles': fleet.map((v, i) => i ? v : { ...v, flat_rate_covered: true, flat_rate_active: true, uncovered_cost: 0 }) });
+  await expect(page.locator('.veh-record .dfig-lead .dfig-v')).toHaveText('über Pauschale');
+  await expect(page.locator('.veh-record .vm-row')).toHaveCount(0);
+  await expect(page.locator('.veh-record')).toContainText('Abgerechnet über die Pauschale');
+});
+
+test('vehicle: the hall service sees the record without any amount', async ({ page }) => {
+  await open(page, 'vehicles/1', {}, { role: 'hallendienst' });
+  await expect(page.locator('.veh-record h3')).toHaveText('Stammdaten');
+  await expect(page.locator('.veh-record .dfigs, .veh-record .vmonths')).toHaveCount(0);
+  await expect(page.locator('.veh-record')).not.toContainText('€');
+});

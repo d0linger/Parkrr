@@ -3705,3 +3705,63 @@ a.cleg-t:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px;
 .inv-year-fold > summary .inv-year-h { flex: 1; margin: 0; }
 .inv-year-fold > summary:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .inv-year-fold[open] > summary { margin-bottom: .5rem; }
+
+/* Gefährt: Kosten mit Leitzahl und Zusatzkosten, Stammdaten als Kennzahlenstreifen,
+   Miete je Monat (abgeschlossen Petrol, laufend Kupfer, Rest des Jahres als hellere
+   Stufe bzw. Szenario), Maße als Streifen mit vier Werten. */
+.veh-record > h3, .veh-dims h3 { margin: 0 0 .6rem; font-size: var(--text-lg); }
+.dfigs { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); }
+.dfig { display: grid; align-content: start; gap: .15rem; min-width: 0; }
+.dfig + .dfig { padding-left: 1rem; border-left: 1px solid var(--border); }
+.dfig p { margin: 0; }
+.dfig-l { color: var(--text-muted); font-size: var(--text-sm); font-weight: 600; }
+.dfig-v { font: 800 var(--text-xl)/1.1 var(--font-head); letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.dfig-lead .dfig-v { font-size: var(--text-2xl); }
+.dfig-n { color: var(--text-muted); font-size: var(--text-sm); }
+.facts { display: flex; flex-wrap: wrap; gap: .55rem 1.4rem; margin: .9rem 0 0; padding: .65rem .8rem; border-radius: 12px; background: var(--bg-elev-2); }
+.facts > div { display: grid; gap: .1rem; min-width: 0; }
+.facts dt { color: var(--text-muted); font-size: var(--text-sm); font-weight: 600; }
+.facts dd { margin: 0; font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.veh-notes { margin-top: .6rem; }
+.vmonths { margin-top: 1rem; }
+.vm-h { margin: 0 0 .3rem; font: 700 var(--text-md)/1.3 var(--font-head); }
+.vm-rows { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--border); }
+.vm-row { display: grid; grid-template-columns: 5.5rem minmax(0, 1fr) auto; grid-template-areas: "m bar v" "m d d"; align-items: center; gap: .15rem .75rem; padding: .55rem 0; border-bottom: 1px solid var(--border); }
+.vm-m { grid-area: m; align-self: start; font: 700 var(--text-base)/1.25 var(--font-head); }
+.vm-m small { display: block; color: var(--text-muted); font: 500 var(--text-sm)/1.3 var(--font); }
+.vm-bar { grid-area: bar; display: flex; gap: 2px; height: 12px; min-width: 0; }
+.vm-bar i { display: block; flex-grow: 0; flex-shrink: 1; min-width: 3px; border-radius: 1px; }
+.vm-bar i:last-child { border-radius: 1px 4px 4px 1px; }
+.vm-done, .vm-key.vm-done { background: var(--c-rev); }
+.vm-now, .vm-key.vm-now { background: var(--accent); }
+.vm-fc, .vm-key.vm-fc { background: var(--c-fc); }
+.vm-res, .vm-key.vm-res { background: color-mix(in srgb, var(--c-prev) 50%, var(--card-bg)); }
+.vm-v { grid-area: v; font: 700 var(--text-base)/1.2 var(--font-head); text-align: right; font-variant-numeric: tabular-nums; }
+.vm-d { grid-area: d; color: var(--text-muted); font-size: var(--text-sm); }
+.vm-legend { display: flex; flex-wrap: wrap; gap: .3rem 1rem; margin: .55rem 0 0; color: var(--text-muted); font-size: var(--text-sm); }
+.vm-legend span { display: inline-flex; align-items: center; gap: .4rem; }
+.vm-key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
+.vm-note { font-size: var(--text-sm); }
+.vm-older { margin: 0 0 .25rem; }
+.vm-older > summary { display: inline-flex; align-items: center; gap: .5rem; min-height: 40px; color: var(--primary-ink); font-weight: 700; cursor: pointer; list-style: none; }
+.vm-older > summary::-webkit-details-marker { display: none; }
+.vm-older > summary::before { content: ""; width: 6px; height: 6px; border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(-45deg); }
+.vm-older[open] > summary::before { transform: rotate(45deg); }
+.vm-older > summary:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; border-radius: 6px; }
+.blk-h { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .3rem 1rem; }
+.blk-h h3 { margin: 0; }
+.badge-amber { display: inline-flex; align-items: center; padding: .15rem .5rem; border-radius: 999px; background: color-mix(in srgb, var(--warning) 16%, transparent); color: var(--warning-text); font: 700 var(--text-xs)/1.3 var(--font-mono); letter-spacing: .09em; text-transform: uppercase; }
+.veh-dims .blk-h { margin-bottom: .6rem; }
+.specs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0; border-block: 1px solid var(--border); }
+.specs > div { display: grid; gap: .1rem; min-width: 0; padding: .6rem .75rem .6rem 0; }
+.specs > div + div { padding-left: .75rem; border-left: 1px solid var(--border); }
+.specs dt { color: var(--text-muted); font-size: var(--text-sm); font-weight: 600; }
+.specs dd { margin: 0; font: 800 var(--text-lg)/1.2 var(--font-head); font-variant-numeric: tabular-nums; }
+.specs.is-std dd { color: var(--text-muted); }
+@media (max-width: 420px) {
+    .specs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .specs > div:nth-child(3) { padding-left: 0; border-left: 0; }
+    .specs > div:nth-child(n+3) { border-top: 1px solid var(--border); }
+    .dfigs { grid-template-columns: minmax(0, 1fr); gap: .7rem; }
+    .dfig + .dfig { padding-left: 0; border-left: 0; padding-top: .6rem; border-top: 1px solid var(--border); }
+}

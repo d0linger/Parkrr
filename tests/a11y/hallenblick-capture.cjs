@@ -36,6 +36,12 @@ const personInvoices = [
 const personStats = { person_name: 'Josef Brandstätter', year: 2026, balance: 268.22, total_accrued: 1072.84, total_charges: 70, total_paid: 874.62,
   payments_year: 673.33, payments_total: 874.62, invoiced_open: 226.29, agreements: [], recurring_charges: [],
   years: [{ year: 2025, cost: 201.29 }, { year: 2026, cost: 941.55 }], monthly_accrued: [130, 130, 130, 98.33, 0, 0, 0, 0, 0, 71.29, 130, 41.93] };
+// One vehicle: 60 €/month from 15 October, as of 10 December; forecast to 31 December.
+const vehMonths = { vehicle_id: 1, as_of: '2026-12-10', flat_rate: false, accrued: 112.25, months: [
+  { month: '2026-10', from: '2026-10-15', to: '2026-10-31', days: 17, days_in_month: 31, cost: 32.9, running: false },
+  { month: '2026-11', from: '2026-11-01', to: '2026-11-30', days: 30, days_in_month: 30, cost: 60, running: false },
+  { month: '2026-12', from: '2026-12-01', to: '2026-12-10', days: 10, days_in_month: 31, cost: 19.35, running: true }],
+  rest: { kind: 'forecast', from: '2026-12-11', until: '2026-12-31', total: 40.65, months: [{ month: '2026-12', cost: 40.65 }] } };
 const occupancy = { active: 10, placed: 8, trend: [], halls: [
   { hall_id: 1, name: 'Halle Nord', garage_name: 'Musterhof', placed: 6, used_m2: 96.4, park_m2: 336, pct: 29 },
   { hall_id: 2, name: 'Halle Süd', garage_name: 'Musterhof', placed: 2, used_m2: 21, park_m2: 144, pct: 15 }] };
@@ -51,7 +57,8 @@ const occupancy = { active: 10, placed: 8, trend: [], halls: [
     page.on('pageerror', e => errors.push(e.message));
     await mockUI(page, { role: 'admin', overrides: { ...overrides, '/overview': overview, '/occupancy': occupancy,
       '/backup/status': { enabled: true, health: { volume: { configured: true, last_ok: true, age_seconds: 25200, cron: '0 3 * * *', last_at: '2026-12-10T03:00:00Z' } } },
-      '/persons/1/stats': personStats, '/persons/1/invoices': personInvoices } });
+      '/persons/1/stats': personStats, '/persons/1/invoices': personInvoices,
+      '/vehicles/1/months': vehMonths } });
     for (const route of routes) {
       await page.goto(origin + '/#/' + route);
       await page.locator('#page[aria-busy="false"]').waitFor();

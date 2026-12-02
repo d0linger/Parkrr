@@ -4745,6 +4745,92 @@ import { createRevenueChart } from './revenue-chart.js';
     //  - active:  a Pauschale covers it today (drives the "in Pauschale" label)
     //  - owed:    amount owed per vehicle (uncovered remainder, or full accrued)
     //  - settled: covered and nothing owed per vehicle -> billed via the Pauschale
+    // Hallenblick: Miete je Monat eines Gefährts aus /vehicles/{id}/months. Abgeschlossene
+    // Monate in Petrol, der laufende in Kupfer, der Rest des Jahres (Prognose für
+    // eingelagerte, Szenario für reservierte Gefährte) als hellere Stufe dahinter. Die
+    // Zeilen ergeben zusammen genau den Betrag „Aufgelaufen“; nichts wird hier gerechnet
+    // außer der Balkenlänge (Tage des Monats).
+    function vehicleMonthsBlock(data, vc) {
+        const box = el('section', { class: 'vmonths', 'aria-label': 'Miete je Monat' }, el('h4', { class: 'vm-h' }, 'Miete je Monat'));
+        if (!data || data.failed) {
+            box.append(el('p', { class: 'card-meta' }, 'Die Monatswerte konnten nicht geladen werden. Der Betrag „Aufgelaufen“ oben bleibt gültig.'));
+            return box;
+        }
+        if (vc.covered || data.flat_rate) {
+            box.append(el('p', { class: 'card-meta' }, 'Abgerechnet über die Pauschale der Person; eigene Monatswerte entfallen.'));
+            return box;
+        }
+        const ymd = (s) => { const [y, m, d] = String(s).slice(0, 10).split('-').map(Number); return Date.UTC(y, m - 1, d); };
+        const dayCount = (a, b) => Math.round((b - a) / 86400000) + 1;
+        const rows = (data.months || []).map((m) => ({ ...m, restCost: 0, restDays: 0 }));
+        const rest = data.rest;
+        if (rest) (rest.months || []).forEach((rm) => {
+            const [y, mo] = rm.month.split('-').map(Number);
+            const first = Date.UTC(y, mo - 1, 1), last = Date.UTC(y, mo, 0);
+            let row = rows.find((x) => x.month === rm.month);
+            if (!row) { row = { month: rm.month, days: 0, days_in_month: new Date(last).getUTCDate(), cost: 0, restCost: 0, restDays: 0 }; rows.push(row); }
+            row.restCost = rm.cost;
+            row.restDays = Math.max(0, dayCount(Math.max(first, ymd(rest.from)), Math.min(last, ymd(rest.until))));
+        });
+        if (!rows.length) {
+            box.append(el('p', { class: 'card-meta' }, 'Noch keine Miete aufgelaufen.'));
+            return box;
+        }
+        rows.sort((a, b) => a.month.localeCompare(b.month));
+        const restKind = rest && rest.kind === 'reservation' ? 'res' : 'fc';
+        const restLabel = restKind === 'res' ? 'Szenario ab Ankunft' : 'Prognose';
+        const restUntil = rest ? (rest.until.slice(5, 10) === '12-31' ? '31.12.' : fmtDate(rest.until)) : '';
+        const kinds = new Set();
+        const monthRow = (r) => {
+            const [y, mo] = r.month.split('-').map(Number), dim = r.days_in_month || new Date(Date.UTC(y, mo, 0)).getUTCDate();
+            const bar = el('span', { class: 'vm-bar', 'aria-hidden': 'true' });
+            if (r.days) { kinds.add(r.running ? 'now' : 'done'); bar.append(el('i', { class: r.running ? 'vm-now' : 'vm-done', style: 'flex-basis:' + Math.min(100, r.days / dim * 100).toFixed(2) + '%' })); }
+            if (r.restCost) { kinds.add(restKind); bar.append(el('i', { class: 'vm-' + restKind, style: 'flex-basis:' + Math.min(100, Math.max(r.restDays, 1) / dim * 100).toFixed(2) + '%' })); }
+            const notes = [];
+            if (r.days) notes.push(r.days >= dim ? 'ganzer Monat' : r.days + ' von ' + dim + ' Tagen');
+            if (r.running) notes.push('läuft, noch nicht abgeschlossen');
+            if (r.restCost) notes.push(restLabel + ' bis ' + restUntil + ': ' + (restKind === 'fc' ? '+' : '') + eur(r.restCost));
+            return el('li', { class: 'vm-row' },
+                el('span', { class: 'vm-m' }, MONTH_NAMES[mo - 1], el('small', {}, String(y))), bar,
+                el('b', { class: 'vm-v' }, r.days ? eur(r.cost) : '–', r.days ? null : el('span', { class: 'sr-only' }, 'noch nichts aufgelaufen')),
+                el('span', { class: 'vm-d' }, notes.join(' · ')));
+        };
+        // Die jüngsten sechs Monate offen, ältere eingeklappt (eine Jahresmiete seit
+        // Jahren hätte sonst Dutzende Zeilen).
+        const recent = rows.slice(-6), older = rows.slice(0, -6);
+        if (older.length) {
+            const det = el('details', { class: 'vm-older' }, el('summary', {}, 'Frühere Monate (' + older.length + ')'));
+            det.append(el('ul', { class: 'vm-rows' }, ...older.map(monthRow)));
+            box.append(det);
+        }
+        box.append(el('ul', { class: 'vm-rows' }, ...recent.map(monthRow)));
+        const LEG = [['done', 'abgeschlossen'], ['now', 'laufender Monat'], ['fc', 'Prognose'], ['res', 'Szenario ab Ankunft']];
+        if (kinds.size > 1) box.append(el('p', { class: 'vm-legend' }, ...LEG.filter(([k]) => kinds.has(k))
+            .map(([k, label]) => el('span', {}, el('i', { class: 'vm-key vm-' + k, 'aria-hidden': 'true' }), label))));
+        box.append(el('p', { class: 'card-meta vm-note' }, 'Die Monate ergeben zusammen den Betrag „Aufgelaufen“. Verrechnet wird ein Monat erst nach seinem Abschluss.'));
+        return box;
+    }
+    // Maße als Kennzahlenstreifen: eigene Messung, sonst die Standardmaße des Tarifs
+    // (gedämpft, „nicht gemessen“), sonst ein Hinweis, wo man sie einträgt.
+    function vehicleDimsCard(v) {
+        const cat = catById(v.category_id) || {};
+        const own = [v.length_m, v.width_m, v.height_m, v.weight_t];
+        const std = [cat.default_length_m, cat.default_width_m, cat.default_height_m, cat.default_weight_t];
+        const measured = own.some((x) => x != null);
+        const vals = measured ? own : std;
+        const card = el('div', { class: 'card veh-dims' }, el('div', { class: 'blk-h' }, el('h3', {}, 'Maße'),
+            measured ? null : el('span', { class: 'badge-amber' }, 'nicht gemessen')));
+        if (!vals.some((x) => x != null)) {
+            card.append(el('p', { class: 'card-meta' }, 'Noch keine Maße. Im Planer oder unter „Bearbeiten“ eintragen; der Tarif hat keine Standardmaße.'));
+            return card;
+        }
+        const num = (x, digits) => x == null ? '–' : Number(x).toLocaleString('de-DE', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+        card.append(el('dl', { class: 'specs' + (measured ? '' : ' is-std') },
+            ...[['Länge', vals[0], 1, ' m'], ['Breite', vals[1], 1, ' m'], ['Höhe', vals[2], 1, ' m'], ['Gewicht', vals[3], 2, ' t']]
+                .map(([label, x, d, unit]) => el('div', {}, el('dt', {}, label), el('dd', {}, x == null ? '–' : num(x, d) + unit)))));
+        if (!measured) card.append(el('p', { class: 'card-meta' }, 'Bis zum Nachmessen rechnet der Planer mit den Standardmaßen des Tarifs ' + (v.category_name || '') + '.'));
+        return card;
+    }
     function coverage(v) {
         const covered = !!v.flat_rate_covered;
         const active = !!v.flat_rate_active;
@@ -6140,10 +6226,13 @@ import { createRevenueChart } from './revenue-chart.js';
         // full picture lives at the Gefährt, not only on the person page. A failed
         // fetch propagates to the route's error handling rather than silently
         // rendering an empty (and misleading) "no extra costs" state.
-        const [pCharges, pRecurring] = seesMoney() ? await Promise.all([
+        const [pCharges, pRecurring, months] = seesMoney() ? await Promise.all([
             api.get('/charges?person_id=' + v.person_id),
             api.get('/persons/' + v.person_id + '/recurring'),
-        ]) : [[], []];
+            // Monatswerte sind Ergänzung: ein Fehler zeigt einen Hinweis statt einer
+            // leeren Liste, die wie „keine Miete“ aussähe.
+            api.get('/vehicles/' + v.id + '/months').catch((err) => { if (err.status === 401) throw err; return { failed: true }; }),
+        ]) : [[], [], null];
         const vCharges = pCharges.filter((c) => c.vehicle_id === v.id);
         const vRecurring = pRecurring.filter((rc) => rc.vehicle_id === v.id);
         page.innerHTML = '';
@@ -6157,20 +6246,44 @@ import { createRevenueChart } from './revenue-chart.js';
             seesMoney() && contract && contract.template ? el('a', { class: 'btn btn-ghost btn-sm', href: '/api/vehicles/' + v.id + '/contract.pdf', target: '_blank', rel: 'noopener', title: 'Einstellvertrag (Version ' + contract.template.version + ') zum Unterschreiben' }, 'Vertrag') : null,
             statusBadge(v.status)));
 
-        page.append(el('div', { class: 'card' },
-            el('div', { class: 'balance' }, el('span', {}, 'Person'), el('span', {}, el('a', { href: '#/persons/' + v.person_id }, esc(v.person_name)))),
-            el('div', { class: 'balance' }, el('span', {}, 'Typ / Tarif'), el('span', {}, esc(v.category_name))),
-            el('div', { class: 'balance' }, el('span', {}, 'Kennzeichen'), el('span', {}, esc(v.license_plate || '–'))),
-            seesMoney() ? el('div', { class: 'balance' }, el('span', {}, 'Preis'), el('span', { class: 'amt' }, eur(v.effective_rate) + (v.billing_period === 'yearly' ? ' /Jahr' : ' /Monat'))) : null,
-            el('div', { class: 'balance' }, el('span', {}, 'Zeitraum'), el('span', {}, fmtDate(v.start_date) + (v.end_date ? ' – ' + fmtDate(v.end_date) : ' – offen'))),
-            el('div', { class: 'balance' }, el('span', {}, 'Standort'), el('span', {}, vehLocationChip(v))),
-            v.reserved_from ? el('div', { class: 'balance' }, el('span', {}, 'Reservierung'), el('span', {}, fmtDate(v.reserved_from) + (v.reserved_until ? ' – ' + fmtDate(v.reserved_until) : ' – offen'))) : null,
-            seesMoney() && vc.covered ? el('div', { class: 'balance' }, el('span', {}, 'Pauschale'), el('span', {}, vc.active ? 'aktiv abgedeckt' : 'beendet')) : null,
-            !seesMoney() ? null : vc.settled
-                ? el('div', { class: 'balance' }, el('strong', {}, 'Aufgelaufen'), el('strong', { class: 'amt', title: 'Abrechnung über Pauschale' }, 'über Pauschale'))
-                : el('div', { class: 'balance' }, el('strong', {}, vc.covered ? 'Aufgelaufen (Rest)' : 'Aufgelaufen'),
-                    el('strong', { class: 'amt' }, eur(vc.owed))),
-            v.notes ? el('div', { class: 'card-meta', style: 'margin-top:.5rem' }, esc(v.notes)) : null));
+        // Hallenblick: die Gefährt-Seite führt mit dem Geld — Leitzahl „Aufgelaufen“,
+        // daneben die Zusatzkosten —, darunter die Stammdaten als Kennzahlenstreifen und die
+        // Miete je Monat aus /vehicles/{id}/months, derselben Rechnung wie accrued_cost.
+        const record = el('div', { class: 'card veh-record' });
+        if (seesMoney()) {
+            let chargeSum = 0;
+            vCharges.forEach((c) => { chargeSum += Number(c.total) || 0; });
+            vRecurring.forEach((rc) => { chargeSum += Number(rc.accrued) || 0; });
+            const nCharges = vCharges.length + vRecurring.length;
+            const running = months && !months.failed ? (months.months || []).find((m) => m.running) : null;
+            const leadNote = vc.settled ? 'Abrechnung über die Pauschale'
+                : running ? 'davon ' + eur(running.cost) + ' im laufenden Monat'
+                    : v.end_date ? 'bis ' + fmtDate(v.end_date) : '';
+            record.append(el('h3', {}, 'Kosten'), el('div', { class: 'dfigs' },
+                el('div', { class: 'dfig dfig-lead' },
+                    el('p', { class: 'dfig-l' }, vc.covered ? 'Aufgelaufen (Rest)' : 'Miete aufgelaufen'),
+                    el('p', { class: 'dfig-v', title: vc.settled ? 'Abrechnung über Pauschale' : null }, vc.settled ? 'über Pauschale' : eur(vc.owed)),
+                    leadNote ? el('p', { class: 'dfig-n' }, leadNote) : null),
+                el('div', { class: 'dfig' },
+                    el('p', { class: 'dfig-l' }, 'Zusatzkosten'),
+                    el('p', { class: 'dfig-v' }, eur(chargeSum)),
+                    el('p', { class: 'dfig-n' }, nCharges ? nCharges + ' Posten, getrennt verrechnet' : 'keine gebucht'))));
+        } else record.append(el('h3', {}, 'Stammdaten'));
+        const facts = el('dl', { class: 'facts' });
+        const fact = (label, value) => facts.append(el('div', {}, el('dt', {}, label), el('dd', {}, value)));
+        fact('Person', el('a', { href: '#/persons/' + v.person_id }, esc(v.person_name)));
+        fact('Typ / Tarif', esc(v.category_name));
+        fact('Kennzeichen', esc(v.license_plate || '–'));
+        if (seesMoney()) fact('Preis', eur(v.effective_rate) + (v.billing_period === 'yearly' ? ' /Jahr' : ' /Monat'));
+        fact('Zeitraum', fmtDate(v.start_date) + (v.end_date ? ' – ' + fmtDate(v.end_date) : ' – offen'));
+        fact('Standort', vehLocationChip(v));
+        if (v.reserved_from) fact('Reservierung', fmtDate(v.reserved_from) + (v.reserved_until ? ' – ' + fmtDate(v.reserved_until) : ' – offen'));
+        if (seesMoney() && vc.covered) fact('Pauschale', vc.active ? 'aktiv abgedeckt' : 'beendet');
+        record.append(facts);
+        if (v.notes) record.append(el('p', { class: 'card-meta veh-notes' }, esc(v.notes)));
+        if (seesMoney()) record.append(vehicleMonthsBlock(months, vc));
+        page.append(record);
+        page.append(vehicleDimsCard(v));
 
         // Wertsicherung (Ausbau 29): Preisänderungen ab einem Periodenbeginn. Eine noch
         // nicht geltende lässt sich zurücknehmen; eine geltende nicht mehr.
