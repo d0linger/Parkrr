@@ -3538,7 +3538,7 @@ button.portal-row { width:100%; border:0; border-bottom:1px solid var(--border);
 .kc b { color: var(--text); font: 800 var(--text-lg)/1 var(--font-head); font-variant-numeric: tabular-nums; }
 .kc:hover { background: var(--bg-elev-2); color: var(--text); }
 .kc:focus-visible, .dash-backup:focus-visible, .st-row:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
-.dash-kpis > .dash-backup-slot { display: flex; margin-top: -.3rem; padding: 0 .6rem .5rem; }
+.dash-kpis > .dash-backup-slot { display: flex; margin: -.3rem 0 0; padding: 0 .6rem .5rem; }
 .dash-kpis > .dash-backup-slot:empty { display: none; }
 .dash-backup { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .1rem .45rem; min-height: 36px; padding: .3rem .55rem; border: 0; border-radius: 10px; background: none; color: var(--text); font: 600 var(--text-base)/1.3 var(--font); text-align: left; cursor: pointer; }
 .dash-backup:hover { background: var(--bg-elev-2); }

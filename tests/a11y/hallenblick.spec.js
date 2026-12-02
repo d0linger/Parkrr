@@ -409,6 +409,19 @@ test('garage page: a hall without an outline shows no empty plan', async ({ page
   await expect(page.locator('.hall-card-plan')).toBeHidden();
 });
 
+test('overview: the late backup line sits under the counts, aligned with them, never inside', async ({ page }) => {
+  const health = { volume: { configured: true, last_ok: true, age_seconds: 25200, cron: '0 3 * * *', last_at: '2026-12-10T03:00:00Z' } };
+  for (const width of [1440, 390]) {
+    await open(page, 'dashboard', { '/backup/status': { ...overrides['/backup/status'], health } }, { width });
+    const line = page.locator('.dash-kpis > .dash-backup-slot .dash-backup');
+    await expect(line).toContainText('Backup aktuell');
+    await expect(page.locator('.dash-counts .dash-backup')).toHaveCount(0);
+    const [kc, bk] = await Promise.all([page.locator('.dash-counts .kc').first().boundingBox(), line.boundingBox()]);
+    expect(Math.abs(kc.x - bk.x)).toBeLessThanOrEqual(1);
+    await open(page, 'persons', {}, { width });
+  }
+});
+
 test('calendar: the wide surface from 1200 px, the narrow one below', async ({ page }) => {
   await open(page, 'calendar');
   await expect(page.locator('#page')).toHaveClass(/page-wide/);
