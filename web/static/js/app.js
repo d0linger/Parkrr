@@ -2034,68 +2034,115 @@ import { createRevenueChart } from './revenue-chart.js';
             return;
         }
 
-        page.append(todayWorklist({ overdue, ending, portalRequests, occ, readiness, incomplete, waitlist, service, pauses }));
+        // Hallenblick: Heute und die Geldkarte stehen oben nebeneinander, Kennzahlen unter
+        // Heute, Belegung neben ihnen; Umsatz über die volle Breite, Status und Export
+        // darunter. Unter 1200 px eine Spalte in dieser Reihenfolge.
+        const grid = el('div', { class: 'dash-grid' });
+        page.append(grid);
+        const todayCard = todayWorklist({ overdue, ending, portalRequests, occ, readiness, incomplete, waitlist, service, pauses });
+        // Betreiber-Postfach (Hundert 85/87) — nur sichtbar, wenn Wünsche offen sind; es
+        // steht in derselben Spalte direkt unter Heute.
+        if (prCard) grid.append(el('div', { class: 'dash-stack dash-a-today' }, todayCard, prCard));
+        else { todayCard.classList.add('dash-a-today'); grid.append(todayCard); }
 
-        // Money first — "Offen gesamt" is the operator's lead metric, shown as a
-        // gradient hero; Umsatz (with a YoY delta) and Bezahlt sit beside it.
-        page.append(el('button', { class: 'dash-hero dash-hero-click', type: 'button', onclick: () => navigate('persons?owed=1'),
+        // Offen gesamt und die größten offenen Salden in EINER Karte: die Zahl und wer
+        // dahintersteht. Jeder Saldo trägt seinen Anteil als Balken ohne Schiene.
+        const oweCard = el('section', { class: 'card dash-owe dash-a-owe', 'aria-label': 'Offene Salden' });
+        oweCard.append(el('button', { class: 'dash-hero dash-hero-click', type: 'button', onclick: () => navigate('persons?owed=1'),
             'aria-label': 'Offene Salden anzeigen' },
-            el('div', { class: 'dash-hero-label' }, 'Offen gesamt'),
-            el('div', { class: 'dash-hero-num' }, eur(ov.outstanding_total)),
-            el('div', { class: 'dash-hero-sub' }, 'Stand heute · offene Salden zum Nachfassen')));
-        const umsatz = stat(eur(ov.accrued_this_year), 'Umsatz ' + ov.year, { icon: 'trend', tone: 'teal' });
+            el('span', { class: 'dash-hero-label' }, 'Offen gesamt'),
+            el('span', { class: 'dash-hero-num' }, eur(ov.outstanding_total)),
+            el('span', { class: 'dash-hero-sub' }, 'Stand heute · offene Salden zum Nachfassen')));
+        const topOwed = Array.isArray(ov.top_outstanding) ? ov.top_outstanding : [];
+        if (topOwed.length) {
+            const topMax = Math.max(0.01, ...topOwed.map((o) => Number(o.outstanding) || 0));
+            oweCard.append(el('div', { class: 'owe-head' },
+                el('h3', {}, 'Top offene Salden'),
+                el('span', { class: 'muted' }, eur(ov.outstanding_total) + ' gesamt')));
+            const list = el('ol', { class: 'owe-list' });
+            topOwed.forEach((o, i) => list.append(el('li', {}, el('button', { class: 'owe-row', type: 'button', onclick: () => navigate('persons/' + o.person_id),
+                'aria-label': o.name + ' öffnen · ' + eur(o.outstanding) + ' offen' },
+                el('span', { class: 'owe-rank', 'aria-hidden': 'true' }, String(i + 1)),
+                el('span', { class: 'owe-nm' }, el('span', { class: 'owe-name' }, esc(o.name)),
+                    el('span', { class: 'owe-bar', 'aria-hidden': 'true', style: 'width:' + (Math.max(0, Number(o.outstanding) || 0) / topMax * 100).toFixed(1) + '%' })),
+                el('span', { class: 'owe-amt' }, eur(o.outstanding)),
+                el('span', { class: 'owe-chev', 'aria-hidden': 'true' }, icon('chevron', 16))))));
+            oweCard.append(list);
+            oweCard.append(el('p', { class: 'card-meta owe-note' }, 'Saldo = aufgelaufene Miete und Zusatzkosten bis heute, abzüglich der erfassten Zahlungen.'));
+        }
+        grid.append(oweCard);
+
+        // Kennzahlen: EINE Leitzahl (Umsatz mit Vergleich), zwei Nebenzahlen mit eigener
+        // Darstellung, die Zähler als eine Zeile und das Backup als Statuszeile. Beim
+        // ersten Besuch offen (Betreiberentscheid 15.10.2026); wer ihn zuklappt, findet
+        // ihn auch nach dem Neustart zu.
+        const hasPayments = (Number(ov.payments_this_year) || 0) > 0 || (Number(ov.payments_total) || 0) > 0;
+        const kpiFacts = ['Umsatz ' + eur(ov.accrued_this_year)];
+        if (hasPayments) kpiFacts.push('Eingegangen ' + eur(ov.payments_this_year));
+        kpiFacts.push(ov.total_persons + ' Personen', ov.active_vehicles + ' aktiv');
+        const kpis = persistDetails('dash-kpis', 'card dash-kpis dash-a-kpi', el('span', { class: 'fold-sum' }, foldChev(),
+            el('span', { class: 'fold-title' }, 'Kennzahlen ' + ov.year), el('span', { class: 'fold-meta' }, kpiFacts.join(' · '))), true, { remember: true });
         const yd = ov.previous_year_has_data === true ? yoyDelta(ov, yoyMode) : null;
-        if (yd) {
-            umsatz.querySelector('.value').append(el('span', { class: 'yoy ' + yd.cls, title: yd.title }, ' ' + yd.txt));
-            umsatz.querySelector('.label').textContent = yd.label;
-        }
-        // "Eingegangen" = recorded payments (money-in log); surfaced next to Umsatz
-        // once any payment exists, distinct from "Als bezahlt markiert" (the paid-flag total).
-        const moneyRow = el('div', { class: 'stat-grid dash-money' }, umsatz);
-        if ((Number(ov.payments_this_year) || 0) > 0 || (Number(ov.payments_total) || 0) > 0) {
-            moneyRow.append(stat(eur(ov.payments_this_year), 'Eingegangen ' + ov.year, { icon: 'receipt', tone: 'teal' }));
-        }
-        // Summe der Bezahlt-MARKIERUNGEN auf den Karten — kein Geldeingang. Neben
-        // "Eingegangen" hiess sie bisher schlicht "Bezahlt" und widersprach dem Ledger.
+        const band = el('div', { class: 'dash-money kband' });
+        const lead = el('div', { class: 'kfig kfig-lead' },
+            el('p', { class: 'kfig-l' }, 'Umsatz ' + ov.year),
+            el('p', { class: 'kfig-v' }, eur(ov.accrued_this_year)));
+        lead.append(yd
+            ? el('p', { class: 'kfig-d' }, el('span', { class: 'yoy ' + yd.cls, title: yd.title }, yd.txt), el('span', { class: 'kfig-n' }, yd.label.replace('Umsatz ' + ov.year + ' · ', '')))
+            : el('p', { class: 'kfig-n' }, 'Miete und Zusatzkosten, aufgelaufen.'));
+        band.append(lead);
+        // "Eingegangen" = erfasste Zahlungen (Geldeingang), erst sobald es welche gibt.
+        if (hasPayments) band.append(el('div', { class: 'kfig' },
+            el('p', { class: 'kfig-l' }, 'Eingegangen ' + ov.year),
+            el('p', { class: 'kfig-v' }, eur(ov.payments_this_year)),
+            el('p', { class: 'kfig-n' }, 'Zahlungen laut Zahlungsbuch')));
         // Die Zahl der markierten aktiven Gefährte, nicht eine Summe: paid_total ist die
         // Summe der erfassten Zahlungen und stand hier bis Dezember 2026 unter einem
         // Etikett, das ausdrücklich „kein Zahlungseingang“ sagte.
-        const flagged = stat((Number(ov.paid_flagged_active) || 0) + ' von ' + (Number(ov.active_vehicles) || 0), 'Als bezahlt markiert', { icon: 'check', tone: 'green' });
-        flagged.append(el('div', { class: 'stat-note' }, 'aktive Gefährte · Markierung auf den Karten, kein Zahlungseingang'));
-        moneyRow.append(flagged);
-        // Geld- und Zaehlkacheln liegen im Block "Kennzahlen", dessen Zeile die
-        // wichtigsten Werte schon nennt. Beim ersten Besuch offen (Betreiberentscheid
-        // 15.10.2026); wer ihn zuklappt, findet ihn auch nach dem Neustart zu.
-        const kpiFacts = ['Umsatz ' + eur(ov.accrued_this_year)];
-        if ((Number(ov.payments_this_year) || 0) > 0 || (Number(ov.payments_total) || 0) > 0) kpiFacts.push('Eingegangen ' + eur(ov.payments_this_year));
-        kpiFacts.push(ov.total_persons + ' Personen', ov.active_vehicles + ' aktiv');
-        const kpis = persistDetails('dash-kpis', 'card dash-kpis', el('span', { class: 'fold-sum' }, foldChev(),
-            el('span', { class: 'fold-title' }, 'Kennzahlen ' + ov.year), el('span', { class: 'fold-meta' }, kpiFacts.join(' · '))), true, { remember: true });
-        kpis.append(moneyRow);
-        page.append(kpis);
-        // Compare-mode switch for the Umsatz delta — only when there is a prior year
-        // to compare against. Choice is persisted across visits.
+        const nFlag = Number(ov.paid_flagged_active) || 0, nActive = Number(ov.active_vehicles) || 0;
+        const flagged = el('div', { class: 'kfig kfig-flag' },
+            el('p', { class: 'kfig-l' }, 'Als bezahlt markiert'),
+            el('p', { class: 'kfig-v' }, String(nFlag), el('small', {}, ' von ' + nActive)));
+        if (nActive > 0 && nActive <= 40) {
+            const pips = el('span', { class: 'pips', role: 'img', 'aria-label': nFlag + ' von ' + nActive + ' aktiven Gefährten als bezahlt markiert' });
+            for (let i = 0; i < nActive; i++) pips.append(el('i', { class: i < nFlag ? 'on' : '' }));
+            flagged.append(pips);
+        } else if (nActive > 0) {
+            flagged.append(el('span', { class: 'split2', role: 'img', 'aria-label': nFlag + ' von ' + nActive + ' aktiven Gefährten als bezahlt markiert' },
+                nFlag ? el('i', { class: 'split2-on', style: 'flex:' + nFlag }) : null,
+                nActive - nFlag ? el('i', { class: 'split2-rest', style: 'flex:' + (nActive - nFlag) }) : null));
+        }
+        flagged.append(el('p', { class: 'kfig-n' }, 'aktive Gefährte · Markierung auf den Karten, kein Zahlungseingang'));
+        band.append(flagged);
+        kpis.append(band);
+        // Vergleichsmodus des Umsatzes — nur mit Vorjahr. Die Wahl bleibt gespeichert.
         if (ov.previous_year_has_data === true && ((Number(ov.accrued_prev_year) || 0) > 0 || (Number(ov.accrued_prev_full) || 0) > 0)) {
             const modeBtns = [['A', 'Zeitraum'], ['B', '% Vorjahr'], ['C', 'Lineare Hochrechnung']].map(([m, lbl]) =>
                 el('button', { class: 'yoy-mode' + (yoyMode === m ? ' active' : ''), type: 'button',
                     'aria-pressed': String(yoyMode === m), title: YOY_MODE_TITLE[m],
                     onclick: () => { yoyMode = m; try { localStorage.setItem('parkrr-yoy', m); } catch (e) { /* storage blocked */ } render(); } }, lbl));
-            kpis.append(el('div', { class: 'yoy-modes', role: 'group', 'aria-label': 'Vergleichsmodus Umsatz' }, ...modeBtns));
+            kpis.append(el('div', { class: 'kcmp' }, el('span', { class: 'kcmp-l' }, 'Umsatz ' + ov.year + ' vergleichen'),
+                el('div', { class: 'yoy-modes', role: 'group', 'aria-label': 'Vergleichsmodus Umsatz' }, ...modeBtns)));
         }
-        kpis.append(el('div', { class: 'stat-grid dash-counts' },
-            stat(ov.total_persons, 'Personen', { icon: 'users', onClick: () => navigate('persons') }),
-            stat(ov.active_vehicles, 'aktiv eingestellt', { icon: 'warehouse', onClick: () => navigate('vehicles?active=1') }),
-            stat(ov.total_vehicles, 'Gefährte gesamt', { icon: 'car', onClick: () => navigate('vehicles?archived=1') }),
-            stat(ov.total_categories, 'Tarife', { icon: 'tag', onClick: () => navigate('tariffs') }),
-        ));
+        const kc = (n, label, onClick) => el('button', { class: 'kc', type: 'button', onclick: onClick }, el('b', {}, String(n)), ' ' + label);
+        const counts = el('div', { class: 'dash-counts kcounts' },
+            kc(ov.total_persons, 'Personen', () => navigate('persons')),
+            kc(ov.active_vehicles, 'aktiv eingestellt', () => navigate('vehicles?active=1')),
+            kc(ov.total_vehicles, 'Gefährte gesamt', () => navigate('vehicles?archived=1')),
+            kc(ov.total_categories, 'Tarife', () => navigate('tariffs')));
+        kpis.append(counts);
+        grid.append(kpis);
 
-        // Backup-Health. Nur für Admins: /api/backup/status ist admin-only, ein
-        // Bearbeiter bekäme hier bloß einen 403. Der Aufruf ist bewusst NICHT Teil des
-        // Übersichts-Ladens, damit ein langsamer S3-Bucket das Dashboard nicht ausbremst
-        // — die Kachel wird nachgereicht, sobald die Antwort da ist.
+        // Backup-Health als Statuszeile der Kennzahlen. Nur für Admins: /api/backup/status
+        // ist admin-only, ein Bearbeiter bekäme hier bloß einen 403. Der Aufruf ist bewusst
+        // NICHT Teil des Übersichts-Ladens, damit ein langsamer S3-Bucket das Dashboard
+        // nicht ausbremst — die Zeile wird nachgereicht, sobald die Antwort da ist.
         if (isAdmin()) {
-            const slot = el('div', { class: 'stat-grid', 'aria-live': 'polite' });
-            page.append(slot);
+            const slot = el('span', { class: 'dash-backup-slot', 'aria-live': 'polite' });
+            counts.append(slot);
+            const backupLine = (tone, value, note, title) => el('button', { class: 'dash-backup tone-' + tone, type: 'button', title, onclick: () => navigate('backup') },
+                el('span', { class: 'dot', 'aria-hidden': 'true' }), el('span', { class: 'dash-backup-l' }, 'Backup'),
+                el('span', { class: 'dash-backup-v' }, value), el('span', { class: 'stat-note' }, note));
             api.get('/backup/status').then((bs) => {
                 const hh = bs && bs.health;
                 if (!hh) return;
@@ -2106,21 +2153,16 @@ import { createRevenueChart } from './revenue-chart.js';
                 // Verzeichnis noch S3 — Backups sind eingeschaltet und laufen ins Leere.
                 // Ganz ohne Key ist es dagegen eine bewusst nicht eingerichtete Funktion.
                 if (!targets.length) {
-                    const txt = bs.enabled ? 'Ziel fehlt' : 'nicht eingerichtet';
-                    const note = bs.enabled
-                        ? 'Backup aktiviert, aber weder Verzeichnis noch S3 konfiguriert'
-                        : 'kein Backup-Schlüssel gesetzt';
-                    const t0 = stat(txt, 'Backup', { icon: 'archive', tone: 'amber', onClick: () => navigate('backup') });
-                    t0.append(el('div', { class: 'stat-note' }, note));
-                    // Auch dieser Zweig braucht einen Titel: sonst hängt die Zusicherung
-                    // im E2E daran, dass die Testumgebung zufällig ein Backup-Ziel
-                    // konfiguriert hat, und schlägt ohne Produktfehler fehl.
-                    t0.setAttribute('title', 'Zeitplan: kein Ziel konfiguriert — klicken für die Backup-Verwaltung');
-                    slot.append(t0);
+                    slot.append(backupLine('amber', bs.enabled ? 'Ziel fehlt' : 'nicht eingerichtet',
+                        bs.enabled ? 'Backup aktiviert, aber weder Verzeichnis noch S3 konfiguriert' : 'kein Backup-Schlüssel gesetzt',
+                        // Auch dieser Zweig braucht einen Titel: sonst hängt die Zusicherung
+                        // im E2E daran, dass die Testumgebung zufällig ein Backup-Ziel
+                        // konfiguriert hat, und schlägt ohne Produktfehler fehl.
+                        'Zeitplan: kein Ziel konfiguriert — klicken für die Backup-Verwaltung'));
                     return;
                 }
 
-                // EINE Kachel für alle Ziele: die Übersicht soll das Risiko zeigen, nicht die
+                // EINE Zeile für alle Ziele: die Übersicht soll das Risiko zeigen, nicht die
                 // Backup-Verwaltung nachbauen. Die Farbe folgt dem SCHLECHTESTEN Ziel, damit
                 // ein grünes Volume ein totes S3 nicht überdeckt.
                 const states = targets.map(([, th]) => backupState(th));
@@ -2129,34 +2171,31 @@ import { createRevenueChart } from './revenue-chart.js';
                 // die Frage lautet "wie alt ist mein neuester Wiederherstellungspunkt?".
                 const ages = targets.map(([, th]) => th.age_seconds).filter((a) => a != null);
                 const newest = ages.length ? Math.min(...ages) : null;
-                const tile = stat(newest == null ? 'nie' : 'vor ' + backupAge(newest), 'Backup',
-                    { icon: 'archive', tone: BACKUP_TONE[worst], onClick: () => navigate('backup') });
-
-                // Begründungszeile: Zustand, dann je Ziel ein Kurzbefund, dann die
-                // Verschlüsselung — sie ist der Grund, warum die Archive überhaupt
-                // ausgelagert werden dürfen, und gehört sichtbar dazu.
+                // Begründung: Zustand, dann je Ziel ein Kurzbefund, dann die Verschlüsselung —
+                // sie ist der Grund, warum die Archive überhaupt ausgelagert werden dürfen.
                 const parts = [BACKUP_TEXT[worst]];
-                targets.forEach(([name, th], i) => {
-                    const st2 = states[i];
-                    parts.push(name + ' ' + (st2 === 'ok' ? 'ok' : BACKUP_TEXT[st2]));
-                });
+                targets.forEach(([name], i) => parts.push(name + ' ' + (states[i] === 'ok' ? 'ok' : BACKUP_TEXT[states[i]])));
                 if (bs.enabled) parts.push('verschlüsselt');
-                tile.append(el('div', { class: 'stat-note' }, parts.join(' · ')));
-                tile.setAttribute('title', targets.map(([name, th]) => name + ': Zeitplan ' + (th.cron || 'aus')
-                    + ', letzter Erfolg ' + (th.last_at ? fmtDateTime(th.last_at) : 'nie')).join(' | ')
-                    + ' — klicken für die Backup-Verwaltung');
-                slot.append(tile);
+                slot.append(backupLine(BACKUP_TONE[worst], newest == null ? 'nie' : 'vor ' + backupAge(newest), parts.join(' · '),
+                    targets.map(([name, th]) => name + ': Zeitplan ' + (th.cron || 'aus')
+                        + ', letzter Erfolg ' + (th.last_at ? fmtDateTime(th.last_at) : 'nie')).join(' | ') + ' — klicken für die Backup-Verwaltung'));
             }).catch(() => { /* Backup-Status ist Zusatzinfo, nie ein Grund die Übersicht zu stören */ });
         }
 
-        // Belegung — how many active Gefährte are positioned in a hall plan, plus a
-        // per-hall breakdown. The plan is area-based (no fixed slots), so this is a
-        // placement count, not "free slots".
+        // Belegung — wie viele aktive Gefährte im Hallenplan stehen, als Zweiteiler
+        // platziert/ohne Platz, dazu je Halle die Flächenauslastung wie im Planer. Der Plan
+        // ist flächenbasiert (keine festen Plätze): eine Platzierungszahl, keine "freien Plätze".
         if (occ && occ.active > 0) {
-            const occCard = el('div', { class: 'chart-card' }, el('h3', {}, 'Belegung · im Plan platziert'));
-            occCard.append(el('div', { class: 'stat-grid' },
-                stat(occ.placed + ' / ' + occ.active, 'Gefährte platziert', { icon: 'warehouse', tone: 'teal' }),
-                stat(Math.max(0, occ.active - occ.placed), 'noch nicht platziert', { icon: 'car', onClick: () => navigate('vehicles?unplaced=1') })));
+            const unplaced = Math.max(0, occ.active - occ.placed);
+            const occCard = el('section', { class: 'card dash-occ dash-a-occ', 'aria-labelledby': 'dash-occ-h' },
+                el('h3', { id: 'dash-occ-h' }, 'Belegung · im Plan platziert'));
+            occCard.append(el('p', { class: 'occ-line' }, el('b', { class: 'occ-n' }, String(occ.placed)),
+                el('span', {}, 'von ' + occ.active + (occ.active === 1 ? ' aktivem Gefährt steht' : ' aktiven Gefährten stehen') + ' im Plan')));
+            occCard.append(el('span', { class: 'split2', 'aria-hidden': 'true' },
+                occ.placed ? el('i', { class: 'split2-on', style: 'flex:' + occ.placed }) : null,
+                unplaced ? el('i', { class: 'split2-off', style: 'flex:' + unplaced }) : null));
+            if (unplaced) occCard.append(el('button', { class: 'linkbtn occ-unplaced', type: 'button', onclick: () => navigate('vehicles?unplaced=1') },
+                unplaced + ' ohne Platz anzeigen'));
             // FE4 — placement trend sparkline over the daily snapshots (last ~30 days).
             const tr = (occ.trend || []).filter((d) => d && Number.isFinite(d.placed));
             if (tr.length >= 2) {
@@ -2166,7 +2205,7 @@ import { createRevenueChart } from './revenue-chart.js';
                 spark.append(svgEl('polyline', { points: tr.map((d, i) => px(i).toFixed(1) + ',' + py(d.placed).toFixed(1)).join(' '), fill: 'none', class: 'dash-spark-line' }));
                 spark.append(svgEl('circle', { cx: String(px(n - 1)), cy: String(py(tr[n - 1].placed)), r: '2.6', class: 'dash-spark-dot' }));
                 occCard.append(el('div', { class: 'dash-spark-wrap' },
-                    el('div', { class: 'muted', style: 'font-size:var(--text-xs);margin:.4rem 0 .12rem' }, 'Trend · platziert (letzte ' + n + ' Aufnahmen, max ' + mx + ')'), spark));
+                    el('p', { class: 'occ-cap' }, 'Trend · platziert (letzte ' + n + ' Aufnahmen, max ' + mx + ')'), spark));
             }
             // UX4 — per-hall occupancy as a small proportional bar chart (inline SVG-free, CSP-safe).
             // Jede Halle ist ein Weg in ihren Planer, auch eine leere: gerade die freie
@@ -2175,7 +2214,7 @@ import { createRevenueChart } from './revenue-chart.js';
             // (belegte m² / nutzbare Fläche). Eine Halle, die noch nie im Planer offen war,
             // kennt ihre Fläche nicht; sie zeigt die Zahl der Gefährte ohne Balken.
             const halls = occ.halls || [];
-            if (halls.length) occCard.append(el('div', { class: 'muted', style: 'font-size:var(--text-xs);margin:.55rem 0 .1rem' }, 'Je Halle · Fläche belegt, wie im Planer'));
+            if (halls.length) occCard.append(el('p', { class: 'occ-cap' }, 'Je Halle · Fläche belegt, wie im Planer'));
             const m2 = (v) => Math.round(v).toLocaleString('de-DE') + ' m²';
             halls.forEach((hh) => {
                 const n = hh.placed || 0, pct = hh.pct, count = n ? n + (n === 1 ? ' Gefährt' : ' Gefährte') : 'leer';
@@ -2185,69 +2224,46 @@ import { createRevenueChart } from './revenue-chart.js';
                     onclick: () => navigate('hall/' + hh.hall_id) },
                     el('span', { class: 'status-name' },
                         el('span', { class: 'occ-hallnm' }, esc(hh.name)),
-                        el('span', { class: 'muted occ-garnm', style: 'font-weight:400;font-size:var(--text-xs);margin-left:.4rem' }, esc(hh.garage_name))),
+                        el('span', { class: 'muted occ-garnm' }, esc(hh.garage_name))),
                     el('span', { class: 'dash-bar', title: detail }, pct ? el('span', { class: 'dash-bar-fill', style: 'width:' + Math.min(100, pct) + '%' }) : null),
                     el('span', { class: 'bar-val' + (pct || n ? '' : ' muted') }, pct != null ? pct + ' %' : (n ? String(n) : 'leer'))));
             });
-            page.append(occCard);
+            grid.append(occCard);
         }
 
-        // Top open balances — turns the "Offen gesamt" number into an action
-        // list: who to follow up with, one tap to their page.
-        if (ov.top_outstanding && ov.top_outstanding.length) {
-            const oweCard = el('div', { class: 'owe-card' });
-            oweCard.append(el('div', { class: 'owe-head' },
-                el('span', { class: 'sec-eyebrow' }, 'Top offene Salden'),
-                el('span', { class: 'muted', style: 'font-size:var(--text-sm)' }, eur(ov.outstanding_total) + ' gesamt')));
-            ov.top_outstanding.forEach((o, i) => {
-                oweCard.append(el('button', { class: 'owe-row', onclick: () => navigate('persons/' + o.person_id),
-                    'aria-label': o.name + ' öffnen · ' + eur(o.outstanding) + ' offen' },
-                    el('span', { class: 'owe-nm' }, el('span', { class: 'owe-rank' }, i + 1), esc(o.name)),
-                    el('span', { class: 'owe-amt' }, eur(o.outstanding), el('span', { class: 'owe-chev' }, '›'))));
-            });
-            page.append(oweCard);
-        }
-
-        // Due invoices and ending contracts already have actionable rows in Heute.
-        // Do not repeat the same reminders as two more dashboard cards.
-
-        // Revenue chart
+        // Umsatz: Monatssäulen mit Zeitklammern, Prognose aufgesetzt und die Zusatzkosten
+        // als Streifen unter derselben Monatsachse (vorher eine eigene Karte).
         const revCard = createRevenueChart(ov, { el, eur, api, chartLine });
+        revCard.classList.add('dash-a-rev');
+        grid.append(revCard);
 
-        // Extra charges per month
-        const pcCard = el('div', { class: 'chart-card' }, el('h3', {}, 'Zusatzkosten pro Monat · ' + ov.year));
-        pcCard.append(chartBars(ov.charges_by_month, MONTHS, 'Zusatzkosten pro Monat'));
-        pcCard.append(barLegend(ov.charges_by_month, ov.year, 'Zusatzkosten'));
-        page.append(el('div', { class: 'dashboard-charts' }, revCard, pcCard));
-
-        // Status distribution
+        // Gefährte nach Status: der aktive Bestand als EIN Ganzes in Lebenslauf-Reihenfolge
+        // (reserviert, eingelagert); abgeholt und storniert stehen als Zähler daneben,
+        // jeder Zähler führt in die gefilterte Liste.
         const sc = ov.status_counts || {};
-        const scCard = el('div', { class: 'chart-card' }, el('h3', {}, 'Gefährte nach Status'));
-        const maxS = Math.max(1, ...Object.values(sc));
-        const bars = el('div', { class: 'bars' });
-        for (const st of ['stored', 'reserved', 'collected', 'cancelled']) {
-            const n = sc[st] || 0;
-            // Breite direkt; das Wachsen uebernimmt eine scaleX-Animation im CSS (eine
-            // width-Transition loeste bei jedem Frame Layout aus).
-            const fill = el('div', { class: 'bar-fill' + (n ? '' : ' is-zero'), style: `background:${STATUS_COLOR[st]};width:${(n / maxS) * 100}%` });
-            bars.append(el('div', { class: 'status-row' },
-                el('div', { class: 'status-name' }, el('span', { class: 'status-dot', style: `background:${STATUS_COLOR[st]}` }), STATUS_LABEL[st]),
-                el('div', { class: 'bar-track' }, fill),
-                el('div', { class: 'bar-val' }, String(n))));
+        const nRes = sc.reserved || 0, nStored = sc.stored || 0, nAct = nRes + nStored;
+        const statusCard = el('section', { class: 'card dash-status dash-a-status', 'aria-labelledby': 'dash-status-h' },
+            el('h3', { id: 'dash-status-h' }, 'Gefährte nach Status'),
+            el('p', { class: 'st-lead' }, el('b', {}, String(nAct)), ' aktiv'));
+        if (nAct) {
+            statusCard.append(el('div', { class: 'sbar', role: 'img', 'aria-label': nAct + ' aktive Gefährte: ' + nRes + ' reserviert, ' + nStored + ' eingelagert' },
+                nRes ? el('span', { class: 'sb sb-res', style: 'flex:' + nRes }, String(nRes)) : null,
+                nStored ? el('span', { class: 'sb sb-ok', style: 'flex:' + nStored }, String(nStored)) : null));
         }
-        scCard.append(bars);
-        page.append(scCard);
+        const stRow = (key, label, q) => el('button', { class: 'st-row', type: 'button', onclick: () => navigate('vehicles?' + q) },
+            el('span', { class: 'key key-' + key, 'aria-hidden': 'true' }), el('span', {}, label), el('b', {}, String(sc[key] || 0)));
+        statusCard.append(el('div', { class: 'sleg' },
+            stRow('reserved', 'reserviert', 'status=reserved'), stRow('stored', 'eingelagert', 'status=stored'),
+            stRow('collected', 'abgeholt', 'status=collected&archived=1'), stRow('cancelled', 'storniert', 'status=cancelled&archived=1')));
+        grid.append(statusCard);
 
         // CSV export for accounting — a plain download link carries the session
         // cookie; the server sends it as a ;-separated, BOM-prefixed attachment.
         const expLink = (entity, label) => el('a', { class: 'btn btn-ghost btn-sm', href: '/api/export/' + entity, download: '' }, icon('download', 15), ' ' + label);
-        // Betreiber-Postfach (Hundert 85/87) — nur sichtbar, wenn Wünsche offen sind.
-        if (prCard) page.append(prCard);
-
-        page.append(el('div', { class: 'chart-card' },
-            el('h3', {}, 'Export (CSV)'),
-            el('div', { class: 'card-meta', style: 'margin:-.35rem 0 .7rem' }, 'Für Buchhaltung/Steuerberater — öffnet direkt in Excel/LibreOffice.'),
-            el('div', { class: 'btn-row', style: 'flex-wrap:wrap;gap:.5rem' },
+        grid.append(el('section', { class: 'card dash-export dash-a-export', 'aria-labelledby': 'dash-exp-h' },
+            el('h3', { id: 'dash-exp-h' }, 'Export (CSV)'),
+            el('p', { class: 'card-meta' }, 'Für Buchhaltung und Steuerberatung, öffnet direkt in Excel oder LibreOffice.'),
+            el('div', { class: 'btn-row exp-row' },
                 expLink('outstanding', 'Offene Posten'),
                 el('a', { class: 'btn btn-ghost btn-sm', href: '/api/reports/outstanding.pdf', download: '' }, icon('receipt', 15), ' Offene Posten (PDF)'),
                 expLink('invoices', 'Rechnungen'),

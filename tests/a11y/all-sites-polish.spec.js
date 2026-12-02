@@ -262,7 +262,7 @@ for (const [width, theme] of viewports) {
   test(`UI05 all exports and settings sections retain clear spacing at ${width}px ${theme}`, async ({ page }) => {
     const requests = await arrange(page, width, theme);
     await open(page, 'dashboard');
-    const exports = page.locator('.chart-card').filter({ has: page.getByRole('heading', { name: 'Export (CSV)', exact: true }) }).getByRole('link');
+    const exports = page.locator('.dash-export').filter({ has: page.getByRole('heading', { name: 'Export (CSV)', exact: true }) }).getByRole('link');
     await expect(exports).toHaveCount(8);
     expect(await exports.evaluateAll(nodes => nodes.map(node => node.getAttribute('href')))).toEqual(exportTargets);
     for (const link of await exports.all()) {

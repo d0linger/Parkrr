@@ -1,0 +1,54 @@
+// Captures the Hallenblick screens with synthetic data (no backend, no operator data).
+// Usage: node tests/a11y/hallenblick-capture.cjs [outDir] [route ...]
+// Writes <outDir>/<route>-<theme>-<width>.png, full page. Default outDir: .impeccable/review/hallenblick
+const path = require('node:path');
+const { chromium } = require('@playwright/test');
+const { mockUI, origin } = require('./helpers/ui-fixture');
+const { overrides } = require('./helpers/overhaul-fixture');
+
+const out = path.resolve(process.argv[2] || path.join(__dirname, '../../.impeccable/review/hallenblick'));
+const routes = process.argv.slice(3).length ? process.argv.slice(3) : ['dashboard'];
+// A storage season: January to April and October onwards, nothing in summer.
+const revenue = [612.4, 598.1, 455.2, 310.54, 0, 0, 0, 0, 0, 456.29, 519.17, 61.45, 0, 0];
+const overview = {
+  year: 2026, current_year: 2026, available_years: [2025, 2026], has_year_data: true, previous_year_has_data: true,
+  total_persons: 8, active_vehicles: 10, total_vehicles: 18, total_categories: 6,
+  outstanding_total: 526.91, accrued_this_year: 3013.15, accrued_prev_year: 1154.23, accrued_prev_full: 1501.29,
+  paid_total: 2486.24, paid_flagged_active: 4, payments_this_year: 2486.24, payments_total: 3987.53,
+  revenue_by_month: revenue.slice(0, 12), charges_by_month: [0, 15, 15, 90, 0, 0, 0, 0, 0, 25, 15, 45],
+  status_counts: { reserved: 2, stored: 8, collected: 8 },
+  top_outstanding: [
+    { person_id: 2, name: 'Josef Brandstätter', outstanding: 268.22 }, { person_id: 4, name: 'Tobias Egger', outstanding: 150.81 },
+    { person_id: 1, name: 'Marlene Aigner', outstanding: 56.46 }, { person_id: 8, name: 'Seefreunde Musterbucht (Verein)', outstanding: 32.25 },
+    { person_id: 6, name: 'Paul Nowak', outstanding: 19.17 }],
+};
+const occupancy = { active: 10, placed: 8, trend: [], halls: [
+  { hall_id: 1, name: 'Halle Nord', garage_name: 'Musterhof', placed: 6, used_m2: 96.4, park_m2: 336, pct: 29 },
+  { hall_id: 2, name: 'Halle Süd', garage_name: 'Musterhof', placed: 2, used_m2: 21, park_m2: 144, pct: 15 }] };
+
+(async () => {
+  const browser = await chromium.launch();
+  for (const [theme, width] of [['light', 1440], ['dark', 1440], ['dark', 390], ['light', 390]]) {
+    const page = await browser.newPage({ viewport: { width, height: 900 }, deviceScaleFactor: 1 });
+    await page.clock.setFixedTime(new Date('2026-12-10T12:00:00Z'));
+    await page.emulateMedia({ colorScheme: theme, reducedMotion: 'reduce' });
+    await page.addInitScript(() => { localStorage.setItem('parkrr-veh', '0'); });
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await mockUI(page, { role: 'admin', overrides: { ...overrides, '/overview': overview, '/occupancy': occupancy,
+      '/backup/status': { enabled: true, health: { volume: { configured: true, last_ok: true, age_seconds: 25200, cron: '0 3 * * *', last_at: '2026-12-10T03:00:00Z' } } } } });
+    for (const route of routes) {
+      await page.goto(origin + '/#/' + route);
+      await page.locator('#page[aria-busy="false"]').waitFor();
+      await page.evaluate(async () => { await document.fonts.ready; await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); });
+      await page.waitForTimeout(300);
+      const file = path.join(out, `${route.replace(/\//g, '-')}-${theme}-${width}.png`);
+      await page.screenshot({ path: file, fullPage: true });
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+      console.log(file, overflow > 0 ? 'OVERFLOW ' + overflow : 'ok');
+    }
+    if (errors.length) console.log('page errors:', errors);
+    await page.close();
+  }
+  await browser.close();
+})();

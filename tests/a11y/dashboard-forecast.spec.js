@@ -67,7 +67,7 @@ function expectReadonly(requests) {
 }
 
 async function enableForecast(chart) {
-  await chart.getByLabel('Prognose anzeigen', { exact: true }).check();
+  await chart.getByLabel('Prognose', { exact: true }).check();
   await expect(chart.getByRole('definition').filter({ hasText: /1\.200,00/ })).toHaveCount(1);
 }
 
@@ -120,7 +120,7 @@ test('a disappeared requested year follows the canonical server year with an exp
 test('existing linear extrapolation is explicitly named and is separate from the chart forecast', async ({ page }) => {
   const { chart, forecastCalls } = await openDashboard(page);
   await expect(page.getByRole('button', { name: 'Lineare Hochrechnung', exact: true })).toBeVisible();
-  await expect(chart.getByLabel('Prognose anzeigen', { exact: true })).not.toBeChecked();
+  await expect(chart.getByLabel('Prognose', { exact: true })).not.toBeChecked();
   expect(forecastCalls).toEqual([]);
 });
 
@@ -132,20 +132,21 @@ for (const width of [320, 390, 1440]) {
     const { chart, requests } = await openDashboard(page);
     const original = await page.locator('.dash-money, .dash-hero, .dash-counts').allTextContents();
     await enableForecast(chart);
-    await expect(chart.getByLabel('Prognose anzeigen', { exact: true })).toBeFocused();
+    await expect(chart.getByLabel('Prognose', { exact: true })).toBeFocused();
     await chart.locator('.revenue-details > summary').click();
-    await chart.getByLabel('Reservierungen zusätzlich berücksichtigen').check();
-    await chart.getByLabel('Vorjahr als Monatslinie').check();
-    await expect(chart.getByLabel('Vorjahr als Monatslinie')).toBeFocused();
+    await chart.getByLabel('mit Reservierungen', { exact: true }).check();
+    await chart.getByLabel(/^Vorjahr \d{4}$/).check();
+    await expect(chart.getByLabel(/^Vorjahr \d{4}$/)).toBeFocused();
     await expect(chart.locator('.revenue-totals')).toContainText(/1\.240,00\s*€/);
     const plot = chart.getByRole('group', { name: /Pfeiltasten wechseln/ });
     await plot.focus();
     await plot.press('Home');
     for (let month = 1; month < 10; month++) await plot.press('ArrowRight');
     await expect(chart.locator('.revenue-readout')).toContainText('Oktober');
-    await expect(chart.locator('.revenue-readout')).toContainText(/Aufgelaufen: 40,00\s*€/);
-    await expect(chart.locator('.revenue-readout')).toContainText(/Bestand · Restprognose: 60,00\s*€/);
-    await expect(chart.locator('.revenue-readout')).toContainText(/Gesamt mit Szenario: 100,00\s*€/);
+    await expect(chart.locator('.revenue-readout')).toBeVisible();
+    await expect(chart.locator('.revenue-readout')).toContainText(/40,00\s*€ Aufgelaufen/);
+    await expect(chart.locator('.revenue-readout')).toContainText(/60,00\s*€ Bestand · Restprognose/);
+    await expect(chart.locator('.revenue-readout')).toContainText(/100,00\s*€ Gesamt mit Szenario/);
     await expect(chart.locator('.revenue-plot [aria-live]')).toContainText('Oktober');
     await chart.locator('.revenue-details > summary').click();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -189,7 +190,7 @@ test('next-year planning stays inside the chart and does not fabricate a complet
   await expect(chart.getByRole('heading')).toHaveText('Umsatz pro Monat · 2027');
   await expect(chart.locator('.revenue-totals')).toContainText('Aufgelaufen 2027');
   await chart.locator('.revenue-details > summary').click();
-  await chart.getByLabel('Vorjahr als Monatslinie').check();
+  await chart.getByLabel(/^Vorjahr \d{4}$/).check();
   await expect(chart.getByText('Keine Vergleichsdaten für 2026 – das ist kein Nullumsatz.')).toBeVisible();
   await expect(chart.locator('path.revenue-series-previous')).toHaveCount(0);
   await chart.locator('.revenue-values > summary').click();
@@ -201,7 +202,7 @@ test('next-year planning stays inside the chart and does not fabricate a complet
   expect(forecastCalls).toEqual([2026, 2027]);
   await chart.getByRole('button', { name: 'Jahre', exact: true }).click();
   await expect(chart.locator('.revenue-axis').last()).toHaveText('2027');
-  await chart.getByLabel('Prognose anzeigen', { exact: true }).uncheck();
+  await chart.getByLabel('Prognose', { exact: true }).uncheck();
   await expect(chart.getByRole('heading')).toHaveText('Umsatz im Jahresvergleich · 2026');
   await expect(chart.locator('.revenue-axis').last()).toHaveText('2026');
   await expect(chart.locator('.revenue-totals')).toHaveCount(0);
@@ -212,9 +213,9 @@ for (const previous of [null, Array(12).fill(0)]) {
   test(`prior-year reference distinguishes ${previous === null ? 'unknown' : 'known zero'} without enabling forecasting`, async ({ page }) => {
     const { chart, requests } = await openDashboard(page, { forecastHandler: route => route.fulfill({ json: { ...forecastReply, previous_by_month: previous } }) });
     await chart.locator('.revenue-details > summary').click();
-    await chart.getByLabel('Vorjahr als Monatslinie').check();
+    await chart.getByLabel(/^Vorjahr \d{4}$/).check();
     await chart.locator('.revenue-values > summary').click();
-    await expect(chart.getByLabel('Prognose anzeigen', { exact: true })).not.toBeChecked();
+    await expect(chart.getByLabel('Prognose', { exact: true })).not.toBeChecked();
     await expect(chart.locator('.revenue-totals')).toHaveCount(0);
     const row = chart.locator('tbody tr').first();
     await expect(row.locator('td').last()).toHaveText(previous === null ? '—' : /0,00\s*€/);
@@ -227,7 +228,7 @@ test('past-year view cannot fabricate a retrospective forecast', async ({ page }
   const { chart, requests } = await openDashboard(page, { data: overview(2024), forecastHandler: route => route.fulfill({ json: {
     ...forecastReply, year: 2024, actual_by_month: Array(12).fill(80), previous_by_month: null,
   } }) });
-  await expect(chart.getByLabel('Prognose anzeigen', { exact: true })).toBeDisabled();
+  await expect(chart.getByLabel('Prognose', { exact: true })).toBeDisabled();
   await expect(chart).toContainText('keine rückwirkende Prognose');
   await chart.getByRole('button', { name: 'Jahre', exact: true }).click();
   await expect(chart.locator('.revenue-axis').last()).toHaveText('2024');
@@ -240,7 +241,7 @@ test('forecast errors keep actual values and permit retry, never substitute zero
   const { chart, requests } = await openDashboard(page, { forecastHandler: route => route.fulfill({
     status: ++calls === 1 ? 503 : 200, json: calls === 1 ? { error: 'Vorschau vorübergehend nicht verfügbar.' } : forecastReply,
   }) });
-  await chart.getByLabel('Prognose anzeigen', { exact: true }).check();
+  await chart.getByLabel('Prognose', { exact: true }).check();
   await expect(chart.getByRole('alert')).toContainText('Es werden keine Ersatzwerte geschätzt.');
   await expect(chart.locator('.revenue-totals')).toHaveCount(0);
   await expect(chart.locator('.chart')).toBeVisible();
@@ -259,7 +260,7 @@ test('a late forecast response cannot overwrite the newly selected planning year
     await route.fulfill({ json: year === 2026 ? forecastReply : { ...forecastReply, year: 2027,
       actual_by_month: Array(12).fill(0), forecast_by_month: Array(12).fill(100), previous_by_month: null } });
   } });
-  await chart.getByLabel('Prognose anzeigen', { exact: true }).check();
+  await chart.getByLabel('Prognose', { exact: true }).check();
   await started;
   await chart.getByRole('combobox', { name: 'Planungsjahr der Umsatzprognose' }).selectOption('2027');
   await expect(chart.locator('.revenue-totals')).toContainText('Aufgelaufen 2027');
@@ -276,7 +277,7 @@ test('malformed monetary data is an error rather than a misleading chart', async
   const { chart, requests } = await openDashboard(page, { forecastHandler: route => route.fulfill({ json: {
     ...forecastReply, forecast_by_month: [1, 2],
   } }) });
-  await chart.getByLabel('Prognose anzeigen', { exact: true }).check();
+  await chart.getByLabel('Prognose', { exact: true }).check();
   await expect(chart.getByRole('alert')).toContainText('unvollständig');
   await expect(chart.locator('.revenue-totals')).toHaveCount(0);
   expectReadonly(requests);

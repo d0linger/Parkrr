@@ -196,7 +196,7 @@ for (const width of [1440, 390, 320]) {
     await summary.press('Enter');
     await expect(more).not.toHaveAttribute('open', '');
 
-    await chart.getByLabel('Prognose anzeigen', { exact: true }).check();
+    await chart.getByLabel('Prognose', { exact: true }).check();
     await expect(chart.locator('.revenue-totals')).toContainText(/1\.200,00\s*€/);
     await expect(chart.locator('.revenue-content > .revenue-values')).toHaveCount(0);
     await chartDetails.locator(':scope > summary').click();

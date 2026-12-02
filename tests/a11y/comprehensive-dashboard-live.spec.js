@@ -52,7 +52,7 @@ test('live forecast uses real read-only responses while planning stays inside th
     const dashboardYear = page.getByRole('combobox', { name: 'Dashboard-Jahr' });
     await expect(dashboardYear).toHaveValue(String(year));
     const chart = page.locator('.revenue-chart');
-    await expect(chart.getByLabel('Prognose anzeigen', { exact: true })).not.toBeChecked();
+    await expect(chart.getByLabel('Prognose', { exact: true })).not.toBeChecked();
     const originalCards = await page.locator('.dash-money, .dash-hero, .dash-counts').allTextContents();
     page.on('request', request => {
       if (new URL(request.url()).pathname === '/api/overview/forecast') {
@@ -65,7 +65,7 @@ test('live forecast uses real read-only responses while planning stays inside th
       return url.pathname === '/api/overview/forecast' && url.searchParams.get('year') === String(selectedYear);
     });
     const currentResponse = responseFor(year);
-    await chart.getByLabel('Prognose anzeigen', { exact: true }).check();
+    await chart.getByLabel('Prognose', { exact: true }).check();
     const current = await currentResponse;
     expect(current.status()).toBe(200);
     const currentData = await current.json();
@@ -96,7 +96,7 @@ test('live forecast uses real read-only responses while planning stays inside th
 
     await chart.getByRole('button', { name: 'Jahre', exact: true }).click();
     await expect(chart.locator('.revenue-axis').last()).toHaveText(String(year + 1));
-    await chart.getByLabel('Prognose anzeigen', { exact: true }).uncheck();
+    await chart.getByLabel('Prognose', { exact: true }).uncheck();
     await expect(chart.getByRole('heading')).toHaveText('Umsatz im Jahresvergleich · ' + year);
     await expect(chart.locator('.revenue-axis').last()).toHaveText(String(year));
     await expect(chart.locator('.revenue-totals')).toHaveCount(0);
