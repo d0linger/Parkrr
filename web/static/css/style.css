@@ -3798,3 +3798,7 @@ a.cleg-t:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px;
     .reg-status-collected, .reg-status-cancelled { color: var(--text-muted); font-family: var(--font); font-weight: 600; }
     .reg-empty { padding: .8rem 1rem; color: var(--text-muted); }
 }
+
+/* Planer: ab 1200 px nicht in der 900-px-Lesespalte, sondern breit wie im Entwurf
+   (planzentriert, Seitenkarten in App-Token). */
+@media (min-width: 1200px) { .page:has(.gp) { max-width: 1320px; } }

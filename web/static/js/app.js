@@ -7512,7 +7512,7 @@ import { createRevenueChart } from './revenue-chart.js';
         }
         const items = isCat ? state.categories : state.services;
         if (!items.length) list.append(emptyState(isCat ? 'tag' : 'receipt', isCat ? 'Noch keine Tarife.' : 'Noch keine Dienste.'));
-        else if (isCat) items.forEach((c) => list.append(manage ? categoryCard(c) : cfgReadonly('tag', esc(c.name), 'Standardtarif',
+        else if (isCat) items.forEach((c) => list.append(manage ? categoryCard(c) : cfgReadonly('tag', esc(c.name), catDims(c),
             el('span', { style: 'display:flex;align-items:center;gap:.5rem' },
                 c.rates_synced ? el('span', { class: 'badge badge-cat', title: 'Jahr = Monat × 12' }, '×12') : null,
                 catRate(c)))));
@@ -7558,6 +7558,14 @@ import { createRevenueChart } from './revenue-chart.js';
             panel.inert = open;
         });
     }
+    // Hallenblick: die Tarifzeile nennt die Standardmaße, mit denen der Planer ein
+    // ungemessenes Gefährt dieses Tarifs prüft; ohne Vorgabe bleibt es „Standardtarif“.
+    function catDims(c) {
+        const d = [c.default_length_m, c.default_width_m, c.default_height_m];
+        if (d.some((x) => x == null)) return 'Standardtarif';
+        const n = (x, f) => Number(x).toLocaleString('de-DE', { minimumFractionDigits: f, maximumFractionDigits: f });
+        return 'Standardmaße ' + d.map((x) => n(x, 1)).join(' × ') + ' m' + (c.default_weight_t != null ? ' · ' + n(c.default_weight_t, 2) + ' t' : '');
+    }
     // Right-hand price for a Tarif card: monthly prominent, yearly muted below —
     // sits on the right like the Dienste amount, per the mockup.
     function catRate(c) {
@@ -7571,7 +7579,7 @@ import { createRevenueChart } from './revenue-chart.js';
             el('span', { class: 'cfg-ic' }, icon('tag', 18)),
             el('span', { class: 'cfg-main' },
                 el('span', { class: 'cfg-title' }, c ? esc(c.name) : 'Neuer Tarif'),
-                el('span', { class: 'cfg-sub' }, c ? 'Standardtarif' : 'noch nicht gespeichert')),
+                el('span', { class: 'cfg-sub' }, c ? catDims(c) : 'noch nicht gespeichert')),
             c && c.archived ? el('span', { class: 'badge badge-collected' }, 'Archiviert') : null,
             c && c.rates_synced ? el('span', { class: 'badge badge-cat', title: 'Jahr = Monat × 12' }, '×12') : null,
             c ? catRate(c) : null,
