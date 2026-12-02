@@ -141,3 +141,23 @@ Wegwerf-Datenbank), `node --test tests/geometry/*.test.js tests/frontend/*.test.
   Enter auswählen, dann `aria-pressed=true`“: auf `13183ee` 6 von 30 bzw. 5 von 110
   Wiederholungen rot, auf dem neuen Stand 4 von 30 bzw. 5 von 110. Nicht behoben
   (außerhalb dieses Umfangs).
+
+## Messung übrige Seiten (`bea65ac`, `376eb31`, `ad75a70`)
+
+Gemessen in einem eigenen, abgetrennten Arbeitsbaum dieses Commits: Im gemeinsamen
+Arbeitsverzeichnis lagen zur selben Zeit unfertige Änderungen einer anderen Sitzung
+(Migrationen 089–091, ~50 Dateien), die nicht Teil dieser Commits sind. Läufe auf dem
+gemischten Stand zählen deshalb nicht.
+
+- `go build`, `go vet`, `gofmt -l`: sauber. `golangci-lint` v2.15.0 (wie CI): 0 Befunde.
+  `gosec` (gepinnte CI-Version, `-exclude=G706`): keine Befunde. `govulncheck`: keine
+  Schwachstellen. `deadcode -test`: nichts. `gitleaks` über die 16 neuen Commits: nichts.
+- `go test -tags integration -p 1 ./...` gegen frisches PostgreSQL 18: alle 11 Pakete grün
+  (neu: `TestListCategoriesCountsActiveVehicles`). Das Paket `handlers` braucht unter Last
+  rund 17 Minuten; lokal deshalb `-timeout 40m`.
+- `node --test …`: 95/95. CSP-Wächter und Local-Artifact-Wächter: sauber.
+- Playwright gegen Wegwerf-Instanz 127.0.0.1:18099, seriell (`bea65ac`): 403 Tests,
+  401 bestanden, 1 übersprungen (Restore), 1 Fehlschlag: das bekannte Planer-Flackern
+  „placement urgency“ (`aria-pressed="false"` nach Enter auf `.gp-vpick`).
+- Wiederholung auf `376eb31`, je 5×: `comprehensive-dashboard-live`, `dashboard-forecast`,
+  `hallenblick` und die Backup-Kachel in `planner.spec.js` (45 Tests): 225/225.
