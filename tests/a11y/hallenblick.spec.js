@@ -193,11 +193,12 @@ test('register: the list of its kind stays beside the open record from 1200 px, 
   await expect(register.locator('.reg-row .reg-t')).toHaveText([/^Demo Wohnmobil 1(?!\d)/, /^Demo Wohnmobil 10/, /^Demo Wohnmobil 11/, /^Demo Wohnmobil 12/]);
   await register.locator('.reg-row', { hasText: 'Demo Wohnmobil 10' }).click();
   await expect(page).toHaveURL(/#\/vehicles\/10$/);
+  await expect(page.locator('.detail-head h2')).toHaveText('Demo Wohnmobil 10');
   await expect(page.getByRole('navigation', { name: 'Gefährte · Register' }).getByRole('searchbox')).toHaveValue('wohnmobil 1');
-  // The record comes first for keyboard and screen readers.
+  // The record comes first for keyboard and screen readers: head and record card precede the register.
   expect(await page.evaluate(() => {
-    const view = document.querySelector('#page > .route-view');
-    return [...view.children].indexOf(view.querySelector('.register')) === view.children.length - 1;
+    const view = document.querySelector('#page > .route-view'), register = view.querySelector('.register');
+    return ['.detail-head', '.veh-record'].every(sel => !!(view.querySelector(sel).compareDocumentPosition(register) & Node.DOCUMENT_POSITION_FOLLOWING));
   })).toBe(true);
   expect(await seriousAxe(page, '.register')).toEqual([]);
   noWrites(requests);
