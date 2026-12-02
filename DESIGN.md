@@ -65,6 +65,16 @@ colors:
   plan-danger-text: "#FFB4AD"
   plan-chip-text: "#BFF3EC"
   calendar-due: "#B4552F"
+  chart-revenue: "#2FB3A8"
+  chart-revenue-on-papier: "#008A7E"
+  chart-previous: "#8E78CF"
+  chart-previous-on-papier: "#7A62B8"
+  chart-forecast: "#2A7D75"
+  chart-forecast-on-papier: "#9DD4CE"
+  status-fill-reserved: "#C8902F"
+  status-fill-reserved-on-papier: "#B87700"
+  status-fill-stored: "#35AE70"
+  status-fill-stored-on-papier: "#1B7F4D"
   calendar-wish: "#8A6D1F"
   workbench-emphasis: "#1E2B28"
   workbench-rule: "#293A36"
@@ -242,6 +252,15 @@ The planner's plan surface stays dark in both themes so vehicles, walls and clea
 - **White** (`--gpc-white-…`): `--gpc-white` #ffffff, `a05` rgba(255,255,255,.05), `a06` rgba(255,255,255,.06), `a10` rgba(255,255,255,.1), `a50` rgba(255,255,255,.5), `a80` rgba(255,255,255,.8)
 - **Black** (`--gpc-black-…`): `--gpc-black` #000000, `a05` rgba(0,0,0,.05), `a18` rgba(0,0,0,.18), `a36` rgba(0,0,0,.36), `a42` rgba(0,0,0,.42), `a50` rgba(0,0,0,.5), `a55` rgba(0,0,0,.55), `a60` rgba(0,0,0,.6), `a65` rgba(0,0,0,.65)
 
+### Charts and status fills
+Money charts use their own series tokens, defined per theme at the end of `style.css` (`--c-rev`, `--c-prev`, `--c-fc`, `--sb-*`) and measured with the dataviz palette check in both themes:
+- **Revenue** (`--c-rev`, #2FB3A8 on slate, #008A7E on paper): completed months and invoiced parts of a balance.
+- **Running month** uses Kupfer (`--accent`): it is money that is not yet a completed period.
+- **Forecast** (`--c-fc`, #2A7D75 / #9DD4CE): a lighter step of the revenue hue stacked after the actual value, always labelled.
+- **Prior year / scenario** (`--c-prev`, #8E78CF / #7A62B8): the prior year as a short mark, the reservation scenario at 50 %.
+- **Status fills** for the segmented status bar: reserved #C8902F / #B87700 with ink #0C1312 / #14201E, stored #35AE70 / #1B7F4D with ink #06210F / #FFFFFF (both ≥ 4.5:1). Collected and cancelled are counts beside the bar, not segments.
+Overdue parts are hatched (a 135° stripe in the card colour), never colour alone. Values and labels stay in text tokens.
+
 ### Calendar
 Event fills: pickup in Deep Petrol, reservation in Amber, due invoice #B4552F, portal pickup wish #8A6D1F. Each event also carries its icon and, for screen readers, its kind as text.
 
@@ -332,6 +351,14 @@ Pill toasts at the bottom (top on phones). Destructive actions ask first and the
 
 ### Hall planner (signature)
 A scale floor plan on the dark plan ground: vehicles as true-to-size blocks, walls as mitred polygons, clearance buffers, a 0.1–1m snap grid. Vehicles can be placed by dragging or by tapping (select, then tap the floor or press Enter); invalid positions stay red and are never saved.
+
+### Figures, bars and the register (Hallenblick)
+- **Key figures band:** one lead figure (Display step) with its comparison chip, at most two supporting figures with their own encoding (pips for "4 von 10", a two-part bar for placed/unplaced), counts as one inline row of buttons, a status line (backup) last. No row of identical tiles.
+- **Bars without tracks:** shares (top balances, occupancy, rent per month) are bars with a 4px rounded data end and no grey track behind them; stacked parts are separated by a 2px gap.
+- **Revenue chart:** one column per month; periods with revenue are bracketed with their sum only when a gap of two or more months separates them; extra charges are a strip under the same month axis; the value card floats beside the column when there is no room above. Years are horizontal bars with the values beside them.
+- **Balance composition:** one bar of open invoices (oldest first) and the not-yet-invoiced rest, a legend row per part, then the equation Miete + Zusatzkosten − Eingegangen = Saldo in a raised strip.
+- **Facts and specs strips:** master data as a raised strip of label/value pairs; dimensions as four values with hairline dividers, muted when they are tariff defaults.
+- **Register:** from 1200px a detail view keeps a compact, filterable list of its kind on the left (sticky, scrolling on its own, current row tinted with a leading rule); it follows the record in the DOM.
 
 ### Invoice document
 A white paper facsimile with the Beleg ink, laid out like the delivered PDF.

@@ -99,7 +99,8 @@ cancellations that name the cancelled number, never silent edits.
 
 **Running the business**
 
-- Dashboard with key figures, a revenue forecast, contracts ending soon and today's work in the hall.
+- Dashboard with key figures, a monthly revenue chart with forecast and extra charges, contracts ending soon and today's work in the hall.
+- Person and vehicle pages that show how a balance is made up (open invoices, not yet invoiced rest) and the rent per month; on wide screens the list stays beside the open record.
 - A calendar of pickups, storage starts, due invoices and pickup requests, a weekly list as PDF, and a calendar subscription without names or amounts.
 - Service tasks during storage (battery, tyre pressure, airing) by interval; ticking one off can book a charge. A key book records keys, remotes and cards, never codes.
 - Statistics and charts (revenue per month, status distribution, paid/open, cost per person), all drawn locally as SVG.

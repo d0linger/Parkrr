@@ -34,8 +34,14 @@ ist ein Vorgang und verschwindet nicht wegen 0 € Umsatz. Mehrjährige Verträg
 berücksichtigen alle betroffenen Jahre, auch bei archivierten Vorgängen. Das
 Installationsdatum ist keine Grenze für nachgetragene historische Daten.
 
-Im Umsatzdiagramm lässt sich zwischen **Monat** und **Jahr** wechseln.
-**Prognose anzeigen** ist zunächst ausgeschaltet. Erst eingeschaltet ergänzt sie
+Das Umsatzdiagramm zeigt eine Säule je Monat; der laufende Monat ist kupfern.
+Liegt zwischen zwei Zeiträumen mit Umsatz eine Lücke von mindestens zwei Monaten,
+stehen die Zeiträume mit ihrer Summe in einer Klammer darüber („Jän.–Apr.“,
+„Okt.–Dez. … bisher“). Die Zusatzkosten stehen als schmaler Streifen unter
+derselben Monatsachse. Zeigen, Tippen oder die Pfeiltasten öffnen den Wert eines
+Monats. Zwischen **Monate** und **Jahre** lässt sich wechseln; die Jahre stehen
+als waagrechte Balken mit dem Betrag daneben.
+**Prognose** ist zunächst ausgeschaltet. Erst eingeschaltet ergänzt sie
 die bisher aufgelaufenen Mieterlöse um erwartete Restbeträge aus bestehenden
 Vereinbarungen. Die Monatswerte und die Jahresdarstellung verwenden dieselben
 Beträge. Das nächste Jahr ist nur innerhalb dieser Planung auswählbar; die
@@ -46,8 +52,10 @@ fortgeschrieben. Dadurch bleibt die Jahressumme erhalten, ohne Rundungsreste
 auf andere Verträge oder Monate zu verteilen. Tatsächliche Gutschriften behalten
 ihren negativen Betrag; die Vorschau erzeugt keine künstlichen Gutschriften.
 
-Unter **Annahmen & Details** sind Reservierungen und der Vorjahresvergleich
-separat zuschaltbar. Reservierungen sind geplante Mieterlöse, keine garantierten
+**mit Reservierungen** und **Vorjahr** sind daneben separat zuschaltbar; das
+Vorjahr erscheint als kurze Marke je Monat. Annahmen, Hinweise und die
+Wertetabelle stehen unter **Werte & Vergleich**. Reservierungen sind geplante
+Mieterlöse, keine garantierten
 Zahlungen. Die Vorschau verwendet Mietbeginn und Mietende; widersprüchliche
 Reservierungsdaten werden als Prüfhinweis ausgewiesen. Verträge ohne Enddatum
 werden nur für den gewählten Prognosezeitraum unverändert fortgeführt. Befristete
@@ -62,6 +70,30 @@ Vergleichsjahr noch nicht abgeschlossen ist. Historische Werte beruhen auf den
 vorhandenen Vertragsdaten, nicht auf vollständig eingefrorenen damaligen
 Vertragsständen. Testjahre eignen sich nicht als Nachweis einer Saisonalität.
 Die bisherige einfache Jahreshochrechnung heißt **Lineare Hochrechnung**.
+
+### Übersicht, Personen und Gefährte (Dezember 2026)
+
+- **Übersicht:** Ab 1200 px Breite stehen „Heute“ und die Geldkarte („Offen
+  gesamt“ mit den größten offenen Salden und ihrem Anteil als Balken)
+  nebeneinander, darunter Kennzahlen und Belegung. Die Kennzahlen führen mit dem
+  Umsatz und seinem Vorjahresvergleich; **Als bezahlt markiert** zählt die aktiven
+  Gefährte mit gesetzter Bezahlt-Markierung (z. B. „4 von 10“). Das ist keine
+  Geldsumme und kein Zahlungseingang; die erfassten Zahlungen stehen unter
+  „Eingegangen“. Der Status zeigt den aktiven Bestand als einen Balken
+  (reserviert, eingelagert); jeder Zähler öffnet die gefilterte Liste.
+- **Person:** Die Saldokarte zeigt, woraus der offene Saldo besteht: offene
+  Rechnungen, die älteste zuerst (überfällige schraffiert), und den noch nicht
+  verrechneten Rest. Darunter steht die Gleichung Miete + Zusatzkosten −
+  Eingegangen = Saldo. Rechnungen sind nach Jahr gruppiert; abgeschlossene Jahre
+  sind eingeklappt.
+- **Gefährt:** Die Karte „Kosten“ führt mit der aufgelaufenen Miete, daneben die
+  Zusatzkosten. Darunter steht die Miete je Monat (abgeschlossene Monate,
+  laufender Monat, Rest des Jahres als Prognose bzw. bei Reservierungen als
+  Szenario). Die Monate ergeben zusammen genau „Aufgelaufen“. Die Maße stehen in
+  einer eigenen Karte; ungemessene Gefährte zeigen die Standardmaße des Tarifs.
+- **Register:** Ab 1200 px bleibt beim Öffnen einer Person, eines Gefährts oder
+  einer Rechnung links eine kompakte Liste ihrer Art stehen, mit Filterfeld. Die
+  vollständige Liste mit allen Filtern erreicht man über „Alle …“.
 
 **Keine Geldbewegung:** Die Prognose liest Daten, speichert keine Beträge und
 ändert weder Preise, Zahlungen, offene Forderungen, Rechnungen noch Steuerwerte.
