@@ -779,6 +779,7 @@ type overviewResponse struct {
 	OutstandingTotal    float64        `json:"outstanding_total"`
 	Year                int            `json:"year"`
 	CurrentYear         int            `json:"current_year"`
+	AsOf                string         `json:"as_of"` // business date of the calculation (cache day); the chart cuts its actual months here
 	AvailableYears      []int          `json:"available_years"`
 	HasYearData         bool           `json:"has_year_data"`
 	PreviousYearHasData bool           `json:"previous_year_has_data"`
@@ -987,7 +988,7 @@ func (h *Handler) overviewUncached(
 ) {
 	ctx := r.Context()
 	resp := overviewResponse{
-		Year: year, CurrentYear: now.Year(), AvailableYears: years.Available,
+		Year: year, CurrentYear: now.Year(), AsOf: now.Format(dateLayout), AvailableYears: years.Available,
 		HasYearData: years.Present[year], PreviousYearHasData: years.Present[year-1],
 		StatusCounts: map[string]int{
 			models.StatusReserved: 0, models.StatusStored: 0,

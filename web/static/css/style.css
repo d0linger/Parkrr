@@ -3816,7 +3816,7 @@ a.cleg-t:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px;
    gestrichelter Umriss, das gemeinte Gefaehrt in Plan-Tuerkis mit heller Kante. */
 .plan-mini { display: block; flex: none; border-radius: 6px; background: #070D14; }
 .plan-mini-floor { fill: #0A141E; stroke: #2EE6CF; stroke-opacity: .55; stroke-width: 1; vector-effect: non-scaling-stroke; }
-.plan-mini-veh { fill: #2F9E63; fill-opacity: .6; }
+.plan-mini-veh { fill: #2F9E63; fill-opacity: .85; }
 .plan-mini-free { fill: none; stroke: #5F7488; stroke-width: 1; stroke-dasharray: 2 2; vector-effect: non-scaling-stroke; }
 .plan-mini-veh.is-own { fill: #2EE6CF; fill-opacity: 1; stroke: #EEF4FB; stroke-width: 1; vector-effect: non-scaling-stroke; }
 .occ-mini { width: 72px; height: 44px; }

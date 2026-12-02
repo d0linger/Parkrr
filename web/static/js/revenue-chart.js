@@ -167,7 +167,10 @@ export function createRevenueChart(overview, { el, eur, api }) {
         // Preserve the familiar actual-only chart until optional data is available.
         if (!data) {
             if (mode === 'month' && targetYear === overview.year && validMonths(overview.revenue_by_month)) {
-                const cutoff = targetYear === currentYear ? new Date().getMonth() : targetYear < currentYear ? 11 : -1;
+                // The running month is the server's business month (as_of); the browser
+                // clock may still be in the previous month near a month boundary.
+                const asOfMonth = /^\d{4}-\d{2}/.test(overview.as_of || '') ? Number(overview.as_of.slice(5, 7)) - 1 : new Date().getMonth();
+                const cutoff = targetYear === currentYear ? asOfMonth : targetYear < currentYear ? 11 : -1;
                 const rows = months.map((name, index) => ({ name, label: shortMonths[index],
                     actual: index <= cutoff ? overview.revenue_by_month[index] : null,
                     charges: charges && index <= cutoff ? charges[index] : null }));

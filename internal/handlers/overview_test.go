@@ -117,7 +117,7 @@ func TestOverviewPaidFlaggedActiveCountsMarkersNotPayments(t *testing.T) {
 	}
 	if err := h.Pool.QueryRow(ctx,
 		`INSERT INTO categories (name, default_monthly_cost, default_yearly_cost) VALUES ($1, 10, 0) RETURNING id`,
-		fmt.Sprintf("zzFlagCat_%d", time.Now().UnixNano())).Scan(&catID); err != nil {
+		fmt.Sprintf("zzFlagCat-%d", time.Now().UnixNano())).Scan(&catID); err != nil {
 		t.Fatal(err)
 	}
 	// Active and flagged, active and not flagged, collected and flagged (not active).
@@ -142,10 +142,21 @@ func TestOverviewPaidFlaggedActiveCountsMarkersNotPayments(t *testing.T) {
 		t.Fatalf("payment: %v", err)
 	}
 	t.Cleanup(func() {
-		_, _ = h.Pool.Exec(ctx, `DELETE FROM payments WHERE person_id=$1`, personID)
-		_, _ = h.Pool.Exec(ctx, `DELETE FROM vehicles WHERE person_id=$1`, personID)
-		_ = purgeExec(ctx, h.Pool, `DELETE FROM persons WHERE id=$1`, personID)
-		_, _ = h.Pool.Exec(ctx, `DELETE FROM categories WHERE id=$1`, catID)
+		// t.Context() is already cancelled when cleanups run.
+		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := purgeExec(cctx, h.Pool, `DELETE FROM payments WHERE person_id=$1`, personID); err != nil {
+			t.Errorf("cleanup payments: %v", err)
+		}
+		if _, err := h.Pool.Exec(cctx, `DELETE FROM vehicles WHERE person_id=$1`, personID); err != nil {
+			t.Errorf("cleanup vehicles: %v", err)
+		}
+		if err := purgeExec(cctx, h.Pool, `DELETE FROM persons WHERE id=$1`, personID); err != nil {
+			t.Errorf("cleanup person: %v", err)
+		}
+		if _, err := h.Pool.Exec(cctx, `DELETE FROM categories WHERE id=$1`, catID); err != nil {
+			t.Errorf("cleanup category: %v", err)
+		}
 	})
 
 	after := request()

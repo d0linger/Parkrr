@@ -1609,13 +1609,16 @@ import { createRevenueChart } from './revenue-chart.js';
     const REGISTER = {
         person: { title: 'Personen', all: 'persons', allLabel: 'Alle Personen',
             async rows() {
-                const owed = seesMoney() ? ((await api.get('/persons/outstanding').catch(() => null)) || {}) : {};
+                // Wie in der Personenliste: ohne geladene Salden (Fehler) und für Personen
+                // ohne Abrechenbares kein „ausgeglichen“ — das wäre eine erfundene Aussage.
+                const owed = seesMoney() ? await api.get('/persons/outstanding').catch(() => null) : null;
                 return state.persons.slice()
                     .sort((a, b) => personName(a).localeCompare(personName(b), 'de', { numeric: true }))
                     .map((p) => {
-                        const due = Number(owed[p.id]) || 0;
+                        const known = !!owed && owed[p.id] !== undefined;
+                        const due = known ? Number(owed[p.id]) || 0 : 0;
                         return { id: p.id, href: '#/persons/' + p.id, title: personName(p), sub: p.city || p.email || '',
-                            right: seesMoney() ? (due > 0.005 ? eur(due) : 'ausgeglichen') : '', tone: due > 0.005 ? 'money' : 'muted' };
+                            right: known ? (due > 0.005 ? eur(due) : 'ausgeglichen') : '', tone: due > 0.005 ? 'money' : 'muted' };
                     });
             } },
         vehicle: { title: 'Gefährte', all: 'vehicles', allLabel: 'Alle Gefährte',
@@ -4921,9 +4924,12 @@ import { createRevenueChart } from './revenue-chart.js';
                 el('b', { class: 'vm-v' }, r.days ? eur(r.cost) : '–', r.days ? null : el('span', { class: 'sr-only' }, 'noch nichts aufgelaufen')),
                 el('span', { class: 'vm-d' }, notes.join(' · ')));
         };
-        // Die jüngsten sechs Monate offen, ältere eingeklappt (eine Jahresmiete seit
-        // Jahren hätte sonst Dutzende Zeilen).
-        const recent = rows.slice(-6), older = rows.slice(0, -6);
+        // Die jüngsten sechs aufgelaufenen Monate offen, ältere eingeklappt (eine
+        // Jahresmiete seit Jahren hätte sonst Dutzende Zeilen). Monate, die nur Prognose
+        // oder Szenario tragen, stehen immer offen dahinter: der laufende Monat und die
+        // kommenden landen nie unter „Frühere Monate“.
+        const accruedRows = rows.filter((r) => r.days || !r.restCost), aheadRows = rows.filter((r) => !r.days && r.restCost);
+        const recent = accruedRows.slice(-6).concat(aheadRows), older = accruedRows.slice(0, -6);
         if (older.length) {
             const det = el('details', { class: 'vm-older' }, el('summary', {}, 'Frühere Monate (' + older.length + ')'));
             det.append(el('ul', { class: 'vm-rows' }, ...older.map(monthRow)));
@@ -12903,6 +12909,8 @@ import { createRevenueChart } from './revenue-chart.js';
         // (oft Kundennamen) standen wieder im Suchfeld, die Liste war stumm
         // vorgefiltert, und die Mehrfachauswahl trug noch fremde Gefährte.
         listState.clear();
+        // Ebenso die Filter der Register neben Person, Gefährt und Rechnung.
+        for (const kind of Object.keys(registerQuery)) delete registerQuery[kind];
         bulkSel.clear();
         bulkMode = false;
         dashYear = null;

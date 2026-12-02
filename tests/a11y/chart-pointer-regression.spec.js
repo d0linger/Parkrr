@@ -7,6 +7,9 @@ for (const width of [390, 768, 1440]) {
   test(`chart pointer selects the rendered value with height-constrained SVGs at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await page.emulateMedia({ reducedMotion: 'reduce' });
+    // The fixture's /overview names no business day, so the chart cuts at the browser
+    // month: hold the clock in October 2026, where the fixture's data ends.
+    await page.clock.setFixedTime(new Date('2026-10-12T12:00:00Z'));
     const actual = [...Array.from({ length: 10 }, (_, index) => (index + 1) * 10), 0, 0];
     await mockUI(page, { overrides: {
       '/overview': { year: 2026, current_year: 2026, available_years: [2025, 2026],

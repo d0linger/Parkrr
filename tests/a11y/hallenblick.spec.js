@@ -16,7 +16,7 @@ test.beforeEach(async ({ page }) => {
 const cents = text => Math.round(Number(String(text).replace(/[^\d,-]/g, '').replace(',', '.')) * 100);
 const seasonal = [612.4, 598.1, 455.2, 310.54, 0, 0, 0, 0, 0, 456.29, 519.17, 61.45];
 const overview = {
-  year: 2026, current_year: 2026, available_years: [2025, 2026], has_year_data: true, previous_year_has_data: true,
+  year: 2026, current_year: 2026, as_of: '2026-12-10', available_years: [2025, 2026], has_year_data: true, previous_year_has_data: true,
   total_persons: 8, active_vehicles: 10, total_vehicles: 18, total_categories: 6, outstanding_total: 526.91,
   accrued_this_year: 3013.15, accrued_prev_year: 1154.23, accrued_prev_full: 1501.29, paid_total: 2486.24, paid_flagged_active: 4,
   payments_this_year: 2486.24, payments_total: 3987.53, revenue_by_month: seasonal, charges_by_month: [0, 15, 15, 90, 0, 0, 0, 0, 0, 25, 15, 45],
@@ -125,6 +125,16 @@ test('person balance: open invoices above the balance draw no bar and say why', 
   await expect(card).toContainText('weil Zahlungen noch keiner Rechnung zugeordnet sind');
 });
 
+test('overview chart: the running month is the server\'s business month, not the browser\'s', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-11-20T12:00:00Z'));
+  await open(page, 'dashboard');
+  const plot = page.locator('.revenue-chart').getByRole('group', { name: /Pfeiltasten wechseln/ });
+  await plot.focus();
+  await plot.press('End');
+  await expect(page.locator('.revenue-chart .revenue-readout')).toContainText('Dezember');
+  await expect(page.locator('.revenue-chart .revenue-readout .is-lead')).toContainText(/61,45\s*€ Aufgelaufen/);
+});
+
 test('vehicle: rent per month adds up to the accrued figure, the rest of the year is labelled', async ({ page }) => {
   const requests = await open(page, 'vehicles/1');
   const record = page.locator('.veh-record');
@@ -144,6 +154,22 @@ test('vehicle: rent per month adds up to the accrued figure, the rest of the yea
   await expect(page.locator('.veh-dims .specs dd')).toHaveText(['6,0 m', '2,4 m', '2,7 m', '3,00 t']);
   expect(await seriousAxe(page, '.veh-record')).toEqual([]);
   noWrites(requests);
+});
+
+test('vehicle: the running month and the forecast stay open, only earlier accrued months fold away', async ({ page }) => {
+  const full = month => ({ month, from: month + '-01', to: month + '-28', days: 28, days_in_month: 28, cost: 60, running: false });
+  const accrued = ['2025-11', '2025-12', '2026-01', '2026-02', '2026-03', '2026-04', '2026-05'].map(full);
+  accrued.push({ month: '2026-06', from: '2026-06-01', to: '2026-06-10', days: 10, days_in_month: 30, cost: 20, running: true });
+  const ahead = ['2026-07', '2026-08', '2026-09', '2026-10', '2026-11', '2026-12'].map(month => ({ month, cost: 60 }));
+  await open(page, 'vehicles/1', { '/vehicles/1/months': { vehicle_id: 1, as_of: '2026-06-10', flat_rate: false, accrued: 440, months: accrued,
+    rest: { kind: 'forecast', from: '2026-06-11', until: '2026-12-31', total: 400, months: [{ month: '2026-06', cost: 40 }, ...ahead] } } });
+  const box = page.locator('.veh-record .vmonths');
+  await expect(box.locator('.vm-older summary')).toHaveText('Frühere Monate (2)');
+  await expect(box.locator('.vm-older .vm-row .vm-m')).toHaveText([/^November/, /^Dezember/]);
+  const open_ = box.locator(':scope > .vm-rows > .vm-row');
+  await expect(open_).toHaveCount(12);
+  await expect(open_.nth(5)).toContainText('läuft, noch nicht abgeschlossen');
+  await expect(open_.nth(11).locator('.vm-m')).toHaveText(/^Dezember\s*2026/);
 });
 
 test('vehicle: a failed month read is said, never shown as no rent', async ({ page }) => {
@@ -207,6 +233,13 @@ test('register: the list of its kind stays beside the open record from 1200 px, 
   const people = page.getByRole('navigation', { name: 'Personen · Register' });
   await expect(people.locator('[aria-current="page"]')).toContainText('Demo Berger 1');
   await expect(people.locator('.reg-row').first().locator('.reg-r')).toBeVisible();
+});
+
+test('register: a failed balance read shows no settled label', async ({ page }) => {
+  await open(page, 'persons/1', { '/persons/outstanding': route => route.fulfill({ status: 503, json: { error: 'nicht verfügbar' } }) });
+  const people = page.getByRole('navigation', { name: 'Personen · Register' });
+  await expect(people.locator('.reg-row').first()).toBeVisible();
+  await expect(people.locator('.reg-r')).toHaveCount(0);
 });
 
 test('register: none on a phone, and no extra list request for it', async ({ page }) => {
@@ -290,9 +323,11 @@ test('tariffs: each tariff says how many vehicles stand on it, counted by the se
     { id: 2, name: 'Motorrad', default_monthly_cost: 25, default_yearly_cost: 300, active_vehicles: 1 },
     { id: 3, name: 'Boot', default_monthly_cost: 60, default_yearly_cost: 720, active_vehicles: 0 }];
   for (const role of ['admin', 'reader']) {
+    await page.goto('about:blank');
     const requests = await open(page, 'tariffs', { '/categories': cats }, { role });
     await expect(page.locator('.cfg-sub')).toHaveText(['Standardmaße 7,0 × 2,4 × 3,2 m · 3,50 t · 3 aktive Gefährte',
       'Standardtarif · 1 aktives Gefährt', 'Standardtarif · kein aktives Gefährt']);
+    await expect(page.locator('button.cfg-head', { hasText: 'Wohnmobil' })).toHaveCount(role === 'admin' ? 1 : 0);
     noWrites(requests);
   }
 });

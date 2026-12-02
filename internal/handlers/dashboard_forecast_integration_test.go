@@ -234,6 +234,9 @@ func TestDashboardForecastIntegrationBusinessYearsAndCanonicalization(t *testing
 			if got.Year != 2010 || ov.Year != 2010 || got.CurrentYear != 2010 || ov.CurrentYear != 2010 {
 				t.Errorf("request %q did not canonicalize to current year: forecast=%d overview=%d", requested, got.Year, ov.Year)
 			}
+			if ov.AsOf != got.AsOf || ov.AsOf == "" {
+				t.Errorf("request %q: overview as_of %q, forecast as_of %q; both must name the same business day", requested, ov.AsOf, got.AsOf)
+			}
 		})
 	}
 	plan := forecastDBGet(t, h, "2011")

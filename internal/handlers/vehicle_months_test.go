@@ -116,6 +116,30 @@ func TestVehicleMonthsYearlyRateReconcilesCents(t *testing.T) {
 	}
 }
 
+// A yearly price over several remaining months: rounded month by month the rows give
+// 3.29 + 5.10 + 4.93 + 5.10 = 18.42, but the forecast rounds the whole range once to
+// 18.41. The rest total follows the forecast and the rows add up to it.
+func TestVehicleMonthsYearlyRestMatchesTheForecastToTheCent(t *testing.T) {
+	now := time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC)
+	v := models.Vehicle{ID: 11, Rate: 60, BillingPeriod: models.BillingYearly, StartDate: monthsDay("2026-01-01"), Status: models.StatusStored}
+	rest := vehicleMonthsFor(v, models.Category{}, now, false).Rest
+	if rest == nil {
+		t.Fatal("no rest for a stored yearly vehicle")
+	}
+	until, to := models.DayAfter(now), time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	want := forecastRangeCents([]models.FlatRatePeriod{v.AsPeriod(models.Category{})}, nil, until, to)
+	if got := monthsCents(rest.Total); got != want {
+		t.Fatalf("rest total %d cents, dashboard forecast %d", got, want)
+	}
+	var sum int64
+	for _, m := range rest.Months {
+		sum += monthsCents(m.Cost)
+	}
+	if sum != want || len(rest.Months) != 4 {
+		t.Fatalf("%d rest months sum to %d cents, want 4 months and %d", len(rest.Months), sum, want)
+	}
+}
+
 // The per-vehicle rest is the dashboard forecast split by vehicle: over the same
 // vehicles, the stored rests sum to the forecast and the reserved rests to the
 // reservation scenario, to the cent.

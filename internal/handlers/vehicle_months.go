@@ -161,7 +161,11 @@ func vehicleRestFor(v models.Vehicle, cat models.Category, until time.Time, boun
 		last = *v.EndDate
 	}
 	rest.Until = last.Format(dateLayout)
-	var total int64
+	// The total is the whole remaining range rounded once, exactly as the dashboard
+	// forecast rounds it (forecastRangeCents); the months are rounded one by one and the
+	// last one absorbs the cent drift, so the rows still add up to the total.
+	total := int64(math.Round(period.CostInRange(until, to) * 100))
+	var sum int64
 	for m := time.Date(until.Year(), until.Month(), 1, 0, 0, 0, 0, time.UTC); m.Before(to); m = m.AddDate(0, 1, 0) {
 		from, end := m, m.AddDate(0, 1, 0)
 		if until.After(from) {
@@ -174,11 +178,15 @@ func vehicleRestFor(v models.Vehicle, cat models.Category, until time.Time, boun
 		if cents == 0 {
 			continue
 		}
-		total += cents
+		sum += cents
 		rest.Months = append(rest.Months, vehicleRestMonth{Month: m.Format("2006-01"), Cost: float64(cents) / 100})
 	}
-	if total == 0 {
+	if total == 0 || len(rest.Months) == 0 {
 		return nil
+	}
+	if diff := total - sum; diff != 0 {
+		lastMonth := &rest.Months[len(rest.Months)-1]
+		lastMonth.Cost = float64(int64(math.Round(lastMonth.Cost*100))+diff) / 100
 	}
 	rest.Total = float64(total) / 100
 	return rest
