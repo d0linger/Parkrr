@@ -3801,7 +3801,7 @@ a.cleg-t:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px;
 
 /* Planer: ab 1200 px nicht in der 900-px-Lesespalte, sondern breit wie im Entwurf
    (planzentriert, Seitenkarten in App-Token). */
-@media (min-width: 1200px) { .page:has(.gp) { max-width: 1320px; } }
+@media (min-width: 1200px) { .page.page-wide { max-width: 1320px; } }
 
 /* Standort im Gefaehrt: kleiner Grundriss auf der dunklen Planflaeche (Blaupause in
    beiden Themen), alle platzierten Gefaehrte gedaempft, dieses in Plan-Tuerkis. */

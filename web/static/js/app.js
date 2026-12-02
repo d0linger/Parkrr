@@ -1483,6 +1483,9 @@ import { createRevenueChart } from './revenue-chart.js';
         const menuBtn = $('#menu-btn');
         if (menuBtn) menuBtn.classList.toggle('is-current', MENU_ROUTES.has(routeName));
         const host = $('#page');
+        // Der Planer bekommt ab 1200 px die breite Fläche, bevor er sich aufbaut — würde
+        // die Breite erst danach wachsen, baute er Liste und Plan ein zweites Mal auf.
+        host.classList.toggle('page-wide', routeName === 'hall');
         host.setAttribute('aria-busy', 'true');
         const status = $('#route-status');
         if (status) status.textContent = 'Ansicht wird geladen …';
