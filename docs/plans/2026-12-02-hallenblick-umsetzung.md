@@ -96,3 +96,21 @@ Wegwerf-Datenbank), `node --test tests/geometry/*.test.js tests/frontend/*.test.
 - `scripts/csp-inline-style-check.sh`: sauber.
 - Playwright gegen Wegwerf-Instanz 127.0.0.1:18099: 374 bestanden, 1 übersprungen
   (`restore-live.spec.js`, braucht PostgreSQL-18-Clients auf dem Rechner).
+
+## Endmessung (`3e92831`)
+
+- `go build`, `go vet`, `gofmt -l`: sauber. `golangci-lint` lokal nicht aussagekräftig:
+  die installierte Version liest die Exportdaten von Go 1.27 nicht (CI nutzt die
+  gepinnte Version).
+- `go test -tags integration -p 1 ./...` gegen frisches PostgreSQL 18: alle 11 Pakete grün
+  (neu: `TestOverviewPaidFlaggedActiveCountsMarkersNotPayments`, vier
+  `TestVehicleMonths*`).
+- `node --test …`: 95/95. CSP-Wächter und Local-Artifact-Wächter: sauber.
+- Playwright gegen Wegwerf-Instanz 127.0.0.1:18099, seriell: 387 Tests (+14 in
+  `hallenblick.spec.js`), 386 bestanden im Lauf vor `3e92831`; im letzten Lauf 2
+  Fehlschläge in `coderabbit-october.spec.js` („placement urgency“), 1 übersprungen
+  (Restore wie im Ausgangsstand).
+- Die Fehlschläge sind ein vorbestehendes Flackern der Planer-Tests „Gefährt mit
+  Enter auswählen, dann `aria-pressed=true`“: auf `13183ee` 6 von 30 bzw. 5 von 110
+  Wiederholungen rot, auf dem neuen Stand 4 von 30 bzw. 5 von 110. Nicht behoben
+  (außerhalb dieses Umfangs).
