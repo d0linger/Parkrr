@@ -98,7 +98,21 @@ Die bisherige einfache Jahreshochrechnung heißt **Lineare Hochrechnung**.
   platzierten Gefährten (leere Plätze gestrichelt). Gefährt-Zeilen im Register und
   der Standort-Knopf der Gefährtkarten zeigen die Halle mit dem eigenen Platz
   hervorgehoben; die Gefährtseite zeigt ihn größer. Eine Halle, die noch nie im
-  Planer offen war, hat keinen Grundriss und deshalb keine Miniatur.
+  Planer offen war, hat keinen Grundriss und deshalb keine Miniatur. Auf
+  „Stellplätze“ und auf der Seite eines Standorts steht jede Halle ebenso als
+  Grundriss.
+- **Tarife:** Jeder Tarif nennt neben seinen Standardmaßen, wie viele Gefährte
+  gerade auf ihm stehen (reserviert und eingelagert, ohne Archiv).
+- **Rechnungen und Zusatzkosten:** Über der Liste steht ihr Stand als ein Balken:
+  bei Rechnungen überfällig, offen und bezahlt samt offenem Betrag (die Summe der
+  offenen Restbeträge), bei Zusatzkosten offen und bezahlt als Anzahl. Der Balken
+  zählt immer alle Einträge, auch wenn darunter gefiltert ist.
+- **Steuerjahr:** Die drei Zahlen stehen als Rechnung da: Einnahmen −
+  Werbungskosten (inkl. AfA) = Überschuss. Die Werte selbst sind unverändert.
+- **Backup:** Letztes Backup, Größe, Archivprüfung und Schema-Stand stehen in
+  einer Leiste; ein fehlgeschlagener letzter Lauf ist rot markiert und steht dort
+  auch als „fehlgeschlagen“.
+- **Kalender:** Ab 1200 px nutzt der Kalender die volle Breite.
 
 **Keine Geldbewegung:** Die Prognose liest Daten, speichert keine Beträge und
 ändert weder Preise, Zahlungen, offene Forderungen, Rechnungen noch Steuerwerte.

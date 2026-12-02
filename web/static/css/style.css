@@ -3305,8 +3305,6 @@ button.portal-row { width:100%; border:0; border-bottom:1px solid var(--border);
 .hall-mini:hover { border-color: var(--primary); }
 .hall-mini:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .hall-mini-plan { width: 96px; height: 58px; flex: none; display: block; }
-.hall-mini-floor { fill: color-mix(in srgb, var(--primary) 9%, var(--bg-elev)); stroke: color-mix(in srgb, var(--primary) 60%, transparent); stroke-width: 1.2; }
-.hall-mini-veh { fill: var(--primary); opacity: .85; }
 .hall-mini-txt { display: grid; gap: .1rem; min-width: 0; }
 .hall-mini-txt b { overflow-wrap: anywhere; }
 .hall-mini-txt span { font-size: var(--text-sm); color: var(--text-muted); }
@@ -3540,7 +3538,8 @@ button.portal-row { width:100%; border:0; border-bottom:1px solid var(--border);
 .kc b { color: var(--text); font: 800 var(--text-lg)/1 var(--font-head); font-variant-numeric: tabular-nums; }
 .kc:hover { background: var(--bg-elev-2); color: var(--text); }
 .kc:focus-visible, .dash-backup:focus-visible, .st-row:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
-.dash-backup-slot { display: flex; flex: 1 1 100%; }
+.dash-kpis > .dash-backup-slot { display: flex; margin-top: -.3rem; padding: 0 .6rem .5rem; }
+.dash-kpis > .dash-backup-slot:empty { display: none; }
 .dash-backup { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .1rem .45rem; min-height: 36px; padding: .3rem .55rem; border: 0; border-radius: 10px; background: none; color: var(--text); font: 600 var(--text-base)/1.3 var(--font); text-align: left; cursor: pointer; }
 .dash-backup:hover { background: var(--bg-elev-2); }
 .dash-backup .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; background: var(--text-muted); }
@@ -3829,3 +3828,40 @@ a.cleg-t:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px;
 @media (min-width: 1200px) { .reg-row.has-mini { grid-template-columns: 48px minmax(0, 1fr) auto; } }
 .veh-loc.veh-loc-ic.has-mini { width: auto; height: auto; min-height: 36px; padding: 3px; border-radius: 9px; }
 .veh-loc-ic.has-mini svg.loc-mini { width: 48px; height: 30px; }
+
+/* Hallenblick, übrige Seiten. Status über Listen: dieselbe Anatomie wie „Gefährte nach
+   Status“ (Balken + Legende, nie nur Farbe). Überfällig ist der Störungston. */
+.list-band { margin: 0 0 1rem; }
+.list-band .st-lead { margin: 0; }
+.list-band .lead-money { color: var(--accent-text); }
+.sb-late { background: var(--danger); color: var(--on-danger); }
+.band-leg { display: flex; flex-wrap: wrap; gap: .15rem 1.1rem; margin: .55rem 0 0; padding: 0; list-style: none; }
+.band-leg li { display: inline-flex; align-items: center; gap: .45rem; min-height: 28px; font: 600 var(--text-base)/1.2 var(--font); }
+.band-leg b { font: 800 var(--text-md)/1 var(--font-head); font-variant-numeric: tabular-nums; }
+.key-late { background: var(--danger); }
+.key-open { background: var(--sb-res); }
+.key-paid { background: var(--sb-ok); }
+.key-void { background: transparent; box-shadow: inset 0 0 0 1.5px var(--text-muted); }
+/* Steuerjahr als Rechnung: Einnahmen − Werbungskosten = Überschuss. Auf schmalen
+   Flächen untereinander, die Zeichen als eigene kurze Zeile. */
+.screen-taxyear > .stat-grid.tax-eq { grid-template-columns: minmax(0, 1fr); gap: .3rem; }
+.tax-eq > .fig-op { justify-self: center; align-self: center; font-size: var(--text-xl); line-height: 1; }
+.stat.tax-eq-total { background: color-mix(in srgb, var(--accent) 7%, var(--card-bg)); border-color: color-mix(in srgb, var(--accent) 35%, var(--card-border)); }
+.stat.tax-eq-total::after { background: var(--accent); }
+.stat.tax-eq-total .value { color: var(--accent-text); }
+@media (min-width: 900px) {
+    .screen-taxyear > .stat-grid.tax-eq { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr); gap: .75rem; }
+}
+/* Backup: vier Fakten in einer Leiste; der Punkt trägt den Zustand. */
+.backup-facts { margin-top: 1rem; }
+.fact-dot { display: inline-block; width: .6rem; height: .6rem; margin-right: .4rem; border-radius: 50%; vertical-align: .05em; }
+.fact-dot.dot-ok { background: var(--success); }
+.fact-dot.dot-bad { background: var(--danger); }
+.fact-dot.dot-check { background: var(--primary); }
+/* Hallen als Grundriss auf der dunklen Planfläche (Stellplätze und Standort). */
+.hall-plan-frame { display: block; flex: none; width: 96px; height: 58px; border-radius: 6px; background: #070D14; }
+.hall-plan-frame > svg { display: block; width: 100%; height: 100%; }
+.hall-plan-frame[hidden] { display: none; }
+.hall-card-plan { width: 100%; height: 112px; margin-top: .75rem; }
+/* Kalender auf der breiten Fläche: größere Tageszellen. */
+@media (min-width: 1200px) { .page-wide .cal-cell { min-height: 96px; } }

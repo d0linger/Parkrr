@@ -54,6 +54,15 @@ const occupancy = { active: 10, placed: 8, trend: [], halls: [
     geometry: { Wm: 16, Hm: 9, shape: 'rect', floor: [[0, 0], [16, 0], [16, 9], [0, 9]] },
     spots: [{ vehicle_id: 7, geometry: box(0.5, 0.5, 2.5, 6.6) }, { vehicle_id: 8, geometry: box(3.5, 0.5, 1.6, 4.2) }] }] };
 
+// Tariffs with the server's active-vehicle count; the invoice register with every status.
+const tariffs = [
+  { id: 1, name: 'Wohnmobil', default_monthly_cost: 85, default_yearly_cost: 1020, default_length_m: 7, default_width_m: 2.4, default_height_m: 3.2, default_weight_t: 3.5, active_vehicles: 6 },
+  { id: 2, name: 'Wohnwagen', default_monthly_cost: 60, default_yearly_cost: 720, default_length_m: 6.5, default_width_m: 2.3, default_height_m: 2.6, active_vehicles: 2 },
+  { id: 3, name: 'Boot', default_monthly_cost: 45, default_yearly_cost: 540, active_vehicles: 1 },
+  { id: 4, name: 'Motorrad', default_monthly_cost: 25, default_yearly_cost: 300, active_vehicles: 0 }];
+const invoiceList = [...personInvoices, { ...inv(40, '2026-0040', '2026-12-05', '2026-12-19', 210, 60, 'teilbezahlt'), person_name: 'Tobias Egger' },
+  { ...inv(18, '2026-0018', '2026-04-01', '2026-04-15', 130, 0, 'storniert'), person_name: 'Paul Nowak' }];
+
 (async () => {
   const browser = await chromium.launch();
   for (const [theme, width] of [['light', 1440], ['dark', 1440], ['dark', 390], ['light', 390]]) {
@@ -64,7 +73,9 @@ const occupancy = { active: 10, placed: 8, trend: [], halls: [
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
     await mockUI(page, { role: 'admin', overrides: { ...overrides, '/overview': overview, '/occupancy': occupancy,
-      '/backup/status': { enabled: true, health: { volume: { configured: true, last_ok: true, age_seconds: 25200, cron: '0 3 * * *', last_at: '2026-12-10T03:00:00Z' } } },
+      '/backup/status': { ...overrides['/backup/status'], health: { volume: { configured: true, last_ok: true, age_seconds: 25200, cron: '0 3 * * *', last_at: '2026-12-10T03:00:00Z' } } },
+      '/categories': tariffs, '/invoices': invoiceList,
+      '/garages/1/halls': occupancy.halls.map(h => ({ id: h.hall_id, garage_id: 1, name: h.name, spot_count: h.placed, geometry: h.geometry })),
       '/persons/1/stats': personStats, '/persons/1/invoices': personInvoices,
       '/vehicles/1/months': vehMonths,
       '/vehicles': overrides['/vehicles'].map((v, i) => i < 6 ? { ...v, spot_id: i + 1, hall_id: 1, hall_name: 'Halle Nord' }

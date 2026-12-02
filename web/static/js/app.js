@@ -1486,7 +1486,8 @@ import { createRevenueChart } from './revenue-chart.js';
         occupancyRead = null;
         // Der Planer bekommt ab 1200 px die breite Fläche, bevor er sich aufbaut — würde
         // die Breite erst danach wachsen, baute er Liste und Plan ein zweites Mal auf.
-        host.classList.toggle('page-wide', routeName === 'hall');
+        // Der Kalender nutzt sie für größere Tageszellen.
+        host.classList.toggle('page-wide', routeName === 'hall' || routeName === 'calendar');
         host.setAttribute('aria-busy', 'true');
         const status = $('#route-status');
         if (status) status.textContent = 'Ansicht wird geladen …';
@@ -2221,10 +2222,12 @@ import { createRevenueChart } from './revenue-chart.js';
         // Backup-Health als Statuszeile der Kennzahlen. Nur für Admins: /api/backup/status
         // ist admin-only, ein Bearbeiter bekäme hier bloß einen 403. Der Aufruf ist bewusst
         // NICHT Teil des Übersichts-Ladens, damit ein langsamer S3-Bucket das Dashboard
-        // nicht ausbremst — die Zeile wird nachgereicht, sobald die Antwort da ist.
+        // nicht ausbremst — die Zeile wird nachgereicht, sobald die Antwort da ist. Sie
+        // steht UNTER der Zählerzeile, nicht in ihr: die Zähler kommen fertig mit der
+        // Übersicht, die nachgereichte Zeile soll ihren Text nicht verändern.
         if (isAdmin()) {
-            const slot = el('span', { class: 'dash-backup-slot', 'aria-live': 'polite' });
-            counts.append(slot);
+            const slot = el('div', { class: 'dash-backup-slot', 'aria-live': 'polite' });
+            kpis.append(slot);
             const backupLine = (tone, value, note, title) => el('button', { class: 'dash-backup tone-' + tone, type: 'button', title, onclick: () => navigate('backup') },
                 el('span', { class: 'dot', 'aria-hidden': 'true' }), el('span', { class: 'dash-backup-l' }, 'Backup'),
                 el('span', { class: 'dash-backup-v' }, value), el('span', { class: 'stat-note' }, note));
@@ -3484,6 +3487,37 @@ import { createRevenueChart } from './revenue-chart.js';
     const invOpen = (iv) => iv.status === 'offen' || iv.status === 'teilbezahlt';
     const invOverdue = (iv) => invOpen(iv) && !!iv.due_on && iv.due_on.slice(0, 10) < today();
     const INV_FILTERS = [['', 'Alle'], ['open', 'Offen'], ['overdue', 'Überfällig'], ['paid', 'Bezahlt']];
+    // Hallenblick: Stand einer Liste als EIN Balken über ihr — dieselbe Anatomie wie
+    // „Gefährte nach Status“ auf der Übersicht, mit Legende, damit nichts nur an der
+    // Farbe hängt. Zählt alle geladenen Einträge, nicht den Filter darunter.
+    function listBand(label, lead, parts) {
+        const shown = parts.filter((p) => p.n > 0 || p.always);
+        const inBar = parts.filter((p) => p.bar && p.n > 0);
+        const band = el('section', { class: 'card list-band', 'aria-label': label }, el('p', { class: 'st-lead' }, ...lead));
+        if (inBar.length) band.append(el('div', { class: 'sbar', role: 'img', 'aria-label': label + ': ' + inBar.map((p) => p.n + ' ' + p.label).join(', ') },
+            ...inBar.map((p) => el('span', { class: 'sb ' + p.cls, style: 'flex:' + p.n }, String(p.n)))));
+        band.append(el('ul', { class: 'band-leg' }, ...shown.map((p) => el('li', {},
+            el('span', { class: 'key ' + p.key, 'aria-hidden': 'true' }), el('span', {}, p.label), el('b', {}, String(p.n))))));
+        return band;
+    }
+    // Offen ist die Summe der Restbeträge, die der Server je Rechnung liefert
+    // (open_amount) — keine eigene Rechnung im Browser.
+    function invoiceBand(items) {
+        if (!items.length) return null;
+        const open = items.filter(invOpen), late = open.filter(invOverdue).length;
+        const paid = items.filter((iv) => iv.status === 'bezahlt').length;
+        const voided = items.length - open.length - paid;
+        const openSum = Math.round(open.reduce((s, iv) => s + (Number(iv.open_amount) || 0), 0) * 100) / 100;
+        const partial = (totalFor('/invoices') || 0) > items.length;
+        const lead = open.length
+            ? [el('b', { class: 'lead-money' }, eur(openSum)), ' offen · ' + open.length + (open.length === 1 ? ' Rechnung' : ' Rechnungen') + (partial ? ' (der geladenen)' : '')]
+            : [el('b', {}, 'Nichts offen'), partial ? ' (in den geladenen Rechnungen)' : ''];
+        return listBand('Rechnungen nach Status', lead, [
+            { n: late, label: 'überfällig', cls: 'sb-late', key: 'key-late', bar: true },
+            { n: open.length - late, label: 'offen, nicht überfällig', cls: 'sb-res', key: 'key-open', bar: true },
+            { n: paid, label: 'bezahlt', cls: 'sb-ok', key: 'key-paid', bar: true },
+            { n: voided, label: 'storniert', key: 'key-void' }]);
+    }
     async function invoiceList(page) {
         const items = (await api.get('/invoices')) || [];
         mountList(page, {
@@ -3525,6 +3559,8 @@ import { createRevenueChart } from './revenue-chart.js';
         // gerade vor der ersten Rechnung ist die Vorschau am nützlichsten.
         if (head && canBill()) head.append(el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => invoiceRunPreview() }, 'Vorschau Rechnungslauf'));
         if (head) head.after(el('p', { class: 'page-context' }, 'Alle Rechnungen aller Personen. Eine neue Rechnung erstellst du auf der Personenseite.'));
+        const band = invoiceBand(items);
+        if (band) (page.querySelector(':scope > .page-context') || head || page.firstChild).after(band);
     }
     routes.invoices = async (page, id) => {
         if (!id) return invoiceList(page);
@@ -4027,8 +4063,14 @@ import { createRevenueChart } from './revenue-chart.js';
 
         const income = taxRule ? rep.total_with_rule : rep.total_by_date;
         const surplus = taxRule ? rep.surplus_with_rule : rep.surplus;
-        page.append(el('div', { class: 'stat-grid' }, stat(eur(income), taxRule ? 'Einnahmen · ungeprüfte Simulation' : 'Einnahmen nach Zuflussdatum'),
-            stat(eur(rep.expense_total + rep.depreciation_total), 'Werbungskosten inkl. AfA'), stat(eur(surplus), 'Überschuss ' + rep.year)));
+        // Hallenblick: die drei Zahlen als Rechnung. Gerechnet hat der Server
+        // (Überschuss = Einnahmen − Werbungskosten − AfA); die Zeichen dazwischen
+        // erklären nur, wie sie zusammenhängen.
+        const op = (sign, word) => el('span', { class: 'fig-op' }, el('span', { 'aria-hidden': 'true' }, sign), el('span', { class: 'sr-only' }, word));
+        const total = stat(eur(surplus), 'Überschuss ' + rep.year);
+        total.classList.add('tax-eq-total');
+        page.append(el('div', { class: 'stat-grid tax-eq' }, stat(eur(income), taxRule ? 'Einnahmen · ungeprüfte Simulation' : 'Einnahmen nach Zuflussdatum'),
+            op('−', 'minus'), stat(eur(rep.expense_total + rep.depreciation_total), 'Werbungskosten inkl. AfA'), op('=', 'ergibt'), total));
 
         const lock = el('button', { class: 'btn ' + (rep.locked ? 'btn-ghost' : 'btn-primary') + ' btn-sm', disabled: !taxWritesEnabled(rep) }, rep.locked ? 'Jahr entsperren' : 'Jahr abschließen');
         lock.addEventListener('click', async () => {
@@ -7128,6 +7170,14 @@ import { createRevenueChart } from './revenue-chart.js';
             render: (c) => (chargeBulkMode && bulkBarEl ? chargeBulkWrap(c, bulkBarEl) : financeRow(c)),
         });
         if (bulkBarEl) { page.append(bulkBarEl); bulkBarEl._sync(); }
+        const head = page.querySelector(':scope > .page-head');
+        if (head && charges.length) {
+            const paid = charges.filter(chargeIsPaid).length, open = charges.length - paid;
+            head.after(listBand('Zusatzkosten nach Zahlstatus',
+                [el('b', {}, String(open)), ' offen · ' + charges.length + (charges.length === 1 ? ' Position' : ' Positionen')], [
+                    { n: open, label: 'offen', cls: 'sb-res', key: 'key-open', bar: true, always: true },
+                    { n: paid, label: 'bezahlt', cls: 'sb-ok', key: 'key-paid', bar: true, always: true }]));
+        }
     };
 
     function financeList(items) {
@@ -7589,7 +7639,7 @@ import { createRevenueChart } from './revenue-chart.js';
         }
         const items = isCat ? state.categories : state.services;
         if (!items.length) list.append(emptyState(isCat ? 'tag' : 'receipt', isCat ? 'Noch keine Tarife.' : 'Noch keine Dienste.'));
-        else if (isCat) items.forEach((c) => list.append(manage ? categoryCard(c) : cfgReadonly('tag', esc(c.name), catDims(c),
+        else if (isCat) items.forEach((c) => list.append(manage ? categoryCard(c) : cfgReadonly('tag', esc(c.name), catUse(c),
             el('span', { style: 'display:flex;align-items:center;gap:.5rem' },
                 c.rates_synced ? el('span', { class: 'badge badge-cat', title: 'Jahr = Monat × 12' }, '×12') : null,
                 catRate(c)))));
@@ -7643,6 +7693,14 @@ import { createRevenueChart } from './revenue-chart.js';
         const n = (x, f) => Number(x).toLocaleString('de-DE', { minimumFractionDigits: f, maximumFractionDigits: f });
         return 'Standardmaße ' + d.map((x) => n(x, 1)).join(' × ') + ' m' + (c.default_weight_t != null ? ' · ' + n(c.default_weight_t, 2) + ' t' : '');
     }
+    // Hallenblick: dazu, wie viele Gefährte gerade auf dem Tarif stehen (reserviert und
+    // eingelagert, ohne Archiv). Gezählt hat der Server (active_vehicles); fehlt das
+    // Feld, bleibt es bei den Maßen.
+    function catUse(c) {
+        if (typeof c.active_vehicles !== 'number') return catDims(c);
+        const n = c.active_vehicles;
+        return catDims(c) + ' · ' + (n ? n + (n === 1 ? ' aktives Gefährt' : ' aktive Gefährte') : 'kein aktives Gefährt');
+    }
     // Right-hand price for a Tarif card: monthly prominent, yearly muted below —
     // sits on the right like the Dienste amount, per the mockup.
     function catRate(c) {
@@ -7656,7 +7714,7 @@ import { createRevenueChart } from './revenue-chart.js';
             el('span', { class: 'cfg-ic' }, icon('tag', 18)),
             el('span', { class: 'cfg-main' },
                 el('span', { class: 'cfg-title' }, c ? esc(c.name) : 'Neuer Tarif'),
-                el('span', { class: 'cfg-sub' }, c ? catDims(c) : 'noch nicht gespeichert')),
+                el('span', { class: 'cfg-sub' }, c ? catUse(c) : 'noch nicht gespeichert')),
             c && c.archived ? el('span', { class: 'badge badge-collected' }, 'Archiviert') : null,
             c && c.rates_synced ? el('span', { class: 'badge badge-cat', title: 'Jahr = Monat × 12' }, '×12') : null,
             c ? catRate(c) : null,
@@ -8056,13 +8114,18 @@ import { createRevenueChart } from './revenue-chart.js';
             render();
         } catch (e) { toast(e.message, 'error'); btn.disabled = false; btn.textContent = o; }
     }
+    // Hallenblick: vier Fakten in einer Leiste statt vier gleich lauter Kacheln. Der
+    // Punkt trägt den Zustand, der Text sagt ihn noch einmal (nicht nur Farbe).
     function backupStatRow(st) {
         const s = st.status || {};
-        return el('div', { class: 'stat-grid', style: 'margin-top:1rem' },
-            stat(fmtWhen(s.last_volume_at), 'Letztes Volume-Backup', { icon: 'warehouse', tone: s.last_volume_ok ? 'green' : (s.last_volume_at ? 'red' : undefined) }),
-            stat(s.last_volume_size ? fmtBytes(s.last_volume_size) : '—', 'Größe', { icon: 'trend' }),
-            stat(fmtWhen(s.restore_tested_at), 'Archiv geprüft', { icon: 'check', tone: s.restore_tested_at ? 'teal' : undefined }),
-            stat(st.schema_version || '—', 'Schema-Stand', { icon: 'clock' }));
+        const fact = (label, value, dot) => el('div', {}, el('dt', {}, label),
+            el('dd', {}, dot ? el('span', { class: 'fact-dot ' + dot, 'aria-hidden': 'true' }) : null, value));
+        const failed = !s.last_volume_ok && !!s.last_volume_at;
+        return el('dl', { class: 'facts backup-facts' },
+            fact('Letztes Volume-Backup', fmtWhen(s.last_volume_at) + (failed ? ' · fehlgeschlagen' : ''), s.last_volume_ok ? 'dot-ok' : (failed ? 'dot-bad' : null)),
+            fact('Größe', s.last_volume_size ? fmtBytes(s.last_volume_size) : '—'),
+            fact('Archiv geprüft', fmtWhen(s.restore_tested_at), s.restore_tested_at ? 'dot-check' : null),
+            fact('Schema-Stand', st.schema_version || '—'));
     }
     function backupFileRow(f, base, onRestore) {
         const row = el('div', { class: 'card-row', style: 'border-top:1px solid var(--border);padding:.45rem 0;align-items:center;gap:.4rem' },
@@ -9405,31 +9468,31 @@ import { createRevenueChart } from './revenue-chart.js';
         page.append(list);
     };
     // Kleine Belegungsansicht einer Halle: Grundriss und platzierte Gefaehrte, ein
-    // direkter Link in den Planer. Die Plaene kommen nach (je Halle ein Aufruf), damit
-    // die Seite nicht auf alle wartet; ohne Plan bleibt der Grundriss stehen.
+    // direkter Link in den Planer. Die Plätze kommen nach (hallPlanFrame), damit die
+    // Seite nicht auf sie wartet; bis dahin steht der Umriss.
     function hallMini(hl) {
         const n = hl.spot_count || 0;
-        const svg = svgEl('svg', { class: 'hall-mini-plan', viewBox: '0 0 120 72', role: 'img',
-            'aria-label': 'Grundriss ' + hl.name + ': ' + n + (n === 1 ? ' Gefährt' : ' Gefährte') + ' platziert' });
         const link = el('a', { class: 'hall-mini', href: '#/hall/' + hl.id },
-            svg, el('span', { class: 'hall-mini-txt' }, el('b', {}, hl.name), el('span', {}, n + (n === 1 ? ' Gefährt' : ' Gefährte'))));
-        const geo = asObj(hl.geometry);
-        const Wm = num(geo.Wm, 14), Hm = num(geo.Hm, 9);
-        const floor = Array.isArray(geo.floor) && geo.floor.length >= 3 ? geo.floor.map((p) => [num(p[0], 0), num(p[1], 0)]) : gpShape(geo.shape || 'rect', Wm, Hm);
-        const xs = floor.map((p) => p[0]), ys = floor.map((p) => p[1]);
-        const x0 = Math.min(...xs), y0 = Math.min(...ys);
-        const w = (Math.max(...xs) - x0) || 1, h = (Math.max(...ys) - y0) || 1;
-        const k = Math.min(112 / w, 64 / h), ox = (120 - w * k) / 2, oy = (72 - h * k) / 2;
-        const pt = ([x, y]) => (ox + (x - x0) * k).toFixed(1) + ',' + (oy + (y - y0) * k).toFixed(1);
-        svg.append(svgEl('polygon', { class: 'hall-mini-floor', points: floor.map(pt).join(' ') }));
-        if (n) api.get('/halls/' + hl.id + '/plan').then((plan) => {
-            for (const s of (plan && plan.spots) || []) {
-                const g = asObj(s.geometry);
-                const b = { x: num(g.x, 1), y: num(g.y, 1), w: num(g.w, s.length_m || catFoot(s.vehicle_type)[0]), h: num(g.h, s.width_m || catFoot(s.vehicle_type)[1]), rot: num(g.rot, 0) };
-                svg.append(svgEl('polygon', { class: 'hall-mini-veh', points: quad(b).map(pt).join(' ') }));
-            }
-        }).catch(() => { /* Miniatur ist Zusatz */ });
+            hallPlanFrame(hl, 'hall-mini-plan', 'Grundriss ' + hl.name + ': ' + n + (n === 1 ? ' Gefährt' : ' Gefährte') + ' platziert'),
+            el('span', { class: 'hall-mini-txt' }, el('b', {}, hl.name), el('span', {}, n + (n === 1 ? ' Gefährt' : ' Gefährte'))));
         return link;
+    }
+    // Hallenblick: der Grundriss einer Halle auf der dunklen Planfläche. Der Umriss
+    // steht sofort; die Plätze kommen aus dem einen /occupancy-Abruf der Seite, und
+    // nur wenn die Halle dort fehlt (oder der Abruf scheitert), aus ihrem eigenen Plan.
+    // Ohne label ist das Bild Zierde (aria-hidden), weil der Text daneben alles sagt.
+    // Ohne Umriss bleibt der Rahmen verborgen statt als leere Fläche zu stehen.
+    function hallPlanFrame(hl, cls, label) {
+        const frame = el('span', label ? { class: 'hall-plan-frame ' + cls, role: 'img', 'aria-label': label }
+            : { class: 'hall-plan-frame ' + cls, 'aria-hidden': 'true' });
+        const draw = (spots) => { const svg = planMini(hl.geometry, spots, { width: 120, height: 72 }); if (svg) frame.replaceChildren(svg); return svg; };
+        if (!draw([])) { frame.hidden = true; return frame; }
+        occupancyData().then((occ) => {
+            const hall = occupancyHall(occ, hl.id);
+            if (hall) return hall.spots || [];
+            return hl.spot_count ? api.get('/halls/' + hl.id + '/plan').then((plan) => (plan && plan.spots) || []) : [];
+        }).then((spots) => { if (spots.length) draw(spots); }).catch(() => { /* Miniatur ist Zusatz */ });
+        return frame;
     }
     async function garageForm(g) {
         await formModal({ title: g ? 'Garage umbenennen' : 'Neue Garage', submitLabel: 'Speichern',
@@ -9470,7 +9533,8 @@ import { createRevenueChart } from './revenue-chart.js';
                             title: 'Etiketten mit QR-Code für alle Gefährte dieser Halle', 'aria-label': 'Etiketten für ' + hl.name + ' drucken' }, '🖶 Etiketten') : null,
                         canManage() && el('button', { class: 'btn btn-ghost btn-sm', title: 'Umbenennen', 'aria-label': hl.name + ' umbenennen', onclick: () => hallForm(id, hl) }, icon('edit')),
                         canManage() && el('button', { class: 'btn btn-ghost btn-sm', title: 'Löschen', 'aria-label': hl.name + ' löschen', onclick: (e) => delHall(hl, e.currentTarget.closest('.card')) }, icon('trash'))),
-                    cardChev())));
+                    cardChev()),
+                hallPlanFrame(hl, 'hall-card-plan')));
         });
         page.append(list);
     };

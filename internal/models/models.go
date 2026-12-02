@@ -610,6 +610,9 @@ type Category struct {
 	Archived  bool      `json:"archived"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+	// ActiveVehicles counts the reserved and stored, non-archived vehicles of this
+	// tariff (derived, only in the list response; Hallenblick tariff rows).
+	ActiveVehicles int `json:"active_vehicles"`
 }
 
 // Vehicle is a stored conveyance belonging to a Person.

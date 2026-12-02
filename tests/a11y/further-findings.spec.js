@@ -128,7 +128,7 @@ test('garages show occupancy per hall and a way into the planner; rows open as a
   const minis = page.locator('.hall-mini');
   await expect(minis).toHaveCount(2);
   await expect(minis.first()).toHaveAttribute('href', '#/hall/1');
-  await expect(minis.first().locator('.hall-mini-veh')).toHaveCount(1);
+  await expect(minis.first().locator('.plan-mini-veh')).toHaveCount(1);
   await expect(page.locator('.hall-minis-empty')).toHaveText('Noch keine Halle angelegt.');
   await axe(page, '.route-view');
   // Ein Klick auf die Kartenfläche (nicht auf den Namen) öffnet die Garage.

@@ -39,6 +39,17 @@ der Implementierung („neue Spalte in export.go").
 - Hallenminiaturen: Die Belegung zeigt je Halle ihren Grundriss mit den platzierten
   Gefährten; im Register, im Standort-Knopf der Gefährtkarten und auf der Gefährtseite
   ist der eigene Platz hervorgehoben.
+- Jeder Tarif nennt, wie viele Gefährte gerade auf ihm stehen (reserviert und
+  eingelagert).
+- Über der Rechnungsliste steht der Stand aller Rechnungen als ein Balken
+  (überfällig, offen, bezahlt) mit dem offenen Betrag; über den Zusatzkosten offen
+  und bezahlt.
+- Das Steuerjahr zeigt seine drei Zahlen als Rechnung: Einnahmen − Werbungskosten =
+  Überschuss.
+- Backup fasst Letztes Backup, Größe, Archivprüfung und Schema-Stand in einer Leiste
+  zusammen; ein fehlgeschlagener Lauf steht dort auch in Worten.
+- Stellplätze und die Seite eines Standorts zeigen jede Halle als dunklen Grundriss
+  mit ihren Gefährten; der Kalender nutzt breite Bildschirme.
 
 ### Sicherheitsprüfung · November 2026
 

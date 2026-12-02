@@ -280,3 +280,141 @@ test('register and vehicle cards: a placed vehicle shows where it stands', async
   expect(requests.filter(r => r.path === '/occupancy').length).toBeLessThanOrEqual(1);
   expect(await seriousAxe(page, '#page')).toEqual([]);
 });
+
+// Die übrigen Seiten im Hallenblick-Stil: Tarifzahlen, Statusbalken über Listen,
+// Steuerjahr als Rechnung, Backup als Faktenleiste, Hallen als dunkler Grundriss.
+test('tariffs: each tariff says how many vehicles stand on it, counted by the server', async ({ page }) => {
+  const cats = [
+    { id: 1, name: 'Wohnmobil', default_monthly_cost: 85, default_yearly_cost: 1020, default_length_m: 7, default_width_m: 2.4,
+      default_height_m: 3.2, default_weight_t: 3.5, active_vehicles: 3 },
+    { id: 2, name: 'Motorrad', default_monthly_cost: 25, default_yearly_cost: 300, active_vehicles: 1 },
+    { id: 3, name: 'Boot', default_monthly_cost: 60, default_yearly_cost: 720, active_vehicles: 0 }];
+  for (const role of ['admin', 'reader']) {
+    const requests = await open(page, 'tariffs', { '/categories': cats }, { role });
+    await expect(page.locator('.cfg-sub')).toHaveText(['Standardmaße 7,0 × 2,4 × 3,2 m · 3,50 t · 3 aktive Gefährte',
+      'Standardtarif · 1 aktives Gefährt', 'Standardtarif · kein aktives Gefährt']);
+    noWrites(requests);
+  }
+});
+
+const listInv = (id, number, due, total, paid, status) => ({ ...inv(id, number, '2026-' + due.slice(5, 7) + '-01', due, total, paid, status),
+  person_name: 'Demo Berger 1' });
+const invoiceList = [listInv(34, '2026-0034', '2026-12-15', 130, 0, 'offen'), listInv(30, '2026-0030', '2026-11-15', 96.29, 0, 'offen'),
+  listInv(31, '2026-0031', '2026-12-20', 200, 50, 'teilbezahlt'), listInv(26, '2026-0026', '2026-05-15', 153.33, 153.33, 'bezahlt'),
+  listInv(27, '2026-0027', '2026-06-15', 85, 85, 'bezahlt'), listInv(20, '2026-0020', '2026-04-15', 85, 0, 'storniert')];
+
+test('invoices: one status bar above the list, the open sum from the server’s open amounts', async ({ page }) => {
+  const requests = await open(page, 'invoices', { '/invoices': invoiceList });
+  const band = page.getByRole('region', { name: 'Rechnungen nach Status' });
+  // 130,00 + 96,29 + (200,00 − 50,00) = 376,29 offen in drei Rechnungen; 96,29 ist seit 15. November fällig
+  await expect(band.locator('.st-lead')).toHaveText('376,29 € offen · 3 Rechnungen');
+  await expect(band.getByRole('img')).toHaveAttribute('aria-label',
+    'Rechnungen nach Status: 1 überfällig, 2 offen, nicht überfällig, 2 bezahlt');
+  await expect(band.locator('.sbar .sb')).toHaveText(['1', '2', '2']);
+  await expect(band.locator('.band-leg li')).toHaveText(['überfällig1', 'offen, nicht überfällig2', 'bezahlt2', 'storniert1']);
+  // Der Balken zählt alle Rechnungen, der Filter darunter nur die Liste.
+  await page.getByRole('group', { name: 'Rechnungen filtern' }).getByRole('button', { name: 'Überfällig' }).click();
+  await expect(page.locator('.list-summary')).toHaveText('1–1 von 1 Einträgen');
+  await expect(band.locator('.sbar .sb')).toHaveText(['1', '2', '2']);
+  expect(await seriousAxe(page, '.list-band')).toEqual([]);
+  noWrites(requests);
+});
+
+test('invoices: nothing open says so instead of a zero sum', async ({ page }) => {
+  await open(page, 'invoices', { '/invoices': invoiceList.filter(iv => iv.status === 'bezahlt') });
+  const band = page.getByRole('region', { name: 'Rechnungen nach Status' });
+  await expect(band.locator('.st-lead')).toHaveText('Nichts offen');
+  await expect(band.locator('.sbar .sb')).toHaveText(['2']);
+});
+
+test('charges: open and paid as one bar, counts only', async ({ page }) => {
+  const requests = await open(page, 'finance');
+  const band = page.getByRole('region', { name: 'Zusatzkosten nach Zahlstatus' });
+  // Innenreinigung und Batterieservice offen, Stromanschluss bezahlt.
+  await expect(band.locator('.st-lead')).toHaveText('2 offen · 3 Positionen');
+  await expect(band.locator('.sbar .sb')).toHaveText(['2', '1']);
+  await expect(band.locator('.band-leg li')).toHaveText(['offen2', 'bezahlt1']);
+  await expect(band).not.toContainText('€');
+  noWrites(requests);
+});
+
+test('tax year: income minus expenses equals the surplus, read as one line from 900 px', async ({ page }) => {
+  const requests = await open(page, 'taxyear');
+  const eq = page.locator('.screen-taxyear > .stat-grid.tax-eq');
+  // 48.310,00 − (9.720,00 + 2.300,00) = 36.290,00 — so geliefert vom Server
+  await expect(eq.locator('.stat .value')).toHaveText(['48.310,00 €', '12.020,00 €', '36.290,00 €']);
+  await expect(eq.locator('.fig-op')).toHaveText(['−minus', '=ergibt']);
+  await expect(eq.locator('.tax-eq-total .label')).toHaveText('Überschuss 2025');
+  const tops = await eq.locator(':scope > *').evaluateAll(ns => ns.map(n => Math.round(n.getBoundingClientRect().top + n.getBoundingClientRect().height / 2)));
+  expect(Math.max(...tops) - Math.min(...tops)).toBeLessThanOrEqual(2);
+  await page.setViewportSize({ width: 390, height: 900 });
+  const stacked = await eq.locator('.stat').evaluateAll(ns => ns.map(n => Math.round(n.getBoundingClientRect().top)));
+  expect(stacked[0]).toBeLessThan(stacked[1]);
+  expect(stacked[1]).toBeLessThan(stacked[2]);
+  expect(await seriousAxe(page, '.tax-eq')).toEqual([]);
+  noWrites(requests);
+});
+
+test('backup: the four facts sit in one strip, the state also in words', async ({ page }) => {
+  await open(page, 'backup');
+  const facts = page.locator('.backup-facts');
+  await expect(facts.locator('dt')).toHaveText(['Letztes Volume-Backup', 'Größe', 'Archiv geprüft', 'Schema-Stand']);
+  await expect(facts.locator('.fact-dot.dot-ok')).toHaveCount(1);
+  await expect(facts.locator('.fact-dot.dot-check')).toHaveCount(1);
+  await expect(page.locator('.screen-backup > .stat-grid')).toHaveCount(0);
+  expect(await seriousAxe(page, '.backup-facts')).toEqual([]);
+});
+
+test('backup: a failed last run is red and says so', async ({ page }) => {
+  const ok = overrides['/backup/status'];
+  await open(page, 'backup', { '/backup/status': { ...ok, status: { ...ok.status, last_volume_ok: false } } });
+  await expect(page.locator('.backup-facts dd').first()).toContainText('fehlgeschlagen');
+  await expect(page.locator('.backup-facts .fact-dot.dot-bad')).toHaveCount(1);
+  await expect(page.locator('.backup-facts .fact-dot.dot-ok')).toHaveCount(0);
+});
+
+test('garages and the garage page: halls as dark floor plans from the one occupancy read', async ({ page }) => {
+  let requests = await open(page, 'garages', { '/occupancy': occupancyWithPlan });
+  const mini = page.locator('.hall-mini').first();
+  await expect(mini.locator('.hall-plan-frame')).toHaveAttribute('role', 'img');
+  await expect(mini.locator('svg .plan-mini-veh')).toHaveCount(2);
+  await expect(mini.locator('svg .plan-mini-free')).toHaveCount(1);
+  expect(await mini.locator('.hall-plan-frame').evaluate(n => getComputedStyle(n).backgroundColor)).toBe('rgb(7, 13, 20)');
+  expect(requests.filter(r => r.path === '/occupancy')).toHaveLength(1);
+  expect(requests.filter(r => r.path.startsWith('/halls/'))).toEqual([]);
+
+  requests = await open(page, 'garage/1', { '/occupancy': occupancyWithPlan });
+  const cards = page.locator('.hall-list > .card');
+  await expect(cards).toHaveCount(2);
+  await expect(cards.first().locator('.hall-card-plan')).toHaveAttribute('aria-hidden', 'true');
+  await expect(cards.first().locator('.hall-card-plan svg .plan-mini-veh')).toHaveCount(2);
+  // Halle Süd fehlt in /occupancy und hat keine Gefährte: nur der Umriss, kein Planabruf.
+  await expect(cards.nth(1).locator('.hall-card-plan svg .plan-mini-floor')).toHaveCount(1);
+  await expect(cards.nth(1).locator('.hall-card-plan svg .plan-mini-veh')).toHaveCount(0);
+  expect(requests.filter(r => r.path.startsWith('/halls/'))).toEqual([]);
+  expect(await seriousAxe(page, '.hall-list')).toEqual([]);
+  noWrites(requests);
+});
+
+test('garages: a hall missing from the occupancy read still gets its vehicles from its own plan', async ({ page }) => {
+  const requests = await open(page, 'garages');
+  await expect(page.locator('.hall-mini').first().locator('svg .plan-mini-veh')).toHaveCount(1);
+  expect(requests.filter(r => r.path === '/halls/1/plan')).toHaveLength(1);
+  expect(requests.filter(r => r.path === '/halls/2/plan')).toHaveLength(0);
+});
+
+test('garage page: a hall without an outline shows no empty plan', async ({ page }) => {
+  await open(page, 'garage/1', { '/garages/1/halls': [{ id: 1, garage_id: 1, name: 'Halle Nord', spot_count: 0, geometry: {} }] });
+  await expect(page.locator('.hall-list > .card')).toHaveCount(1);
+  await expect(page.locator('.hall-card-plan')).toBeHidden();
+});
+
+test('calendar: the wide surface from 1200 px, the narrow one below', async ({ page }) => {
+  await open(page, 'calendar');
+  await expect(page.locator('#page')).toHaveClass(/page-wide/);
+  expect(await page.locator('#page').evaluate(n => n.getBoundingClientRect().width)).toBeGreaterThan(1000);
+  await open(page, 'calendar', {}, { width: 1100 });
+  expect(await page.locator('#page').evaluate(n => n.getBoundingClientRect().width)).toBeLessThanOrEqual(900);
+  await open(page, 'dashboard');
+  await expect(page.locator('#page')).not.toHaveClass(/page-wide/);
+});

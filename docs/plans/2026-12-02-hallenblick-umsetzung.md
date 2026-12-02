@@ -30,8 +30,14 @@ Blocker benannt. Lieferung: lokal auf `dev` committen, nicht pushen.
 | Gefährt: Kosten mit Leitzahl, Stammdaten als Streifen, Monatszeilen, Prognose/Szenario | `routes.vehicle` | neu `GET /api/vehicles/{id}/months` (`e521e9e`) | erledigt |
 | Gefährt: Maße als Kennzahlenstreifen (eigene Messung, sonst Tarif-Standard „nicht gemessen“) | `routes.vehicle` | `length_m` … `weight_t`, Tarif-`default_*` | erledigt |
 | Register + Dossier ab 1200 px für Personen, Gefährte, Rechnungen | Detailrouten, `mountRegister` | `state.persons` + `/persons/outstanding`, `/vehicles`, `/invoices` | erledigt |
-| Tarife: Standardmaße in der Zeile | `routes.tariffs` | Tarif-`default_*` | erledigt; Zahl aktiver Gefährte je Tarif nicht umgesetzt (bräuchte die Gefährteliste auf der Tarifseite) |
-| Übrige Seiten (Zusatzkosten, Rechnungsliste, Einstellungen, Steuer, Kalender …) | jeweilige Routen | – | nicht umgestaltet; sie tragen die gemeinsamen Token, Karten und Schalter weiter |
+| Tarife: Standardmaße und Zahl aktiver Gefährte in der Zeile | `routes.tariffs`, `catUse` | Tarif-`default_*`, neu `active_vehicles` in `GET /api/categories` (reserviert + eingelagert, ohne Archiv; `TestListCategoriesCountsActiveVehicles`) | erledigt |
+| Rechnungsliste: Stand aller Rechnungen als ein Balken (überfällig, offen, bezahlt) mit Legende und offenem Betrag | `invoiceList`, `invoiceBand`, `listBand` | `/invoices` (`status`, `due_on`, `open_amount`) | erledigt |
+| Zusatzkosten: offen/bezahlt als ein Balken | `routes.finance`, `listBand` | `/charges`, `chargeIsPaid` | erledigt (nur Anzahlen, siehe unten) |
+| Steuerjahr: Einnahmen − Werbungskosten = Überschuss als Rechnung | `routes.taxyear` | `/reports/tax-year` (`total_by_date` bzw. `total_with_rule`, `expense_total`, `depreciation_total`, `surplus`) | erledigt |
+| Backup: vier Fakten als Leiste statt vier gleicher Kacheln | `backupStatRow` | `/backup/status` | erledigt |
+| Stellplätze und Standort: Hallen als dunkler Grundriss | `hallMini`, `hallPlanFrame` | `/occupancy`, Rückfall `/halls/{id}/plan` | erledigt |
+| Kalender: breite Fläche ab 1200 px, größere Tageszellen | `render()` (`page-wide`) | – | erledigt |
+| Personen-, Gefährte-, Rechnungsliste (Karten), Einstellungen, Benutzer, Abrechnung, Audit, Warteliste, Schlüssel, Hilfe, Service, Bank | jeweilige Routen | – | geprüft, nicht umgestaltet: Formulare und Listen tragen schon die gemeinsamen Token, Karten und Schalter; ein Umbau brächte dort keine neue Aussage |
 | Planer-Rahmen | `routes.hall` | – | ab 1200 px breit (1320 px statt 900 px); Werkzeuge und Planfläche unverändert |
 | Standort als Grundriss in der Gefährtseite | `vehicleSpotMini` | `/halls/{id}/plan` | erledigt |
 | Hallenminiaturen: je Halle in der Belegung, je Zeile im Register, im Standort-Knopf der Gefährtkarten | `planMini`, `occupancyData` | `/occupancy` liefert Umriss (`Wm`, `Hm`, `shape`, `floor`) und Plätze je Halle | erledigt |
@@ -82,6 +88,25 @@ Blocker benannt. Lieferung: lokal auf `dev` committen, nicht pushen.
   `#/vehicles/:id`.
 - Der Entwurfsbalken („Entwurf", „Zurücksetzen", „nur Entwurf") ist Prototyp-
   Simulation und entfällt.
+- Übrige Seiten (Nachtrag): Der Statusbalken über Rechnungen und Zusatzkosten zählt
+  alle geladenen Einträge, nicht den Filter darunter; die Filter und die Liste
+  bleiben unverändert. Der offene Betrag der Rechnungen ist die Summe der
+  Restbeträge, die der Server je Rechnung liefert (`open_amount`). Bei den
+  Zusatzkosten gibt es bewusst keinen Betrag: was an einer verrechneten Position
+  offen ist, entscheidet ihre Rechnung (teilbezahlt), eine Summe der Positionen wäre
+  dort falsch. Fehlen Rechnungen in der geladenen Liste, sagt der Balken „der
+  geladenen“.
+- Steuerjahr: Die drei Zahlen bleiben die bisherigen Kacheln (Tests, Export und
+  Steuerimport lesen sie), nur mit „−“ und „=“ dazwischen; auf schmalen Flächen
+  untereinander. Der Überschuss ist kupfern, weil er der Geldwert ist, um den es geht.
+- Standort-Seite: Der Grundriss steht unter Name und Knöpfen über die volle
+  Kartenbreite, weil die Hallenkarten dort zweispaltig sind und neben einer
+  Miniatur kein Platz für den Namen bliebe.
+- Korrektur zu `55b4d79`: Die nachgereichte Backup-Zeile stand IN der Zählerzeile
+  (`.dash-counts`). Kam `/backup/status` nach dem ersten Lesen der Kennzahlen an,
+  änderte sich deren Text mitten im Test (`comprehensive-dashboard-live`, Lauf unter
+  Last). Sie steht jetzt als eigene Zeile darunter, wie vor Hallenblick außerhalb
+  der Zähler; sichtbar bleibt sie an derselben Stelle.
 
 ## Prüfungen je Schritt
 
