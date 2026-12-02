@@ -8,7 +8,7 @@ sind willkommen.
 1. **Issue zuerst** – für größere Änderungen bitte vorab ein Issue öffnen, damit
    wir Richtung und Umfang abstimmen können.
 2. **Fork & Branch** – arbeite auf einem Feature-Branch (`feat/...`, `fix/...`).
-3. **Entwickeln** – siehe [README → Entwicklung](README.md#-entwicklung-ohne-docker).
+3. **Entwickeln** – siehe [README → Development](README.md#development).
 4. **Checks grün halten** vor dem Push:
    ```bash
    go build ./...
