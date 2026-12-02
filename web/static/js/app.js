@@ -2057,8 +2057,11 @@ import { createRevenueChart } from './revenue-chart.js';
         }
         // Summe der Bezahlt-MARKIERUNGEN auf den Karten — kein Geldeingang. Neben
         // "Eingegangen" hiess sie bisher schlicht "Bezahlt" und widersprach dem Ledger.
-        const flagged = stat(eur(ov.paid_total), 'Als bezahlt markiert', { icon: 'check', tone: 'green' });
-        flagged.append(el('div', { class: 'stat-note' }, 'Markierung auf den Karten · kein Zahlungseingang'));
+        // Die Zahl der markierten aktiven Gefährte, nicht eine Summe: paid_total ist die
+        // Summe der erfassten Zahlungen und stand hier bis Dezember 2026 unter einem
+        // Etikett, das ausdrücklich „kein Zahlungseingang“ sagte.
+        const flagged = stat((Number(ov.paid_flagged_active) || 0) + ' von ' + (Number(ov.active_vehicles) || 0), 'Als bezahlt markiert', { icon: 'check', tone: 'green' });
+        flagged.append(el('div', { class: 'stat-note' }, 'aktive Gefährte · Markierung auf den Karten, kein Zahlungseingang'));
         moneyRow.append(flagged);
         // Geld- und Zaehlkacheln liegen im Block "Kennzahlen", dessen Zeile die
         // wichtigsten Werte schon nennt. Beim ersten Besuch offen (Betreiberentscheid

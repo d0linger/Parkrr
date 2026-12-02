@@ -774,6 +774,7 @@ type overviewResponse struct {
 	AccruedPrevFull     float64        `json:"accrued_prev_full"` // full previous calendar year, for "% of last year" / projection modes
 	AccruedTotal        float64        `json:"accrued_total"`
 	PaidTotal           float64        `json:"paid_total"`
+	PaidFlaggedActive   int            `json:"paid_flagged_active"` // active vehicles with the paid marker set ("Als bezahlt markiert"); not a payment sum
 	OutstandingTotal    float64        `json:"outstanding_total"`
 	Year                int            `json:"year"`
 	CurrentYear         int            `json:"current_year"`
@@ -1032,6 +1033,9 @@ func (h *Handler) overviewUncached(
 		v := &vehicles[i]
 		if v.IsActive {
 			resp.ActiveVehicles++
+			if v.Paid {
+				resp.PaidFlaggedActive++
+			}
 		}
 		resp.StatusCounts[v.Status]++
 		vehByPerson[v.PersonID] = append(vehByPerson[v.PersonID], *v)

@@ -15,7 +15,7 @@ const vehicles = persons.slice(0, 12).map((p, i) => ({
 }));
 const overview = {
   year: 2026, total_persons: 24, active_vehicles: 12, total_vehicles: 18, total_categories: 1,
-  outstanding_total: 2480, accrued_this_year: 12480, paid_total: 10000,
+  outstanding_total: 2480, accrued_this_year: 12480, paid_total: 10000, paid_flagged_active: 6,
   payments_this_year: 8000, payments_total: 10000,
   revenue_by_month: [900, 950, 980, 1200, 1400, 1300, 1750, 2000, 2000, 0, 0, 0],
   charges_by_month: [40, 80, 50, 90, 100, 110, 160, 130, 170, 0, 0, 0],

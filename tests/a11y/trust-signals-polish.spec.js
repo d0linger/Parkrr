@@ -173,7 +173,10 @@ test('money labels keep the paid flag apart from received payments', async ({ pa
   await open(page, 'dashboard');
   const flagged = page.locator('.stat').filter({ has: page.locator('.label', { hasText: 'Als bezahlt markiert' }) });
   await expect(flagged).toHaveCount(1);
-  await expect(flagged.locator('.stat-note')).toHaveText('Markierung auf den Karten · kein Zahlungseingang');
+  // A count of flagged active vehicles (6 of the fixture's 12), never the payment sum (paid_total 10.000 €).
+  await expect(flagged.locator('.value')).toHaveText('6 von 12');
+  await expect(flagged).not.toContainText('10.000');
+  await expect(flagged.locator('.stat-note')).toHaveText('aktive Gefährte · Markierung auf den Karten, kein Zahlungseingang');
   await expect(page.locator('.stat .label').getByText('Bezahlt', { exact: true })).toHaveCount(0);
 
   await open(page, 'persons/1');

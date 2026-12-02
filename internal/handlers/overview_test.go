@@ -89,6 +89,77 @@ func TestOverviewTopOutstanding(t *testing.T) {
 	}
 }
 
+// TestOverviewPaidFlaggedActiveCountsMarkersNotPayments pins the dashboard's
+// "Als bezahlt markiert" figure to the paid markers on active vehicles. It used to
+// show the sum of recorded payments under a label saying it is no payment.
+func TestOverviewPaidFlaggedActiveCountsMarkersNotPayments(t *testing.T) {
+	h := testHandler(t)
+	request := func() overviewResponse {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.Overview(rec, httptest.NewRequest(http.MethodGet, "/api/overview", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("overview: %d %s", rec.Code, rec.Body.String())
+		}
+		var got overviewResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	before := request()
+	ctx := t.Context()
+	var personID, catID int64
+	if err := h.Pool.QueryRow(ctx,
+		`INSERT INTO persons (first_name,last_name) VALUES ('Flag','Integration') RETURNING id`).Scan(&personID); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Pool.QueryRow(ctx,
+		`INSERT INTO categories (name, default_monthly_cost, default_yearly_cost) VALUES ($1, 10, 0) RETURNING id`,
+		fmt.Sprintf("zzFlagCat_%d", time.Now().UnixNano())).Scan(&catID); err != nil {
+		t.Fatal(err)
+	}
+	// Active and flagged, active and not flagged, collected and flagged (not active).
+	for _, row := range []struct {
+		status string
+		paid   bool
+	}{{"stored", true}, {"reserved", false}, {"collected", true}} {
+		end := "NULL"
+		if row.status == "collected" {
+			end = "CURRENT_DATE - 1"
+		}
+		if _, err := h.Pool.Exec(ctx,
+			`INSERT INTO vehicles (person_id, category_id, rate, billing_period, start_date, end_date, status, paid)
+			 VALUES ($1,$2,10,'monthly',CURRENT_DATE - 40,`+end+`,$3,$4)`,
+			personID, catID, row.status, row.paid); err != nil {
+			t.Fatalf("vehicle %s: %v", row.status, err)
+		}
+	}
+	// A recorded payment must not move the marker count.
+	if _, err := h.Pool.Exec(ctx,
+		`INSERT INTO payments (person_id, amount, paid_on) VALUES ($1, 500, CURRENT_DATE)`, personID); err != nil {
+		t.Fatalf("payment: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = h.Pool.Exec(ctx, `DELETE FROM payments WHERE person_id=$1`, personID)
+		_, _ = h.Pool.Exec(ctx, `DELETE FROM vehicles WHERE person_id=$1`, personID)
+		_ = purgeExec(ctx, h.Pool, `DELETE FROM persons WHERE id=$1`, personID)
+		_, _ = h.Pool.Exec(ctx, `DELETE FROM categories WHERE id=$1`, catID)
+	})
+
+	after := request()
+	if got := after.ActiveVehicles - before.ActiveVehicles; got != 2 {
+		t.Fatalf("active vehicles moved by %d, want 2", got)
+	}
+	if got := after.PaidFlaggedActive - before.PaidFlaggedActive; got != 1 {
+		t.Fatalf("paid_flagged_active moved by %d, want 1 (only the active flagged vehicle)", got)
+	}
+	if after.PaidFlaggedActive > after.ActiveVehicles {
+		t.Fatalf("paid_flagged_active %d exceeds active vehicles %d", after.PaidFlaggedActive, after.ActiveVehicles)
+	}
+}
+
 func TestOverviewCacheInvalidatesOnCommittedWrite(t *testing.T) {
 	h := testHandler(t)
 	request := func() overviewResponse {
