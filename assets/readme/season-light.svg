@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="310" viewBox="0 0 1200 310" role="img" aria-labelledby="title desc">
+  <title id="title">The Parkrr storage season</title>
+  <desc id="desc">The vehicle status slider from the app: reserved, where the planner suggests a spot and the customer accepts the contract in the portal; stored, with handover protocol, photos and signature while rent accrues to the day; collected, where the end date is set and the last full period is invoiced. An arrow leads back to reserved: store again next season copies type, plate, price and photos.</desc>
+  <rect width="1200" height="310" rx="22" fill="#F2F6F5"/>
+  <rect x="64" y="56" width="1072" height="72" rx="36.0" fill="#EBF1F0" stroke="#DCE5E3" stroke-width="1.5"/>
+  <rect x="427.3333333333333" y="62" width="345.3333333333333" height="60" rx="30.0" fill="#0F7A73"/>
+  <text x="242.66666666666666" y="102.0" text-anchor="middle" font-family="'Segoe UI Variable Display', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="28" font-weight="700" fill="#14201E">reserved</text>
+  <text x="242.66666666666666" y="174" text-anchor="middle" font-family="'Segoe UI Variable Display', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#5C6E68">spot suggested in the planner</text>
+  <text x="242.66666666666666" y="204" text-anchor="middle" font-family="'Segoe UI Variable Display', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#5C6E68">contract accepted in the portal</text>
+  <text x="600.0" y="102.0" text-anchor="middle" font-family="'Segoe UI Variable Display', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="28" font-weight="700" fill="#FFFFFF">stored</text>
+  <text x="600.0" y="174" text-anchor="middle" font-family="'Segoe UI Variable Display', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#5C6E68">handover, photos, signature</text>
+  <text x="600.0" y="204" text-anchor="middle" font-family="'Segoe UI Variable Display', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#5C6E68">rent accrues to the day</text>
+  <text x="957.3333333333333" y="102.0" text-anchor="middle" font-family="'Segoe UI Variable Display', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="28" font-weight="700" fill="#14201E">collected</text>
+  <text x="957.3333333333333" y="174" text-anchor="middle" font-family="'Segoe UI Variable Display', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#5C6E68">end date set on collection</text>
+  <text x="957.3333333333333" y="204" text-anchor="middle" font-family="'Segoe UI Variable Display', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#5C6E68">last full period invoiced</text>
+  <path d="M957.3333333333333 212 V258 Q957.3333333333333 272 943.3333333333333 272 H256.66666666666663 Q242.66666666666666 272 242.66666666666666 258 V214" fill="none" stroke="#9C4416" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M234.66666666666666 224 L242.66666666666666 212 L250.66666666666666 224" fill="none" stroke="#9C4416" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="300" y="254" width="600" height="36" fill="#F2F6F5"/>
+  <text x="600" y="279" text-anchor="middle" font-family="'Segoe UI Variable Display', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="21" font-weight="600" fill="#9C4416">↻ Store again next season: type, plate, price and photos copied</text>
+</svg>
