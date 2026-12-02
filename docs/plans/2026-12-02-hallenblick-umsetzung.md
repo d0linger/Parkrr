@@ -29,7 +29,7 @@ Blocker benannt. Lieferung: lokal auf `dev` committen, nicht pushen.
 | Person: Rechnungen nach Jahr gruppiert, abgeschlossene Jahre eingeklappt | `routes.person` Rechnungen | `/persons/:id/invoices` | erledigt |
 | Gefährt: Kosten mit Leitzahl, Stammdaten als Streifen, Monatszeilen, Prognose/Szenario | `routes.vehicle` | neu `GET /api/vehicles/{id}/months` (`e521e9e`) | erledigt |
 | Gefährt: Maße als Kennzahlenstreifen (eigene Messung, sonst Tarif-Standard „nicht gemessen“) | `routes.vehicle` | `length_m` … `weight_t`, Tarif-`default_*` | erledigt |
-| Register + Dossier ab 1200 px für Personen, Gefährte, Rechnungen | Listen- und Detailrouten | – | offen |
+| Register + Dossier ab 1200 px für Personen, Gefährte, Rechnungen | Detailrouten, `mountRegister` | `state.persons` + `/persons/outstanding`, `/vehicles`, `/invoices` | erledigt |
 | Tarife und übrige Seiten im selben Stil | jeweilige Routen | – | offen |
 | Planer-Rahmen | `routes.hall` | – | offen |
 
@@ -59,6 +59,10 @@ Blocker benannt. Lieferung: lokal auf `dev` committen, nicht pushen.
   Pausentage je Monat). Die Zusatzkosten bleiben eine eigene Karte mit ihren
   Bearbeiten- und Löschen-Knöpfen; oben steht nur ihre Summe. Ältere Monate als die
   letzten sechs sind eingeklappt.
+- Register: Die vollen Listen (`#/persons`, `#/vehicles`, `#/invoices`) bleiben
+  mit allen Filtern, Sortierung, Mehrfachauswahl und „Kompakt“ unverändert. Das
+  Register ist eine kompakte Liste mit Filterfeld neben der geöffneten Einzelansicht
+  (ab 1200 px), im DOM nach dem Datensatz. Ohne Planminiatur je Zeile.
 - Jahresansicht als waagrechte Balken mit Werten daneben (wie im Entwurf); sie hat
   deshalb keinen schwebenden Wert.
 - Alles, was der Entwurf nicht zeigte, bleibt erhalten: Pauschalen, Bearbeiten und

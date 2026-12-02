@@ -1501,6 +1501,7 @@ import { createRevenueChart } from './revenue-chart.js';
             await fn(page, id, query);
             if (mySeq !== renderSeq) return; // überholt: eine neuere Route hat die Seite schon
             finishRouteLayout(page, routeName);
+            mountRegister(page, routeName, id);
             window.scrollTo(0, 0);
             syncPageTitle(host);
         } catch (err) {
@@ -1593,6 +1594,79 @@ import { createRevenueChart } from './revenue-chart.js';
         garages: 'Garage wählen, Halle öffnen und die Belegung ansehen.',
         garage: 'Halle auswählen, um Belegung und Grundriss anzusehen.',
     };
+    // Hallenblick: Register neben dem Dossier. Ab 1200 px bleibt beim Öffnen einer Person,
+    // eines Gefährts oder einer Rechnung die Liste ihrer Art links im Blick — kompakt, mit
+    // Filterfeld, der geöffnete Datensatz markiert —, rechts unverändert die Einzelansicht.
+    // Die volle Liste mit allen Filtern bleibt unter „Alle …“. Die Zeilen werden nach dem
+    // Aufbau nachgeladen und nur auf breiten Bildschirmen (am Telefon kein Zusatzabruf).
+    const REGISTER_WIDE = typeof matchMedia === 'function' ? matchMedia('(min-width: 1200px)') : null;
+    const registerQuery = {};
+    const REGISTER = {
+        person: { title: 'Personen', all: 'persons', allLabel: 'Alle Personen',
+            async rows() {
+                const owed = seesMoney() ? ((await api.get('/persons/outstanding').catch(() => null)) || {}) : {};
+                return state.persons.slice()
+                    .sort((a, b) => personName(a).localeCompare(personName(b), 'de', { numeric: true }))
+                    .map((p) => {
+                        const due = Number(owed[p.id]) || 0;
+                        return { id: p.id, href: '#/persons/' + p.id, title: personName(p), sub: p.city || p.email || '',
+                            right: seesMoney() ? (due > 0.005 ? eur(due) : 'ausgeglichen') : '', tone: due > 0.005 ? 'money' : 'muted' };
+                    });
+            } },
+        vehicle: { title: 'Gefährte', all: 'vehicles', allLabel: 'Alle Gefährte',
+            async rows(id) {
+                const list = (await api.get('/vehicles')) || [];
+                const active = (v) => v.status === 'stored' || v.status === 'reserved';
+                return list.filter((v) => !v.archived || v.id === id)
+                    .sort((a, b) => (active(b) - active(a)) || vehicleTitle(a).localeCompare(vehicleTitle(b), 'de', { numeric: true }))
+                    .map((v) => ({ id: v.id, href: '#/vehicles/' + v.id, title: vehicleTitle(v),
+                        sub: [v.license_plate, v.person_name].filter(Boolean).join(' · '),
+                        right: STATUS_LABEL[v.status] || '', tone: 'status-' + v.status }));
+            } },
+        invoice: { title: 'Rechnungen', all: 'invoices', allLabel: 'Alle Rechnungen',
+            async rows() {
+                const list = (await api.get('/invoices')) || [];
+                return list.slice().sort((a, b) => String(b.number).localeCompare(String(a.number), 'de', { numeric: true }))
+                    .map((iv) => ({ id: iv.id, href: '#/invoices/' + iv.id, title: 'Rechnung ' + iv.number, sub: iv.person_name || '',
+                        right: invOpen(iv) ? eur(iv.open_amount) + ' offen' : (INV_STATUS[iv.status] || [iv.status])[0], tone: invOverdue(iv) ? 'late' : invOpen(iv) ? 'money' : 'muted' }));
+            } },
+    };
+    function mountRegister(page, route, id) {
+        const kind = route === 'person' ? 'person' : route === 'vehicle' ? 'vehicle' : route === 'invoices' && id != null ? 'invoice' : null;
+        if (!kind || !REGISTER_WIDE || !REGISTER_WIDE.matches || !page.querySelector(':scope > .detail-head')) return;
+        const cfg = REGISTER[kind];
+        const list = el('ul', { class: 'reg-list' });
+        const count = el('span', { class: 'reg-count' });
+        const filter = el('input', { type: 'search', class: 'reg-filter', placeholder: 'Filtern …', 'aria-label': cfg.title + ' filtern', autocomplete: 'off', value: registerQuery[kind] || '' });
+        const nav = el('nav', { class: 'register', 'aria-label': cfg.title + ' · Register' },
+            el('div', { class: 'reg-panel' },
+                el('div', { class: 'reg-head' }, el('a', { class: 'reg-title', href: '#/' + cfg.all }, cfg.allLabel), count),
+                filter, list));
+        page.classList.add('has-register');
+        page.append(nav);
+        let rows = [];
+        const draw = () => {
+            const q = filter.value.trim().toLocaleLowerCase('de');
+            const shown = q ? rows.filter((r) => (r.title + ' ' + r.sub).toLocaleLowerCase('de').includes(q)) : rows;
+            count.textContent = shown.length === rows.length ? String(rows.length) : shown.length + ' von ' + rows.length;
+            list.replaceChildren(...shown.map((r) => el('li', {}, el('a', { class: 'reg-row' + (r.id === id ? ' is-current' : ''), href: r.href,
+                'aria-current': r.id === id ? 'page' : null },
+                el('span', { class: 'reg-t' }, r.title, r.sub ? el('small', {}, r.sub) : null),
+                r.right ? el('span', { class: 'reg-r reg-' + r.tone }, r.right) : null))));
+            if (!shown.length) list.append(el('li', { class: 'reg-empty' }, q ? 'Kein Treffer für „' + filter.value.trim() + '“.' : 'Keine Einträge.'));
+        };
+        filter.addEventListener('input', () => { registerQuery[kind] = filter.value; draw(); });
+        cfg.rows(id).then((loaded) => {
+            if (!nav.isConnected) return;
+            rows = loaded;
+            draw();
+            const current = list.querySelector('.is-current');
+            if (current) current.scrollIntoView({ block: 'nearest' });
+        }).catch((err) => {
+            if (!nav.isConnected || (err && err.status === 401)) return;
+            list.replaceChildren(el('li', { class: 'reg-empty' }, 'Die Liste konnte nicht geladen werden.'));
+        });
+    }
     function finishRouteLayout(page, route) {
         page.classList.add('screen-' + route);
         const head = page.querySelector(':scope > .page-head, :scope > .detail-head');
