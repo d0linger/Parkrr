@@ -23,16 +23,19 @@ test('unconfirmed logout stays locally locked until a successful retry', async (
     const views = [];
     let fail = true;
     const state = { user: { id: 1 } };
+    // A register filter typed by this user (often a customer's name).
+    const registerQuery = { person: 'Muster', vehicle: 'WM-12' };
     const logout = vm.runInNewContext(
         section('    let twoFARedirected =', '    // ---------- state ----------') +
         section('    async function logout()', '    // ---------- passkeys (WebAuthn) ----------') + '\nlogout;',
         { state, api: { post: async () => { if (fail) throw new Error('offline'); } },
             sessionStorage: { setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) },
-            totalCounts: new Map(), listState: new Map(), bulkSel: new Set(), bulkMode: false,
+            totalCounts: new Map(), listState: new Map(), registerQuery, bulkSel: new Set(), bulkMode: false,
             twoFARedirected: false, mfaLogoutPending: null, dashYear: null, calMonth: null,
             document: { querySelectorAll: () => [] }, showLogin: failed => views.push(failed) });
     await logout();
     assert.equal(state.user, null);
+    assert.deepEqual(Object.keys(registerQuery), [], 'the next user inherits no register filter');
     assert.equal(stored.get('parkrr.logoutPending'), '1');
     assert.deepEqual(views, [true]);
     fail = false;
@@ -59,7 +62,7 @@ test('concurrent MFA failures log out and warn once, then reset for the next ses
         section('    let twoFARedirected =', '    // ---------- state ----------') +
         section('    async function logout()', '    // ---------- passkeys (WebAuthn) ----------') +
         '\n({ handle, logout });',
-        { state, api, totalCounts: new Map(), listState: new Map(), bulkSel: new Set(),
+        { state, api, totalCounts: new Map(), listState: new Map(), registerQuery: {}, bulkSel: new Set(),
             bulkMode: false, dashYear: null, calMonth: null,
             // logout() closes open <dialog>s; the sandbox has none to close.
             document: { querySelectorAll: () => [] },
