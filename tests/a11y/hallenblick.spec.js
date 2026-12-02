@@ -177,3 +177,39 @@ test('vehicle: the hall service sees the record without any amount', async ({ pa
   await expect(page.locator('.veh-record .dfigs, .veh-record .vmonths')).toHaveCount(0);
   await expect(page.locator('.veh-record')).not.toContainText('€');
 });
+
+test('register: the list of its kind stays beside the open record from 1200 px, filterable', async ({ page }) => {
+  const requests = await open(page, 'vehicles/1');
+  const register = page.getByRole('navigation', { name: 'Gefährte · Register' });
+  await expect(register).toBeVisible();
+  const current = register.locator('[aria-current="page"]');
+  await expect(current).toHaveCount(1);
+  await expect(current).toContainText('Demo Wohnmobil 1');
+  await expect(register.locator('.reg-row')).toHaveCount(12);
+  await register.getByRole('searchbox', { name: 'Gefährte filtern' }).fill('wohnmobil 1');
+  await expect(register.locator('.reg-row')).toHaveCount(4);
+  await expect(register.locator('.reg-count')).toHaveText('4 von 12');
+  // Ordered with numbers, not character by character: 10, 11, 12 after 1.
+  await expect(register.locator('.reg-row .reg-t')).toHaveText([/^Demo Wohnmobil 1(?!\d)/, /^Demo Wohnmobil 10/, /^Demo Wohnmobil 11/, /^Demo Wohnmobil 12/]);
+  await register.locator('.reg-row', { hasText: 'Demo Wohnmobil 10' }).click();
+  await expect(page).toHaveURL(/#\/vehicles\/10$/);
+  await expect(page.getByRole('navigation', { name: 'Gefährte · Register' }).getByRole('searchbox')).toHaveValue('wohnmobil 1');
+  // The record comes first for keyboard and screen readers.
+  expect(await page.evaluate(() => {
+    const view = document.querySelector('#page > .route-view');
+    return [...view.children].indexOf(view.querySelector('.register')) === view.children.length - 1;
+  })).toBe(true);
+  expect(await seriousAxe(page, '.register')).toEqual([]);
+  noWrites(requests);
+
+  await open(page, 'persons/1');
+  const people = page.getByRole('navigation', { name: 'Personen · Register' });
+  await expect(people.locator('[aria-current="page"]')).toContainText('Demo Berger 1');
+  await expect(people.locator('.reg-row').first().locator('.reg-r')).toBeVisible();
+});
+
+test('register: none on a phone, and no extra list request for it', async ({ page }) => {
+  const requests = await open(page, 'persons/1', {}, { width: 390 });
+  await expect(page.locator('.register')).toHaveCount(0);
+  expect(requests.filter(r => r.path === '/persons/outstanding')).toEqual([]);
+});
