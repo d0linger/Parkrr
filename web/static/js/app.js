@@ -4884,6 +4884,43 @@ import { createRevenueChart } from './revenue-chart.js';
         box.append(el('p', { class: 'card-meta vm-note' }, 'Die Monate ergeben zusammen den Betrag „Aufgelaufen“. Verrechnet wird ein Monat erst nach seinem Abschluss.'));
         return box;
     }
+    // Hallenblick: der Standort als kleiner Grundriss — die Halle, alle platzierten
+    // Gefährte gedämpft, dieses hervorgehoben, als Weg in den Planer. Aus
+    // /halls/{id}/plan wie die Hallenminiaturen der Stellplätze; gerechnet wird hier nur
+    // der Maßstab. Die Planfläche bleibt in beiden Themen dunkel (Blaupause).
+    function vehicleSpotMini(v) {
+        if (!v.hall_id) return null;
+        const name = v.hall_name || 'Halle';
+        const svg = svgEl('svg', { class: 'veh-spot-plan', viewBox: '0 0 240 140', role: 'img', 'aria-label': 'Grundriss ' + name + ' wird geladen' });
+        const link = el('a', { class: 'veh-spot', href: '#/hall/' + v.hall_id }, svg,
+            el('span', { class: 'veh-spot-txt' }, el('b', {}, name), el('span', {}, 'im Planer öffnen')));
+        api.get('/halls/' + v.hall_id + '/plan').then((plan) => {
+            if (!plan || !plan.hall) throw new Error('kein Plan');
+            const geo = asObj(plan.hall.geometry);
+            const Wm = num(geo.Wm, 14), Hm = num(geo.Hm, 9);
+            const floor = Array.isArray(geo.floor) && geo.floor.length >= 3 ? geo.floor.map((p) => [num(p[0], 0), num(p[1], 0)]) : gpShape(geo.shape || 'rect', Wm, Hm);
+            const xs = floor.map((p) => p[0]), ys = floor.map((p) => p[1]);
+            const x0 = Math.min(...xs), y0 = Math.min(...ys), w = (Math.max(...xs) - x0) || 1, h = (Math.max(...ys) - y0) || 1;
+            const k = Math.min(228 / w, 128 / h), ox = (240 - w * k) / 2, oy = (140 - h * k) / 2;
+            const pt = ([x, y]) => (ox + (x - x0) * k).toFixed(1) + ',' + (oy + (y - y0) * k).toFixed(1);
+            svg.append(svgEl('polygon', { class: 'veh-spot-floor', points: floor.map(pt).join(' ') }));
+            const spots = (plan.spots || []).filter((s) => s.vehicle_id != null);
+            let own = null;
+            spots.forEach((s) => {
+                const g = asObj(s.geometry);
+                const b = { x: num(g.x, 1), y: num(g.y, 1), w: num(g.w, s.length_m || catFoot(s.vehicle_type)[0]), h: num(g.h, s.width_m || catFoot(s.vehicle_type)[1]), rot: num(g.rot, 0) };
+                if (s.vehicle_id === v.id) own = b;
+                else svg.append(svgEl('polygon', { class: 'veh-spot-veh', points: quad(b).map(pt).join(' ') }));
+            });
+            if (own) svg.append(svgEl('polygon', { class: 'veh-spot-veh is-own', points: quad(own).map(pt).join(' ') }));
+            svg.setAttribute('aria-label', 'Grundriss ' + name + ': ' + spots.length + (spots.length === 1 ? ' Gefährt' : ' Gefährte') + ' platziert'
+                + (own ? ', ' + vehicleTitle(v) + ' hervorgehoben' : ''));
+        }).catch((err) => {
+            if (err && err.status === 401) return;
+            svg.setAttribute('aria-label', 'Grundriss ' + name + ' nicht geladen');
+        });
+        return link;
+    }
     // Maße als Kennzahlenstreifen: eigene Messung, sonst die Standardmaße des Tarifs
     // (gedämpft, „nicht gemessen“), sonst ein Hinweis, wo man sie einträgt.
     function vehicleDimsCard(v) {
@@ -6354,6 +6391,8 @@ import { createRevenueChart } from './revenue-chart.js';
         if (v.reserved_from) fact('Reservierung', fmtDate(v.reserved_from) + (v.reserved_until ? ' – ' + fmtDate(v.reserved_until) : ' – offen'));
         if (seesMoney() && vc.covered) fact('Pauschale', vc.active ? 'aktiv abgedeckt' : 'beendet');
         record.append(facts);
+        const spotMini = vehicleSpotMini(v);
+        if (spotMini) record.append(spotMini);
         if (v.notes) record.append(el('p', { class: 'card-meta veh-notes' }, esc(v.notes)));
         if (seesMoney()) record.append(vehicleMonthsBlock(months, vc));
         page.append(record);

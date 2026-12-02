@@ -30,8 +30,10 @@ Blocker benannt. Lieferung: lokal auf `dev` committen, nicht pushen.
 | Gefährt: Kosten mit Leitzahl, Stammdaten als Streifen, Monatszeilen, Prognose/Szenario | `routes.vehicle` | neu `GET /api/vehicles/{id}/months` (`e521e9e`) | erledigt |
 | Gefährt: Maße als Kennzahlenstreifen (eigene Messung, sonst Tarif-Standard „nicht gemessen“) | `routes.vehicle` | `length_m` … `weight_t`, Tarif-`default_*` | erledigt |
 | Register + Dossier ab 1200 px für Personen, Gefährte, Rechnungen | Detailrouten, `mountRegister` | `state.persons` + `/persons/outstanding`, `/vehicles`, `/invoices` | erledigt |
-| Tarife und übrige Seiten im selben Stil | jeweilige Routen | – | offen |
-| Planer-Rahmen | `routes.hall` | – | offen |
+| Tarife: Standardmaße in der Zeile | `routes.tariffs` | Tarif-`default_*` | erledigt; Zahl aktiver Gefährte je Tarif nicht umgesetzt (bräuchte die Gefährteliste auf der Tarifseite) |
+| Übrige Seiten (Zusatzkosten, Rechnungsliste, Einstellungen, Steuer, Kalender …) | jeweilige Routen | – | nicht umgestaltet; sie tragen die gemeinsamen Token, Karten und Schalter weiter |
+| Planer-Rahmen | `routes.hall` | – | ab 1200 px breit (1320 px statt 900 px); Werkzeuge und Planfläche unverändert |
+| Standort als Grundriss in der Gefährtseite | `vehicleSpotMini` | `/halls/{id}/plan` | erledigt |
 
 ## Bewusst anders als im Entwurf
 
@@ -63,6 +65,13 @@ Blocker benannt. Lieferung: lokal auf `dev` committen, nicht pushen.
   mit allen Filtern, Sortierung, Mehrfachauswahl und „Kompakt“ unverändert. Das
   Register ist eine kompakte Liste mit Filterfeld neben der geöffneten Einzelansicht
   (ab 1200 px), im DOM nach dem Datensatz. Ohne Planminiatur je Zeile.
+- Planminiaturen: umgesetzt ist der Grundriss im Gefährt (Standort). Nicht
+  umgesetzt sind die Miniatur je Halle auf der Übersicht (`/occupancy` liefert
+  keine Grundrisse; je Halle ein Planabruf würde die Übersicht bremsen) und der
+  Platz-Ausschnitt je Zeile im Register und in den Listen (je Zeile ein Planabruf).
+- Register: Wer das Fenster von schmal auf breit zieht, sieht das Register erst
+  nach dem nächsten Seitenwechsel (die Zeilen werden nur auf breiten Bildschirmen
+  geladen).
 - Jahresansicht als waagrechte Balken mit Werten daneben (wie im Entwurf); sie hat
   deshalb keinen schwebenden Wert.
 - Alles, was der Entwurf nicht zeigte, bleibt erhalten: Pauschalen, Bearbeiten und

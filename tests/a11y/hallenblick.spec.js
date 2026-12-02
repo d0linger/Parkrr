@@ -214,3 +214,24 @@ test('register: none on a phone, and no extra list request for it', async ({ pag
   await expect(page.locator('.register')).toHaveCount(0);
   expect(requests.filter(r => r.path === '/persons/outstanding')).toEqual([]);
 });
+
+test('vehicle: the location is a small floor plan with this vehicle highlighted, a way into the planner', async ({ page }) => {
+  const requests = await open(page, 'vehicles/1', { '/vehicles': fleet.map((v, i) => i ? v : { ...v, hall_id: 1, hall_name: 'Halle Nord' }) });
+  const spot = page.locator('.veh-record a.veh-spot');
+  await expect(spot).toHaveAttribute('href', '#/hall/1');
+  await expect(spot.locator('.veh-spot-floor')).toHaveCount(1);
+  await expect(spot.locator('.veh-spot-veh.is-own')).toHaveCount(1);
+  await expect(spot.getByRole('img')).toHaveAttribute('aria-label', 'Grundriss Halle Nord: 1 Gefährt platziert, Demo Wohnmobil 1 hervorgehoben');
+  // The plan surface stays dark in both themes.
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate(t => { document.documentElement.dataset.theme = t; }, theme);
+    expect(await spot.locator('svg').evaluate(n => getComputedStyle(n).backgroundColor)).toBe('rgb(7, 13, 20)');
+  }
+  expect(await seriousAxe(page, '.veh-record')).toEqual([]);
+  noWrites(requests);
+});
+
+test('vehicle: an unplaced vehicle shows no floor plan', async ({ page }) => {
+  await open(page, 'vehicles/1');
+  await expect(page.locator('.veh-spot')).toHaveCount(0);
+});

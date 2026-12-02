@@ -3802,3 +3802,16 @@ a.cleg-t:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px;
 /* Planer: ab 1200 px nicht in der 900-px-Lesespalte, sondern breit wie im Entwurf
    (planzentriert, Seitenkarten in App-Token). */
 @media (min-width: 1200px) { .page:has(.gp) { max-width: 1320px; } }
+
+/* Standort im Gefaehrt: kleiner Grundriss auf der dunklen Planflaeche (Blaupause in
+   beiden Themen), alle platzierten Gefaehrte gedaempft, dieses in Plan-Tuerkis. */
+.veh-spot { display: flex; align-items: center; gap: .8rem; margin-top: .9rem; padding: .5rem .8rem .5rem .5rem; border: 1px solid var(--border); border-radius: 12px; color: var(--text); text-decoration: none; }
+.veh-spot:hover { border-color: var(--primary); }
+.veh-spot:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.veh-spot-plan { display: block; flex: none; width: 168px; height: 98px; border-radius: 8px; background: #070D14; }
+.veh-spot-floor { fill: #0A141E; stroke: #2EE6CF; stroke-opacity: .55; stroke-width: 1.2; }
+.veh-spot-veh { fill: #2F9E63; fill-opacity: .55; }
+.veh-spot-veh.is-own { fill: #2EE6CF; fill-opacity: 1; stroke: #EEF4FB; stroke-width: 1; }
+.veh-spot-txt { display: grid; gap: .1rem; min-width: 0; }
+.veh-spot-txt b { font: 700 var(--text-md)/1.3 var(--font-head); overflow-wrap: anywhere; }
+.veh-spot-txt span { color: var(--primary-ink); font-size: var(--text-sm); font-weight: 600; }

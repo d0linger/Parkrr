@@ -58,7 +58,8 @@ const occupancy = { active: 10, placed: 8, trend: [], halls: [
     await mockUI(page, { role: 'admin', overrides: { ...overrides, '/overview': overview, '/occupancy': occupancy,
       '/backup/status': { enabled: true, health: { volume: { configured: true, last_ok: true, age_seconds: 25200, cron: '0 3 * * *', last_at: '2026-12-10T03:00:00Z' } } },
       '/persons/1/stats': personStats, '/persons/1/invoices': personInvoices,
-      '/vehicles/1/months': vehMonths } });
+      '/vehicles/1/months': vehMonths,
+      '/vehicles': overrides['/vehicles'].map((v, i) => i ? v : { ...v, hall_id: 1, hall_name: 'Halle Nord' }) } });
     for (const route of routes) {
       await page.goto(origin + '/#/' + route);
       await page.locator('#page[aria-busy="false"]').waitFor();
