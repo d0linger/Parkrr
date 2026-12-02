@@ -62,7 +62,7 @@ var moneyReads = set(
 	"GET /api/overview/forecast", "GET /api/persons/outstanding", "GET /api/persons/{id}/agreements", "GET /api/persons/{id}/deposits",
 	"GET /api/persons/{id}/invoices", "GET /api/persons/{id}/open-items", "GET /api/persons/{id}/payments",
 	"GET /api/persons/{id}/recurring", "GET /api/persons/{id}/stats", "GET /api/persons/{id}/timeline",
-	"GET /api/reports/outstanding.pdf", "GET /api/vehicles/{id}/rate-changes", "GET /api/vehicles/{id}/contract.pdf",
+	"GET /api/reports/outstanding.pdf", "GET /api/vehicles/{id}/rate-changes", "GET /api/vehicles/{id}/months", "GET /api/vehicles/{id}/contract.pdf",
 	"GET /api/vehicles/{id}/pause-preview",
 )
 
