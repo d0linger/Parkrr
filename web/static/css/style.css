@@ -2811,7 +2811,6 @@ a.portal-row.link:hover { color: var(--primary-ink); }
 .screen-taxyear .section-title > h3 { min-width:0; overflow-wrap:anywhere; }
 .screen-taxyear .btn-row > .btn { max-width:100%; min-width:0; overflow-wrap:anywhere; }
 .screen-backup > .card { margin-top:1.5rem; }
-.screen-backup > .stat-grid .stat-val { font-size:var(--text-lg); }
 .screen-backup .restore-section { border-color:var(--danger); margin-top:2rem; }
 .screen-backup .restore-section h3 { color:var(--danger); }
 .screen-backup .card-meta { overflow-wrap:anywhere; }
@@ -2950,7 +2949,6 @@ button.portal-row { width:100%; border:0; border-bottom:1px solid var(--border);
     .person-overview { grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
     .vehicle-overview { grid-template-columns:minmax(0,1.4fr) minmax(0,1fr); grid-template-areas:"main side"; }
     .billing-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
-    .screen-backup > .stat-grid { grid-template-columns:repeat(4,minmax(0,1fr)); }
     .portal-wrap { max-width:900px; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start; align-content:start; }
     .portal-head, .portal-balance, .portal-requests, .portal-foot { grid-column:1 / -1; }
     .portal-request-groups { grid-template-columns:repeat(2,minmax(0,1fr)); }
