@@ -22,6 +22,20 @@ const overview = {
     { person_id: 1, name: 'Marlene Aigner', outstanding: 56.46 }, { person_id: 8, name: 'Seefreunde Musterbucht (Verein)', outstanding: 32.25 },
     { person_id: 6, name: 'Paul Nowak', outstanding: 19.17 }],
 };
+// A person with two open invoices (one overdue), the running month not yet invoiced and
+// a settled previous year: 96,29 + 130,00 + 41,93 = 268,22 € (1.072,84 + 70,00 − 874,62).
+const inv = (id, number, issued, due, total, paid, status) => ({ id, person_id: 1, number, issued_on: issued, due_on: due, total,
+  paid_amount: paid, open_amount: Math.round((total - paid) * 100) / 100, status, kleinunternehmer: true, person_name: 'Josef Brandstätter',
+  positions: [{ label: 'Hobby De Luxe 495', period: issued.slice(0, 7) }] });
+const personInvoices = [
+  inv(34, '2026-0034', '2026-12-01', '2026-12-15', 130, 0, 'offen'), inv(30, '2026-0030', '2026-11-01', '2026-11-15', 96.29, 0, 'offen'),
+  inv(26, '2026-0026', '2026-05-01', '2026-05-15', 153.33, 153.33, 'bezahlt'), inv(20, '2026-0020', '2026-04-01', '2026-04-15', 130, 130, 'bezahlt'),
+  inv(14, '2026-0014', '2026-03-01', '2026-03-15', 130, 130, 'bezahlt'), inv(8, '2026-0008', '2026-02-01', '2026-02-15', 130, 130, 'bezahlt'),
+  inv(2, '2026-0002', '2026-01-01', '2026-01-15', 130, 130, 'bezahlt'), inv(7, '2025-0007', '2025-12-01', '2025-12-15', 130, 130, 'bezahlt'),
+  inv(1, '2025-0002', '2025-11-01', '2025-11-15', 71.29, 71.29, 'bezahlt')];
+const personStats = { person_name: 'Josef Brandstätter', year: 2026, balance: 268.22, total_accrued: 1072.84, total_charges: 70, total_paid: 874.62,
+  payments_year: 673.33, payments_total: 874.62, invoiced_open: 226.29, agreements: [], recurring_charges: [],
+  years: [{ year: 2025, cost: 201.29 }, { year: 2026, cost: 941.55 }], monthly_accrued: [130, 130, 130, 98.33, 0, 0, 0, 0, 0, 71.29, 130, 41.93] };
 const occupancy = { active: 10, placed: 8, trend: [], halls: [
   { hall_id: 1, name: 'Halle Nord', garage_name: 'Musterhof', placed: 6, used_m2: 96.4, park_m2: 336, pct: 29 },
   { hall_id: 2, name: 'Halle Süd', garage_name: 'Musterhof', placed: 2, used_m2: 21, park_m2: 144, pct: 15 }] };
@@ -36,7 +50,8 @@ const occupancy = { active: 10, placed: 8, trend: [], halls: [
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
     await mockUI(page, { role: 'admin', overrides: { ...overrides, '/overview': overview, '/occupancy': occupancy,
-      '/backup/status': { enabled: true, health: { volume: { configured: true, last_ok: true, age_seconds: 25200, cron: '0 3 * * *', last_at: '2026-12-10T03:00:00Z' } } } } });
+      '/backup/status': { enabled: true, health: { volume: { configured: true, last_ok: true, age_seconds: 25200, cron: '0 3 * * *', last_at: '2026-12-10T03:00:00Z' } } },
+      '/persons/1/stats': personStats, '/persons/1/invoices': personInvoices } });
     for (const route of routes) {
       await page.goto(origin + '/#/' + route);
       await page.locator('#page[aria-busy="false"]').waitFor();

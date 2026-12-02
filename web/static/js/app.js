@@ -1602,9 +1602,11 @@ import { createRevenueChart } from './revenue-chart.js';
         const back = head.querySelector('.back-btn');
         if (back && !back.hasAttribute('aria-label')) back.setAttribute('aria-label', 'Zurück');
         if (route === 'person') {
-            const hero = page.querySelector('.bal-hero-num')?.parentElement;
+            // Hallenblick: die Gleichung steht IN der Saldokarte; nur getrennte Karten
+            // werden noch nebeneinander gruppiert.
+            const hero = page.querySelector('.bal-hero-num')?.closest('.card');
             const figures = page.querySelector('.bal-figs');
-            if (hero && figures) { const overview = el('div', { class: 'person-overview' }); hero.before(overview); overview.append(hero, figures); }
+            if (hero && figures && !hero.contains(figures)) { const overview = el('div', { class: 'person-overview' }); hero.before(overview); overview.append(hero, figures); }
             sectionIndex(page, [...page.querySelectorAll(':scope > .section-head h3, :scope > .person-fold > summary h3')]);
         } else if (route === 'help') {
             sectionIndex(page, [...page.querySelectorAll('.md h3')]);
@@ -2727,30 +2729,67 @@ import { createRevenueChart } from './revenue-chart.js';
             canManage() && person && el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => personForm(person) }, icon('edit', 15), ' Bearbeiten'),
             canManage() ? el('button', { class: 'btn btn-ghost btn-sm', title: 'Read-only Kundenzugang (Magic-Link)', onclick: () => portalLinkFor(id) }, icon('mail', 15), ' Self-Service') : null));
 
-        // Balance card: lead with the one number the user came for (the open
-        // balance) as a hero, then the derivation as a quiet breakdown.
+        // Personendaten in einer Zeile unter dem Namen: wie viel läuft, seit wann.
+        const activeCount = vehicles.filter((v) => !v.archived && (v.status === 'stored' || v.status === 'reserved')).length;
+        const firstStart = vehicles.map((v) => String(v.start_date || '').slice(0, 10)).filter(Boolean).sort()[0];
+        page.append(el('p', { class: 'person-meta' },
+            el('span', {}, activeCount ? activeCount + (activeCount === 1 ? ' aktives Gefährt' : ' aktive Gefährte') : 'kein aktives Gefährt'),
+            firstStart ? el('span', {}, firstStart <= today()
+                ? 'Kundschaft seit ' + MONTH_NAMES[Number(firstStart.slice(5, 7)) - 1] + ' ' + firstStart.slice(0, 4)
+                : 'neu, erste Ankunft am ' + fmtDate(firstStart)) : null));
+
+        // Hallenblick: der Saldo als EIN Ganzes — die offenen Rechnungen, älteste zuerst
+        // (so ordnet die Zahlungserfassung standardmäßig zu), dann der noch nicht
+        // verrechnete Rest — und darunter die Gleichung, aus der er entsteht. Alle Beträge
+        // kommen vom Server: balance und invoiced_open aus /stats, open_amount je Rechnung.
         const owed = stats.balance > 0.005;
-        page.append(el('div', { class: 'card' },
-            el('div', { class: 'bal-hero-label' }, 'Offener Saldo'),
-            el('div', { class: 'bal-hero-num ' + (owed ? 'is-owed' : 'is-clear') }, eur(stats.balance)),
-            el('div', { class: 'bal-hero-sub' }, 'Stand heute · Aufgelaufen − Eingegangen')));
-        // Derivation lives in its own card below the hero: labelled figures that add
-        // up to the hero exactly. USt (only when invoiced) and per-period Pauschale
-        // payments (only when used) appear so the small ledger always reconciles.
-        const figs = [
-            el('div', { class: 'fig' }, el('div', { class: 'fig-l' }, 'Miete'), el('div', { class: 'fig-v' }, eur(stats.total_accrued))),
-            el('div', { class: 'fig' }, el('div', { class: 'fig-l' }, 'Zusatzkosten'), el('div', { class: 'fig-v' }, eur(stats.total_charges))),
-        ];
-        if ((stats.invoiced_tax || 0) > 0.005) {
-            figs.push(el('div', { class: 'fig' }, el('div', { class: 'fig-l' }, 'USt (fakturiert)'), el('div', { class: 'fig-v' }, eur(stats.invoiced_tax))));
+        const balCard = el('section', { class: 'card bal-card', 'aria-labelledby': 'bal-l' },
+            el('div', { class: 'bal-hero-label', id: 'bal-l' }, 'Offener Saldo'),
+            el('div', { class: 'bal-hero-row' },
+                el('div', { class: 'bal-hero-num ' + (owed ? 'is-owed' : 'is-clear') }, eur(stats.balance)),
+                owed && canBill() ? el('button', { class: 'btn btn-primary', type: 'button', onclick: () => paymentForm(id, stats) }, 'Zahlung erfassen') : null),
+            el('div', { class: 'bal-hero-sub' }, 'Stand heute · Aufgelaufen − Eingegangen'));
+        const openInvoices = invoices.filter((iv) => invOpen(iv) && (Number(iv.open_amount) || 0) > 0.005)
+            .sort((a, b) => String(a.issued_on).localeCompare(String(b.issued_on)) || a.id - b.id);
+        const cents = (v) => Math.round((Number(v) || 0) * 100);
+        const openCents = openInvoices.reduce((sum, iv) => sum + cents(iv.open_amount), 0);
+        const serverOpen = cents(stats.invoiced_open), restCents = cents(stats.balance) - serverOpen;
+        if (owed && openCents === serverOpen && restCents >= 0) {
+            const parts = openInvoices.map((iv) => ({ cents: cents(iv.open_amount), late: invOverdue(iv), iv }));
+            if (restCents > 0) parts.push({ cents: restCents, rest: true });
+            balCard.append(el('div', { class: 'cbar', 'aria-hidden': 'true' }, ...parts.map((p) =>
+                el('span', { class: 'cb ' + (p.rest ? 'cb-rest' : 'cb-inv') + (p.late ? ' is-late' : ''), style: 'flex:' + p.cents + ' 1 0' }))));
+            const legend = el('ul', { class: 'cleg', 'aria-label': 'Zusammensetzung des offenen Saldos' });
+            parts.forEach((p) => legend.append(el('li', {},
+                el('span', { class: 'cleg-key ' + (p.rest ? 'cb-rest' : 'cb-inv') + (p.late ? ' is-late' : ''), 'aria-hidden': 'true' }),
+                p.rest
+                    ? el('span', { class: 'cleg-t' }, 'Noch nicht verrechnet', el('small', {}, 'aufgelaufen, aber in keiner offenen Rechnung'))
+                    : el('a', { class: 'cleg-t', href: '#/invoices/' + p.iv.id }, 'Rechnung ' + p.iv.number,
+                        el('small', {}, p.iv.due_on ? (p.late ? 'überfällig seit ' : 'fällig am ') + fmtDate(p.iv.due_on) : 'offen',
+                            p.iv.status === 'teilbezahlt' ? ' · Rest von ' + eur(p.iv.total) : '')),
+                el('b', {}, eur(p.cents / 100)))));
+            balCard.append(legend);
+            if (parts.length > 1) balCard.append(el('p', { class: 'card-meta cleg-note' }, 'Zahlungen begleichen standardmäßig die ältesten offenen Posten zuerst, von links nach rechts.'));
+        } else if (owed && openCents > 0 && openCents !== serverOpen) {
+            balCard.append(el('p', { class: 'card-meta' }, 'Offene Rechnungen: ' + eur(openCents / 100) + '.'));
+        } else if (owed && restCents < 0) {
+            // Mehr offen fakturiert als der Saldo: Zahlungen, die noch keiner Rechnung zugeordnet sind.
+            balCard.append(el('p', { class: 'card-meta' }, 'Offene Rechnungen ' + eur(serverOpen / 100)
+                + ' – mehr als der Saldo, weil Zahlungen noch keiner Rechnung zugeordnet sind.'));
         }
+        // Die Gleichung: Bestandteile, die genau den Saldo ergeben. USt (nur fakturiert)
+        // und Pauschale-Zahlungen (nur wenn genutzt) erscheinen nur, wenn es sie gibt.
         // "Eingegangen" = erfasste Zahlungen (stats.total_paid = PaymentsTotal). "Bezahlt"
         // heisst in Parkrr die Markierung auf den Karten — zwei Wahrheiten, zwei Wörter.
-        figs.push(el('div', { class: 'fig' }, el('div', { class: 'fig-l' }, 'Eingegangen'), el('div', { class: 'fig-v is-paid' }, eur(stats.total_paid))));
-        if ((stats.period_paid || 0) > 0.005) {
-            figs.push(el('div', { class: 'fig' }, el('div', { class: 'fig-l' }, 'Pauschale-Zahlung'), el('div', { class: 'fig-v is-paid' }, eur(stats.period_paid))));
-        }
-        page.append(el('div', { class: 'card bal-figs' }, ...figs));
+        const fig = (label, value, op, cls = '') => [op ? el('span', { class: 'fig-op' }, op) : null,
+            el('div', { class: 'fig' + cls }, el('div', { class: 'fig-l' }, label), el('div', { class: 'fig-v' }, eur(value)))];
+        const figs = [...fig('Miete', stats.total_accrued), ...fig('Zusatzkosten', stats.total_charges, '+')];
+        if ((stats.invoiced_tax || 0) > 0.005) figs.push(...fig('USt (fakturiert)', stats.invoiced_tax, '+'));
+        figs.push(...fig('Eingegangen', stats.total_paid, '−', ' is-paid'));
+        if ((stats.period_paid || 0) > 0.005) figs.push(...fig('Pauschale-Zahlung', stats.period_paid, '−', ' is-paid'));
+        figs.push(...fig('Saldo', stats.balance, '=', ' is-total'));
+        balCard.append(el('div', { class: 'bal-figs' }, ...figs.filter(Boolean)));
+        page.append(balCard);
 
         // flat-rate agreements (Pauschalen). Per-vehicle coverage badges/payment
         // come from the backend (v.flat_rate_covered / v.uncovered_cost).
@@ -2858,7 +2897,29 @@ import { createRevenueChart } from './revenue-chart.js';
             page.append(el('label', { class: 'switch person-no-dunning' }, nd, el('span', { class: 'track' }), el('span', {}, 'Nicht automatisch mahnen')));
         }
         if (!invoices.length) page.append(el('p', { class: 'muted' }, 'Noch keine Rechnungen. „+ Rechnung" erstellt eine aus den offenen Einzelposten.'));
-        else page.append(collapsibleRows(invoices, (iv) => invoiceRow(iv)));
+        else {
+            // Nach Jahr gruppiert, neuestes zuerst. Das laufende Jahr und jedes Jahr mit
+            // offener Rechnung bleiben sichtbar; abgeschlossene Jahre stehen eingeklappt
+            // mit Anzahl, Summe und „nichts offen“ (Zustand gemerkt).
+            const byYear = new Map();
+            invoices.slice().sort((a, b) => String(b.issued_on).localeCompare(String(a.issued_on)) || b.id - a.id)
+                .forEach((iv) => { const y = String(iv.issued_on || '').slice(0, 4) || '–'; if (!byYear.has(y)) byYear.set(y, []); byYear.get(y).push(iv); });
+            const thisYear = String(new Date().getFullYear());
+            [...byYear.entries()].forEach(([year, list], index) => {
+                const live = list.filter((iv) => !invDocDead(iv));
+                const nOpen = list.filter((iv) => invOpen(iv)).length;
+                const sum = live.reduce((s, iv) => s + cents(iv.total), 0) / 100;
+                const meta = list.length + (list.length === 1 ? ' Rechnung' : ' Rechnungen') + ' · ' + eur(sum) + ' · ' + (nOpen ? nOpen + ' offen' : 'nichts offen');
+                if (index === 0 || year === thisYear || nOpen) {
+                    page.append(el('div', { class: 'inv-year' }, el('p', { class: 'inv-year-h' }, el('span', {}, year), el('span', { class: 'muted' }, meta)),
+                        collapsibleRows(list, (iv) => invoiceRow(iv))));
+                } else {
+                    const det = persistDetails('person-inv-' + id + '-' + year, 'inv-year-fold', el('span', { class: 'inv-year-h' }, el('span', {}, year), el('span', { class: 'muted' }, meta)), false, { remember: true });
+                    list.forEach((iv) => det.append(invoiceRow(iv)));
+                    page.append(det);
+                }
+            });
+        }
 
         // Schlüsselbuch (Ausbau 34): was die Person noch an Zugangsmitteln hat.
         {

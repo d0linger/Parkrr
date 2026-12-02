@@ -25,8 +25,8 @@ Blocker benannt. Lieferung: lokal auf `dev` committen, nicht pushen.
 | Belegung als Zweiteiler platziert/ohne Platz | Belegungskarte | `/occupancy` | erledigt |
 | Raster ab 1200 px: Heute neben der Geldkarte, Kennzahlen neben Belegung, Umsatz breit, Status neben Export | Dashboard-Layout | – | erledigt |
 | „Als bezahlt markiert" zeigte die Summe aller Zahlungen unter der Beschriftung „kein Zahlungseingang" | `app.js` Kennzahlen, `stats.go` | neu `paid_flagged_active` | erledigt (`f61bc10`) |
-| Person: Saldo als zusammengesetzter Balken (offene Rechnungen älteste zuerst, nicht verrechnet), Gleichung Miete + Zusatzkosten − Eingegangen = Saldo | `routes.person` | `/persons/:id/stats`, `/persons/:id/invoices` (`open_amount`) | offen |
-| Person: Rechnungen nach Saison gruppiert, abgeschlossene Saisons eingeklappt | `routes.person` Rechnungen | `/persons/:id/invoices` | offen |
+| Person: Saldo als zusammengesetzter Balken (offene Rechnungen älteste zuerst, nicht verrechnet), Gleichung Miete + Zusatzkosten − Eingegangen = Saldo | `routes.person` | `/persons/:id/stats` (`balance`, `invoiced_open`), `/persons/:id/invoices` (`open_amount`) | erledigt |
+| Person: Rechnungen nach Jahr gruppiert, abgeschlossene Jahre eingeklappt | `routes.person` Rechnungen | `/persons/:id/invoices` | erledigt |
 | Gefährt: Kosten mit Leitzahl, Monatszeilen, Prognose | `routes.vehicle` | neu `GET /api/vehicles/{id}/months` (`e521e9e`) | Server erledigt, Oberfläche offen |
 | Gefährt: Maße als Kennzahlenstreifen | `routes.vehicle` | Gefährt-Felder | offen |
 | Register + Dossier ab 1200 px für Personen, Gefährte, Rechnungen | Listen- und Detailrouten | – | offen |
@@ -46,6 +46,12 @@ Blocker benannt. Lieferung: lokal auf `dev` committen, nicht pushen.
 - Belegung je Halle bleibt als Balkenzeile mit Weg in den Planer (bestehende
   Tests); Planminiaturen auf der Übersicht entfallen, weil `/occupancy` keine
   Grundrisse liefert und ein Nachladen jeder Halle die Übersicht bremsen würde.
+- Person: Rechnungen nach Rechnungsjahr statt nach Saison gruppiert (keine
+  Saison als Datum im System). Die Gefährte bleiben volle Karten mit den
+  Ein-Tipp-Schiebern, Bearbeiten und Löschen; der Entwurf zeigte kompakte Zeilen
+  ohne diese Bedienung. Der Saldo-Balken erscheint nur, wenn die offenen
+  Rechnungen den Saldo nicht übersteigen; sonst nennt ein Satz die nicht
+  zugeordneten Zahlungen. „Zahlung erfassen“ steht zusätzlich in der Saldokarte.
 - Jahresansicht als waagrechte Balken mit Werten daneben (wie im Entwurf); sie hat
   deshalb keinen schwebenden Wert.
 - Alles, was der Entwurf nicht zeigte, bleibt erhalten: Pauschalen, Bearbeiten und
