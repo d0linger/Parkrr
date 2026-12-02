@@ -42,9 +42,17 @@ const vehMonths = { vehicle_id: 1, as_of: '2026-12-10', flat_rate: false, accrue
   { month: '2026-11', from: '2026-11-01', to: '2026-11-30', days: 30, days_in_month: 30, cost: 60, running: false },
   { month: '2026-12', from: '2026-12-01', to: '2026-12-10', days: 10, days_in_month: 31, cost: 19.35, running: true }],
   rest: { kind: 'forecast', from: '2026-12-11', until: '2026-12-31', total: 40.65, months: [{ month: '2026-12', cost: 40.65 }] } };
+// Two halls with outlines and footprints: Nord 24 × 14 m with six vehicles and one free spot, Süd 16 × 9 m with two boats.
+const box = (x, y, w, h, rot = 0) => ({ x, y, w, h, rot });
+const nordSpots = [[1, box(0.5, 0.5, 7, 2.3)], [2, box(0.5, 3.5, 7.2, 2.3)], [3, box(0.5, 6.5, 6.4, 2.2)], [4, box(14.5, 0.5, 4.3, 1.8)],
+  [5, box(14.5, 3, 2.1, 0.8)], [6, box(14.5, 6, 4.9, 1.9)], [null, box(0.5, 9.5, 7, 2.3)]];
 const occupancy = { active: 10, placed: 8, trend: [], halls: [
-  { hall_id: 1, name: 'Halle Nord', garage_name: 'Musterhof', placed: 6, used_m2: 96.4, park_m2: 336, pct: 29 },
-  { hall_id: 2, name: 'Halle Süd', garage_name: 'Musterhof', placed: 2, used_m2: 21, park_m2: 144, pct: 15 }] };
+  { hall_id: 1, name: 'Halle Nord', garage_name: 'Musterhof', placed: 6, used_m2: 96.4, park_m2: 336, pct: 29,
+    geometry: { Wm: 24, Hm: 14, shape: 'rect', floor: [[0, 0], [24, 0], [24, 14], [0, 14]] },
+    spots: nordSpots.map(([vehicle_id, geometry]) => ({ vehicle_id, geometry })) },
+  { hall_id: 2, name: 'Halle Süd', garage_name: 'Musterhof', placed: 2, used_m2: 21, park_m2: 144, pct: 15,
+    geometry: { Wm: 16, Hm: 9, shape: 'rect', floor: [[0, 0], [16, 0], [16, 9], [0, 9]] },
+    spots: [{ vehicle_id: 7, geometry: box(0.5, 0.5, 2.5, 6.6) }, { vehicle_id: 8, geometry: box(3.5, 0.5, 1.6, 4.2) }] }] };
 
 (async () => {
   const browser = await chromium.launch();
@@ -59,7 +67,8 @@ const occupancy = { active: 10, placed: 8, trend: [], halls: [
       '/backup/status': { enabled: true, health: { volume: { configured: true, last_ok: true, age_seconds: 25200, cron: '0 3 * * *', last_at: '2026-12-10T03:00:00Z' } } },
       '/persons/1/stats': personStats, '/persons/1/invoices': personInvoices,
       '/vehicles/1/months': vehMonths,
-      '/vehicles': overrides['/vehicles'].map((v, i) => i ? v : { ...v, hall_id: 1, hall_name: 'Halle Nord' }) } });
+      '/vehicles': overrides['/vehicles'].map((v, i) => i < 6 ? { ...v, spot_id: i + 1, hall_id: 1, hall_name: 'Halle Nord' }
+        : i < 8 ? { ...v, spot_id: i + 1, hall_id: 2, hall_name: 'Halle Süd' } : v) } });
     for (const route of routes) {
       await page.goto(origin + '/#/' + route);
       await page.locator('#page[aria-busy="false"]').waitFor();

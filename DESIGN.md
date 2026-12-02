@@ -359,6 +359,7 @@ A scale floor plan on the dark plan ground: vehicles as true-to-size blocks, wal
 - **Balance composition:** one bar of open invoices (oldest first) and the not-yet-invoiced rest, a legend row per part, then the equation Miete + Zusatzkosten − Eingegangen = Saldo in a raised strip.
 - **Facts and specs strips:** master data as a raised strip of label/value pairs; dimensions as four values with hairline dividers, muted when they are tariff defaults.
 - **Register:** from 1200px a detail view keeps a compact, filterable list of its kind on the left (sticky, scrolling on its own, current row tinted with a leading rule); it follows the record in the DOM.
+- **Hall miniatures:** the plan surface in small (`planMini`): always the dark plan ground, floor outline in plan teal, vehicles muted green, empty spots dashed, the meant vehicle in plan teal with a light edge. Drawn from `/occupancy` (all halls in one read) or `/halls/{id}/plan`; decorative (`aria-hidden`) where the surrounding control names the hall, labelled where it stands alone. No outline, no miniature.
 
 ### Invoice document
 A white paper facsimile with the Beleg ink, laid out like the delivered PDF.

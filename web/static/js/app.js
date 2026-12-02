@@ -1483,6 +1483,7 @@ import { createRevenueChart } from './revenue-chart.js';
         const menuBtn = $('#menu-btn');
         if (menuBtn) menuBtn.classList.toggle('is-current', MENU_ROUTES.has(routeName));
         const host = $('#page');
+        occupancyRead = null;
         // Der Planer bekommt ab 1200 px die breite Fläche, bevor er sich aufbaut — würde
         // die Breite erst danach wachsen, baute er Liste und Plan ein zweites Mal auf.
         host.classList.toggle('page-wide', routeName === 'hall');
@@ -1618,13 +1619,17 @@ import { createRevenueChart } from './revenue-chart.js';
             } },
         vehicle: { title: 'Gefährte', all: 'vehicles', allLabel: 'Alle Gefährte',
             async rows(id) {
-                const list = (await api.get('/vehicles')) || [];
+                const [list, occ] = await Promise.all([api.get('/vehicles').then((x) => x || []), occupancyData()]);
                 const active = (v) => v.status === 'stored' || v.status === 'reserved';
                 return list.filter((v) => !v.archived || v.id === id)
                     .sort((a, b) => (active(b) - active(a)) || vehicleTitle(a).localeCompare(vehicleTitle(b), 'de', { numeric: true }))
-                    .map((v) => ({ id: v.id, href: '#/vehicles/' + v.id, title: vehicleTitle(v),
-                        sub: [v.license_plate, v.person_name].filter(Boolean).join(' · '),
-                        right: STATUS_LABEL[v.status] || '', tone: 'status-' + v.status }));
+                    .map((v) => {
+                        const hall = v.spot_id && v.hall_id ? occupancyHall(occ, v.hall_id) : null;
+                        return { id: v.id, href: '#/vehicles/' + v.id, title: vehicleTitle(v),
+                            sub: [v.license_plate, v.person_name].filter(Boolean).join(' · '),
+                            right: STATUS_LABEL[v.status] || '', tone: 'status-' + v.status,
+                            mini: hall ? () => planMini(hall.geometry, hall.spots, { width: 48, height: 30, pad: 2, own: v.id, cls: 'reg-mini' }) : null };
+                    });
             } },
         invoice: { title: 'Rechnungen', all: 'invoices', allLabel: 'Alle Rechnungen',
             async rows() {
@@ -1652,8 +1657,9 @@ import { createRevenueChart } from './revenue-chart.js';
             const q = filter.value.trim().toLocaleLowerCase('de');
             const shown = q ? rows.filter((r) => (r.title + ' ' + r.sub).toLocaleLowerCase('de').includes(q)) : rows;
             count.textContent = shown.length === rows.length ? String(rows.length) : shown.length + ' von ' + rows.length;
-            list.replaceChildren(...shown.map((r) => el('li', {}, el('a', { class: 'reg-row' + (r.id === id ? ' is-current' : ''), href: r.href,
+            list.replaceChildren(...shown.map((r) => el('li', {}, el('a', { class: 'reg-row' + (r.id === id ? ' is-current' : '') + (r.mini ? ' has-mini' : ''), href: r.href,
                 'aria-current': r.id === id ? 'page' : null },
+                r.mini ? r.mini() : null,
                 el('span', { class: 'reg-t' }, r.title, r.sub ? el('small', {}, r.sub) : null),
                 r.right ? el('span', { class: 'reg-r reg-' + r.tone }, r.right) : null))));
             if (!shown.length) list.append(el('li', { class: 'reg-empty' }, q ? 'Kein Treffer für „' + filter.value.trim() + '“.' : 'Keine Einträge.'));
@@ -2298,9 +2304,10 @@ import { createRevenueChart } from './revenue-chart.js';
             halls.forEach((hh) => {
                 const n = hh.placed || 0, pct = hh.pct, count = n ? n + (n === 1 ? ' Gefährt' : ' Gefährte') : 'leer';
                 const detail = pct != null ? pct + ' % belegt, ' + m2(hh.used_m2) + ' von ' + m2(hh.park_m2) + ', ' + count : count + ', Fläche im Planer noch nicht gerechnet';
-                occCard.append(el('button', { class: 'status-row dash-occrow dash-occrow-btn', type: 'button',
+                const mini = planMini(hh.geometry, hh.spots, { width: 72, height: 44, cls: 'occ-mini' });
+                occCard.append(el('button', { class: 'status-row dash-occrow dash-occrow-btn' + (mini ? ' has-mini' : ''), type: 'button',
                     'aria-label': hh.name + ' (' + hh.garage_name + ') im Planer öffnen, ' + detail,
-                    onclick: () => navigate('hall/' + hh.hall_id) },
+                    onclick: () => navigate('hall/' + hh.hall_id) }, mini,
                     el('span', { class: 'status-name' },
                         el('span', { class: 'occ-hallnm' }, esc(hh.name)),
                         el('span', { class: 'muted occ-garnm' }, esc(hh.garage_name))),
@@ -4887,6 +4894,38 @@ import { createRevenueChart } from './revenue-chart.js';
         box.append(el('p', { class: 'card-meta vm-note' }, 'Die Monate ergeben zusammen den Betrag „Aufgelaufen“. Verrechnet wird ein Monat erst nach seinem Abschluss.'));
         return box;
     }
+    // Hallenblick: Hallenminiatur auf der dunklen Planfläche. Umriss und Plätze kommen in
+    // derselben Form aus /occupancy (alle Hallen, ein Abruf) und aus /halls/{id}/plan
+    // (eine Halle): Fahrzeuge gefüllt, leere Plätze als Umriss, ein Gefährt (own)
+    // hervorgehoben. Gerechnet wird nur der Maßstab. Ohne Grundriss keine Miniatur, statt
+    // eine erfundene Rechteckhalle zu zeigen.
+    function planMini(geometry, spots, { width = 120, height = 72, pad = 3, own = null, cls = '' } = {}) {
+        const geo = asObj(geometry);
+        if (!(Array.isArray(geo.floor) && geo.floor.length >= 3) && !(Number(geo.Wm) > 0 && Number(geo.Hm) > 0)) return null;
+        const Wm = num(geo.Wm, 14), Hm = num(geo.Hm, 9);
+        const floor = Array.isArray(geo.floor) && geo.floor.length >= 3 ? geo.floor.map((p) => [num(p[0], 0), num(p[1], 0)]) : gpShape(geo.shape || 'rect', Wm, Hm);
+        const xs = floor.map((p) => p[0]), ys = floor.map((p) => p[1]);
+        const x0 = Math.min(...xs), y0 = Math.min(...ys), w = (Math.max(...xs) - x0) || 1, h = (Math.max(...ys) - y0) || 1;
+        const k = Math.min((width - 2 * pad) / w, (height - 2 * pad) / h), ox = (width - w * k) / 2, oy = (height - h * k) / 2;
+        const pt = ([x, y]) => (ox + (x - x0) * k).toFixed(1) + ',' + (oy + (y - y0) * k).toFixed(1);
+        const svg = svgEl('svg', { class: 'plan-mini' + (cls ? ' ' + cls : ''), viewBox: '0 0 ' + width + ' ' + height, 'aria-hidden': 'true', focusable: 'false' });
+        svg.append(svgEl('polygon', { class: 'plan-mini-floor', points: floor.map(pt).join(' ') }));
+        let mine = null;
+        for (const s of spots || []) {
+            const g = asObj(s.geometry);
+            const b = { x: num(g.x, 1), y: num(g.y, 1), w: num(g.w, s.length_m || catFoot(s.vehicle_type)[0]), h: num(g.h, s.width_m || catFoot(s.vehicle_type)[1]), rot: num(g.rot, 0) };
+            if (own != null && s.vehicle_id === own) { mine = b; continue; }
+            svg.append(svgEl('polygon', { class: s.vehicle_id != null ? 'plan-mini-veh' : 'plan-mini-free', points: quad(b).map(pt).join(' ') }));
+        }
+        if (mine) svg.append(svgEl('polygon', { class: 'plan-mini-veh is-own', points: quad(mine).map(pt).join(' ') }));
+        svg.dataset.own = mine ? '1' : '0';
+        return svg;
+    }
+    // Ein /occupancy-Abruf je Seitenaufbau für alle Miniaturen der Seite; ein Fehler
+    // lässt nur die Miniaturen weg.
+    let occupancyRead = null;
+    const occupancyData = () => occupancyRead || (occupancyRead = api.get('/occupancy').catch(() => null));
+    const occupancyHall = (occ, hallId) => (occ && Array.isArray(occ.halls) ? occ.halls.find((hl) => hl.hall_id === hallId) : null) || null;
     // Hallenblick: der Standort als kleiner Grundriss — die Halle, alle platzierten
     // Gefährte gedämpft, dieses hervorgehoben, als Weg in den Planer. Aus
     // /halls/{id}/plan wie die Hallenminiaturen der Stellplätze; gerechnet wird hier nur
@@ -4894,33 +4933,20 @@ import { createRevenueChart } from './revenue-chart.js';
     function vehicleSpotMini(v) {
         if (!v.hall_id) return null;
         const name = v.hall_name || 'Halle';
-        const svg = svgEl('svg', { class: 'veh-spot-plan', viewBox: '0 0 240 140', role: 'img', 'aria-label': 'Grundriss ' + name + ' wird geladen' });
-        const link = el('a', { class: 'veh-spot', href: '#/hall/' + v.hall_id }, svg,
+        const frame = el('span', { class: 'veh-spot-frame', role: 'img', 'aria-label': 'Grundriss ' + name + ' wird geladen' });
+        const link = el('a', { class: 'veh-spot', href: '#/hall/' + v.hall_id }, frame,
             el('span', { class: 'veh-spot-txt' }, el('b', {}, name), el('span', {}, 'im Planer öffnen')));
         api.get('/halls/' + v.hall_id + '/plan').then((plan) => {
             if (!plan || !plan.hall) throw new Error('kein Plan');
-            const geo = asObj(plan.hall.geometry);
-            const Wm = num(geo.Wm, 14), Hm = num(geo.Hm, 9);
-            const floor = Array.isArray(geo.floor) && geo.floor.length >= 3 ? geo.floor.map((p) => [num(p[0], 0), num(p[1], 0)]) : gpShape(geo.shape || 'rect', Wm, Hm);
-            const xs = floor.map((p) => p[0]), ys = floor.map((p) => p[1]);
-            const x0 = Math.min(...xs), y0 = Math.min(...ys), w = (Math.max(...xs) - x0) || 1, h = (Math.max(...ys) - y0) || 1;
-            const k = Math.min(228 / w, 128 / h), ox = (240 - w * k) / 2, oy = (140 - h * k) / 2;
-            const pt = ([x, y]) => (ox + (x - x0) * k).toFixed(1) + ',' + (oy + (y - y0) * k).toFixed(1);
-            svg.append(svgEl('polygon', { class: 'veh-spot-floor', points: floor.map(pt).join(' ') }));
             const spots = (plan.spots || []).filter((s) => s.vehicle_id != null);
-            let own = null;
-            spots.forEach((s) => {
-                const g = asObj(s.geometry);
-                const b = { x: num(g.x, 1), y: num(g.y, 1), w: num(g.w, s.length_m || catFoot(s.vehicle_type)[0]), h: num(g.h, s.width_m || catFoot(s.vehicle_type)[1]), rot: num(g.rot, 0) };
-                if (s.vehicle_id === v.id) own = b;
-                else svg.append(svgEl('polygon', { class: 'veh-spot-veh', points: quad(b).map(pt).join(' ') }));
-            });
-            if (own) svg.append(svgEl('polygon', { class: 'veh-spot-veh is-own', points: quad(own).map(pt).join(' ') }));
-            svg.setAttribute('aria-label', 'Grundriss ' + name + ': ' + spots.length + (spots.length === 1 ? ' Gefährt' : ' Gefährte') + ' platziert'
-                + (own ? ', ' + vehicleTitle(v) + ' hervorgehoben' : ''));
+            const svg = planMini(plan.hall.geometry, spots, { width: 240, height: 140, pad: 6, own: v.id, cls: 'veh-spot-plan' });
+            if (!svg) throw new Error('kein Grundriss');
+            frame.replaceChildren(svg);
+            frame.setAttribute('aria-label', 'Grundriss ' + name + ': ' + spots.length + (spots.length === 1 ? ' Gefährt' : ' Gefährte') + ' platziert'
+                + (svg.dataset.own === '1' ? ', ' + vehicleTitle(v) + ' hervorgehoben' : ''));
         }).catch((err) => {
             if (err && err.status === 401) return;
-            svg.setAttribute('aria-label', 'Grundriss ' + name + ' nicht geladen');
+            frame.setAttribute('aria-label', 'Grundriss ' + name + ' nicht geladen');
         });
         return link;
     }
@@ -5016,7 +5042,16 @@ import { createRevenueChart } from './revenue-chart.js';
         if (v.spot_id && v.hall_id) {
             const go = (e) => { e.stopPropagation(); pendingSpotFocus = v.spot_id; navigate('hall/' + v.hall_id); };
             const title = v.hall_name ? 'Im Plan zeigen: Halle „' + v.hall_name + '"' : 'Im Plan zeigen';
-            if (compact) return el('button', { class: 'veh-loc veh-loc-ic', title, 'aria-label': title, onclick: go }, icon('pin', 20));
+            if (compact) {
+                const btn = el('button', { class: 'veh-loc veh-loc-ic', title, 'aria-label': title, onclick: go }, icon('pin', 20));
+                // Hallenblick: statt der Nadel ein Ausschnitt der Halle mit diesem Gefährt.
+                occupancyData().then((occ) => {
+                    const hall = occupancyHall(occ, v.hall_id);
+                    const mini = hall && btn.isConnected !== false ? planMini(hall.geometry, hall.spots, { width: 48, height: 30, pad: 2, own: v.id, cls: 'loc-mini' }) : null;
+                    if (mini && mini.dataset.own === '1') { btn.replaceChildren(mini); btn.classList.add('has-mini'); }
+                });
+                return btn;
+            }
             return el('button', { class: 'veh-loc', title: 'Im Plan anzeigen', onclick: go },
                 el('span', {}, '📍 ' + (v.hall_name ? 'Halle „' + v.hall_name + '"' : 'im Plan')),
                 el('span', { class: 'veh-loc-go' }, 'Im Plan zeigen →'));

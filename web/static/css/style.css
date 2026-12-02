@@ -3808,10 +3808,24 @@ a.cleg-t:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px;
 .veh-spot { display: flex; align-items: center; gap: .8rem; margin-top: .9rem; padding: .5rem .8rem .5rem .5rem; border: 1px solid var(--border); border-radius: 12px; color: var(--text); text-decoration: none; }
 .veh-spot:hover { border-color: var(--primary); }
 .veh-spot:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
-.veh-spot-plan { display: block; flex: none; width: 168px; height: 98px; border-radius: 8px; background: #070D14; }
-.veh-spot-floor { fill: #0A141E; stroke: #2EE6CF; stroke-opacity: .55; stroke-width: 1.2; }
-.veh-spot-veh { fill: #2F9E63; fill-opacity: .55; }
-.veh-spot-veh.is-own { fill: #2EE6CF; fill-opacity: 1; stroke: #EEF4FB; stroke-width: 1; }
+.veh-spot-frame { display: block; flex: none; width: 168px; height: 98px; border-radius: 8px; background: #070D14; }
+.veh-spot-plan { width: 168px; height: 98px; border-radius: 8px; }
 .veh-spot-txt { display: grid; gap: .1rem; min-width: 0; }
 .veh-spot-txt b { font: 700 var(--text-md)/1.3 var(--font-head); overflow-wrap: anywhere; }
 .veh-spot-txt span { color: var(--primary-ink); font-size: var(--text-sm); font-weight: 600; }
+
+/* Hallenminiaturen (Uebersicht, Register, Standort-Knopf, Gefaehrtseite): immer auf der
+   dunklen Planflaeche, wie der Planer selbst. Fahrzeuge gedaempft gruen, leere Plaetze als
+   gestrichelter Umriss, das gemeinte Gefaehrt in Plan-Tuerkis mit heller Kante. */
+.plan-mini { display: block; flex: none; border-radius: 6px; background: #070D14; }
+.plan-mini-floor { fill: #0A141E; stroke: #2EE6CF; stroke-opacity: .55; stroke-width: 1; vector-effect: non-scaling-stroke; }
+.plan-mini-veh { fill: #2F9E63; fill-opacity: .6; }
+.plan-mini-free { fill: none; stroke: #5F7488; stroke-width: 1; stroke-dasharray: 2 2; vector-effect: non-scaling-stroke; }
+.plan-mini-veh.is-own { fill: #2EE6CF; fill-opacity: 1; stroke: #EEF4FB; stroke-width: 1; vector-effect: non-scaling-stroke; }
+.occ-mini { width: 72px; height: 44px; }
+.dash-occ .dash-occrow.has-mini { grid-template-columns: 72px minmax(0, 8.5rem) minmax(0, 1fr) auto; }
+@media (max-width: 520px) { .dash-occ .dash-occrow.has-mini { grid-template-columns: 56px minmax(0, 1fr) auto; } .dash-occ .dash-occrow.has-mini .dash-bar { grid-column: 2 / -1; } .occ-mini { width: 56px; height: 34px; } }
+.reg-mini, .loc-mini { width: 48px; height: 30px; }
+@media (min-width: 1200px) { .reg-row.has-mini { grid-template-columns: 48px minmax(0, 1fr) auto; } }
+.veh-loc.veh-loc-ic.has-mini { width: auto; height: auto; min-height: 36px; padding: 3px; border-radius: 9px; }
+.veh-loc-ic.has-mini svg.loc-mini { width: 48px; height: 30px; }

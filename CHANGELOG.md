@@ -36,6 +36,9 @@ der Implementierung („neue Spalte in export.go").
 - Beim Öffnen einer Person, eines Gefährts oder einer Rechnung bleibt auf breiten
   Bildschirmen links eine kompakte, filterbare Liste ihrer Art stehen.
 - Tarife nennen ihre Standardmaße; der Planer bekommt auf breiten Bildschirmen mehr Platz.
+- Hallenminiaturen: Die Belegung zeigt je Halle ihren Grundriss mit den platzierten
+  Gefährten; im Register, im Standort-Knopf der Gefährtkarten und auf der Gefährtseite
+  ist der eigene Platz hervorgehoben.
 
 ### Sicherheitsprüfung · November 2026
 

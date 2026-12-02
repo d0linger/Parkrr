@@ -94,6 +94,11 @@ Die bisherige einfache Jahreshochrechnung heißt **Lineare Hochrechnung**.
 - **Register:** Ab 1200 px bleibt beim Öffnen einer Person, eines Gefährts oder
   einer Rechnung links eine kompakte Liste ihrer Art stehen, mit Filterfeld. Die
   vollständige Liste mit allen Filtern erreicht man über „Alle …“.
+- **Hallenminiaturen:** Die Belegung zeigt je Halle ihren Grundriss mit den
+  platzierten Gefährten (leere Plätze gestrichelt). Gefährt-Zeilen im Register und
+  der Standort-Knopf der Gefährtkarten zeigen die Halle mit dem eigenen Platz
+  hervorgehoben; die Gefährtseite zeigt ihn größer. Eine Halle, die noch nie im
+  Planer offen war, hat keinen Grundriss und deshalb keine Miniatur.
 
 **Keine Geldbewegung:** Die Prognose liest Daten, speichert keine Beträge und
 ändert weder Preise, Zahlungen, offene Forderungen, Rechnungen noch Steuerwerte.

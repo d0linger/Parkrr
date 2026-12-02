@@ -219,8 +219,8 @@ test('vehicle: the location is a small floor plan with this vehicle highlighted,
   const requests = await open(page, 'vehicles/1', { '/vehicles': fleet.map((v, i) => i ? v : { ...v, hall_id: 1, hall_name: 'Halle Nord' }) });
   const spot = page.locator('.veh-record a.veh-spot');
   await expect(spot).toHaveAttribute('href', '#/hall/1');
-  await expect(spot.locator('.veh-spot-floor')).toHaveCount(1);
-  await expect(spot.locator('.veh-spot-veh.is-own')).toHaveCount(1);
+  await expect(spot.locator('.plan-mini-floor')).toHaveCount(1);
+  await expect(spot.locator('.plan-mini-veh.is-own')).toHaveCount(1);
   await expect(spot.getByRole('img')).toHaveAttribute('aria-label', 'Grundriss Halle Nord: 1 Gefährt platziert, Demo Wohnmobil 1 hervorgehoben');
   // The plan surface stays dark in both themes.
   for (const theme of ['light', 'dark']) {
@@ -234,4 +234,49 @@ test('vehicle: the location is a small floor plan with this vehicle highlighted,
 test('vehicle: an unplaced vehicle shows no floor plan', async ({ page }) => {
   await open(page, 'vehicles/1');
   await expect(page.locator('.veh-spot')).toHaveCount(0);
+});
+
+// Hall miniatures from /occupancy: one read per page, outline plus footprints.
+const hallGeometry = { Wm: 14, Hm: 9, shape: 'rect', floor: [[0, 0], [14, 0], [14, 9], [0, 9]] };
+const occupancyWithPlan = { active: 12, placed: 2, trend: [], halls: [{ hall_id: 1, name: 'Halle Nord', garage_name: 'Standort Nord',
+  placed: 2, used_m2: 25.4, park_m2: 126, pct: 20, geometry: hallGeometry, spots: [
+    { vehicle_id: 1, geometry: { x: 1, y: 1, w: 6, h: 2.4 } }, { vehicle_id: 2, geometry: { x: 8, y: 1, w: 5, h: 2.2 } },
+    { vehicle_id: null, geometry: { x: 1, y: 5, w: 6, h: 2.4 } }] }] };
+const placedFleet = fleet.map((v, i) => i < 2 ? { ...v, spot_id: i + 1, hall_id: 1, hall_name: 'Halle Nord' } : v);
+
+test('overview: every hall row carries its floor plan with the placed vehicles', async ({ page }) => {
+  const requests = await open(page, 'dashboard', { '/occupancy': occupancyWithPlan });
+  const row = page.getByRole('button', { name: /^Halle Nord \(Standort Nord\) im Planer öffnen, 20 % belegt/ });
+  const mini = row.locator('svg.occ-mini');
+  await expect(mini).toHaveAttribute('aria-hidden', 'true');
+  await expect(mini.locator('.plan-mini-floor')).toHaveCount(1);
+  await expect(mini.locator('.plan-mini-veh')).toHaveCount(2);
+  await expect(mini.locator('.plan-mini-free')).toHaveCount(1);
+  await expect(mini.locator('.is-own')).toHaveCount(0);
+  await expect(row.locator('.bar-val')).toHaveText('20 %');
+  expect(requests.filter(r => r.path === '/occupancy')).toHaveLength(1);
+  noWrites(requests);
+});
+
+test('overview: a hall the planner never opened shows no invented floor plan', async ({ page }) => {
+  await open(page, 'dashboard', { '/occupancy': { ...occupancyWithPlan, halls: [{ ...occupancyWithPlan.halls[0], geometry: {}, spots: [] }] } });
+  await expect(page.locator('.dash-occrow')).toHaveCount(1);
+  await expect(page.locator('.dash-occrow svg.occ-mini')).toHaveCount(0);
+});
+
+test('register and vehicle cards: a placed vehicle shows where it stands', async ({ page }) => {
+  let requests = await open(page, 'vehicles/1', { '/occupancy': occupancyWithPlan, '/vehicles': placedFleet });
+  const register = page.getByRole('navigation', { name: 'Gefährte · Register' });
+  const first = register.locator('.reg-row', { hasText: 'Demo Wohnmobil 1' }).first();
+  await expect(first.locator('svg.reg-mini .plan-mini-veh.is-own')).toHaveCount(1);
+  await expect(register.locator('.reg-row', { hasText: 'Demo Wohnmobil 2' }).locator('svg.reg-mini .is-own')).toHaveCount(1);
+  await expect(register.locator('.reg-row', { hasText: 'Demo Wohnmobil 3' }).locator('svg')).toHaveCount(0);
+  expect(requests.filter(r => r.path === '/occupancy')).toHaveLength(1);
+
+  requests = await open(page, 'vehicles', { '/occupancy': occupancyWithPlan, '/vehicles': placedFleet });
+  const locator = page.getByRole('button', { name: 'Im Plan zeigen: Halle „Halle Nord"' }).first();
+  await expect(locator.locator('svg.loc-mini .plan-mini-veh.is-own')).toHaveCount(1);
+  expect(await locator.evaluate(n => n.getBoundingClientRect().width)).toBeGreaterThanOrEqual(48);
+  expect(requests.filter(r => r.path === '/occupancy').length).toBeLessThanOrEqual(1);
+  expect(await seriousAxe(page, '#page')).toEqual([]);
 });

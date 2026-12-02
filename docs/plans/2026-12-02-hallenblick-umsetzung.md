@@ -34,6 +34,7 @@ Blocker benannt. Lieferung: lokal auf `dev` committen, nicht pushen.
 | Übrige Seiten (Zusatzkosten, Rechnungsliste, Einstellungen, Steuer, Kalender …) | jeweilige Routen | – | nicht umgestaltet; sie tragen die gemeinsamen Token, Karten und Schalter weiter |
 | Planer-Rahmen | `routes.hall` | – | ab 1200 px breit (1320 px statt 900 px); Werkzeuge und Planfläche unverändert |
 | Standort als Grundriss in der Gefährtseite | `vehicleSpotMini` | `/halls/{id}/plan` | erledigt |
+| Hallenminiaturen: je Halle in der Belegung, je Zeile im Register, im Standort-Knopf der Gefährtkarten | `planMini`, `occupancyData` | `/occupancy` liefert Umriss (`Wm`, `Hm`, `shape`, `floor`) und Plätze je Halle | erledigt |
 
 ## Bewusst anders als im Entwurf
 
@@ -45,9 +46,8 @@ Blocker benannt. Lieferung: lokal auf `dev` committen, nicht pushen.
 - Zeitklammern tragen den Monatsbereich („Jän.–Apr.“) statt „Saison 2025/26“: die
   echte App kennt keine Saison als Datum, und ganzjährige Betriebe sollen keine
   Klammern sehen. Klammern erscheinen nur bei einer Lücke von mindestens zwei Monaten.
-- Belegung je Halle bleibt als Balkenzeile mit Weg in den Planer (bestehende
-  Tests); Planminiaturen auf der Übersicht entfallen, weil `/occupancy` keine
-  Grundrisse liefert und ein Nachladen jeder Halle die Übersicht bremsen würde.
+- Belegung je Halle bleibt eine Zeile mit Balken und Weg in den Planer (bestehende
+  Tests), jetzt mit der Hallenminiatur vorn statt einer eigenen Hallenkarte.
 - Person: Rechnungen nach Rechnungsjahr statt nach Saison gruppiert (keine
   Saison als Datum im System). Die Gefährte bleiben volle Karten mit den
   Ein-Tipp-Schiebern, Bearbeiten und Löschen; der Entwurf zeigte kompakte Zeilen
@@ -64,11 +64,13 @@ Blocker benannt. Lieferung: lokal auf `dev` committen, nicht pushen.
 - Register: Die vollen Listen (`#/persons`, `#/vehicles`, `#/invoices`) bleiben
   mit allen Filtern, Sortierung, Mehrfachauswahl und „Kompakt“ unverändert. Das
   Register ist eine kompakte Liste mit Filterfeld neben der geöffneten Einzelansicht
-  (ab 1200 px), im DOM nach dem Datensatz. Ohne Planminiatur je Zeile.
-- Planminiaturen: umgesetzt ist der Grundriss im Gefährt (Standort). Nicht
-  umgesetzt sind die Miniatur je Halle auf der Übersicht (`/occupancy` liefert
-  keine Grundrisse; je Halle ein Planabruf würde die Übersicht bremsen) und der
-  Platz-Ausschnitt je Zeile im Register und in den Listen (je Zeile ein Planabruf).
+  (ab 1200 px), im DOM nach dem Datensatz. Gefährt-Zeilen tragen die Miniatur ihrer
+  Halle mit dem eigenen Platz; Personen- und Rechnungszeilen nicht.
+- Planminiaturen kommen aus EINEM `/occupancy`-Abruf je Seitenaufbau (Umriss und
+  Plätze aller Hallen, ohne Wände, Hintergrundbilder oder Planerdaten). In der
+  vollen Gefährteliste ersetzt die Miniatur die Stecknadel im Standort-Knopf; die
+  Karten bleiben Karten. Eine Halle, die nie im Planer offen war, zeigt keine
+  Miniatur statt einer erfundenen Rechteckhalle.
 - Register: Wer das Fenster von schmal auf breit zieht, sieht das Register erst
   nach dem nächsten Seitenwechsel (die Zeilen werden nur auf breiten Bildschirmen
   geladen).

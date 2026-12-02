@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -1277,6 +1278,22 @@ type hallOccupancy struct {
 	UsedM2 float64  `json:"used_m2"`
 	ParkM2 *float64 `json:"park_m2"`
 	Pct    *int     `json:"pct"`
+	// Hallenblick: Umriss und belegte Flächen für die Hallenminiaturen, damit die
+	// Übersicht und die Listen sie ohne einen Planabruf je Halle zeichnen. Nur die
+	// Maß- und Umrissschlüssel, nie Hintergrundbilder oder Wände des Grundrisses.
+	Geometry json.RawMessage `json:"geometry"`
+	Spots    []occSpot       `json:"spots"`
+}
+
+// occSpot is one footprint in a hall miniature: the spot's position on the plan and
+// the vehicle standing there (nil for an empty spot or an archived vehicle), with the
+// same size fallbacks the planner uses when the spot itself has no size.
+type occSpot struct {
+	VehicleID   *int64          `json:"vehicle_id"`
+	Geometry    json.RawMessage `json:"geometry"`
+	LengthM     *float64        `json:"length_m"`
+	WidthM      *float64        `json:"width_m"`
+	VehicleType string          `json:"vehicle_type,omitempty"`
 }
 
 // occupancyResponse answers "how full is the garage" for the dashboard. The plan
@@ -1317,12 +1334,14 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := tx.Query(ctx,
 		`SELECT h.id, h.name, g.name, count(v.id) FILTER (WHERE v.archived = false),
-		        CASE WHEN jsonb_typeof(h.geometry->'park') = 'number' THEN (h.geometry->>'park')::float8 END
+		        CASE WHEN jsonb_typeof(h.geometry->'park') = 'number' THEN (h.geometry->>'park')::float8 END,
+		        jsonb_strip_nulls(jsonb_build_object('Wm', h.geometry->'Wm', 'Hm', h.geometry->'Hm',
+		                          'shape', h.geometry->'shape', 'floor', h.geometry->'floor'))
 		   FROM halls h
 		   JOIN garages g ON g.id = h.garage_id
 		   LEFT JOIN spots s ON s.hall_id = h.id
 		   LEFT JOIN vehicles v ON v.spot_id = s.id
-		  GROUP BY h.id, h.name, g.name
+		  GROUP BY h.id, h.name, g.name, h.geometry
 		  ORDER BY g.name, h.name`)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "query failed")
@@ -1331,15 +1350,28 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	for rows.Next() {
 		var ho hallOccupancy
-		if err := rows.Scan(&ho.HallID, &ho.Name, &ho.GarageName, &ho.Placed, &ho.ParkM2); err != nil {
+		var geo []byte
+		if err := rows.Scan(&ho.HallID, &ho.Name, &ho.GarageName, &ho.Placed, &ho.ParkM2, &geo); err != nil {
 			writeError(w, http.StatusInternalServerError, "query failed")
 			return
 		}
+		ho.Geometry = json.RawMessage(geo)
+		ho.Spots = []occSpot{}
 		resp.Halls = append(resp.Halls, ho)
 	}
 	if rows.Err() != nil {
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
+	}
+	spots, err := hallFootprints(ctx, tx)
+	if err != nil {
+		serverError(w, r, "query failed", err)
+		return
+	}
+	for i := range resp.Halls {
+		if s := spots[resp.Halls[i].HallID]; s != nil {
+			resp.Halls[i].Spots = s
+		}
 	}
 	used, err := hallUsedArea(ctx, tx)
 	if err != nil {
@@ -1377,6 +1409,38 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 		slog.Warn("occupancy trend query failed", "err", terr)
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// hallFootprints lists every spot per hall with its position and the active vehicle
+// on it, for the hall miniatures. Same joins and size fallbacks as hallUsedArea.
+func hallFootprints(ctx context.Context, q pgx.Tx) (map[int64][]occSpot, error) {
+	rows, err := q.Query(ctx,
+		`SELECT s.hall_id,
+		        jsonb_strip_nulls(jsonb_build_object('x', s.geometry->'x', 'y', s.geometry->'y',
+		                          'w', s.geometry->'w', 'h', s.geometry->'h', 'rot', s.geometry->'rot')),
+		        CASE WHEN v.archived THEN NULL ELSE v.id END,
+		        COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m),
+		        COALESCE(cat.name, '')
+		   FROM spots s
+		   LEFT JOIN vehicles   v   ON v.spot_id = s.id
+		   LEFT JOIN categories cat ON cat.id = v.category_id
+		  ORDER BY s.hall_id, s.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64][]occSpot{}
+	for rows.Next() {
+		var hall int64
+		var geo []byte
+		var s occSpot
+		if err := rows.Scan(&hall, &geo, &s.VehicleID, &s.LengthM, &s.WidthM, &s.VehicleType); err != nil {
+			return nil, err
+		}
+		s.Geometry = json.RawMessage(geo)
+		out[hall] = append(out[hall], s)
+	}
+	return out, rows.Err()
 }
 
 // RecordOccupancySnapshot upserts today's placement KPIs (active vehicles and how
