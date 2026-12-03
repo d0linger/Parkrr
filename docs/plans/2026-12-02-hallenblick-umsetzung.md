@@ -19,7 +19,7 @@ Blocker benannt. Lieferung: lokal auf `dev` committen, nicht pushen.
 |---|---|---|---|
 | Farbtoken für Diagramme und Statusbalken (`--c-rev`, `--c-prev`, `--c-fc`, `--sb-*`) | `style.css`, drei Theme-Blöcke | – | erledigt |
 | Kennzahlen: eine Leitzahl mit Vergleich, zwei Nebenzahlen, Zählerzeile, Backup als Statuszeile | `routes.dashboard`, `kpis`-Fold | `/overview` (`accrued_this_year`, `payments_this_year`, `paid_total`, Zähler), `/backup/status` | erledigt |
-| Umsatz als Monatssäulen mit Zeitklammern, laufender Monat Kupfer, Vorjahresmarken, Prognose aufgesetzt, Zusatzkosten als Streifen darunter, schwebender Wert | `revenue-chart.js`, Zusatzkosten-Karte | `/overview` (`revenue_by_month`, `charges_by_month`), `/overview/forecast` | erledigt |
+| Umsatz als Monatssäulen mit Zeitklammern, laufender Monat Kupfer, Vorjahresmarken, Prognose aufgesetzt, Zusatzkosten als Streifen darunter, schwebender Wert | `revenue-chart.js`, Zusatzkosten-Karte | `/overview` (`revenue_by_month`, `charges_by_month`, `as_of`), `/overview/forecast` | erledigt |
 | Status als Segmentbalken der aktiven Gefährte, abgeholt/storniert als Zähler-Links | Karte „Gefährte nach Status" | `status_counts` | erledigt |
 | Top offene Salden mit Anteilsbalken | `owe-card` | `top_outstanding` | erledigt |
 | Belegung als Zweiteiler platziert/ohne Platz | Belegungskarte | `/occupancy` | erledigt |
@@ -161,3 +161,35 @@ gemischten Stand zählen deshalb nicht.
   „placement urgency“ (`aria-pressed="false"` nach Enter auf `.gp-vpick`).
 - Wiederholung auf `376eb31`, je 5×: `comprehensive-dashboard-live`, `dashboard-forecast`,
   `hallenblick` und die Backup-Kachel in `planner.spec.js` (45 Tests): 225/225.
+
+## CodeRabbit-Durchgang (PR #263, `a946f9c`, `9a059b3`)
+
+CodeRabbit hat `d904279` geprüft (1 Major, 9 Minor). Behoben:
+
+- Rest des Jahres je Gefährt: Die Summe ist jetzt der ganze Restzeitraum, einmal
+  gerundet wie in der Dashboard-Prognose; der letzte Monat nimmt die Cent-Differenz.
+  Vorher ergab eine Jahresmiete von 60 € ab 11. September 18,42 statt 18,41 €.
+- `/overview` nennt seinen Geschäftstag (`as_of`, derselbe Tag wie der Cache-Schlüssel);
+  das Säulendiagramm ohne Prognose schneidet den laufenden Monat dort ab, nicht am
+  Monat der Browser-Uhr.
+- Miete je Monat: Der laufende Monat und die Prognosemonate stehen immer offen; nur
+  ältere aufgelaufene Monate klappen unter „Frühere Monate“ ein.
+- Register: kein „ausgeglichen“, wenn die Salden nicht geladen werden konnten oder die
+  Person nichts Abrechenbares hat (wie in der Personenliste); seine Filter werden beim
+  Abmelden geleert.
+- Belegte Plätze in den Hallenminiaturen mit 4,3 : 1 gegen den Hallenboden (vorher 2,7 : 1).
+- Tests: Der Leser-Durchlauf im Tarif-Test lädt eine frische Seite und prüft die Rolle;
+  der Diagramm-Zeiger-Test hält die Uhr im Oktober 2026; der Übersichts-Test räumt mit
+  eigenem Kontext auf und benennt seinen Tarif so, dass der gemeinsame Aufräumer ihn findet.
+
+Nicht geändert: „negative Monatswerte“. Laut CodeRabbit nur relevant, wenn der Server
+negative Monatsbeträge liefert. Das kann er nicht: Zusatzkosten, wiederkehrende Kosten
+und Vereinbarungen lehnen negative Beträge ab (Handler und `CHECK`-Bedingungen), die
+Miete ist nie negativ, und schon das bisherige Diagramm schnitt bei null ab.
+
+Geprüft im abgetrennten Arbeitsbaum: `go build`/`vet`/`gofmt`, `golangci-lint` v2.15.0
+(0 Befunde), `gosec` (CI-Version): sauber. `go test -tags integration -p 1 ./...` auf
+frischer Datenbank: 11/11 Pakete. `node --test`: 95/95. CSP- und Local-Artifact-Wächter:
+sauber. Playwright: seriell gegen die Wegwerf-Instanz, 407 Tests, 406 bestanden, 1
+übersprungen (Restore), keine Fehlschläge; darin neu: laufender Monat nach Server-Datum,
+offene Prognosemonate, kein „ausgeglichen“ ohne Salden.
