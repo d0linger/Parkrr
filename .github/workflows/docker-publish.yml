@@ -208,8 +208,10 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable={{is_default_branch}}
-            # Immutable per-commit tag (sha-<full commit>) so a deployment can pin an
-            # exact commit / deploy by digest, and every image maps back to a commit.
+            # Per-commit tag (sha-<full commit>): every image maps back to its commit.
+            # Publishing the same commit again (a re-run, a release tag) moves it to an
+            # image with freshly upgraded Alpine packages, since the runtime stage is
+            # never cached. Immutable contents are pinned by digest (docs/operations.md).
             type=sha,format=long
 
       - name: Build candidate (no release tags)
