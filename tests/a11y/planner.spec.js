@@ -249,7 +249,7 @@ test('dashboard: Backup-Health-Kachel erscheint für Admins (Ops)', async ({ pag
 
   // Die Kachel wird nachgereicht (eigener Fetch), damit ein langsamer S3-Bucket die
   // Übersicht nicht ausbremst — daher auf sie warten statt sofort zu prüfen.
-  const tile = page.locator('.stat', { hasText: 'Backup' }).first();
+  const tile = page.locator('.dash-backup').first();
   await expect(tile).toBeVisible({ timeout: 15000 });
   // Ein echter <button>, nicht ein div mit onclick: sonst ist die Kachel per Tastatur
   // nicht erreichbar und für Screenreader kein Bedienelement.
@@ -263,7 +263,7 @@ test('dashboard: Backup-Health-Kachel erscheint für Admins (Ops)', async ({ pag
   await expect(tile).toHaveAttribute('title', /Zeitplan/);
   // Genau eine Backup-Kachel — die Übersicht soll das Risiko zeigen, nicht die
   // Backup-Verwaltung nachbauen.
-  await expect(page.locator('.stat', { hasText: 'Backup' })).toHaveCount(1);
+  await expect(page.locator('.dash-backup')).toHaveCount(1);
   // Und sie führt dorthin, wo man etwas tun kann.
   await tile.click();
   await expect(page).toHaveURL(/#\/backup$/);

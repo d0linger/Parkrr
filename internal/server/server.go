@@ -353,6 +353,8 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	route("GET /api/indexation/preview", money(hf(h.IndexationPreview)))
 	route("POST /api/indexation/apply", editor(hf(h.ApplyIndexation)))
 	route("GET /api/vehicles/{id}/rate-changes", money(hf(h.VehicleRateChanges)))
+	// Kosten je Monat und Rest des Jahres für die Gefährt-Ansicht (Hallenblick).
+	route("GET /api/vehicles/{id}/months", money(hf(h.VehicleMonths)))
 	// Ruhezeit „Kurz weg“: Miete und gebundene Nebenkosten ruhen, Status bleibt eingelagert.
 	route("GET /api/vehicles/{id}/pauses", authed(hf(h.VehiclePauses)))
 	route("GET /api/vehicles/{id}/pause-preview", money(hf(h.PausePreview)))

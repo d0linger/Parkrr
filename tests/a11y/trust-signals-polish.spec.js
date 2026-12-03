@@ -171,10 +171,14 @@ test('creating an invoice is a neutral confirmation; storno is the destructive o
 test('money labels keep the paid flag apart from received payments', async ({ page }) => {
   await arrange(page, 1440, 'dark');
   await open(page, 'dashboard');
-  const flagged = page.locator('.stat').filter({ has: page.locator('.label', { hasText: 'Als bezahlt markiert' }) });
+  const flagged = page.locator('.kfig').filter({ has: page.locator('.kfig-l', { hasText: 'Als bezahlt markiert' }) });
   await expect(flagged).toHaveCount(1);
-  await expect(flagged.locator('.stat-note')).toHaveText('Markierung auf den Karten · kein Zahlungseingang');
-  await expect(page.locator('.stat .label').getByText('Bezahlt', { exact: true })).toHaveCount(0);
+  // A count of flagged active vehicles (6 of the fixture's 12), never the payment sum (paid_total 10.000 €).
+  await expect(flagged.locator('.kfig-v')).toHaveText('6 von 12');
+  await expect(flagged.locator('.pips')).toHaveAttribute('aria-label', '6 von 12 aktiven Gefährten als bezahlt markiert');
+  await expect(flagged).not.toContainText('10.000');
+  await expect(flagged.locator('.kfig-n')).toHaveText('aktive Gefährte · Markierung auf den Karten, kein Zahlungseingang');
+  await expect(page.locator('.kfig-l').getByText('Bezahlt', { exact: true })).toHaveCount(0);
 
   await open(page, 'persons/1');
   await expect(page.locator('.bal-hero-sub')).toHaveText('Stand heute · Aufgelaufen − Eingegangen');
@@ -208,10 +212,9 @@ test('small consistency fixes: pressed bulk toggle, empty status bar, amber rese
   await expect(bulk).toHaveClass(/btn-primary/);
 
   await open(page, 'dashboard');
-  const cancelled = page.locator('.status-row').filter({ hasText: 'storniert' }).locator('.bar-fill');
-  await expect(cancelled).toHaveClass(/is-zero/);
-  // The width is applied in a requestAnimationFrame after render.
-  await expect.poll(() => cancelled.evaluate(node => node.getBoundingClientRect().width)).toBe(0);
+  // An empty status has no segment in the bar; it stays listed with its zero count.
+  await expect(page.locator('.sbar .sb')).toHaveCount(2);
+  await expect(page.locator('.dash-status .st-row', { hasText: 'storniert' })).toContainText('0');
 
   await open(page, 'calendar');
   const reserve = page.locator('.cal-legend .cal-reserve');

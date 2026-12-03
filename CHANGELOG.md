@@ -11,6 +11,46 @@ der Implementierung („neue Spalte in export.go").
 
 ## [Unreleased]
 
+### Hallenblick · Dezember 2026
+
+- Die Übersicht ist auf breiten Bildschirmen zweispaltig: „Heute“ neben der
+  Geldkarte mit „Offen gesamt“ und den größten offenen Salden (jeder mit seinem
+  Anteil als Balken), darunter Kennzahlen und Belegung, Umsatz über die volle
+  Breite.
+- **Korrektur:** „Als bezahlt markiert“ zeigte die Summe aller erfassten Zahlungen,
+  obwohl darunter „kein Zahlungseingang“ stand. Jetzt steht dort, wie viele aktive
+  Gefährte als bezahlt markiert sind („4 von 10“).
+- Der Umsatz erscheint als Säulen je Monat, der laufende Monat kupfern, Prognose und
+  Reservierungen darauf gestapelt, das Vorjahr als kurze Marke. Zeiträume mit Umsatz
+  stehen bei einer Lücke mit ihrer Summe in einer Klammer; die Zusatzkosten sind ein
+  Streifen unter derselben Achse statt einer eigenen Karte.
+- Der Status zeigt den aktiven Bestand als einen Balken; jeder Zähler öffnet die
+  gefilterte Liste.
+- Auf der Personenseite zeigt die Saldokarte, woraus der Saldo besteht: offene
+  Rechnungen (die älteste zuerst, überfällige schraffiert) und der noch nicht
+  verrechnete Rest, darunter die Rechnung Miete + Zusatzkosten − Eingegangen = Saldo.
+  Rechnungen sind nach Jahr gruppiert.
+- Die Gefährtseite führt mit den Kosten und zeigt die Miete je Monat samt Prognose
+  bis Jahresende; die Monate ergeben genau „Aufgelaufen“. Die Maße stehen in einer
+  eigenen Karte, ungemessene mit den Standardmaßen des Tarifs.
+- Beim Öffnen einer Person, eines Gefährts oder einer Rechnung bleibt auf breiten
+  Bildschirmen links eine kompakte, filterbare Liste ihrer Art stehen.
+- Tarife nennen ihre Standardmaße; der Planer bekommt auf breiten Bildschirmen mehr Platz.
+- Hallenminiaturen: Die Belegung zeigt je Halle ihren Grundriss mit den platzierten
+  Gefährten; im Register, im Standort-Knopf der Gefährtkarten und auf der Gefährtseite
+  ist der eigene Platz hervorgehoben.
+- Jeder Tarif nennt, wie viele Gefährte gerade auf ihm stehen (reserviert und
+  eingelagert).
+- Über der Rechnungsliste steht der Stand aller Rechnungen als ein Balken
+  (überfällig, offen, bezahlt) mit dem offenen Betrag; über den Zusatzkosten offen
+  und bezahlt.
+- Das Steuerjahr zeigt seine drei Zahlen als Rechnung: Einnahmen − Werbungskosten =
+  Überschuss.
+- Backup fasst Letztes Backup, Größe, Archivprüfung und Schema-Stand in einer Leiste
+  zusammen; ein fehlgeschlagener Lauf steht dort auch in Worten.
+- Stellplätze und die Seite eines Standorts zeigen jede Halle als dunklen Grundriss
+  mit ihren Gefährten; der Kalender nutzt breite Bildschirme.
+
 ### Sicherheitsprüfung · November 2026
 
 - Mails aus der Warteschlange gehen an die E-Mail-Adresse, die beim Versand gilt:

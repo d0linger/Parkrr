@@ -101,7 +101,7 @@ for (const role of ['admin', 'reader']) {
       await open(page, 'vehicles/1');
       expect(fetchedStates.length, 'each state must fetch its current fixture').toBeGreaterThan(previousFetches);
       expect(fetchedStates.at(-1)).toBe(archived);
-      await expect(page.locator('#page .balance a[href="#/persons/1"]')).toHaveText('Demo Berger 1');
+      await expect(page.locator('#page .facts a[href="#/persons/1"]')).toHaveText('Demo Berger 1');
       if (archived) {
         await expect(page.locator('.record-side').getByRole('heading', { name: 'Archiviert', exact: true })).toBeVisible();
         await expect(page.locator('.record-side').getByRole('radiogroup')).toHaveCount(0);
@@ -262,7 +262,7 @@ for (const [width, theme] of viewports) {
   test(`UI05 all exports and settings sections retain clear spacing at ${width}px ${theme}`, async ({ page }) => {
     const requests = await arrange(page, width, theme);
     await open(page, 'dashboard');
-    const exports = page.locator('.chart-card').filter({ has: page.getByRole('heading', { name: 'Export (CSV)', exact: true }) }).getByRole('link');
+    const exports = page.locator('.dash-export').filter({ has: page.getByRole('heading', { name: 'Export (CSV)', exact: true }) }).getByRole('link');
     await expect(exports).toHaveCount(8);
     expect(await exports.evaluateAll(nodes => nodes.map(node => node.getAttribute('href')))).toEqual(exportTargets);
     for (const link of await exports.all()) {

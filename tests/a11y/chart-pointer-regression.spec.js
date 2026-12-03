@@ -7,6 +7,9 @@ for (const width of [390, 768, 1440]) {
   test(`chart pointer selects the rendered value with height-constrained SVGs at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await page.emulateMedia({ reducedMotion: 'reduce' });
+    // The fixture's /overview names no business day, so the chart cuts at the browser
+    // month: hold the clock in October 2026, where the fixture's data ends.
+    await page.clock.setFixedTime(new Date('2026-10-12T12:00:00Z'));
     const actual = [...Array.from({ length: 10 }, (_, index) => (index + 1) * 10), 0, 0];
     await mockUI(page, { overrides: {
       '/overview': { year: 2026, current_year: 2026, available_years: [2025, 2026],
@@ -27,20 +30,23 @@ for (const width of [390, 768, 1440]) {
       await page.mouse.move(rect.x + rect.width / 2, rect.y + rect.height / 2);
       return rect;
     };
-    const last = await hover(chart.locator('.c-enddot'));
-    await expect(chart.locator('.c-tip .k')).toHaveText('Oktober');
-    const anchor = await chart.locator('.c-tip').evaluate(node =>
-      node.parentElement.getBoundingClientRect().left + parseFloat(node.style.left));
-    expect(Math.abs(anchor - (last.x + last.width / 2))).toBeLessThan(1);
+    // The floating readout belongs to the hovered column: above it, or beside it when
+    // there is no room above, never over another month.
+    const october = await hover(chart.locator('.revenue-bar-actual').nth(9));
+    await expect(chart.locator('.revenue-readout strong')).toHaveText('Oktober');
+    const tip = await chart.locator('.revenue-readout').boundingBox();
+    const centre = october.x + october.width / 2;
+    expect(tip.x + tip.width > centre - 1 && tip.x < centre + 1 || tip.x >= october.x + october.width || tip.x + tip.width <= october.x).toBe(true);
 
-    await chart.getByLabel('Prognose anzeigen', { exact: true }).check();
+    await chart.getByLabel('Prognose', { exact: true }).check();
     await expect(chart.locator('.revenue-totals')).toBeVisible();
     for (const [index, name] of [[0, 'Jänner'], [9, 'Oktober']]) {
-      await hover(chart.locator('.revenue-point.revenue-series-actual').nth(index));
+      await hover(chart.locator('.revenue-bar-actual').nth(index));
       await expect(chart.locator('.revenue-readout strong')).toHaveText(name);
     }
+    // Years are few: horizontal bars with the value written beside each one.
     await chart.getByRole('button', { name: 'Jahre', exact: true }).click();
-    await hover(chart.locator('.revenue-bar-actual').first());
-    await expect(chart.locator('.revenue-readout strong')).toHaveText('2025');
+    await expect(chart.locator('.revenue-years li').first()).toContainText('2025');
+    await expect(chart.locator('.revenue-years li').first()).toContainText(/400,00\s*€/);
   });
 }

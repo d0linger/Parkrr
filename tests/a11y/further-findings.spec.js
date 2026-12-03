@@ -110,10 +110,13 @@ test('dashboard: the key figures start open, fold on request and remember it', a
   await page.reload();
   await expect(page.locator('.dash-kpis')).not.toHaveAttribute('open', '');
   await expect(page.locator('.dash-hero')).toBeVisible();
-  // Kupferner Balken mit Legende; Statusbalken wachsen per transform, nicht per width.
-  await expect(page.locator('.chart-card', { hasText: 'Zusatzkosten pro Monat' }).locator('.legend'))
-    .toContainText('laufender Monat · noch nicht abgeschlossen');
-  expect(await page.locator('.bars .bar-fill').first().evaluate(n => getComputedStyle(n).transitionProperty)).not.toContain('width');
+  // Kupferner laufender Monat mit Legende; die Zusatzkosten stehen als Streifen unter
+  // derselben Monatsachse. Der Statusbalken animiert keine Breite.
+  const revenue = page.locator('.revenue-chart');
+  await expect(revenue.locator('.revenue-legend')).toContainText('laufender Monat, noch nicht abgeschlossen');
+  await expect(revenue.locator('.revenue-caption')).toContainText('davon Zusatzkosten');
+  await expect(revenue.locator('.revenue-bar-now').first()).toBeAttached();
+  expect(await page.locator('.sbar .sb').first().evaluate(n => getComputedStyle(n).transitionProperty)).not.toContain('width');
 });
 
 test('garages show occupancy per hall and a way into the planner; rows open as a whole', async ({ page }) => {
@@ -125,7 +128,7 @@ test('garages show occupancy per hall and a way into the planner; rows open as a
   const minis = page.locator('.hall-mini');
   await expect(minis).toHaveCount(2);
   await expect(minis.first()).toHaveAttribute('href', '#/hall/1');
-  await expect(minis.first().locator('.hall-mini-veh')).toHaveCount(1);
+  await expect(minis.first().locator('.plan-mini-veh')).toHaveCount(1);
   await expect(page.locator('.hall-minis-empty')).toHaveText('Noch keine Halle angelegt.');
   await axe(page, '.route-view');
   // Ein Klick auf die Kartenfläche (nicht auf den Namen) öffnet die Garage.
@@ -305,15 +308,20 @@ test('a 320 px phone shows short tab labels; the full name stays the accessible 
   await expect(page.locator('.tab[data-route="garages"] .tab-full')).toBeVisible();
 });
 
-test('status bars stay readable at 320 px and 200 % text: name and number on top, bar below', async ({ page }) => {
+test('status bar stays readable at 320 px and 200 % text: the bar is full width, every count below it fits', async ({ page }) => {
   await arrange(page, 320, 'light');
   await open(page, 'dashboard');
   await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
-  const row = page.locator('.bars .status-row').first();
-  await expect.poll(() => row.locator('.bar-track').evaluate(n => Math.round(n.getBoundingClientRect().width))).toBeGreaterThan(100);
-  const [name, track, val] = await Promise.all(['.status-name', '.bar-track', '.bar-val'].map(s => row.locator(s).boundingBox()));
-  expect(track.y).toBeGreaterThan(name.y + name.height - 1);
-  expect(val.x + val.width).toBeLessThanOrEqual(320);
+  const card = page.locator('.dash-status');
+  const bar = card.locator('.sbar');
+  await expect.poll(() => bar.evaluate(n => Math.round(n.getBoundingClientRect().width))).toBeGreaterThan(100);
+  const barBox = await bar.boundingBox();
+  for (const row of await card.locator('.st-row').all()) {
+    const box = await row.boundingBox();
+    expect(box.y).toBeGreaterThan(barBox.y + barBox.height - 1);
+    expect(box.x + box.width).toBeLessThanOrEqual(320);
+  }
+  await expect(bar).toHaveAttribute('aria-label', /aktive Gefährte: \d+ reserviert, \d+ eingelagert/);
 });
 
 test('tab labels never break mid-word; at 200 % text the bar shows icons and keeps the names', async ({ page }) => {

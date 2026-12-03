@@ -44,15 +44,17 @@ test('Charts: beschreibendes Label, sr-Tabelle, Pfeiltasten-Navigation', async (
   expect(label).not.toBe('Verlauf');
   expect(label).toContain('Umsatz');
 
-  // 2) sr-only-Datentabelle mit einer Zeile je Monat.
-  const rows = await chart.locator('table.sr-only tr').count();
-  expect(rows).toBe(12);
+  // 2) Datentabelle mit einer Zeile je Monat (unter „Werte & Vergleich“).
+  const card = page.locator('.revenue-chart');
+  await card.locator('.revenue-details > summary').click();
+  await card.locator('.revenue-values > summary').click();
+  await expect(card.locator('.revenue-values tbody tr')).toHaveCount(12);
 
-  // 3) Tastatur: fokussieren, Pfeil rechts — der Tooltip erscheint und die
+  // 3) Tastatur: fokussieren, Pfeil rechts — der schwebende Wert erscheint und die
   //    Live-Region sagt den Wert an.
   await chart.focus();
   await page.keyboard.press('ArrowRight');
-  await expect(chart.locator('.c-tip')).toHaveCSS('opacity', '1');
+  await expect(chart.locator('.revenue-readout')).toBeVisible();
   const live = await chart.locator('[aria-live]').textContent();
   expect(live).toMatch(/€/);
   // Ende springt zum letzten Wert.

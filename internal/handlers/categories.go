@@ -13,10 +13,12 @@ import (
 // ListCategories returns all centrally-managed vehicle categories.
 func (h *Handler) ListCategories(w http.ResponseWriter, r *http.Request) {
 	rows, err := h.Pool.Query(r.Context(),
-		`SELECT id, name, default_monthly_cost, default_yearly_cost, rates_synced,
-		        archived, default_length_m, default_width_m, default_height_m, default_weight_t,
-		        created_at, updated_at
-		 FROM categories ORDER BY archived, name`)
+		`SELECT c.id, c.name, c.default_monthly_cost, c.default_yearly_cost, c.rates_synced,
+		        c.archived, c.default_length_m, c.default_width_m, c.default_height_m, c.default_weight_t,
+		        c.created_at, c.updated_at,
+		        (SELECT count(*) FROM vehicles v
+		          WHERE v.category_id = c.id AND NOT v.archived AND v.status IN ('stored', 'reserved'))
+		 FROM categories c ORDER BY c.archived, c.name`)
 	if err != nil {
 		serverError(w, r, "query failed", err)
 		return
@@ -29,7 +31,7 @@ func (h *Handler) ListCategories(w http.ResponseWriter, r *http.Request) {
 		if err := rows.Scan(&c.ID, &c.Name, &c.DefaultMonthlyCost,
 			&c.DefaultYearlyCost, &c.RatesSynced, &c.Archived,
 			&c.DefaultLengthM, &c.DefaultWidthM, &c.DefaultHeightM, &c.DefaultWeightT,
-			&c.CreatedAt, &c.UpdatedAt); err != nil {
+			&c.CreatedAt, &c.UpdatedAt, &c.ActiveVehicles); err != nil {
 			serverError(w, r, "scan failed", err)
 			return
 		}
