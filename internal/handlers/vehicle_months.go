@@ -96,7 +96,10 @@ func vehicleMonthsFor(v models.Vehicle, cat models.Category, now time.Time, boun
 	}
 	start := time.Date(v.StartDate.Year(), v.StartDate.Month(), v.StartDate.Day(), 0, 0, 0, 0, time.UTC)
 	thisMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-	var sum int64
+	// Cumulative rounding, as in the dashboard forecast (forecastMonths): each row is
+	// the difference of the rounded totals at its bounds. The rows therefore add up to
+	// the rounded accrued cost exactly, and none can turn negative (the cost only grows).
+	var prev int64
 	for m := time.Date(start.Year(), start.Month(), 1, 0, 0, 0, 0, time.UTC); m.Before(stayEnd); m = m.AddDate(0, 1, 0) {
 		next := m.AddDate(0, 1, 0)
 		from, to := m, next
@@ -110,20 +113,14 @@ func vehicleMonthsFor(v models.Vehicle, cat models.Category, now time.Time, boun
 		if days <= 0 {
 			continue
 		}
-		cents := int64(math.Round(v.CostInRange(cat, from, to) * 100))
-		sum += cents
+		cum := int64(math.Round(v.CostInRange(cat, start, to) * 100))
+		cents := cum - prev
+		prev = cum
 		resp.Months = append(resp.Months, vehicleMonth{
 			Month: m.Format("2006-01"), From: from.Format(dateLayout), To: to.AddDate(0, 0, -1).Format(dateLayout),
 			Days: days, DaysInMonth: next.AddDate(0, 0, -1).Day(), Cost: float64(cents) / 100,
 			Running: m.Equal(thisMonth) && !to.Before(until),
 		})
-	}
-	// Rounding per month can drift by a cent from the rounded total; the last month
-	// absorbs it so the rows always add up to accrued_cost.
-	if n := len(resp.Months); n > 0 {
-		if diff := int64(math.Round(resp.Accrued*100)) - sum; diff != 0 {
-			resp.Months[n-1].Cost = float64(int64(math.Round(resp.Months[n-1].Cost*100))+diff) / 100
-		}
 	}
 	resp.Rest = vehicleRestFor(v, cat, until, bound)
 	return resp
@@ -161,33 +158,27 @@ func vehicleRestFor(v models.Vehicle, cat models.Category, until time.Time, boun
 		last = *v.EndDate
 	}
 	rest.Until = last.Format(dateLayout)
-	// The total is the whole remaining range rounded once, exactly as the dashboard
-	// forecast rounds it (forecastRangeCents); the months are rounded one by one and the
-	// last one absorbs the cent drift, so the rows still add up to the total.
-	total := int64(math.Round(period.CostInRange(until, to) * 100))
-	var sum int64
+	// Cumulative rounding from tomorrow on, as in the dashboard forecast: each month is
+	// the difference of the rounded totals at its bounds, so no month turns negative and
+	// the months add up to the last total, which is the whole remaining range rounded
+	// once, exactly as the forecast counts it (forecastRangeCents).
+	var prev int64
 	for m := time.Date(until.Year(), until.Month(), 1, 0, 0, 0, 0, time.UTC); m.Before(to); m = m.AddDate(0, 1, 0) {
-		from, end := m, m.AddDate(0, 1, 0)
-		if until.After(from) {
-			from = until
-		}
+		end := m.AddDate(0, 1, 0)
 		if to.Before(end) {
 			end = to
 		}
-		cents := int64(math.Round(period.CostInRange(from, end) * 100))
+		cum := int64(math.Round(period.CostInRange(until, end) * 100))
+		cents := cum - prev
+		prev = cum
 		if cents == 0 {
 			continue
 		}
-		sum += cents
 		rest.Months = append(rest.Months, vehicleRestMonth{Month: m.Format("2006-01"), Cost: float64(cents) / 100})
 	}
-	if total == 0 || len(rest.Months) == 0 {
+	if prev == 0 {
 		return nil
 	}
-	if diff := total - sum; diff != 0 {
-		lastMonth := &rest.Months[len(rest.Months)-1]
-		lastMonth.Cost = float64(int64(math.Round(lastMonth.Cost*100))+diff) / 100
-	}
-	rest.Total = float64(total) / 100
+	rest.Total = float64(prev) / 100
 	return rest
 }

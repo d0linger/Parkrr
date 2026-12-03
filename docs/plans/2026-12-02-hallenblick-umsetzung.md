@@ -167,8 +167,12 @@ gemischten Stand zählen deshalb nicht.
 CodeRabbit hat `d904279` geprüft (1 Major, 9 Minor). Behoben:
 
 - Rest des Jahres je Gefährt: Die Summe ist jetzt der ganze Restzeitraum, einmal
-  gerundet wie in der Dashboard-Prognose; der letzte Monat nimmt die Cent-Differenz.
-  Vorher ergab eine Jahresmiete von 60 € ab 11. September 18,42 statt 18,41 €.
+  gerundet wie in der Dashboard-Prognose. Vorher ergab eine Jahresmiete von 60 € ab
+  11. September 18,42 statt 18,41 €. Die Monate (aufgelaufen wie Rest) werden wie in
+  der Prognose kumulativ gerundet, jeder als Differenz der gerundeten Summen an seinen
+  Grenzen: Sie ergeben die Summe genau und werden nie negativ. Die erste Fassung schob
+  die Differenz in den letzten Monat; bei 0,07 € im Jahr wurde der Dezember negativ
+  (zweiter CodeRabbit-Durchgang auf `c17b55c`).
 - `/overview` nennt seinen Geschäftstag (`as_of`, derselbe Tag wie der Cache-Schlüssel);
   das Säulendiagramm ohne Prognose schneidet den laufenden Monat dort ab, nicht am
   Monat der Browser-Uhr.

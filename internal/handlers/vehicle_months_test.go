@@ -98,8 +98,8 @@ func TestVehicleMonthsRestFollowsTheDashboardForecastRules(t *testing.T) {
 	}
 }
 
-// Yearly prices are prorated per year; month slices are rounded one by one, and the
-// last month absorbs the cent drift so the rows still add up to the accrued total.
+// Yearly prices are prorated per year; the months are rounded cumulatively (each the
+// difference of the rounded totals at its bounds), so the rows add up to the accrued total.
 func TestVehicleMonthsYearlyRateReconcilesCents(t *testing.T) {
 	now := time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC)
 	v := models.Vehicle{ID: 9, Rate: 480, BillingPeriod: models.BillingYearly, StartDate: monthsDay("2025-08-25"), Status: models.StatusStored}
@@ -137,6 +137,49 @@ func TestVehicleMonthsYearlyRestMatchesTheForecastToTheCent(t *testing.T) {
 	}
 	if sum != want || len(rest.Months) != 4 {
 		t.Fatalf("%d rest months sum to %d cents, want 4 months and %d", len(rest.Months), sum, want)
+	}
+}
+
+// A tiny yearly price: rounded month by month every row would be a cent, more than
+// the rounded total, and absorbing the difference in the last month made it negative
+// (0.07 €/year: twelve rows of 0.01 against a total of 0.07). No row may go below zero,
+// and the rows still add up to their totals.
+func TestVehicleMonthsTinyRatesNeverGoNegative(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		start string
+		now   time.Time
+	}{
+		{"rest of the year", "2026-01-01", time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)},
+		{"accrued since years", "2020-01-01", time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			v := models.Vehicle{ID: 12, Rate: 0.07, BillingPeriod: models.BillingYearly, StartDate: monthsDay(c.start), Status: models.StatusStored}
+			got := vehicleMonthsFor(v, models.Category{}, c.now, false)
+			var sum int64
+			for _, m := range got.Months {
+				if m.Cost < 0 {
+					t.Fatalf("accrued month %s is %.2f", m.Month, m.Cost)
+				}
+				sum += monthsCents(m.Cost)
+			}
+			if want := monthsCents(got.Accrued); sum != want {
+				t.Fatalf("accrued months sum to %d cents, accrued %d", sum, want)
+			}
+			if got.Rest == nil {
+				return
+			}
+			var rest int64
+			for _, m := range got.Rest.Months {
+				if m.Cost < 0 {
+					t.Fatalf("rest month %s is %.2f", m.Month, m.Cost)
+				}
+				rest += monthsCents(m.Cost)
+			}
+			if rest != monthsCents(got.Rest.Total) {
+				t.Fatalf("rest months sum to %d cents, total %.2f", rest, got.Rest.Total)
+			}
+		})
 	}
 }
 
