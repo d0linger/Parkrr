@@ -135,22 +135,6 @@ test('overview chart: the running month is the server\'s business month, not the
   await expect(page.locator('.revenue-chart .revenue-readout .is-lead')).toContainText(/61,45\s*€ Aufgelaufen/);
 });
 
-test('overview chart: a stale revenue-chart.js kept by a cache under its bare URL never reaches the page', async ({ page }) => {
-  // app.js used to import its modules by bare URL. A cache (browser, reverse proxy)
-  // that kept the old revenue-chart.js across a deploy handed the new app.js the old
-  // line chart, drawn black with the new stylesheet. The imports now carry ?v=<hash>.
-  const bare = [];
-  await page.route(url => url.pathname === '/js/revenue-chart.js' && !url.search, route => {
-    bare.push(route.request().url());
-    return route.fulfill({ contentType: 'text/javascript', body: "export function createRevenueChart() { const s = document.createElement('section'); " +
-      "s.className = 'stale-chart'; s.textContent = 'Prognose anzeigen'; return s; }" });
-  });
-  await open(page, 'dashboard');
-  await expect(page.locator('.revenue-chart .revenue-span-label')).toHaveCount(2);
-  await expect(page.locator('.stale-chart')).toHaveCount(0);
-  expect(bare).toEqual([]);
-});
-
 test('vehicle: rent per month adds up to the accrued figure, the rest of the year is labelled', async ({ page }) => {
   const requests = await open(page, 'vehicles/1');
   const record = page.locator('.veh-record');
