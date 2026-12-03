@@ -221,6 +221,7 @@ jobs:
             VERSION=${{ github.sha }}
           platforms: linux/amd64,linux/arm64
           push: true
+          no-cache-filters: runtime
           tags: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}:candidate-${{ github.run_id }}-${{ github.run_attempt }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
