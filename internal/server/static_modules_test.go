@@ -26,7 +26,7 @@ func TestFingerprintModulesRewritesEveryImportForm(t *testing.T) {
 		"js/notes.txt": {Data: []byte("from './leaf.js'")},
 		"js/sub/x.js":  {Data: []byte("export {};\n")},
 	}
-	served, err := fingerprintModules(fsys, "js")
+	served, err := fingerprintModules(fsys)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func TestFingerprintModulesRewritesEveryImportForm(t *testing.T) {
 	// A change to the leaf reaches app.js through lib.js, although app.js's own
 	// source and its direct import of lib.js did not change.
 	fsys["js/leaf.js"] = &fstest.MapFile{Data: []byte("export const x = 2;\n")}
-	again, err := fingerprintModules(fsys, "js")
+	again, err := fingerprintModules(fsys)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +78,7 @@ func TestFingerprintModulesRejectsCyclesAndMissingModules(t *testing.T) {
 			"js/a.js": {Data: []byte("import { x } from './gone.js';\n")},
 		},
 	} {
-		if _, err := fingerprintModules(fsys, "js"); err == nil {
+		if _, err := fingerprintModules(fsys); err == nil {
 			t.Errorf("%s: no error", name)
 		}
 	}
@@ -93,7 +93,7 @@ func TestFingerprintModulesHandlesEsbuildOutput(t *testing.T) {
 	for _, m := range []string{"api.js", "tax-review.js", "tax-import.js", "revenue-chart.js"} {
 		fsys["js/"+m] = &fstest.MapFile{Data: []byte("export const " + strings.ReplaceAll(strings.TrimSuffix(m, ".js"), "-", "_") + " = 1;\n")}
 	}
-	served, err := fingerprintModules(fsys, "js")
+	served, err := fingerprintModules(fsys)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestEmbeddedModulesCarryMatchingFingerprints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	served, err := fingerprintModules(staticFS, "js")
+	served, err := fingerprintModules(staticFS)
 	if err != nil {
 		t.Fatal(err)
 	}

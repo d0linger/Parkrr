@@ -19,7 +19,11 @@ import (
 // query string does not match.
 var moduleImport = regexp.MustCompile(`(\bfrom\s*|\bimport\s*\(?\s*)(["'])\./([A-Za-z0-9_.-]+\.js)(["'])`)
 
-// fingerprintModules returns every JS file in dir as it is served: each relative
+// moduleDir is the directory of the SPA's JS files inside the static FS.
+const moduleDir = "js"
+
+// fingerprintModules returns every JS file in moduleDir, keyed by its path in fsys,
+// as it is served: each relative
 // module import points at a versioned URL ("./api.js" -> "./api.js?v=<hash>").
 //
 // index.html already fingerprints app.js and style.css, but the modules app.js
@@ -31,7 +35,8 @@ var moduleImport = regexp.MustCompile(`(\bfrom\s*|\bimport\s*\(?\s*)(["'])\./([A
 // A module's hash is taken after its own imports are rewritten, so a change to
 // any module changes the URL of every module importing it, up to app.js — and,
 // through index.html, the URL of app.js itself.
-func fingerprintModules(fsys fs.FS, dir string) (map[string][]byte, error) {
+func fingerprintModules(fsys fs.FS) (map[string][]byte, error) {
+	dir := moduleDir
 	entries, err := fs.ReadDir(fsys, dir)
 	if err != nil {
 		return nil, err

@@ -488,7 +488,7 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	// cacheable forever. Hashes are computed once from the embedded files. The JS
 	// files fingerprint their own module imports (static_modules.go), so app.js is
 	// hashed as served, imports included.
-	modules, err := fingerprintModules(staticFS, "js")
+	modules, err := fingerprintModules(staticFS)
 	if err != nil {
 		return nil, nil, err
 	}
