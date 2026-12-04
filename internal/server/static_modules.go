@@ -39,8 +39,8 @@ var siblingModule = regexp.MustCompile(`^\./[A-Za-z0-9_.-]+\.js$`)
 // Only the import and re-export declarations heading a module are read (see
 // moduleImports), so comments and strings that merely look like imports never
 // count. A dynamic import() is not rewritten: finding it safely needs a full
-// JavaScript parser. The SPA has none, and a test fails if a module ever imports
-// a sibling by its bare URL.
+// JavaScript parser. The SPA has none, and a test fails if any module names a
+// sibling by its bare URL, in a string or a template literal.
 //
 // A module's hash is taken after its own imports are rewritten, so a change to
 // any module changes the URL of every module importing it, up to app.js — and,
@@ -112,7 +112,9 @@ func fingerprintModules(fsys fs.FS) (map[string][]byte, error) {
 // moduleImports returns the byte ranges of the specifiers in the import and
 // re-export declarations that head src, with the whitespace and comments
 // between them. It stops at the first other statement; ES modules declare their
-// imports at the top, and esbuild keeps them there.
+// imports at the top, and esbuild keeps them there. A declaration further down
+// is valid JavaScript but is not read; the test over the embedded files fails on
+// it.
 func moduleImports(src []byte) [][2]int {
 	var specs [][2]int
 	pos := 0

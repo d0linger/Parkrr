@@ -11,8 +11,11 @@ import (
 	"github.com/preining/parkrr/web"
 )
 
-// unversionedImport finds a relative module specifier without a ?v= fingerprint.
-var unversionedImport = regexp.MustCompile(`["']\./[A-Za-z0-9_.-]+\.js["']`)
+// unversionedImport finds a sibling module path without a ?v= fingerprint, in
+// any JavaScript quote, anywhere in a module. That includes what
+// fingerprintModules leaves as written: a dynamic import() of a string or
+// template literal, or an import declaration below the module's first statement.
+var unversionedImport = regexp.MustCompile("[\"'`]\\./[A-Za-z0-9_.-]+\\.js[\"'`]")
 
 // versionedImport captures a fingerprinted relative specifier and its hash.
 var versionedImport = regexp.MustCompile(`["']\./([A-Za-z0-9_.-]+\.js)\?v=([0-9a-f]{10})["']`)
@@ -100,6 +103,29 @@ func TestFingerprintModulesIgnoreImportLookalikes(t *testing.T) {
 	want := strings.Replace(app, "from './lib.js'", "from './lib.js?v="+contentHash([]byte(lib))+"'", 1)
 	if got := string(served["js/app.js"]); got != want {
 		t.Fatalf("app.js served as\n%s\nwant\n%s", got, want)
+	}
+}
+
+// fingerprintModules rewrites only the declarations heading a module, so any
+// other load of a sibling keeps its bare URL. The guard over the embedded files
+// must flag each of them.
+func TestUnversionedImportFlagsWhatTheRewriteLeaves(t *testing.T) {
+	for name, src := range map[string]string{
+		"template literal": "const load = () => import(`./lib.js`);\n",
+		"dynamic import":   "const load = () => import('./lib.js');\n",
+		"late declaration": "console.log(1);\nimport { y } from \"./lib.js\";\n",
+	} {
+		fsys := fstest.MapFS{
+			"js/lib.js": {Data: []byte("export const y = 1;\n")},
+			"js/app.js": {Data: []byte(src)},
+		}
+		served, err := fingerprintModules(fsys)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !unversionedImport.Match(served["js/app.js"]) {
+			t.Errorf("%s: the guard misses the bare sibling in %q", name, served["js/app.js"])
+		}
 	}
 }
 
