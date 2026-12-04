@@ -24,6 +24,7 @@ import (
 	"github.com/preining/parkrr/internal/handlers"
 	"github.com/preining/parkrr/internal/mail"
 	"github.com/preining/parkrr/internal/models"
+	"github.com/preining/parkrr/internal/worker"
 	"github.com/preining/parkrr/web"
 )
 
@@ -505,6 +506,7 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	// build. Previously the name was hand-maintained ("parkrr-v288") and a forgotten
 	// bump left the OFFLINE shell pinned to stale precached assets (finding PWA-65).
 	swJS = bytes.ReplaceAll(swJS, []byte("__APP_VERSION__"), []byte(Version))
+	swJS = fingerprintWorkerAssets(swJS, versions)
 
 	mux.Handle("GET /", gzipStatic(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/")
@@ -542,8 +544,7 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 					}
 					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 				}
-				// JS comes from memory, with its module imports fingerprinted; the
-				// bare URL (the service worker's offline shell) gets the same bytes.
+				// Both URLs serve the same module, including its fingerprinted imports.
 				if b, ok := modules[path]; ok {
 					w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 					http.ServeContent(w, r, path, time.Time{}, bytes.NewReader(b))
@@ -869,10 +870,12 @@ var expirySweeps = []struct {
 // StartExpiryCleanup runs a background loop pruning expired sessions and the
 // other self-expiring side tables.
 func StartExpiryCleanup(pool *pgxpool.Pool, authMgr *auth.Manager, stop <-chan struct{}) {
+	parent, cancelWorker := worker.UntilStop(stop)
+	defer cancelWorker()
 	ticker := time.NewTicker(1 * time.Hour)
 	defer ticker.Stop()
 	sweep := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 		defer cancel()
 		// Nicht mehr `_ =`: ein dauerhaft scheiternder Lauf sah bisher exakt aus wie ein
 		// funktionierender, und genau so wächst eine Tabelle unbemerkt (Hundert 32).

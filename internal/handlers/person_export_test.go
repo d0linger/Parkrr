@@ -58,7 +58,7 @@ func TestPersonDataExportZip(t *testing.T) {
 	if _, err := h.Pool.Exec(ctx, `UPDATE persons SET email = 'auskunft@example.invalid' WHERE id = $1`, pid); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.Pool.Exec(ctx, `INSERT INTO mail_log (recipients, subject, ok, error) VALUES ('Auskunft@example.invalid', 'Rechnung R-1', true, '')`); err != nil {
+	if _, err := h.Pool.Exec(ctx, `INSERT INTO mail_log (recipients, subject, ok, error, person_id) VALUES ('Auskunft@example.invalid', 'Rechnung R-1', true, '', $1)`, pid); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -119,7 +119,7 @@ func TestPersonDataExportZip(t *testing.T) {
 	var mails []exportMail
 	_ = json.Unmarshal(files["mail_protokoll.json"], &mails)
 	if len(mails) != 1 || mails[0].Subject != "Rechnung R-1" {
-		t.Errorf("Mail-Protokoll per Adresse (Groß-/Kleinschreibung egal): %s", files["mail_protokoll.json"])
+		t.Errorf("Mail-Protokoll der Person: %s", files["mail_protokoll.json"])
 	}
 	var n int
 	if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE entity = 'person' AND entity_id = $1 AND action = 'export'`, pid).Scan(&n); err != nil || n != 1 {

@@ -1,12 +1,9 @@
 package handlers
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"time"
 
@@ -393,12 +390,18 @@ func (h *Handler) CompleteServiceTask(w http.ResponseWriter, r *http.Request) {
 		personID           int64
 		applies            bool
 	)
-	err := h.Pool.QueryRow(r.Context(),
+	tx, err := h.Pool.Begin(r.Context())
+	if err != nil {
+		serverError(w, r, "could not begin completion", err)
+		return
+	}
+	defer func() { _ = tx.Rollback(r.Context()) }()
+	err = tx.QueryRow(r.Context(),
 		`SELECT t.title, t.service_type_id, COALESCE(st.name, ''), st.default_amount, v.person_id, `+serviceAppliesSQL+`
 		   FROM service_tasks t
 		   JOIN vehicles v ON v.id = $2 AND NOT v.archived
 		   LEFT JOIN service_types st ON st.id = t.service_type_id
-		  WHERE t.id = $1 AND t.active`, id, in.VehicleID).Scan(&title, &serviceID, &serviceName, &amount, &personID, &applies)
+		  WHERE t.id = $1 AND t.active FOR SHARE OF t, v`, id, in.VehicleID).Scan(&title, &serviceID, &serviceName, &amount, &personID, &applies)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "Aufgabe oder Gefährt nicht gefunden")
 		return
@@ -424,7 +427,7 @@ func (h *Handler) CompleteServiceTask(w http.ResponseWriter, r *http.Request) {
 		doneBy = &u.ID
 	}
 	var logID int64
-	err = h.Pool.QueryRow(r.Context(),
+	err = tx.QueryRow(r.Context(),
 		`INSERT INTO service_task_log (task_id, vehicle_id, done_on, note, done_by) VALUES ($1, $2, $3, $4, $5)
 		 ON CONFLICT (task_id, vehicle_id, done_on) DO NOTHING RETURNING id`,
 		id, in.VehicleID, doneOn, in.Note, doneBy).Scan(&logID)
@@ -442,62 +445,46 @@ func (h *Handler) CompleteServiceTask(w http.ResponseWriter, r *http.Request) {
 		if title != serviceName {
 			desc += " – " + title
 		}
-		cid, status, msg := h.chargeViaHandler(r, logID, chargeRequest{PersonID: personID, VehicleID: &in.VehicleID,
-			Description: desc, Amount: *amount, Quantity: 1, quantitySet: true, ChargedOn: doneOn.Format(dateLayout)})
-		if cid == 0 {
-			// Ohne Position kein halber Vorgang: die Erledigung wird zurückgenommen.
-			if _, derr := h.Pool.Exec(r.Context(), `DELETE FROM service_task_log WHERE id = $1`, logID); derr != nil {
-				serverError(w, r, "could not roll back", derr)
-				return
-			}
-			writeError(w, status, "Position nicht angelegt: "+msg)
+		req := chargeRequest{PersonID: personID, VehicleID: &in.VehicleID,
+			Description: desc, Amount: *amount, Quantity: 1, quantitySet: true, ChargedOn: doneOn.Format(dateLayout)}
+		date, msg, err := h.validateCharge(r.Context(), tx, &req)
+		if err != nil {
+			serverError(w, r, "could not validate charge", err)
+			return
+		}
+		if msg != "" {
+			writeError(w, http.StatusBadRequest, msg)
+			return
+		}
+		cid, err := insertChargeTx(r.Context(), tx, req, date)
+		if err != nil {
+			serverError(w, r, "could not create charge", err)
+			return
+		}
+		if err := h.auditChargeCreation(r, tx, cid, req); err != nil {
+			serverError(w, r, "could not audit charge", err)
 			return
 		}
 		chargeID = &cid
-		if _, err := h.Pool.Exec(r.Context(), `UPDATE service_task_log SET charge_id = $2 WHERE id = $1`, logID, cid); err != nil {
+		if _, err := tx.Exec(r.Context(), `UPDATE service_task_log SET charge_id = $2 WHERE id = $1`, logID, cid); err != nil {
 			serverError(w, r, "could not save", err)
 			return
 		}
 	}
-	h.auditCreated(r, "service_task_log", logID, "Serviceaufgabe erledigt: "+title, map[string]any{
+	if err := h.auditCreatedTx(r.Context(), tx, r, "service_task_log", logID, "Serviceaufgabe erledigt: "+title, map[string]any{
 		"task_id": id, "vehicle_id": in.VehicleID, "done_on": doneOn.Format(dateLayout), "charge_id": chargeID,
-	})
+	}); err != nil {
+		serverError(w, r, "could not audit completion", err)
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		serverError(w, r, "could not save completion", err)
+		return
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{"id": logID, "done_on": doneOn.Format(dateLayout), "charge_id": chargeID})
 }
 
-// chargeViaHandler legt die Position über CreateCharge an (gleiche Prüfungen, Sperren
-// und Idempotenz wie das Formular). Der Schlüssel hängt an der Erledigung, damit eine
-// Wiederholung keine zweite Position erzeugt.
-func (h *Handler) chargeViaHandler(r *http.Request, logID int64, req chargeRequest) (int64, int, string) {
-	body, err := json.Marshal(map[string]any{
-		"person_id": req.PersonID, "vehicle_id": req.VehicleID, "description": req.Description,
-		"amount": req.Amount, "quantity": req.Quantity, "charged_on": req.ChargedOn,
-	})
-	if err != nil {
-		return 0, http.StatusInternalServerError, err.Error()
-	}
-	sub := httptest.NewRequest(http.MethodPost, "/api/charges", bytes.NewReader(body)).WithContext(r.Context())
-	sub.Header.Set("Content-Type", "application/json")
-	sub.Header.Set("Idempotency-Key", "service-task-log-"+strconv.FormatInt(logID, 10))
-	rec := httptest.NewRecorder()
-	h.CreateCharge(rec, sub)
-	var out struct {
-		ID    int64  `json:"id"`
-		Error string `json:"error"`
-	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &out)
-	if rec.Code != http.StatusCreated && rec.Code != http.StatusOK {
-		if out.Error == "" {
-			out.Error = http.StatusText(rec.Code)
-		}
-		return 0, rec.Code, out.Error
-	}
-	return out.ID, rec.Code, ""
-}
-
-// UndoServiceTask: DELETE /api/service-task-log/{id}. Nimmt die Erledigung zurück; eine
-// dabei angelegte Position löscht die Oberfläche danach über den normalen Weg (dort
-// greifen die Sperren für abgerechnete Positionen).
+// UndoServiceTask removes the completion and any unclaimed charge in the same transaction.
 func (h *Handler) UndoServiceTask(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
@@ -507,8 +494,14 @@ func (h *Handler) UndoServiceTask(w http.ResponseWriter, r *http.Request) {
 	var taskID, vehicleID int64
 	var doneOn time.Time
 	var chargeID *int64
-	err := h.Pool.QueryRow(r.Context(),
-		`DELETE FROM service_task_log WHERE id = $1 RETURNING task_id, vehicle_id, done_on, charge_id`, id).
+	tx, err := h.Pool.Begin(r.Context())
+	if err != nil {
+		serverError(w, r, "could not begin undo", err)
+		return
+	}
+	defer func() { _ = tx.Rollback(r.Context()) }()
+	err = tx.QueryRow(r.Context(),
+		`SELECT task_id, vehicle_id, done_on, charge_id FROM service_task_log WHERE id = $1`, id).
 		Scan(&taskID, &vehicleID, &doneOn, &chargeID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "not found")
@@ -518,8 +511,35 @@ func (h *Handler) UndoServiceTask(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "could not delete", err)
 		return
 	}
-	h.auditDeleted(r, "service_task_log", id, "Erledigung zurückgenommen", map[string]any{
+	if chargeID != nil {
+		if hallStaff(r) {
+			writeError(w, http.StatusForbidden, "Abgerechnete Erledigungen kann nur das Büro zurücknehmen.")
+			return
+		}
+		if !h.deleteChargeTx(w, r, tx, *chargeID) {
+			return
+		}
+	}
+	// Standalone charge deletion locks the charge before its FK clears the log
+	// link. Use that same lock order here so the two operations can race safely.
+	deleted, err := tx.Exec(r.Context(), `DELETE FROM service_task_log WHERE id=$1`, id)
+	if err != nil {
+		serverError(w, r, "could not delete", err)
+		return
+	}
+	if deleted.RowsAffected() == 0 {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	if err := h.auditDeletedTx(r.Context(), tx, r, "service_task_log", id, "Erledigung zurückgenommen", map[string]any{
 		"task_id": taskID, "vehicle_id": vehicleID, "done_on": doneOn.Format(dateLayout), "charge_id": chargeID,
-	})
+	}); err != nil {
+		serverError(w, r, "could not audit undo", err)
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		serverError(w, r, "could not save undo", err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "charge_id": chargeID})
 }

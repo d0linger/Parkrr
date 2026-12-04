@@ -62,16 +62,16 @@ func (h *Handler) PersonTimeline(w http.ResponseWriter, r *http.Request) {
 			       COALESCE(NULLIF(v.label,''), NULLIF(v.license_plate,''), 'Gefährt')
 			         || ': ' || vsh.old_status || ' → ' || vsh.new_status
 			         || CASE WHEN vsh.note <> '' THEN ' — ' || vsh.note ELSE '' END,
-			       v.id
-			  FROM vehicle_status_history vsh JOIN vehicles v ON v.id = vsh.vehicle_id
-			 WHERE v.person_id = $1
+			       vsh.vehicle_id
+			  FROM vehicle_status_history vsh LEFT JOIN vehicles v ON v.id = vsh.vehicle_id AND v.person_id = vsh.owner_person_id
+			 WHERE vsh.owner_person_id = $1
 			UNION ALL
 			SELECT ho.created_at, 'handover',
 			       CASE WHEN ho.direction = 'einlagerung' THEN 'Einlagerung: ' ELSE 'Auslagerung: ' END
 			         || COALESCE(NULLIF(v.label,''), NULLIF(v.license_plate,''), 'Gefährt')
 			         || CASE WHEN ho.signer_name <> '' THEN ' (unterschrieben: ' || ho.signer_name || ')' ELSE '' END,
 			       ho.id
-			  FROM handover_protocols ho JOIN vehicles v ON v.id = ho.vehicle_id
+			  FROM `+recordedHandovers+` ho LEFT JOIN vehicles v ON v.id = ho.vehicle_id AND v.person_id = ho.person_id
 			 WHERE ho.person_id = $1
 			UNION ALL
 			SELECT fp.start_date::timestamp AT TIME ZONE 'UTC', 'agreement',
@@ -86,9 +86,9 @@ func (h *Handler) PersonTimeline(w http.ResponseWriter, r *http.Request) {
 			         || CASE WHEN vp.ended THEN ' bis ' || to_char(vp.until, 'DD.MM.YYYY') || ', zurück'
 			                 WHEN vp.until IS NOT NULL THEN ', Rückkehr geplant ' || to_char(vp.until + 1, 'DD.MM.YYYY')
 			                 ELSE ', Rückkehr offen' END,
-			       v.id
-			  FROM vehicle_pauses vp JOIN vehicles v ON v.id = vp.vehicle_id
-			 WHERE v.person_id = $1
+			       vp.vehicle_id
+			  FROM vehicle_pauses vp LEFT JOIN vehicles v ON v.id = vp.vehicle_id AND v.person_id = vp.owner_person_id
+			 WHERE vp.owner_person_id = $1
 		) ev
 		ORDER BY at DESC, kind, ref DESC
 		LIMIT $2 OFFSET $3`, id, limit, offset)

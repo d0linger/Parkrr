@@ -3,6 +3,8 @@
 .gitignore
 .dockerignore
 .env
+/audit-results
+/deploy/monitoring/metrics_token
 .env.*
 !.env.example
 *.md

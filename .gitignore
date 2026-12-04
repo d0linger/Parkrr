@@ -20,6 +20,8 @@ go.work
 go.work.sum
 
 # Environment / secrets
+/deploy/monitoring/metrics_token
+/audit-results/
 .env
 .env.*
 !.env.example

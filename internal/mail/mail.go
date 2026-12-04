@@ -98,8 +98,8 @@ func (s *smtpSender) deliver(ctx context.Context, to []string, build func(rcpts 
 	var conn net.Conn
 	var err error
 	if strings.EqualFold(s.cfg.TLS, "tls") {
-		conn, err = tls.DialWithDialer(&dialer, "tcp", addr,
-			&tls.Config{ServerName: s.cfg.Host, MinVersion: tls.VersionTLS12})
+		tlsDialer := tls.Dialer{NetDialer: &dialer, Config: &tls.Config{ServerName: s.cfg.Host, MinVersion: tls.VersionTLS12}}
+		conn, err = tlsDialer.DialContext(ctx, "tcp", addr)
 	} else {
 		conn, err = dialer.DialContext(ctx, "tcp", addr)
 	}
@@ -107,6 +107,10 @@ func (s *smtpSender) deliver(ctx context.Context, to []string, build func(rcpts 
 		return fmt.Errorf("mail: dial: %w", err)
 	}
 	defer conn.Close()
+	// net/smtp has no context parameter. Closing the connection interrupts
+	// blocked reads and writes immediately when the worker or request stops.
+	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClose()
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	} else {
@@ -154,7 +158,10 @@ func (s *smtpSender) deliver(ctx context.Context, to []string, build func(rcpts 
 	if err := wc.Close(); err != nil {
 		return fmt.Errorf("mail: body close: %w", err)
 	}
-	return c.Quit()
+	// The relay accepted responsibility in its reply to the end of DATA.
+	// A disconnect during QUIT must not schedule the same message again.
+	_ = c.Quit()
+	return nil
 }
 
 // stripHdr removes CR/LF/NUL so a value placed in a message header cannot inject
@@ -220,9 +227,35 @@ func cleanAddrs(in []string) []string {
 	return out
 }
 
-// Log ist die Schnittstelle, über die ein Sender seine Versuche festhält —
-// abstrahiert, damit dieses Paket keine Datenbank kennt.
-type Log func(recipients []string, subject string, ok bool, sendErr error)
+type personKey struct{}
+
+// ForPerson associates delivery with a customer selected by the sending workflow.
+func ForPerson(ctx context.Context, id int64) context.Context {
+	return context.WithValue(ctx, personKey{}, id)
+}
+
+func deliveryPerson(ctx context.Context) int64 {
+	id, _ := ctx.Value(personKey{}).(int64)
+	return id
+}
+
+type logBufferKey struct{}
+
+// BufferLog defers synchronous delivery logging until flush is called, so a
+// database-backed logger can acquire a connection after the sender releases its
+// locks. The returned context is scoped to one delivery operation.
+func BufferLog(ctx context.Context) (context.Context, func()) {
+	var writes []func()
+	return context.WithValue(ctx, logBufferKey{}, &writes), func() {
+		for _, write := range writes {
+			write()
+		}
+		writes = nil
+	}
+}
+
+// Log records one SMTP attempt and its originating customer, if known.
+type Log func(personID int64, recipients []string, subject string, ok bool, sendErr error)
 
 type loggingSender struct {
 	inner Sender
@@ -249,9 +282,23 @@ func (l *loggingSender) Send(ctx context.Context, to []string, subject, body str
 	// Rohliste behauptete das Protokoll eine Zustellung an eine Adresse, die nie
 	// angesprochen wurde, und der Betreiber las in der Versandübersicht ein "ja"
 	// auf die Frage, ob der Kunde die Mahnung bekommen hat.
-	rcpts := cleanAddrs(to)
-	l.log(rcpts, subject, err == nil, redactErr(err, append(rcpts, to...)))
+	l.record(ctx, to, subject, err)
 	return err
+}
+
+func (l *loggingSender) record(ctx context.Context, to []string, subject string, sendErr error) {
+	rcpts := cleanAddrs(to)
+	owner := deliveryPerson(ctx)
+	if len(rcpts) != 1 {
+		owner = 0
+	}
+	err := redactErr(sendErr, append(append([]string(nil), rcpts...), to...))
+	write := func() { l.log(owner, rcpts, subject, sendErr == nil, err) }
+	if writes, ok := ctx.Value(logBufferKey{}).(*[]func()); ok {
+		*writes = append(*writes, write)
+		return
+	}
+	write()
 }
 
 // AddrPlaceholder ersetzt eine E-Mail-Adresse in protokollierten Fehlertexten.

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/preining/parkrr/internal/worker"
 )
 
 // isolateTempDir points os.TempDir() at a private directory, so a sweep in this
@@ -120,7 +122,7 @@ func TestStagingPatternKeepsTheRecoverableShape(t *testing.T) {
 // BAK-04: closing the generation's stop channel must cancel a running backup.
 func TestContextUntilStopCancelsTheRun(t *testing.T) {
 	stop := make(chan struct{})
-	ctx, cancel := contextUntil(stop)
+	ctx, cancel := worker.UntilStop(stop)
 	defer cancel()
 	if ctx.Err() != nil {
 		t.Fatal("context cancelled before stop")

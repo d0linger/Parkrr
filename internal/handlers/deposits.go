@@ -137,6 +137,11 @@ func (h *Handler) CreateDeposit(w http.ResponseWriter, r *http.Request) {
 		}
 		booked = *d
 	}
+	idem, ok := idempotencyFor(w, r, map[string]any{"person_id": pid, "deposit": in})
+	if !ok {
+		return
+	}
+	var replay bool
 	var createdBy *int64
 	if u, ok := auth.UserFrom(r.Context()); ok {
 		createdBy = &u.ID
@@ -149,6 +154,32 @@ func (h *Handler) CreateDeposit(w http.ResponseWriter, r *http.Request) {
 	err := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
 		if err := lockInvoicePersonTx(r.Context(), tx, pid); err != nil {
 			return err
+		}
+		if idem.key != "" {
+			// Different people have different ledger locks, but an actor's request key
+			// may only identify one posting across all of them.
+			var actor int64
+			if idem.actor != nil {
+				actor = *idem.actor
+			}
+			if _, err := tx.Exec(r.Context(), `SELECT pg_advisory_xact_lock($1)`,
+				advisoryKey("parkrr.deposit."+strconv.FormatInt(actor, 10)+"."+idem.key)); err != nil {
+				return err
+			}
+			var stored string
+			err := tx.QueryRow(r.Context(), `SELECT id, payment_id, request_fingerprint FROM deposits
+				WHERE idempotency_actor IS NOT DISTINCT FROM $1 AND idempotency_key=$2`,
+				idem.actor, idem.key).Scan(&depID, &paymentID, &stored)
+			if err == nil {
+				if stored != idem.fingerprint {
+					return errIdempotencyConflict
+				}
+				replay = true
+				return nil
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
 		}
 		var anonymized bool
 		if err := tx.QueryRow(r.Context(), `SELECT anonymized FROM persons WHERE id = $1 FOR UPDATE`, pid).Scan(&anonymized); err != nil {
@@ -180,9 +211,9 @@ func (h *Handler) CreateDeposit(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err := tx.QueryRow(r.Context(),
-			`INSERT INTO deposits (person_id, vehicle_id, kind, amount, booked_on, method, note, created_by)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
-			pid, in.VehicleID, in.Kind, in.Amount, booked, in.Method, in.Note, createdBy).Scan(&depID); err != nil {
+			`INSERT INTO deposits (person_id, vehicle_id, kind, amount, booked_on, method, note, created_by, idempotency_actor, idempotency_key, request_fingerprint)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULLIF($10, ''), NULLIF($11, '')) RETURNING id`,
+			pid, in.VehicleID, in.Kind, in.Amount, booked, in.Method, in.Note, createdBy, idem.actor, idem.key, idem.fingerprint).Scan(&depID); err != nil {
 			return err
 		}
 		if in.Kind == "einbehalten" {
@@ -218,7 +249,9 @@ func (h *Handler) CreateDeposit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "Mehr als die offene Kaution")
 		return
 	}
-	if in.Kind == "einbehalten" {
+	if replay {
+		w.Header().Set("Idempotent-Replayed", "true")
+	} else if in.Kind == "einbehalten" {
 		h.archiveInvoiceSettledCollected(r.Context(), pid)
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"id": depID, "payment_id": paymentID})

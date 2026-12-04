@@ -111,7 +111,7 @@ cancellations that name the cancelled number, never silent edits.
 
 ## Quick start
 
-Requirements: Docker with Compose v2.
+Requirements: Docker with Compose 2.23.1 or later.
 
 ```bash
 git clone https://github.com/d0linger/Parkrr.git
@@ -123,6 +123,8 @@ cp .env.example .env
 #   - PARKRR_ADMIN_PASSWORD
 #   - PARKRR_SESSION_SECRET   (e.g.:  openssl rand -base64 48)
 #   - PARKRR_DB_PASSWORD
+#   - PARKRR_DB_OWNER_PASSWORD
+#   - PARKRR_DB_BOOTSTRAP_PASSWORD
 
 # 2. Start
 docker compose up -d --build
@@ -148,7 +150,9 @@ Schema migrations run automatically at startup on PostgreSQL 18 Alpine.
 | --- | --- |
 | `PARKRR_ADMIN_PASSWORD` | Bootstrap admin password, 8–72 bytes; public placeholders are rejected |
 | `PARKRR_SESSION_SECRET` | At least 32 bytes; public placeholders are rejected |
-| `PARKRR_DB_PASSWORD` | Database password (Compose) |
+| `PARKRR_DB_PASSWORD` | Request role password (Compose) |
+| `PARKRR_DB_OWNER_PASSWORD` | Separate migration and restore owner password (Compose) |
+| `PARKRR_DB_BOOTSTRAP_PASSWORD` | Separate PostgreSQL cluster administrator password (Compose) |
 
 The admin account is created from the environment on first start. On later
 starts the environment re-applies the admin's e-mail and role but leaves a

@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/preining/parkrr/internal/auth"
+	"github.com/preining/parkrr/internal/mail"
 )
 
 const portalDefaultTTLDays = 30
@@ -224,7 +225,7 @@ func (h *Handler) CreatePortalLink(w http.ResponseWriter, r *http.Request) {
 		if operator != "" {
 			subject = "Ihr Zugang – " + operator
 		}
-		if err := h.Mail.Send(ctx, []string{email}, subject,
+		if err := h.Mail.Send(mail.ForPerson(ctx, id), []string{email}, subject,
 			portalMailBody(trim(first+" "+last), operator, link, expires)); err == nil {
 			emailed = true
 		} else {
@@ -508,8 +509,8 @@ func (h *Handler) PortalSummary(w http.ResponseWriter, r *http.Request) {
 	hrows, err := h.Pool.Query(r.Context(),
 		`SELECT COALESCE(NULLIF(v.label,''), NULLIF(v.license_plate,''), 'Gefährt'),
 		        ho.direction, ho.notes, ho.signer_name, ho.created_at
-		   FROM handover_protocols ho
-		   JOIN vehicles v ON v.id = ho.vehicle_id
+		   FROM `+recordedHandovers+` ho
+		   LEFT JOIN vehicles v ON v.id = ho.vehicle_id AND v.person_id = ho.person_id
 		  WHERE ho.person_id = $1
 		  ORDER BY ho.created_at DESC LIMIT 50`, pid)
 	if err != nil {

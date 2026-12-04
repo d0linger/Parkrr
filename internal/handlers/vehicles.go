@@ -730,13 +730,22 @@ func (h *Handler) UpdateVehiclePlanner(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	var prevPower bool
-	var prevSymbol *string
-	err = h.Pool.QueryRow(r.Context(),
-		`WITH prev AS (SELECT needs_power, planner_symbol FROM vehicles WHERE id=$3)
-		 UPDATE vehicles SET needs_power=$1, planner_symbol=$2, updated_at=now() WHERE id=$3 AND archived=false
-		 RETURNING (SELECT needs_power FROM prev), (SELECT planner_symbol FROM prev)`,
-		req.NeedsPower, sym, id).Scan(&prevPower, &prevSymbol)
+	ctx := r.Context()
+	err = pgx.BeginFunc(ctx, h.Pool, func(tx pgx.Tx) error {
+		var prevPower bool
+		var prevSymbol *string
+		err := tx.QueryRow(ctx,
+			`WITH prev AS (SELECT id, needs_power, planner_symbol FROM vehicles WHERE id=$3 AND NOT archived FOR UPDATE)
+			 UPDATE vehicles v SET needs_power=$1, planner_symbol=$2, updated_at=now()
+			 FROM prev WHERE v.id=prev.id RETURNING prev.needs_power, prev.planner_symbol`,
+			req.NeedsPower, sym, id).Scan(&prevPower, &prevSymbol)
+		if err != nil {
+			return err
+		}
+		return h.auditChangeTx(ctx, tx, r, "update", "vehicle", id, "Planer-Attribute geändert", diffFields(
+			map[string]any{"needs_power": prevPower, "planner_symbol": prevSymbol},
+			map[string]any{"needs_power": req.NeedsPower, "planner_symbol": sym}))
+	})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusInternalServerError, "could not update vehicle")
 		return
@@ -752,9 +761,7 @@ func (h *Handler) UpdateVehiclePlanner(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "vehicle not found")
 		return
 	}
-	h.auditChange(r, "update", "vehicle", id, "Planer-Attribute geändert", diffFields(
-		map[string]any{"needs_power": prevPower, "planner_symbol": prevSymbol},
-		map[string]any{"needs_power": req.NeedsPower, "planner_symbol": sym}))
+
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1213,13 +1220,14 @@ func (h *Handler) MarkPaid(w http.ResponseWriter, r *http.Request) {
 	if req.Paid {
 		label = "bezahlt"
 	}
-	// Read before the transaction: vehicleDesc queries the pool, and a second
-	// connection per request while the first holds the locks can drain the pool.
-	desc := h.vehicleDesc(r, id)
 	// The settlement and its audit row commit together (BAO §131); curPaid and
 	// curThrough hold the values read under the row lock.
 	if err := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
 		if err := settle(tx); err != nil {
+			return err
+		}
+		desc, err := vehicleDesc(r.Context(), tx, id)
+		if err != nil {
 			return err
 		}
 		return h.auditChangeTx(r.Context(), tx, r, "update", "vehicle", id, "Zahlung "+desc+": "+label,
@@ -1249,11 +1257,20 @@ func (h *Handler) ReactivateVehicle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
-	var prevArchived bool
-	err := h.Pool.QueryRow(r.Context(),
-		`WITH prev AS (SELECT archived FROM vehicles WHERE id=$1)
-		 UPDATE vehicles SET archived=false, updated_at=now() WHERE id=$1
-		 RETURNING (SELECT archived FROM prev)`, id).Scan(&prevArchived)
+	ctx := r.Context()
+	err := pgx.BeginFunc(ctx, h.Pool, func(tx pgx.Tx) error {
+		var prevArchived bool
+		var label, plate string
+		err := tx.QueryRow(ctx,
+			`WITH prev AS (SELECT id, archived FROM vehicles WHERE id=$1 FOR UPDATE)
+			 UPDATE vehicles v SET archived=false, updated_at=now()
+			 FROM prev WHERE v.id=prev.id RETURNING prev.archived, v.label, v.license_plate`, id).Scan(&prevArchived, &label, &plate)
+		if err != nil {
+			return err
+		}
+		return h.auditChangeTx(ctx, tx, r, "update", "vehicle", id, "Gefährt reaktiviert: "+vehicleLabel(label, plate),
+			diffFields(map[string]any{"archived": prevArchived}, map[string]any{"archived": false}))
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "vehicle not found")
@@ -1262,24 +1279,26 @@ func (h *Handler) ReactivateVehicle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not reactivate vehicle")
 		return
 	}
-	h.auditChange(r, "update", "vehicle", id, "Gefährt reaktiviert: "+h.vehicleDesc(r, id),
-		diffFields(map[string]any{"archived": prevArchived}, map[string]any{"archived": false}))
+
 	h.writeVehicle(w, r.Context(), id, http.StatusOK)
 }
 
 // vehicleDesc returns a "label (person)" description for audit messages.
-func (h *Handler) vehicleDesc(r *http.Request, id int64) string {
+func vehicleDesc(ctx context.Context, tx pgx.Tx, id int64) (string, error) {
 	var label, plate, first, last string
-	_ = h.Pool.QueryRow(r.Context(),
+	err := tx.QueryRow(ctx,
 		`SELECT v.label, v.license_plate, p.first_name, p.last_name
 		 FROM vehicles v JOIN persons p ON p.id = v.person_id WHERE v.id=$1`, id,
 	).Scan(&label, &plate, &first, &last)
+	if err != nil {
+		return "", err
+	}
 	name := trim(first + " " + last)
 	desc := vehicleLabel(label, plate)
 	if name != "" {
 		desc += " (" + name + ")"
 	}
-	return desc
+	return desc, nil
 }
 
 type duplicateRequest struct {

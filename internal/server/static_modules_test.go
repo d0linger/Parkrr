@@ -356,6 +356,17 @@ func TestEmbeddedModulesCarryMatchingFingerprints(t *testing.T) {
 	}
 }
 
+func TestFingerprintWorkerAssets(t *testing.T) {
+	versions := map[string]string{"js/app.js": "abc", "css/style.css": "def"}
+	for _, quote := range []string{"'", `"`} {
+		src := fmt.Sprintf("const shell=[%[1]s/js/app.js%[1]s,%[1]s/css/style.css%[1]s]", quote)
+		want := fmt.Sprintf("const shell=[%[1]s/js/app.js?v=abc%[1]s,%[1]s/css/style.css?v=def%[1]s]", quote)
+		if got := string(fingerprintWorkerAssets([]byte(src), versions)); got != want {
+			t.Errorf("worker = %s, want %s", got, want)
+		}
+	}
+}
+
 // Through the real server: the shell names app.js by the hash of what /js/app.js
 // serves, and app.js names the revenue chart by the hash of what that URL serves.
 // Versioned responses are immutable only under their own fingerprint; the bare
@@ -366,6 +377,10 @@ func TestServerServesModulesUnderTheirFingerprints(t *testing.T) {
 	m := regexp.MustCompile(`/js/app\.js\?v=([0-9a-f]{10})"`).FindStringSubmatch(shell)
 	if m == nil {
 		t.Fatal("the shell does not load a fingerprinted app.js")
+	}
+	worker := doReq(t, h, http.MethodGet, "/sw.js", nil).Body.String()
+	if !regexp.MustCompile(`["']/js/app\.js\?v=` + m[1] + `["']`).MatchString(worker) {
+		t.Fatal("the worker does not precache the shell's exact app.js")
 	}
 	app := doReq(t, h, http.MethodGet, "/js/app.js?v="+m[1], nil)
 	if app.Code != http.StatusOK || contentHash(app.Body.Bytes()) != m[1] {
@@ -404,6 +419,9 @@ func TestServerServesModulesUnderTheirFingerprints(t *testing.T) {
 	rc := regexp.MustCompile(`["']\./revenue-chart\.js\?v=([0-9a-f]{10})["']`).FindStringSubmatch(app.Body.String())
 	if rc == nil {
 		t.Fatal("app.js does not import the revenue chart by a fingerprinted URL")
+	}
+	if !regexp.MustCompile(`["']/js/revenue-chart\.js\?v=` + rc[1] + `["']`).MatchString(worker) {
+		t.Fatal("the offline shell is missing the imported chart's exact URL")
 	}
 	chart := doReq(t, h, http.MethodGet, "/js/revenue-chart.js?v="+rc[1], nil)
 	if chart.Code != http.StatusOK || contentHash(chart.Body.Bytes()) != rc[1] ||

@@ -243,6 +243,7 @@ func TestContractAcceptanceRechecksTemplateInTransaction(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &v1)
 	token := createPortalLink(t, h, pid)
 
+	preview := readContractPreview(t, h, token, vid)
 	publish, err := h.Pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -257,7 +258,7 @@ func TestContractAcceptanceRechecksTemplateInTransaction(t *testing.T) {
 	}
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		b, _ := json.Marshal(map[string]any{"vehicle_id": vid, "version": v1.Version})
+		b, _ := json.Marshal(map[string]any{"vehicle_id": vid, "version": v1.Version, "preview": preview})
 		req := httptest.NewRequest(http.MethodPost, "/api/portal/contract/accept", bytes.NewReader(b))
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
@@ -305,6 +306,7 @@ func TestContractAcceptanceRejectsLinkExpiredDuringTemplateLockWait(t *testing.T
 	var v1 contractTemplate
 	_ = json.Unmarshal(w.Body.Bytes(), &v1)
 	token := createPortalLink(t, h, pid)
+	preview := readContractPreview(t, h, token, vid)
 	if _, err := h.Pool.Exec(ctx, `UPDATE self_service_tokens SET expires_at = clock_timestamp() + interval '2 seconds'
 		WHERE token_hash = $1`, hashPortalToken(token)); err != nil {
 		t.Fatal(err)
@@ -321,7 +323,7 @@ func TestContractAcceptanceRejectsLinkExpiredDuringTemplateLockWait(t *testing.T
 	}
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		b, _ := json.Marshal(map[string]any{"vehicle_id": vid, "version": v1.Version})
+		b, _ := json.Marshal(map[string]any{"vehicle_id": vid, "version": v1.Version, "preview": preview})
 		req := httptest.NewRequest(http.MethodPost, "/api/portal/contract/accept", bytes.NewReader(b))
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")

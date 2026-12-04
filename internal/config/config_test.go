@@ -36,6 +36,32 @@ func setRequired(t *testing.T) {
 	t.Setenv("PARKRR_SESSION_SECRET", "a-very-long-session-secret-with-enough-entropy")
 }
 
+func TestMaintenanceUsesSeparateCredentialsOnRequestDatabase(t *testing.T) {
+	setRequired(t)
+	t.Setenv("PARKRR_DATABASE_URL", "postgres://request:one@localhost/fixture?sslmode=require")
+	t.Setenv("PARKRR_REQUIRE_RESTRICTED_DB_ROLE", "true")
+	t.Setenv("PARKRR_DB_OWNER_USER", "fixture_owner")
+	t.Setenv("PARKRR_DB_OWNER_PASSWORD", "different:/@password")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	maintenance, err := url.Parse(cfg.MaintenanceDatabaseURL)
+	if err != nil {
+		t.Fatal("invalid maintenance URL")
+	}
+	password, _ := maintenance.User.Password()
+	if cfg.RequestDatabaseUser != "request" || maintenance.User.Username() != "fixture_owner" ||
+		password != "different:/@password" || maintenance.Host != "localhost" ||
+		maintenance.Path != "/fixture" || maintenance.Query().Get("sslmode") != "require" {
+		t.Fatal("credential split changed the database target or credentials")
+	}
+	t.Setenv("PARKRR_DB_OWNER_USER", "request")
+	if _, err := Load(); err == nil {
+		t.Fatal("identical request and maintenance roles accepted")
+	}
+}
+
 func TestLoadRejectsPlaceholderSecrets(t *testing.T) {
 	for _, tc := range []struct{ name, key, value string }{
 		{"admin example", "PARKRR_ADMIN_PASSWORD", "change-me-admin-password"},

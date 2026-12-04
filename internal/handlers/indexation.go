@@ -234,6 +234,7 @@ func (h *Handler) SetCategoryIndexation(w http.ResponseWriter, r *http.Request) 
 }
 
 type indexVehicle struct {
+	updatedAt     time.Time
 	VehicleID     int64     `json:"vehicle_id"`
 	PersonID      int64     `json:"person_id"`
 	Label         string    `json:"label"`
@@ -252,6 +253,7 @@ type indexSkip struct {
 }
 
 type indexCategory struct {
+	updatedAt  time.Time
 	CategoryID int64          `json:"category_id"`
 	Name       string         `json:"name"`
 	BaseMonth  *time.Time     `json:"base_month"`
@@ -343,7 +345,7 @@ func (h *Handler) indexationPlan(r *http.Request, month time.Time) (*indexPlan, 
 	today := startOfDayUTC(now)
 
 	crow, err := h.Pool.Query(ctx,
-		`SELECT id, name, index_base_month, index_threshold, default_monthly_cost, default_yearly_cost
+		`SELECT id, name, index_base_month, index_threshold, default_monthly_cost, default_yearly_cost, updated_at
 		   FROM categories WHERE NOT archived ORDER BY lower(name)`)
 	if err != nil {
 		return nil, err
@@ -355,7 +357,7 @@ func (h *Handler) indexationPlan(r *http.Request, month time.Time) (*indexPlan, 
 	var catList []catRow
 	for crow.Next() {
 		var c catRow
-		if err := crow.Scan(&c.CategoryID, &c.Name, &c.BaseMonth, &c.Threshold, &c.monthly, &c.yearly); err != nil {
+		if err := crow.Scan(&c.CategoryID, &c.Name, &c.BaseMonth, &c.Threshold, &c.monthly, &c.yearly, &c.updatedAt); err != nil {
 			crow.Close()
 			return nil, err
 		}
@@ -384,7 +386,7 @@ func (h *Handler) indexationPlan(r *http.Request, month time.Time) (*indexPlan, 
 		ic.BaseValue = &bv
 		cp := pct(bv)
 		ic.ChangePct = &cp
-		ic.Due = math.Abs(cp) >= ic.Threshold && !month.Equal(*ic.BaseMonth)
+		ic.Due = math.Abs(cp) >= ic.Threshold && month.After(*ic.BaseMonth)
 		if ic.Due {
 			nm, ny := round2(c.monthly*current/bv), round2(c.yearly*current/bv)
 			ic.NewMonthly, ic.NewYearly = &nm, &ny
@@ -432,7 +434,7 @@ func (h *Handler) indexationPlan(r *http.Request, month time.Time) (*indexPlan, 
 			if toCentsH(nr) == toCentsH(old) {
 				continue
 			}
-			ic.Vehicles = append(ic.Vehicles, indexVehicle{VehicleID: v.ID, PersonID: v.PersonID, Label: label, PersonName: v.PersonName,
+			ic.Vehicles = append(ic.Vehicles, indexVehicle{updatedAt: v.UpdatedAt, VehicleID: v.ID, PersonID: v.PersonID, Label: label, PersonName: v.PersonName,
 				Period: v.BillingPeriod, OldRate: old, NewRate: nr, EffectiveFrom: from, BaseMonth: base, ChangePct: vp})
 		}
 		sort.Slice(ic.Vehicles, func(i, j int) bool { return ic.Vehicles[i].Label < ic.Vehicles[j].Label })
@@ -442,6 +444,7 @@ func (h *Handler) indexationPlan(r *http.Request, month time.Time) (*indexPlan, 
 }
 
 var errNoCPI = errors.New("no cpi value for month")
+var errStaleCPI = errors.New("indexation inputs changed")
 
 func vehicleTitleGo(v *models.Vehicle) string {
 	if s := strings.TrimSpace(v.Label); s != "" {
@@ -530,8 +533,33 @@ func (h *Handler) ApplyIndexation(w http.ResponseWriter, r *http.Request) {
 			if !want[c.CategoryID] || !c.Due {
 				continue
 			}
+			var base *time.Time
+			err := tx.QueryRow(r.Context(), `SELECT index_base_month FROM categories WHERE id=$1 AND updated_at=$2 AND NOT archived FOR NO KEY UPDATE`, c.CategoryID, c.updatedAt).Scan(&base)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errStaleCPI
+			}
+			if err != nil {
+				return err
+			}
+			if base == nil || !base.Equal(*c.BaseMonth) || !month.After(*base) {
+				return errStaleCPI
+			}
 			cats++
 			for _, v := range c.Vehicles {
+				// A plan is computed before this transaction. Hold the vehicle
+				// through enqueue so a transfer cannot assign the old owner's
+				// quote or send the new owner's price to the old address.
+				var owner int64
+				err := tx.QueryRow(r.Context(), `SELECT person_id FROM vehicles WHERE id=$1
+					AND category_id=$2 AND updated_at=$3 AND NOT archived
+					AND status IN ('stored','reserved') FOR SHARE`,
+					v.VehicleID, c.CategoryID, v.updatedAt).Scan(&owner)
+				if errors.Is(err, pgx.ErrNoRows) || (err == nil && owner != v.PersonID) {
+					return errStaleCPI
+				}
+				if err != nil {
+					return err
+				}
 				ct, err := tx.Exec(r.Context(),
 					`INSERT INTO vehicle_rate_changes (vehicle_id, effective_from, rate, previous_rate, index_month, reason, created_by)
 					 VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (vehicle_id, effective_from) DO NOTHING`,
@@ -546,11 +574,18 @@ func (h *Handler) ApplyIndexation(w http.ResponseWriter, r *http.Request) {
 				changed++
 				if notify {
 					var email, name string
-					if err := tx.QueryRow(r.Context(), `SELECT btrim(email), trim(first_name || ' ' || last_name) FROM persons WHERE id = $1 AND NOT anonymized`, v.PersonID).Scan(&email, &name); err == nil && email != "" {
-						ref, pid := v.VehicleID, v.PersonID
+					err := tx.QueryRow(r.Context(), `SELECT btrim(email), trim(first_name || ' ' || last_name) FROM persons WHERE id = $1 AND NOT anonymized FOR SHARE`, owner).Scan(&email, &name)
+					if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+						return err
+					}
+					if email != "" {
+						ref, pid := v.VehicleID, owner
 						if _, err := enqueueMail(r.Context(), tx, outboxRow{Kind: "price_change", RefID: &ref, PersonID: &pid, Recipient: email,
 							Subject: "Preisanpassung ab " + v.EffectiveFrom.Format("02.01.2006"),
 							Body:    priceChangeBody(name, v, plan.Month, seller)}); err != nil {
+							if errors.Is(err, errMailNoAddress) {
+								continue
+							}
 							return err
 						}
 						mails++
@@ -571,6 +606,10 @@ func (h *Handler) ApplyIndexation(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("Wertsicherung VPI %s angewendet: %d Tarife, %d Gefährte, %d Mitteilungen",
 				month.Format("01/2006"), cats, changed, mails))
 	})
+	if errors.Is(err, errStaleCPI) || isRetryableTxError(err) {
+		writeError(w, http.StatusConflict, "Die Tarif- oder Gefährtdaten haben sich geändert. Bitte die Vorschau neu laden.")
+		return
+	}
 	if err != nil {
 		serverError(w, r, "could not apply", err)
 		return

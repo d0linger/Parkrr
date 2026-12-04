@@ -85,7 +85,7 @@ test('Serviceaufgaben: fällig, erledigt mit Abrechnung und Rückgängig; Ladevo
   await row.getByRole('button', { name: /Erledigt \+ 15,00 € abrechnen/ }).click();
   await expect.poll(() => calls[0]).toEqual(['done', { vehicle_id: 1, bill: true }]);
   await page.getByRole('button', { name: 'Rückgängig' }).click();
-  await expect.poll(() => calls.map(c => c[0])).toEqual(['done', 'undo', 'charge-del']);
+  await expect.poll(() => calls.map(c => c[0])).toEqual(['done', 'undo']);
 
   await page.getByRole('button', { name: '„Erhaltungsladung prüfen“ anlegen' }).click();
   const dlg = page.locator('#modal');
@@ -93,8 +93,8 @@ test('Serviceaufgaben: fällig, erledigt mit Abrechnung und Rückgängig; Ladevo
   await expect(dlg.locator('#f_scope')).toHaveValue('power');
   await expect(dlg.locator('#f_vehicle_id')).toBeHidden();
   await page.locator('#modal-submit').click();
-  await expect.poll(() => calls.length).toBe(4);
-  expect(calls[3][1]).toMatchObject({ title: 'Erhaltungsladung prüfen', scope: 'power', interval_days: 30, vehicle_id: null, category_id: null, active: true });
+  await expect.poll(() => calls.length).toBe(3);
+  expect(calls[2][1]).toMatchObject({ title: 'Erhaltungsladung prüfen', scope: 'power', interval_days: 30, vehicle_id: null, category_id: null, active: true });
 });
 
 test('Schlüsselbuch: frei ausgeben, ausgegebene zurücknehmen; Heute-Liste meldet fällige Serviceaufgaben', async ({ page }) => {

@@ -291,7 +291,9 @@ var auditIgnoredPerFunc = map[string]map[string]bool{
 	// (PRT-03), geschwärzt wird genau sie.
 	// note (access_media_loans, Ausbau 34): die Freitext-Notiz zur Ausgabe eines
 	// Schlüssels kann Personenbezug tragen und gehört in dieselbe Klasse.
-	"AnonymizePerson": {"revoked": true, "payload": true, "recipients": true, "sent_to": true, "error": true, "note": true},
+	// Mail subjects and the link identifying their customer are erased together.
+	// Copying either old value into the audit record would preserve the association.
+	"AnonymizePerson": {"revoked": true, "payload": true, "recipients": true, "sent_to": true, "error": true, "note": true, "subject": true, "person_id": true},
 }
 
 // TestAuditDiffsCoverEveryWrittenColumn fails when a handler records field changes

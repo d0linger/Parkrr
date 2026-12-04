@@ -104,7 +104,7 @@ func parseCamt053(data []byte) ([]bankTx, int, error) {
 			if status == "" {
 				status = strings.TrimSpace(e.Sts.Text)
 			}
-			if strings.TrimSpace(e.CdtDbtInd) != "CRDT" || (status != "" && status != "BOOK") {
+			if strings.TrimSpace(e.CdtDbtInd) != "CRDT" || status != "BOOK" {
 				skipped++
 				continue
 			}
@@ -133,9 +133,6 @@ func parseCamt053(data []byte) ([]bankTx, int, error) {
 					return nil, 0, camtError(fmt.Sprintf("Buchung %d ohne gültigen Betrag", ei+1))
 				}
 				ccy := strings.TrimSpace(amt.Ccy)
-				if ccy == "" {
-					ccy = "EUR"
-				}
 				if ccy != "EUR" {
 					return nil, 0, camtError(fmt.Sprintf("Buchung %d: Nur Gutschriften in EUR können zugeordnet werden", ei+1))
 				}

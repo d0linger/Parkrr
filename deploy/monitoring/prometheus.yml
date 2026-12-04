@@ -14,8 +14,8 @@ scrape_configs:
         labels:
           service: parkrr
     # If you set PARKRR_METRICS_TOKEN on the app, uncomment the block below and
-    # write the same token into deploy/monitoring/metrics_token (one line, no
-    # newline) so Prometheus sends it as a Bearer credential:
+    # mount its private file from PARKRR_METRICS_TOKEN_FILE outside the checkout
+    # so Prometheus sends it as a Bearer credential:
     # authorization:
     #   type: Bearer
     #   credentials_file: /etc/prometheus/metrics_token

@@ -11,6 +11,7 @@ import (
 
 	"github.com/preining/parkrr/internal/database"
 	"github.com/preining/parkrr/internal/handlers"
+	"github.com/preining/parkrr/internal/mail"
 )
 
 // Der automatische Rechnungslauf (Hundert 16) nutzt DENSELBEN Handler wie der
@@ -83,6 +84,7 @@ func ownInvoiceDB(t *testing.T, dbName string) (context.Context, *pgxpool.Pool, 
 
 func TestAutoInvoiceRunIsIdempotent(t *testing.T) {
 	ctx, pool, h := ownInvoiceDB(t, "parkrr_autoinvoice_test")
+	h.Mail = mail.New(mail.Config{Host: "smtp.example.invalid"})
 
 	// Verkäufer-Pflichtangaben (§11), sonst bricht der Lauf per 422 ab.
 	if _, err := pool.Exec(ctx, `
@@ -92,7 +94,7 @@ func TestAutoInvoiceRunIsIdempotent(t *testing.T) {
 	}
 	var pid int64
 	if err := pool.QueryRow(ctx,
-		`INSERT INTO persons (first_name, last_name, address) VALUES ('Auto','RunSeed','Testweg 2, Graz') RETURNING id`).Scan(&pid); err != nil {
+		`INSERT INTO persons (first_name, last_name, address, email) VALUES ('Auto','RunSeed','Testweg 2, Graz','auto@example.invalid') RETURNING id`).Scan(&pid); err != nil {
 		t.Fatalf("person: %v", err)
 	}
 	if _, err := pool.Exec(ctx,
@@ -108,15 +110,33 @@ func TestAutoInvoiceRunIsIdempotent(t *testing.T) {
 		return n
 	}
 
-	runAutoInvoice(pool, h)
+	if _, err := pool.Exec(ctx, `UPDATE mail_automation SET auto_send_invoices=true WHERE id=1;
+		ALTER TABLE mail_outbox ADD CONSTRAINT fixture_queue_failure CHECK (kind <> 'invoice')`); err != nil {
+		t.Fatal(err)
+	}
+	if runAutoInvoice(t.Context(), pool, h) || countInvoices() != 0 {
+		t.Fatal("automatic invoice committed or run marked complete despite failed outbox insert")
+	}
+	if _, err := pool.Exec(ctx, `ALTER TABLE mail_outbox DROP CONSTRAINT fixture_queue_failure`); err != nil {
+		t.Fatal(err)
+	}
+	if !runAutoInvoice(t.Context(), pool, h) {
+		t.Fatal("retry did not complete")
+	}
 	if got := countInvoices(); got != 1 {
 		t.Fatalf("nach dem ersten Lauf: %d Rechnungen, erwartet 1", got)
 	}
 	// Der zweite Lauf DIREKT danach darf nichts erzeugen — die Periodensperre
 	// macht ihn leer. Genau darauf beruht die Neustart-Sicherheit.
-	runAutoInvoice(pool, h)
+	runAutoInvoice(t.Context(), pool, h)
 	if got := countInvoices(); got != 1 {
 		t.Errorf("nach dem zweiten Lauf: %d Rechnungen — der Lauf ist nicht idempotent", got)
+	}
+	var queued int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM mail_outbox m JOIN invoices i ON i.id=m.ref_id
+		WHERE m.kind='invoice' AND m.person_id=$1 AND i.person_id=$1 AND m.status='queued'
+		  AND octet_length(m.attachment)>0`, pid).Scan(&queued); err != nil || queued != 1 {
+		t.Fatalf("invoice deliveries after retry: %d, %v", queued, err)
 	}
 }
 
@@ -161,7 +181,7 @@ func TestAutoInvoiceSkipsIncompletePersonAndKeepsGoing(t *testing.T) {
 		t.Fatalf("charge: %v", err)
 	}
 
-	runAutoInvoice(pool, h)
+	runAutoInvoice(t.Context(), pool, h)
 
 	count := func(pid int64) int {
 		var n int
@@ -201,7 +221,7 @@ func TestMerkerUnterscheidetNieGelaufenVonNichtLesbar(t *testing.T) {
 	ctx, pool, _ := ownInvoiceDB(t, "parkrr_marker_test")
 
 	// 1. Frisch migriert: die Zeile steht, last_run_at ist NULL — noch nie gelaufen.
-	got, err := loadAutoInvoiceLast(pool)
+	got, err := loadAutoInvoiceLast(t.Context(), pool)
 	if err != nil {
 		t.Fatalf("frische Migration darf keinen Fehler liefern: %v", err)
 	}
@@ -211,8 +231,8 @@ func TestMerkerUnterscheidetNieGelaufenVonNichtLesbar(t *testing.T) {
 
 	// 2. Nach einem Lauf: der Zeitpunkt kommt zurueck.
 	want := time.Now().Add(-90 * time.Minute).Truncate(time.Second)
-	saveAutoInvoiceLast(pool, want)
-	got, err = loadAutoInvoiceLast(pool)
+	saveAutoInvoiceLast(t.Context(), pool, want)
+	got, err = loadAutoInvoiceLast(t.Context(), pool)
 	if err != nil {
 		t.Fatalf("nach dem Schreiben: %v", err)
 	}
@@ -226,15 +246,15 @@ func TestMerkerUnterscheidetNieGelaufenVonNichtLesbar(t *testing.T) {
 	if _, err := pool.Exec(ctx, `DELETE FROM auto_invoice_status`); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	got, err = loadAutoInvoiceLast(pool)
+	got, err = loadAutoInvoiceLast(t.Context(), pool)
 	if err != nil {
 		t.Fatalf("fehlende Zeile darf kein Fehler sein: %v", err)
 	}
 	if got != nil {
 		t.Fatalf("fehlende Zeile muss nil sein, war %v", got)
 	}
-	saveAutoInvoiceLast(pool, want)
-	if got, err = loadAutoInvoiceLast(pool); err != nil || got == nil {
+	saveAutoInvoiceLast(t.Context(), pool, want)
+	if got, err = loadAutoInvoiceLast(t.Context(), pool); err != nil || got == nil {
 		t.Fatalf("saveAutoInvoiceLast muss die Zeile neu anlegen (got=%v err=%v)", got, err)
 	}
 
@@ -244,7 +264,7 @@ func TestMerkerUnterscheidetNieGelaufenVonNichtLesbar(t *testing.T) {
 	if _, err := pool.Exec(ctx, `DROP TABLE auto_invoice_status`); err != nil {
 		t.Fatalf("drop: %v", err)
 	}
-	got, err = loadAutoInvoiceLast(pool)
+	got, err = loadAutoInvoiceLast(t.Context(), pool)
 	if err == nil {
 		t.Fatal("unlesbarer Merker muss einen Fehler liefern, nicht schweigen")
 	}

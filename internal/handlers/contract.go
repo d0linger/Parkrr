@@ -3,7 +3,9 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/preining/parkrr/internal/auth"
+	"github.com/preining/parkrr/internal/models"
 )
 
 // Einstellvertrag als PDF, Annahme im Portal (Ausbau 30). Die Vorlage ist versioniert:
@@ -100,36 +103,39 @@ func (h *Handler) SaveContractTemplate(w http.ResponseWriter, r *http.Request) {
 }
 
 // contractFields liefert die Platzhalterwerte für ein Gefährt und dessen Halter.
-func (h *Handler) contractFields(ctx context.Context, vehicleID int64) (map[string]string, int64, error) {
+func (h *Handler) contractFields(ctx context.Context, q rowQuerier, vehicleID int64) (map[string]string, int64, error) {
 	var (
-		pid                                   int64
-		name, addr, label, plate, cat, period string
-		rate                                  float64
-		start                                 time.Time
-		end                                   *time.Time
-		hall, spot                            string
+		pid                               int64
+		name, addr, label, plate, cat     string
+		vehicle                           models.Vehicle
+		category                          models.Category
+		start                             time.Time
+		end                               *time.Time
+		hall, spot, seller, sellerAddress string
 	)
-	err := h.Pool.QueryRow(ctx,
+	err := q.QueryRow(ctx,
 		`SELECT v.person_id, trim(p.first_name || ' ' || p.last_name), p.address,
 		        COALESCE(NULLIF(v.label,''), c.name), v.license_plate, c.name, v.billing_period,
-		        CASE WHEN v.rate <> 0 THEN v.rate WHEN v.billing_period = 'yearly' THEN c.default_yearly_cost ELSE c.default_monthly_cost END,
-		        v.start_date, v.end_date, COALESCE(hl.name, ''), COALESCE(s.label, '')
+		        v.rate, v.cost_override, c.default_monthly_cost, c.default_yearly_cost,
+		        v.start_date, v.end_date, COALESCE(hl.name, ''), COALESCE(s.label, ''), bs.seller_name, bs.seller_address
 		   FROM vehicles v
 		   JOIN persons p ON p.id = v.person_id
 		   JOIN categories c ON c.id = v.category_id
+		   JOIN billing_settings bs ON bs.id = 1
 		   LEFT JOIN spots s ON s.id = v.spot_id
 		   LEFT JOIN halls hl ON hl.id = s.hall_id
 		  WHERE v.id = $1`, vehicleID).
-		Scan(&pid, &name, &addr, &label, &plate, &cat, &period, &rate, &start, &end, &hall, &spot)
+		Scan(&pid, &name, &addr, &label, &plate, &cat, &vehicle.BillingPeriod,
+			&vehicle.Rate, &vehicle.CostOverride, &category.DefaultMonthlyCost, &category.DefaultYearlyCost,
+			&start, &end, &hall, &spot, &seller, &sellerAddress)
 	if err != nil {
 		return nil, 0, err
 	}
-	bs, _ := h.loadBillingSettings(ctx)
 	f := map[string]string{
 		"name": name, "anschrift": strings.TrimSpace(addr), "gefaehrt": label, "kennzeichen": plate, "tarif": cat,
-		"preis": pdfMoney(rate), "abrechnung": map[string]string{"yearly": "jährlich", "monthly": "monatlich"}[period],
+		"preis": pdfMoney(vehicle.EffectiveRateFor(category)), "abrechnung": map[string]string{"yearly": "jährlich", "monthly": "monatlich"}[vehicle.BillingPeriod],
 		"beginn": start.Format("02.01.2006"), "ende": "unbefristet", "halle": hall, "stellplatz": spot,
-		"betreiber": strings.TrimSpace(bs.SellerName), "betreiber_anschrift": strings.TrimSpace(bs.SellerAddress),
+		"betreiber": strings.TrimSpace(seller), "betreiber_anschrift": strings.TrimSpace(sellerAddress),
 		"datum": h.now().Format("02.01.2006"),
 	}
 	if end != nil {
@@ -149,6 +155,10 @@ func fillContract(body string, f map[string]string) string {
 		pairs = append(pairs, "{{"+k+"}}", v, "{{ "+k+" }}", v)
 	}
 	return strings.NewReplacer(pairs...).Replace(body)
+}
+
+func contractPreviewDigest(personID, vehicleID, templateID int64, text string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%d:%s", personID, vehicleID, templateID, text))))
 }
 
 func renderContractPDF(c *contractTemplate, text, stamp string) ([]byte, error) {
@@ -223,15 +233,19 @@ func (h *Handler) serveContract(w http.ResponseWriter, r *http.Request, vehicleI
 		writeError(w, http.StatusNotFound, "Es gibt noch keine Vertragsvorlage")
 		return
 	}
-	f, pid, err := h.contractFields(r.Context(), vehicleID)
+	f, pid, err := h.contractFields(r.Context(), h.Pool, vehicleID)
 	if err != nil || (mustOwner > 0 && pid != mustOwner) {
 		writeError(w, http.StatusNotFound, "Gefährt nicht gefunden")
 		return
 	}
-	data, err := renderContractPDF(c, fillContract(c.Body, f), "")
+	body := fillContract(c.Body, f)
+	data, err := renderContractPDF(c, body, "")
 	if err != nil {
 		serverError(w, r, "pdf failed", err)
 		return
+	}
+	if mustOwner > 0 {
+		w.Header().Set("X-Contract-Preview", contractPreviewDigest(pid, vehicleID, c.ID, body))
 	}
 	writeContractPDF(w, data, "Einstellvertrag-v"+strconv.Itoa(c.Version)+".pdf")
 }
@@ -310,8 +324,9 @@ func (h *Handler) PortalAcceptContract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		VehicleID int64 `json:"vehicle_id"`
-		Version   int   `json:"version"`
+		VehicleID int64  `json:"vehicle_id"`
+		Version   int    `json:"version"`
+		Preview   string `json:"preview"`
 	}
 	if err := decodeJSON(r, &in); err != nil || in.VehicleID <= 0 || in.Version <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -326,22 +341,9 @@ func (h *Handler) PortalAcceptContract(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "Der Vertrag wurde inzwischen geändert. Bitte die neue Fassung lesen.")
 		return
 	}
-	f, owner, err := h.contractFields(r.Context(), in.VehicleID)
-	if err != nil || owner != pid {
-		writeError(w, http.StatusNotFound, "Gefährt nicht gefunden")
-		return
-	}
-	now := h.now()
-	stamp := "Gelesen und angenommen im Kundenzugang am " + now.Format("02.01.2006") + " um " + now.Format("15:04") +
-		" Uhr (Vorlage Version " + strconv.Itoa(c.Version) + ")."
-	data, err := renderContractPDF(c, fillContract(c.Body, f), stamp)
-	if err != nil {
-		serverError(w, r, "pdf failed", err)
-		return
-	}
-	fileName := "Einstellvertrag-v" + strconv.Itoa(c.Version) + "-" + safeFileWord(f["gefaehrt"]) + "-" + now.Format("2006-01-02") + ".pdf"
 	var accID int64
-	var dup, revoked, outdated bool
+	var now time.Time
+	var dup, revoked, outdated, wrongVehicle bool
 	err = pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(r.Context(), `SELECT 1 FROM persons WHERE id = $1 FOR UPDATE`, pid); err != nil {
 			return err
@@ -378,6 +380,19 @@ func (h *Handler) PortalAcceptContract(w http.ResponseWriter, r *http.Request) {
 			outdated = true
 			return nil
 		}
+		f, owner, err := h.contractFields(r.Context(), tx, in.VehicleID)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && owner != pid) {
+			wrongVehicle = true
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		body := fillContract(c.Body, f)
+		if contractPreviewDigest(pid, in.VehicleID, c.ID, body) != in.Preview {
+			outdated = true
+			return nil
+		}
 		var exists bool
 		if err := tx.QueryRow(r.Context(),
 			`SELECT EXISTS(SELECT 1 FROM contract_acceptances WHERE person_id = $1 AND vehicle_id = $2 AND template_id = $3)`,
@@ -388,6 +403,14 @@ func (h *Handler) PortalAcceptContract(w http.ResponseWriter, r *http.Request) {
 			dup = true
 			return nil
 		}
+		now = h.now()
+		stamp := "Gelesen und angenommen im Kundenzugang am " + now.Format("02.01.2006") + " um " + now.Format("15:04") +
+			" Uhr (Vorlage Version " + strconv.Itoa(c.Version) + ")."
+		data, err := renderContractPDF(c, body, stamp)
+		if err != nil {
+			return err
+		}
+		fileName := "Einstellvertrag-v" + strconv.Itoa(c.Version) + "-" + safeFileWord(f["gefaehrt"]) + "-" + now.Format("2006-01-02") + ".pdf"
 		var attID int64
 		if err := tx.QueryRow(r.Context(),
 			`INSERT INTO attachments (person_id, owner_person_id, filename, content_type, byte_size, data)
@@ -404,6 +427,10 @@ func (h *Handler) PortalAcceptContract(w http.ResponseWriter, r *http.Request) {
 	}
 	if revoked {
 		writeError(w, http.StatusNotFound, "Link ungültig oder abgelaufen")
+		return
+	}
+	if wrongVehicle {
+		writeError(w, http.StatusNotFound, "Gefährt nicht gefunden")
 		return
 	}
 	if outdated {

@@ -291,6 +291,14 @@ func TestVehicleDimensions(t *testing.T) {
 	if !ok {
 		t.Fatalf("placed vehicle should carry its height in the plan: %+v", plan.Spots)
 	}
+	edit := httptest.NewRecorder()
+	h.SetVehicleDimensions(edit, idReq(http.MethodPut, "/api/vehicles/x/dimensions", vid, []byte(`{"height_m":1.7}`)))
+	var oldHeight float64
+	err := h.Pool.QueryRow(t.Context(), `SELECT (changes #>> '{height_m,old}')::float8 FROM audit_log
+		WHERE entity='vehicle' AND entity_id=$1 AND summary='updated dimensions' ORDER BY id DESC LIMIT 1`, vid).Scan(&oldHeight)
+	if edit.Code != http.StatusOK || err != nil || oldHeight != 1.5 {
+		t.Fatalf("dimension edit status=%d, prior height=%v, error=%v", edit.Code, oldHeight, err)
+	}
 	// Out-of-range height → 400.
 	bad, _ := json.Marshal(map[string]any{"height_m": 99})
 	brec := httptest.NewRecorder()

@@ -10,8 +10,7 @@ if (!LIVE_READY && process.env.PARKRR_E2E_REQUIRE_LIVE === '1') {
   throw new Error('PARKRR_E2E_REQUIRE_LIVE=1, but the live scenario needs PARKRR_E2E_ISOLATED=1 and PARKRR_BASE_URL localhost:18099 or :18101');
 }
 test.skip(!LIVE_READY, 'Requires an explicitly disposable app on localhost:18099 or localhost:18101');
-// The service worker would fetch the bare URLs for its offline shell; this test is
-// about what the page itself loads.
+// Observe requests from the page itself, independently of offline precaching.
 test.use({ serviceWorkers: 'block' });
 
 // app.js used to import its modules by bare URL. A cache (the browser's, a reverse

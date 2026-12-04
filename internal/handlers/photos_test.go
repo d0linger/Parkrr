@@ -112,6 +112,9 @@ func TestPhotoUploadRoundTrip(t *testing.T) {
 	greq.SetPathValue("id", strconv.FormatInt(photoID, 10))
 	grec := httptest.NewRecorder()
 	h.GetPhoto(grec, greq)
+	if got := grec.Header().Get("Cache-Control"); got != "private, no-store" {
+		t.Errorf("photo cache policy = %q", got)
+	}
 	if grec.Code != http.StatusOK {
 		t.Fatalf("get: %d", grec.Code)
 	}

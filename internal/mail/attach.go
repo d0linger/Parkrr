@@ -50,8 +50,7 @@ func (s *smtpSender) SendWithAttachments(ctx context.Context, to []string, subje
 // SendWithAttachments protokolliert wie Send; der Anhang selbst kommt nicht ins Protokoll.
 func (l *loggingSender) SendWithAttachments(ctx context.Context, to []string, subject, body string, atts []Attachment) error {
 	err := SendAll(ctx, l.inner, to, subject, body, atts)
-	rcpts := cleanAddrs(to)
-	l.log(rcpts, subject, err == nil, redactErr(err, append(rcpts, to...)))
+	l.record(ctx, to, subject, err)
 	return err
 }
 

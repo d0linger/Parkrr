@@ -24,13 +24,14 @@ const SHELL = [
 ];
 
 self.addEventListener('install', (event) => {
-    event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+    // Let existing tabs finish with their worker and its exact asset versions.
+    event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)));
 });
 
 self.addEventListener('activate', (event) => {
     event.waitUntil(
         caches.keys().then((keys) =>
-            Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
+            Promise.all(keys.filter((k) => k.startsWith('parkrr-') && k !== CACHE).map((k) => caches.delete(k)))
         ).then(() => self.clients.claim())
     );
 });
@@ -41,7 +42,7 @@ self.addEventListener('fetch', (event) => {
     const url = new URL(request.url);
 
     // Never cache API calls or dynamic status endpoints – always go to the network,
-    // so they never enter the cache nor use the ignoreSearch offline fallback below.
+    // so they never enter the cache or use the offline fallback below.
     // /ical/ is a revocable capability link: a cached copy would outlive revocation.
     // Matched on the DECODED path, as the server routes it: /%69cal/… is /ical/….
     let path = url.pathname;
@@ -66,14 +67,14 @@ self.addEventListener('fetch', (event) => {
                 event.waitUntil(caches.open(CACHE).then((c) => c.put(request, copy)).catch(() => {}));
             }
             return res;
-            // ignoreSearch: a fingerprinted request (/js/app.js?v=hash) still matches the
-            // precached unfingerprinted entry, so offline serves the assets it precached.
-        }).catch(() => caches.match(request, { ignoreSearch: true }).then((cached) => {
+        }).catch(async () => {
+            const cache = await caches.open(CACHE);
+            const cached = await cache.match(request);
             if (cached) return cached;
             // Only fall back to the app shell for navigations; a failed sub-resource
             // (image/script/API) must not receive the HTML shell.
-            if (request.mode === 'navigate') return caches.match('/');
+            if (request.mode === 'navigate') return await cache.match('/') || Response.error();
             return Response.error();
-        }))
+        })
     );
 });

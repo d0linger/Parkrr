@@ -65,6 +65,14 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Validate patched PostgreSQL 18 build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: Dockerfile.postgres
+          platforms: linux/amd64,linux/arm64
+          push: false
+
   # Quality gate for anything that will be PUBLISHED: the image is pushed only if
   # the code vets, the full race-enabled test suite passes, and govulncheck finds
   # no reachable vulnerability. Publishing used to run independently of CI, so a red
@@ -132,7 +140,7 @@ jobs:
   # ONLY after the gate above is green, so a failing commit can't replace the image.
   publish:
     name: Build & Push (linux/amd64, linux/arm64)
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)
     needs: gates
     runs-on: ubuntu-latest
     permissions:
@@ -223,11 +231,25 @@ jobs:
             VERSION=${{ github.sha }}
           platforms: linux/amd64,linux/arm64
           push: true
+          sbom: true
           no-cache-filters: runtime
           tags: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}:candidate-${{ github.run_id }}-${{ github.run_attempt }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Build patched database candidate
+        id: database
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: Dockerfile.postgres
+          platforms: linux/amd64,linux/arm64
+          push: true
+          sbom: true
+          no-cache-filters: database
+          tags: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}:db18-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          labels: ${{ steps.meta.outputs.labels }}
 
       - name: Install pinned Trivy
         shell: bash
@@ -243,33 +265,86 @@ jobs:
           tar -xzf "$RUNNER_TEMP/trivy.tar.gz" \
             -C "$RUNNER_TEMP/parkrr-trivy" trivy
 
-      - name: Scan shipped digest on both architectures
+      - name: Scan both candidate digests on both architectures
+        shell: bash
+        env:
+          IMAGE_REF: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}@${{ steps.candidate.outputs.digest }}
+          DATABASE_REF: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}@${{ steps.database.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/parkrr-release"
+          printf 'app=%s\ndb=%s\nrevision=%s\n' "$IMAGE_REF" "$DATABASE_REF" "$GITHUB_SHA" > "$RUNNER_TEMP/parkrr-release/images.txt"
+          status=0
+          for component in app db; do
+            ref="$IMAGE_REF"
+            if [[ "$component" == db ]]; then ref="$DATABASE_REF"; fi
+            for arch in amd64 arm64; do
+              report="$RUNNER_TEMP/parkrr-release/$component-$arch-packages.json"
+              "$RUNNER_TEMP/parkrr-trivy/trivy" image --image-src remote \
+                --platform "linux/$arch" --scanners vuln --list-all-pkgs \
+                --format json --output "$report" "$ref"
+              jq -e '[.Results[]?.Vulnerabilities[]? |
+                select((.FixedVersion // "") != "" and (.Severity == "HIGH" or .Severity == "CRITICAL"))] |
+                length == 0' "$report" >/dev/null || status=1
+              docker run --rm --interactive --platform "linux/$arch" --read-only --network none \
+                --entrypoint /bin/sh "$ref" -s -- "$component" < scripts/check-alpine-fixes.sh |
+                tee "$RUNNER_TEMP/parkrr-release/$component-$arch-version-checks.txt" || status=1
+            done
+          done
+          exit "$status"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+
+      - name: Verify the shipped Go binaries and OCI revisions
         shell: bash
         env:
           IMAGE_REF: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}@${{ steps.candidate.outputs.digest }}
         run: |
           set -euo pipefail
-          for platform in linux/amd64 linux/arm64; do
-            "$RUNNER_TEMP/parkrr-trivy/trivy" image \
-              --image-src remote \
-              --platform "$platform" \
-              --scanners vuln \
-              --exit-code 1 \
-              --ignore-unfixed \
-              --severity HIGH,CRITICAL \
-              "$IMAGE_REF"
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          expected_go=$(awk '$1 == "toolchain" {print $2}' go.mod)
+          for arch in amd64 arm64; do
+            docker pull --platform "linux/$arch" "$IMAGE_REF"
+            cid=$(docker create --platform "linux/$arch" "$IMAGE_REF")
+            trap 'docker rm -f "$cid" >/dev/null' EXIT
+            binary="$RUNNER_TEMP/parkrr-$arch"
+            docker cp "$cid:/app/parkrr" "$binary"
+            revision=$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$cid")
+            test "$revision" = "$GITHUB_SHA"
+            test "$(go version "$binary" | awk '{print $NF}')" = "$expected_go"
+            go version -m "$binary" > "$RUNNER_TEMP/parkrr-release/$arch-build.txt"
+            govulncheck -mode=binary "$binary" | tee "$RUNNER_TEMP/parkrr-release/$arch-go-advisories.txt"
+            docker rm "$cid" >/dev/null
+            trap - EXIT
           done
+
+      - name: Retain release verification evidence
+        if: always() && steps.candidate.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-verification-${{ github.sha }}
+          path: ${{ runner.temp }}/parkrr-release/
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Promote scanned digest to release tags
         shell: bash
         env:
           IMAGE_REF: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}@${{ steps.candidate.outputs.digest }}
+          DATABASE_REF: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}@${{ steps.database.outputs.digest }}
           METADATA_JSON: ${{ steps.meta.outputs.json }}
         run: |
           set -euo pipefail
           tags=()
+          database_tags=()
           while IFS= read -r tag; do
-            [[ -n "$tag" ]] && tags+=(--tag "$tag")
+            if [[ -n "$tag" ]]; then
+              tags+=(--tag "$tag")
+              database_tags+=(--tag "${tag%:*}:db18-${tag##*:}")
+            fi
           done < <(jq -r '.tags[]' <<< "$METADATA_JSON")
           ((${#tags[@]} > 0))
+          docker buildx imagetools create "${database_tags[@]}" "$DATABASE_REF"
           docker buildx imagetools create "${tags[@]}" "$IMAGE_REF"

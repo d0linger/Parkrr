@@ -66,8 +66,8 @@ By default `/metrics` is not registered until a token is set (the app fails
 closed). To scrape it:
 
 1. Set `PARKRR_METRICS_TOKEN=<secret>` on the app (see `docker-compose.yml`).
-2. Write the same secret (one line, no trailing newline) to
-   `deploy/monitoring/metrics_token`.
+2. Write the same secret to a private file outside the checkout, readable by
+   Prometheus, and set `PARKRR_METRICS_TOKEN_FILE` to its absolute path.
 3. Uncomment the `authorization:` block in `prometheus.yml` and the matching
    volume mount in `docker-compose.monitoring.yml`, then recreate the stack.
 

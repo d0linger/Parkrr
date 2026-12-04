@@ -2,9 +2,94 @@ package mail
 
 import (
 	"context"
+	"io"
+	"net"
+	"net/textproto"
 	"strings"
 	"testing"
+	"time"
 )
+
+// Begin one delivery to a loopback relay. The test controls every server reply.
+func startLocalDelivery(t *testing.T, mode string) (net.Conn, context.CancelFunc, <-chan error) {
+	t.Helper()
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	if err := listener.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	s := New(Config{Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port,
+		TLS: mode, From: "sender@example.test", Timeout: time.Minute})
+	result := make(chan error, 1)
+	go func() { result <- s.Send(ctx, []string{"recipient@example.test"}, "test", "body") }()
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if err := conn.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	return conn, cancel, result
+}
+
+func TestSMTPStopsOnCancellation(t *testing.T) {
+	for _, mode := range []string{"starttls", "tls"} {
+		t.Run(mode, func(t *testing.T) {
+			_, cancel, result := startLocalDelivery(t, mode)
+			cancel() // relay withholds the greeting or the TLS handshake
+			select {
+			case err := <-result:
+				if err == nil {
+					t.Fatal("canceled delivery reported success")
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("SMTP delivery continued after cancellation")
+			}
+		})
+	}
+}
+
+func TestSMTPAcceptedMessageSurvivesRelayDisconnect(t *testing.T) {
+	conn, _, result := startLocalDelivery(t, "none")
+	relay := textproto.NewConn(conn)
+	if err := relay.PrintfLine("220 localhost ESMTP"); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"EHLO ", "MAIL FROM:", "RCPT TO:", "DATA"} {
+		line, err := relay.ReadLine()
+		if err != nil || !strings.HasPrefix(line, command) {
+			t.Fatalf("expected %q, read %q (%v)", command, line, err)
+		}
+		response := "250 OK"
+		if command == "DATA" {
+			response = "354 Start mail input"
+		}
+		if err := relay.PrintfLine("%s", response); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := io.Copy(io.Discard, relay.DotReader()); err != nil {
+		t.Fatal(err)
+	}
+	if err := relay.PrintfLine("250 accepted"); err != nil {
+		t.Fatal(err)
+	}
+	// Withhold the QUIT reply after acknowledging delivery.
+	if line, err := relay.ReadLine(); err != nil || line != "QUIT" {
+		t.Fatalf("expected QUIT, read %q (%v)", line, err)
+	}
+	_ = relay.Close()
+	if err := <-result; err != nil {
+		t.Fatalf("accepted mail would be retried: %v", err)
+	}
+}
 
 func TestDisabledSender(t *testing.T) {
 	s := New(Config{}) // no host

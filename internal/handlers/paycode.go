@@ -99,7 +99,7 @@ func (h *Handler) serveInvoicePayQR(w http.ResponseWriter, iv invoice) {
 	}
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "private, max-age=60")
+	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Disposition", "inline")
 	_, _ = w.Write(pngBytes)
 }

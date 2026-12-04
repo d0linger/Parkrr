@@ -23,13 +23,22 @@ import (
 // personExportTables aufgeführt, ein Test hält die Liste vollständig.
 
 // personExportSection ist eine JSON-Datei im Paket. SQL liefert genau ein jsonb-Array.
-// $1 ist die Person und $2 ihre Gefährte; filtert eine Abfrage NUR nach Gefährten, ist
-// $1 die Liste der Gefährte (ein ungenutzter Parameter hätte für Postgres keinen Typ).
 type personExportSection struct {
 	File  string
 	Table string
 	SQL   string
 }
+
+// Migration 076 backfilled vehicle documents from the owner on upgrade day.
+// Migration 077 began after 076 committed, so rows created after that timestamp
+// have an insertion-time snapshot. A missing migration record fails closed.
+const recordedOwnerSince = `(SELECT applied_at FROM schema_migrations WHERE version='077_billing_fixes.sql')`
+
+const recordedHandovers = `(SELECT * FROM handover_protocols WHERE created_at > ` + recordedOwnerSince + `)`
+const recordedAttachments = `(SELECT * FROM attachments WHERE person_id IS NOT NULL OR created_at > ` + recordedOwnerSince + `)`
+const attachmentBelongsToPerson = `(person_id=$1 OR (person_id IS NULL AND owner_person_id=$1))`
+const recordedPhotos = `(SELECT ph.* FROM vehicle_photos ph WHERE ph.handover_id IS NULL OR EXISTS
+	(SELECT 1 FROM ` + recordedHandovers + ` ho WHERE ho.id=ph.handover_id AND ho.person_id=ph.owner_person_id))`
 
 // Spalten mit Geheimnissen oder Binärdaten fehlen im JSON (to_jsonb(t) - '…'); die
 // Binärdaten (Fotos, Anhänge, PDFs) liegen als eigene Dateien im Paket.
@@ -43,30 +52,47 @@ var personExportSections = []personExportSection{
 	{"rechnungen.json", "invoices", `SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]') FROM invoices t WHERE t.person_id = $1`},
 	{"rechnungspositionen.json", "invoice_items", `SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.invoice_id, t.pos), '[]') FROM invoice_items t WHERE t.invoice_id IN (SELECT id FROM invoices WHERE person_id = $1)`},
 	{"zahlungserinnerungen.json", "invoice_reminders", `SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]') FROM invoice_reminders t WHERE t.invoice_id IN (SELECT id FROM invoices WHERE person_id = $1)`},
-	{"uebergaben.json", "handover_protocols", `SELECT COALESCE(jsonb_agg(to_jsonb(t) - 'signature' || jsonb_build_object('hat_unterschrift', t.signature IS NOT NULL) ORDER BY t.id), '[]') FROM handover_protocols t WHERE t.person_id = $1`},
-	{"fotos.json", "vehicle_photos", `SELECT COALESCE(jsonb_agg(to_jsonb(t) - 'data' ORDER BY t.id), '[]') FROM vehicle_photos t WHERE t.vehicle_id = ANY($1)`},
-	{"anhaenge.json", "attachments", `SELECT COALESCE(jsonb_agg(to_jsonb(t) - 'data' ORDER BY t.id), '[]') FROM attachments t WHERE t.owner_person_id = $1 OR t.person_id = $1`},
+	{"uebergaben.json", "handover_protocols", `SELECT COALESCE(jsonb_agg(to_jsonb(t) - 'signature' || jsonb_build_object('hat_unterschrift', t.signature IS NOT NULL) ORDER BY t.id), '[]') FROM ` + recordedHandovers + ` t WHERE t.person_id = $1`},
+	{"fotos.json", "vehicle_photos", `SELECT COALESCE(jsonb_agg(to_jsonb(t) - 'data' ORDER BY t.id), '[]') FROM ` + recordedPhotos + ` t WHERE t.owner_person_id = $1`},
+	{"anhaenge.json", "attachments", `SELECT COALESCE(jsonb_agg(to_jsonb(t) - 'data' ORDER BY t.id), '[]') FROM ` + recordedAttachments + ` t WHERE ` + attachmentBelongsToPerson},
 	{"kundenwuensche.json", "portal_requests", `SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]') FROM portal_requests t WHERE t.person_id = $1`},
 	{"kundenzugang.json", "self_service_tokens", `SELECT COALESCE(jsonb_agg(to_jsonb(t) - 'token_hash' ORDER BY t.id), '[]') FROM self_service_tokens t WHERE t.person_id = $1`},
 	{"stellplatz_verlauf.json", "spot_occupancy_history", `SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]') FROM spot_occupancy_history t WHERE t.person_id = $1`},
 	{"mail_warteschlange.json", "mail_outbox", `SELECT COALESCE(jsonb_agg(to_jsonb(t) - 'attachment' ORDER BY t.id), '[]') FROM mail_outbox t WHERE t.person_id = $1`},
 	{"zugangsmittel.json", "access_media_loans", `SELECT COALESCE(jsonb_agg(to_jsonb(t) || jsonb_build_object('art', m.kind, 'nummer', m.label) ORDER BY t.id), '[]') FROM access_media_loans t JOIN access_media m ON m.id = t.medium_id WHERE t.person_id = $1`},
-	{"kautionen.json", "deposits", `SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]') FROM deposits t WHERE t.person_id = $1`},
+	{"kautionen.json", "deposits", `SELECT COALESCE(jsonb_agg(to_jsonb(t) - 'idempotency_actor' - 'idempotency_key' - 'request_fingerprint' ORDER BY t.id), '[]') FROM deposits t WHERE t.person_id = $1`},
 	{"kontobuchungen.json", "bank_transactions", `SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]') FROM bank_transactions t WHERE t.person_id = $1`},
 	{"vertragsannahmen.json", "contract_acceptances", `SELECT COALESCE(jsonb_agg(to_jsonb(t) || jsonb_build_object('version', c.version, 'titel', c.title) ORDER BY t.id), '[]') FROM contract_acceptances t JOIN contract_templates c ON c.id = t.template_id WHERE t.person_id = $1`},
 	{"warteliste.json", "waitlist", `SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]') FROM waitlist t WHERE t.person_id = $1`},
-	{"status_verlauf.json", "vehicle_status_history", `SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]') FROM vehicle_status_history t WHERE t.vehicle_id = ANY($1)`},
-	{"serviceaufgaben.json", "service_task_log", `SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]') FROM service_task_log t WHERE t.vehicle_id = ANY($1)`},
-	{"ruhezeiten.json", "vehicle_pauses", `SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]') FROM vehicle_pauses t WHERE t.vehicle_id = ANY($1)`},
-	{"preisaenderungen.json", "vehicle_rate_changes", `SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]') FROM vehicle_rate_changes t WHERE t.vehicle_id = ANY($1)`},
-	{"vertragsende_hinweise.json", "contract_end_notices", `SELECT COALESCE(jsonb_agg(to_jsonb(t)), '[]') FROM contract_end_notices t WHERE t.vehicle_id = ANY($1)`},
-	{"aenderungsprotokoll.json", "audit_log", `SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]') FROM audit_log t
-		WHERE (t.entity = 'person' AND t.entity_id = $1) OR (t.entity = 'vehicle' AND t.entity_id = ANY($2))`},
+	{"status_verlauf.json", "vehicle_status_history", `SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]') FROM vehicle_status_history t WHERE t.owner_person_id = $1`},
+	{"serviceaufgaben.json", "service_task_log", `SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]') FROM service_task_log t WHERE t.owner_person_id = $1`},
+	{"ruhezeiten.json", "vehicle_pauses", `SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]') FROM vehicle_pauses t WHERE t.owner_person_id = $1`},
+	{"preisaenderungen.json", "vehicle_rate_changes", `SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]') FROM vehicle_rate_changes t WHERE t.owner_person_id = $1`},
+	{"vertragsende_hinweise.json", "contract_end_notices", `SELECT COALESCE(jsonb_agg(to_jsonb(t)), '[]') FROM contract_end_notices t WHERE t.owner_person_id = $1`},
+	{"aenderungsprotokoll.json", "audit_log", `WITH events AS (
+		SELECT a AS entry,
+		       COALESCE(a.vehicle_owner_id::text, a.changes #>> '{person_id,new}') AS next_owner,
+		       COALESCE(a.vehicle_previous_owner_id::text, a.changes #>> '{person_id,old}') AS prior_owner
+		FROM audit_log a
+		WHERE (a.entity='person' AND a.entity_id=$1) OR
+		      (a.entity='vehicle' AND a.entity_id IS NOT NULL AND (a.vehicle_owner_id=$1 OR a.vehicle_previous_owner_id=$1
+		          OR (a.vehicle_owner_id IS NULL AND a.vehicle_previous_owner_id IS NULL AND
+		             (a.changes #>> '{person_id,new}' = ($1::bigint)::text OR a.changes #>> '{person_id,old}' = ($1::bigint)::text))))
+	)
+	SELECT COALESCE(jsonb_agg(
+		(to_jsonb(entry) - 'vehicle_owner_id' - 'vehicle_previous_owner_id') ||
+		CASE WHEN (entry).entity='vehicle' AND prior_owner <> next_owner THEN
+			jsonb_build_object('summary', 'Halterwechsel', 'changes', (
+				SELECT jsonb_object_agg(k, jsonb_build_object(side, v->side))
+				FROM jsonb_each((entry).changes) AS fields(k, v)
+				CROSS JOIN LATERAL (SELECT CASE WHEN next_owner=($1::bigint)::text THEN 'new' ELSE 'old' END AS side) projection
+			))
+		ELSE '{}'::jsonb END ORDER BY (entry).id), '[]') FROM events`},
 }
 
 // personExportTables nennt die Tabellen, die das Paket abdeckt — für den Vollständigkeitstest.
 func personExportTables() []string {
-	out := []string{"mail_log"} // per Adresse, siehe exportMailLog
+	out := []string{"mail_log"}
 	for _, s := range personExportSections {
 		out = append(out, s.Table)
 	}
@@ -81,17 +107,12 @@ func (h *Handler) PersonDataExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	var first, last, email string
-	if err := h.Pool.QueryRow(ctx, `SELECT first_name, last_name, email FROM persons WHERE id = $1`, id).Scan(&first, &last, &email); err != nil {
+	var first, last string
+	if err := h.Pool.QueryRow(ctx, `SELECT first_name, last_name FROM persons WHERE id = $1`, id).Scan(&first, &last); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "person not found")
 			return
 		}
-		serverError(w, r, "query failed", err)
-		return
-	}
-	var vehicleIDs []int64
-	if err := h.Pool.QueryRow(ctx, `SELECT COALESCE(array_agg(id ORDER BY id), '{}') FROM vehicles WHERE person_id = $1`, id).Scan(&vehicleIDs); err != nil {
 		serverError(w, r, "query failed", err)
 		return
 	}
@@ -103,14 +124,7 @@ func (h *Handler) PersonDataExport(w http.ResponseWriter, r *http.Request) {
 	counts := map[string]int{}
 	for _, s := range personExportSections {
 		var raw json.RawMessage
-		args := []any{id}
-		switch {
-		case strings.Contains(s.SQL, "$2"):
-			args = append(args, vehicleIDs)
-		case strings.Contains(s.SQL, "ANY($1)"):
-			args = []any{vehicleIDs}
-		}
-		if err := h.Pool.QueryRow(ctx, s.SQL, args...).Scan(&raw); err != nil {
+		if err := h.Pool.QueryRow(ctx, s.SQL, id).Scan(&raw); err != nil {
 			serverError(w, r, "export failed: "+s.Table, err)
 			return
 		}
@@ -120,7 +134,7 @@ func (h *Handler) PersonDataExport(w http.ResponseWriter, r *http.Request) {
 		pretty, _ := json.MarshalIndent(rows, "", "  ")
 		add(s.File, pretty)
 	}
-	mails, err := h.exportMailLog(ctx, id, email)
+	mails, err := h.exportMailLog(ctx, id)
 	if err != nil {
 		serverError(w, r, "export failed: mail_log", err)
 		return
@@ -129,7 +143,7 @@ func (h *Handler) PersonDataExport(w http.ResponseWriter, r *http.Request) {
 	mailJSON, _ := json.MarshalIndent(mails, "", "  ")
 	add("mail_protokoll.json", mailJSON)
 
-	if err := h.exportBinaries(r, id, vehicleIDs, add); err != nil {
+	if err := h.exportBinaries(r, id, add); err != nil {
 		serverError(w, r, "export failed: files", err)
 		return
 	}
@@ -169,38 +183,17 @@ type exportMail struct {
 	Error      string    `json:"error"`
 }
 
-// exportMailLog: das Mail-Protokoll kennt keine Person, nur Empfänger. Gesucht wird mit
-// denselben Adressen, mit denen die Anonymisierung es leert (personKnownEmails).
-func (h *Handler) exportMailLog(ctx context.Context, personID int64, current string) ([]exportMail, error) {
-	out := []exportMail{}
-	err := pgx.BeginTxFunc(ctx, h.Pool, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		addrs, err := personKnownEmails(ctx, tx, personID, current)
-		if err != nil || len(addrs) == 0 {
-			return err
-		}
-		rows, err := tx.Query(ctx,
-			`SELECT sent_at, recipients, subject, ok, error FROM mail_log
-			  WHERE EXISTS (SELECT 1 FROM unnest(string_to_array(recipients, ',')) AS x
-			                 WHERE lower(btrim(x, E' \t\r\n')) = ANY ($1::text[]))
-			  ORDER BY sent_at, id`, addrs)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var m exportMail
-			if err := rows.Scan(&m.SentAt, &m.Recipients, &m.Subject, &m.OK, &m.Error); err != nil {
-				return err
-			}
-			out = append(out, m)
-		}
-		return rows.Err()
-	})
-	return out, err
+func (h *Handler) exportMailLog(ctx context.Context, personID int64) ([]exportMail, error) {
+	rows, err := h.Pool.Query(ctx,
+		`SELECT sent_at, recipients, subject, ok, error FROM mail_log WHERE person_id=$1 ORDER BY sent_at, id`, personID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[exportMail])
 }
 
 // exportBinaries legt Rechnungs- und Übergabe-PDFs, Fotos und Anhänge ins Paket.
-func (h *Handler) exportBinaries(r *http.Request, personID int64, vehicleIDs []int64, add func(string, []byte)) error {
+func (h *Handler) exportBinaries(r *http.Request, personID int64, add func(string, []byte)) error {
 	ctx := r.Context()
 	safe := func(s string) string {
 		s = strings.Map(func(c rune) rune {
@@ -233,20 +226,20 @@ func (h *Handler) exportBinaries(r *http.Request, personID int64, vehicleIDs []i
 		add("rechnungen/"+safe(iv.Number)+".pdf", pdf)
 	}
 	var handoverIDs []int64
-	if err := h.Pool.QueryRow(ctx, `SELECT COALESCE(array_agg(id ORDER BY id), '{}') FROM handover_protocols WHERE person_id = $1`, personID).Scan(&handoverIDs); err != nil {
+	if err := h.Pool.QueryRow(ctx, `SELECT COALESCE(array_agg(id ORDER BY id), '{}') FROM `+recordedHandovers+` ho WHERE person_id = $1`, personID).Scan(&handoverIDs); err != nil {
 		return err
 	}
 	for _, hid := range handoverIDs {
 		req := httptest.NewRequest(http.MethodGet, "/api/handovers/"+strconv.FormatInt(hid, 10)+"/pdf", nil).WithContext(ctx)
 		req.SetPathValue("id", strconv.FormatInt(hid, 10))
 		rec := httptest.NewRecorder()
-		h.HandoverPDF(rec, req)
+		h.writeHandoverPDF(rec, req, personID)
 		if rec.Code != http.StatusOK {
 			return fmt.Errorf("handover %d: status %d", hid, rec.Code)
 		}
 		add("uebergaben/Uebergabeprotokoll-"+strconv.FormatInt(hid, 10)+".pdf", rec.Body.Bytes())
 	}
-	rows, err := h.Pool.Query(ctx, `SELECT id, content_type, data FROM vehicle_photos WHERE vehicle_id = ANY($1) ORDER BY id`, vehicleIDs)
+	rows, err := h.Pool.Query(ctx, `SELECT id, content_type, data FROM `+recordedPhotos+` ph WHERE owner_person_id=$1 ORDER BY id`, personID)
 	if err != nil {
 		return err
 	}
@@ -268,7 +261,7 @@ func (h *Handler) exportBinaries(r *http.Request, personID int64, vehicleIDs []i
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	rows, err = h.Pool.Query(ctx, `SELECT id, filename, data FROM attachments WHERE owner_person_id = $1 OR person_id = $1 ORDER BY id`, personID)
+	rows, err = h.Pool.Query(ctx, `SELECT id, filename, data FROM `+recordedAttachments+` a WHERE `+attachmentBelongsToPerson+` ORDER BY id`, personID)
 	if err != nil {
 		return err
 	}
@@ -296,10 +289,11 @@ func personExportReadme(name, seller string, at time.Time, counts map[string]int
 		b.WriteString("Verantwortlich:    " + seller + "\n")
 	}
 	b.WriteString("Erstellt am:       " + at.Format("02.01.2006 15:04") + "\n\n")
-	b.WriteString("Das Paket enthält alle Daten, die zu dieser Person in Parkrr gespeichert sind.\n")
+	b.WriteString("Das Paket enthält die Daten, die Parkrr dieser Person eindeutig zuordnen kann.\n")
 	b.WriteString("Die JSON-Dateien geben die Datensätze vollständig wieder, ohne interne Schlüssel\n")
 	b.WriteString("und ohne Zugangsgeheimnisse. Rechnungen und Übergabeprotokolle liegen als PDF bei,\n")
-	b.WriteString("Fotos und Anhänge als Originaldateien.\n\n")
+	b.WriteString("Fotos und Anhänge als Originaldateien. Ältere Mail- und Fahrzeughistorie,\n")
+	b.WriteString("Übergabeprotokolle und Fahrzeuganhänge ohne belegte Zuordnung erfordern eine gesonderte Prüfung.\n\n")
 	b.WriteString("Zweck der Verarbeitung: Einstellung von Fahrzeugen, Abrechnung und Aufbewahrung\n")
 	b.WriteString("der Belege. Rechnungen werden sieben Jahre aufbewahrt (§ 132 BAO).\n\n")
 	b.WriteString("Inhalt (Datei: Einträge)\n")

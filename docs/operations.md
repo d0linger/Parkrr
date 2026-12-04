@@ -18,12 +18,70 @@ retention and troubleshooting.
 
 ---
 
+## Database roles and upgrades
+
+The bundled PostgreSQL 18 deployment requires Docker Compose 2.23.1 or later
+for an inline initialization config. On a fresh volume, the database entrypoint
+creates three roles with different passwords. `postgres` bootstraps the cluster,
+`parkrr_owner` owns the Parkrr database and performs migrations and restores,
+and `PARKRR_DB_USER` handles requests, background jobs and read-only dumps.
+The request role receives schema usage, row DML and sequence access. These
+grants apply to new objects created by the owner after migrations and restores.
+The app receives the request and database-owner passwords. Only the database
+container receives `PARKRR_DB_BOOTSTRAP_PASSWORD`. Restrict access to both containers.
+
+Generate and store independent values for `PARKRR_DB_PASSWORD`,
+`PARKRR_DB_OWNER_PASSWORD` and `PARKRR_DB_BOOTSTRAP_PASSWORD`. Retain the
+existing session and backup secrets. The request role must differ from
+`postgres` and `parkrr_owner`. For an external database, provision the roles
+and equivalent grants there, set the request connection URI and configure the
+maintenance login on the same database. Outside Compose, set
+`PARKRR_REQUIRE_RESTRICTED_DB_ROLE=true` to enforce the same startup check.
+
+**Existing volumes.** PostgreSQL runs the initialization SQL only for an empty
+data directory. Recreating the old container alone cannot change database roles.
+For a dedicated legacy installation, stage a separate target on an isolated
+host with a fresh volume, matching encoding/locale and the new role configuration.
+Start only its database. Freeze writes on the source for the final copy. Take a
+verified logical dump of the application database, preserve the old volume,
+Compose file and credentials, and restore the logical dump on the new target as
+`parkrr_owner` with `pg_restore --exit-on-error --no-owner --no-acl`. A source
+dump with cluster roles or ownership commands needs the separate major-version
+procedure below. Do not replay old cluster grants into the newly split database.
+Initialize extensions required by your installation before restore if necessary.
+
+Start the app against the staged target. Confirm readiness, customer and invoice
+counts, a synthetic billing flow and backup/restore on the rehearsal copy.
+Check the request login with `SELECT current_user, rolsuper, rolcreatedb,
+rolcreaterole FROM pg_roles WHERE rolname=current_user`, and verify it lacks
+CREATE on public with `SELECT has_schema_privilege('public','CREATE')`.
+All four privilege booleans should be false. Move traffic only after validation.
+Before users write to the new target, rollback means starting the retained old
+deployment with its original volume and credentials. After new writes, keep
+the new data and reconcile those transactions before any reversal.
+
+**Image promotion.** The GHCR job retains per-architecture package reports for
+the application and PostgreSQL, the app binary advisory report, and both
+candidate digests. Both images carry SBOMs. Database tags in the same repository
+use a `db18-` prefix. Pin `PARKRR_TAG` and `PARKRR_DB_TAG` to their respective
+tag and digest from the same release. For local builds refresh the base packages
+with `docker compose build --pull --no-cache app db`. On the Compose host run
+`bash scripts/check-deployed-image.sh parkrr-app APP_REPO@sha256:DIGEST parkrr-db DB_REPO@sha256:DIGEST GIT_SHA`
+with Docker and jq available. This compares both running digests and revisions,
+then checks health and database readiness. Schedule a PostgreSQL major upgrade
+separately. Changing a container image does not migrate a PostgreSQL data directory.
+
 ## Updating an existing database
 
 The database runs as PostgreSQL 18 Alpine on the Compose network. The database
 volume mounts at `/var/lib/postgresql` and the image stores the cluster in
-`/var/lib/postgresql/18/docker`. An existing PostgreSQL 16 installation moves
-over like this:
+`/var/lib/postgresql/18/docker`. For a dedicated Parkrr database, follow the
+[fresh-target role upgrade](#database-roles-and-upgrades) above using PostgreSQL
+18 dump and restore tools. The new volume gets both the PostgreSQL 18 layout
+and the restricted request role in one migration.
+
+If the source cluster has other databases, custom roles or tablespaces to
+preserve, migrate the whole cluster on an isolated host first.
 
 1. Stop the app and all other writers. Use PostgreSQL 18 tools to make a custom
    dump of each database and a globals dump for roles and privileges.
@@ -46,13 +104,19 @@ over like this:
    separate maintenance database for that step. Clear the template flag before
    dropping `template1` and restore it when recreating the database. Match
    database-level settings, owner, and grants with the source.
-5. Verify the restored data and privileges. Update the production `db` mount
-   to `parkrr-pg18:/var/lib/postgresql` for the example named volume and
-   declare `parkrr-pg18` with `external: true` and `name: parkrr-pg18` in the
-   top-level `volumes` section. For a bind mount, use the exact host path used
-   for the restore. Confirm that the production database has mounted the
-   restored storage before starting the app. Keep the old storage and a copy of
-   the previous Compose definition for rollback.
+5. Verify the restored cluster's data and privileges. This copy still has the
+   source role memberships and object ownership. Before switching Parkrr to the
+   new Compose configuration, move its application database to a separate
+   [fresh target with the split roles](#database-roles-and-upgrades). For a
+   shared cluster that must also host Parkrr, have its administrator provision
+   a database with equivalent ownership and grants and restore the Parkrr dump
+   there as the maintenance owner. Verify the request login, run billing and
+   rehearse backup and restore on that target.
+6. Point production at the verified Parkrr database. For a bundled database,
+   mount its tested data volume at `/var/lib/postgresql` and declare the exact
+   volume name with `external: true`, or use the tested bind-mount path. For a
+   shared cluster, set the external connection URI and maintenance credentials.
+   Keep the old storage and Compose definition for rollback.
 
 If a restore fails, restart from the original dumps on fresh target storage,
 including any tablespace directories. Reconcile any writes made on PostgreSQL
@@ -69,6 +133,21 @@ prerelease clients are rejected before any restore SQL runs (CVE-2025-8714,
 CVE-2026-18408).
 
 ---
+
+### Customer records on upgraded installations
+
+Customer exports and automated erasure use the recorded owner of each delivery or
+vehicle event. Older mail logs can lack a delivery owner, and migration 076
+assigned existing vehicle handovers and attachments to the vehicle's holder on
+upgrade day. A later transfer can make that historical assignment unreliable.
+
+When fulfilling a request that covers these dates, review the original delivery
+or handover records privately. Establish who owned the item at the time before
+releasing or erasing it. A shared email address or the vehicle's current holder
+alone is insufficient evidence. Automatic customer workflows exclude ambiguous
+material. For vehicle-linked handovers and attachments the cutoff is the recorded
+time of migration 077, including the interval between migrations 076 and 077.
+Attachments assigned directly to a person keep their recorded owner.
 
 ## Tax module
 
@@ -304,7 +383,8 @@ Portainer's stack env vars are used for `${VAR}` **substitution** in the compose
 3. Below the editor → **Environment variables → Advanced mode** → paste your
    whole **`.env`** (based on `.env.example`; every line is a clean `KEY=value`).
    At minimum set `PARKRR_ADMIN_PASSWORD`, `PARKRR_SESSION_SECRET` (≥32 chars)
-   and `PARKRR_DB_PASSWORD` — deployment fails fast if any of the three are missing.
+   and separate values for `PARKRR_DB_PASSWORD`, `PARKRR_DB_OWNER_PASSWORD`
+   and `PARKRR_DB_BOOTSTRAP_PASSWORD`.
 4. **Deploy the stack**, then open `http://<host>:${PARKRR_HTTP_PORT}` (default 8080).
 
 Notes:
