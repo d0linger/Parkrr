@@ -96,9 +96,9 @@ func vehicleMonthsFor(v models.Vehicle, cat models.Category, now time.Time, boun
 	}
 	start := time.Date(v.StartDate.Year(), v.StartDate.Month(), v.StartDate.Day(), 0, 0, 0, 0, time.UTC)
 	thisMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-	// Cumulative rounding, as in the dashboard forecast (forecastMonths): each row is
-	// the difference of the rounded totals at its bounds. The rows therefore add up to
-	// the rounded accrued cost exactly, and none can turn negative (the cost only grows).
+	// Billing rounds each month or year independently. Keep the cumulative
+	// difference within that billing period, so later rows never rescan past years.
+	periodStart := start
 	var prev int64
 	for m := time.Date(start.Year(), start.Month(), 1, 0, 0, 0, 0, time.UTC); m.Before(stayEnd); m = m.AddDate(0, 1, 0) {
 		next := m.AddDate(0, 1, 0)
@@ -113,7 +113,10 @@ func vehicleMonthsFor(v models.Vehicle, cat models.Category, now time.Time, boun
 		if days <= 0 {
 			continue
 		}
-		cum := int64(math.Round(v.CostInRange(cat, start, to) * 100))
+		if v.BillingPeriod != models.BillingYearly || from.Year() != periodStart.Year() {
+			periodStart, prev = from, 0
+		}
+		cum := int64(math.Round(v.CostInRange(cat, periodStart, to) * 100))
 		cents := cum - prev
 		prev = cum
 		resp.Months = append(resp.Months, vehicleMonth{

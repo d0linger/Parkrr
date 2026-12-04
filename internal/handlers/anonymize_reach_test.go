@@ -59,12 +59,13 @@ func TestAnonymisierenErreichtDieNeuenNebentabellen(t *testing.T) {
 		t.Fatalf("Platzgeschichte: %v", err)
 	}
 	// 4) Versandprotokoll mit der E-Mail-Adresse.
-	if _, err := h.Pool.Exec(ctx,
-		`INSERT INTO mail_log (recipients, subject, ok) VALUES ('hermann@example.at', 'Zahlungserinnerung', true)`); err != nil {
+	var mailLogID int64
+	if err := h.Pool.QueryRow(ctx,
+		`INSERT INTO mail_log (recipients, subject, ok, person_id) VALUES ('hermann@example.at', 'Zahlungserinnerung', true,$1) RETURNING id`, id).Scan(&mailLogID); err != nil {
 		t.Fatalf("Versandprotokoll: %v", err)
 	}
 	t.Cleanup(func() {
-		_, _ = h.Pool.Exec(ctx, `DELETE FROM mail_log WHERE subject='Zahlungserinnerung'`)
+		_, _ = h.Pool.Exec(ctx, `DELETE FROM mail_log WHERE id=$1`, mailLogID)
 		_, _ = h.Pool.Exec(ctx, `DELETE FROM spot_occupancy_history WHERE vehicle_id=$1`, vehID)
 	})
 
@@ -106,7 +107,7 @@ func TestAnonymisierenErreichtDieNeuenNebentabellen(t *testing.T) {
 
 	var mailLeft int
 	if err := h.Pool.QueryRow(ctx,
-		`SELECT count(*) FROM mail_log WHERE recipients ILIKE '%hermann@example.at%'`).Scan(&mailLeft); err != nil {
+		`SELECT count(*) FROM mail_log WHERE id=$1 AND recipients ILIKE '%hermann@example.at%'`, mailLogID).Scan(&mailLeft); err != nil {
 		t.Fatalf("Abfrage Versandprotokoll: %v", err)
 	}
 	if mailLeft != 0 {

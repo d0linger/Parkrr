@@ -21,7 +21,10 @@ type Config struct {
 	ListenAddr string
 
 	// Database
-	DatabaseURL string
+	DatabaseURL             string
+	RequestDatabaseUser     string
+	MaintenanceDatabaseURL  string
+	RequireRestrictedDBRole bool
 
 	// Admin bootstrap (created/updated on startup from env)
 	AdminUsername      string
@@ -239,6 +242,28 @@ func Load() (*Config, error) {
 		if ssl == "disable" {
 			slog.Warn("config: database TLS is off (sslmode=disable) — set PARKRR_DB_SSLMODE for a remote/separate-host DB")
 		}
+	}
+
+	cfg.MaintenanceDatabaseURL = cfg.DatabaseURL
+	cfg.RequireRestrictedDBRole = getenvBool("PARKRR_REQUIRE_RESTRICTED_DB_ROLE", false)
+	owner, ownerPassword := os.Getenv("PARKRR_DB_OWNER_USER"), os.Getenv("PARKRR_DB_OWNER_PASSWORD")
+	if owner != "" || ownerPassword != "" || cfg.RequireRestrictedDBRole {
+		dsn, err := url.Parse(cfg.DatabaseURL)
+		if err != nil || (dsn.Scheme != "postgres" && dsn.Scheme != "postgresql") || dsn.User == nil {
+			return nil, fmt.Errorf("separate database roles require a PostgreSQL connection URI with a request username")
+		}
+		if owner == "" || ownerPassword == "" || owner == dsn.User.Username() {
+			return nil, fmt.Errorf("set PARKRR_DB_OWNER_USER and PARKRR_DB_OWNER_PASSWORD for a distinct maintenance role")
+		}
+		if password, ok := dsn.User.Password(); ok && password == ownerPassword {
+			return nil, fmt.Errorf("request and maintenance roles require distinct passwords")
+		}
+		if dsn.Query().Has("user") || dsn.Query().Has("password") {
+			return nil, fmt.Errorf("specify database credentials in the URI authority when using separate roles")
+		}
+		cfg.RequestDatabaseUser = dsn.User.Username()
+		dsn.User = url.UserPassword(owner, ownerPassword)
+		cfg.MaintenanceDatabaseURL = dsn.String()
 	}
 
 	// Die Geschäftszeitzone wird als time.Local gesetzt (in main), nicht durch dreißig

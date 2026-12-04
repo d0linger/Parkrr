@@ -92,7 +92,7 @@ func TestSendAll(t *testing.T) {
 		t.Fatalf("disabled: %v", err)
 	}
 	var logged []bool
-	ls := WithLog(disabledSender{}, func(_ []string, _ string, ok bool, _ error) { logged = append(logged, ok) })
+	ls := WithLog(disabledSender{}, func(_ int64, _ []string, _ string, ok bool, _ error) { logged = append(logged, ok) })
 	_ = SendAll(context.Background(), ls, []string{"a@example.com"}, "s", "b", []Attachment{{Data: []byte("x")}})
 	if len(logged) != 1 || logged[0] {
 		t.Fatalf("logging sender must record the failed attachment send once: %v", logged)

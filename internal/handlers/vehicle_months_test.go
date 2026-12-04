@@ -116,6 +116,24 @@ func TestVehicleMonthsYearlyRateReconcilesCents(t *testing.T) {
 	}
 }
 
+func TestVehicleMonthsLongStayMatchesEachCumulativeBill(t *testing.T) {
+	for _, billing := range []string{models.BillingMonthly, models.BillingYearly} {
+		t.Run(billing, func(t *testing.T) {
+			v := models.Vehicle{BillingPeriod: billing, StartDate: monthsDay("2010-03-17"), Rate: 19.93,
+				RateChanges: []models.RateChange{{From: monthsDay("2016-01-01"), Amount: 23.07}},
+				Pauses:      []models.Pause{{From: monthsDay("2020-12-17"), Until: monthsDay("2021-01-05")}}}
+			got := vehicleMonthsFor(v, models.Category{}, monthsDay("2026-04-04"), false)
+			var total int64
+			for _, row := range got.Months {
+				total += monthsCents(row.Cost)
+				if want := monthsCents(v.AccruedCostAsOf(models.Category{}, monthsDay(row.To))); total != want {
+					t.Fatalf("%s: cumulative total %d cents, billing %d cents", row.Month, total, want)
+				}
+			}
+		})
+	}
+}
+
 // A yearly price over several remaining months: rounded month by month the rows give
 // 3.29 + 5.10 + 4.93 + 5.10 = 18.42, but the forecast rounds the whole range once to
 // 18.41. The rest total follows the forecast and the rows add up to it.

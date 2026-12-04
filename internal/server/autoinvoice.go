@@ -17,6 +17,7 @@ import (
 	"github.com/preining/parkrr/internal/auth"
 	"github.com/preining/parkrr/internal/backup"
 	"github.com/preining/parkrr/internal/handlers"
+	"github.com/preining/parkrr/internal/worker"
 )
 
 // StartAutoInvoice ist der automatische Rechnungslauf (Hundert 16) — strikt
@@ -35,6 +36,8 @@ import (
 // Neustart direkt nach einem Lauf kann deshalb höchstens einen LEEREN Lauf
 // wiederholen.
 func StartAutoInvoice(pool *pgxpool.Pool, h *handlers.Handler, cron string, stop <-chan struct{}) {
+	parent, cancelWorker := worker.UntilStop(stop)
+	defer cancelWorker()
 	cron = strings.TrimSpace(cron)
 	if cron == "" {
 		return
@@ -78,7 +81,7 @@ func StartAutoInvoice(pool *pgxpool.Pool, h *handlers.Handler, cron string, stop
 			return
 		case <-ticker.C:
 			now := time.Now()
-			dbLast, err := loadAutoInvoiceLast(pool)
+			dbLast, err := loadAutoInvoiceLast(parent, pool)
 			if err != nil {
 				loadFails++
 				// Eine einzelne Stoerung ist Alltag und bleibt eine Warnung; bleibt der
@@ -136,10 +139,10 @@ func StartAutoInvoice(pool *pgxpool.Pool, h *handlers.Handler, cron string, stop
 								"panic", p, "stack", string(debug.Stack()))
 						}
 					}()
-					return runAutoInvoice(pool, h)
+					return runAutoInvoice(parent, pool, h)
 				}()
 				if completed {
-					saveAutoInvoiceLast(pool, now)
+					saveAutoInvoiceLast(parent, pool, now)
 				} else {
 					slog.Warn("auto-invoice: Lauf unvollständig — Merker NICHT fortgeschrieben, " +
 						"der nächste Start holt die Periode nach")
@@ -163,8 +166,8 @@ func StartAutoInvoice(pool *pgxpool.Pool, h *handlers.Handler, cron string, stop
 //
 // Dasselbe Muster wie backup.LoadStatus: ein fehlender Wert ist ein Wert, ein Fehler
 // ist ein Fehler.
-func loadAutoInvoiceLast(pool *pgxpool.Pool) (*time.Time, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func loadAutoInvoiceLast(parent context.Context, pool *pgxpool.Pool) (*time.Time, error) {
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	var t *time.Time
 	if err := pool.QueryRow(ctx, `SELECT last_run_at FROM auto_invoice_status WHERE id = 1`).Scan(&t); err != nil {
@@ -181,8 +184,8 @@ func loadAutoInvoiceLast(pool *pgxpool.Pool) (*time.Time, error) {
 
 // saveAutoInvoiceLast hält den Zeitpunkt fest. Best effort: ein Schreibfehler darf
 // den Lauf nicht verhindern, er kostet höchstens eine Wiederholung nach Neustart.
-func saveAutoInvoiceLast(pool *pgxpool.Pool, at time.Time) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func saveAutoInvoiceLast(parent context.Context, pool *pgxpool.Pool, at time.Time) {
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	// INSERT ... ON CONFLICT statt UPDATE: ein blosses UPDATE auf die eine Zeile
 	// meldet keinen Fehler, wenn es NULL Zeilen trifft. Fehlt die Zeile (Rücksicherung
@@ -200,8 +203,8 @@ func saveAutoInvoiceLast(pool *pgxpool.Pool, at time.Time) {
 // Nur dann darf der Merker fortgeschrieben werden — jeder andere Ausgang (Lesefehler,
 // Zeitgrenze, fehlende Ausstellerangaben) lässt eine Periode ganz oder halb offen und
 // gehört wiederholt, nicht abgehakt.
-func runAutoInvoice(pool *pgxpool.Pool, h *handlers.Handler) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+func runAutoInvoice(parent context.Context, pool *pgxpool.Pool, h *handlers.Handler) bool {
+	ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
 	defer cancel()
 	// Herkunft des Laufs: der synthetische Request trägt keinen angemeldeten
 	// Benutzer, also schrieb das Protokoll zu JEDER automatisch erzeugten Rechnung

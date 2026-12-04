@@ -7,12 +7,54 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 )
+
+func TestDepositConcurrentReplayBooksOnePayment(t *testing.T) {
+	h := testHandler(t)
+	pid := createIntegrationPerson(t, h)
+	depositIntegrityBook(t, h, pid, `{"kind":"erhalten","amount":200}`)
+	key := fmt.Sprintf("deposit-replay-%d", pid)
+	book := func(key string, amount int) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"kind":"einbehalten","amount":%d,"note":"fixture"}`, amount)
+		req := httptest.NewRequest(http.MethodPost, "/api/persons/x/deposits", strings.NewReader(body))
+		req.SetPathValue("id", strconv.FormatInt(pid, 10))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", key)
+		rec := httptest.NewRecorder()
+		h.CreateDeposit(rec, req)
+		return rec
+	}
+	done := make(chan *httptest.ResponseRecorder, 2)
+	for range 2 {
+		go func() { done <- book(key, 40) }()
+	}
+	first, second := <-done, <-done
+	retried := book(key, 40)
+	if first.Code != http.StatusCreated || second.Code != http.StatusCreated || retried.Code != http.StatusCreated ||
+		first.Body.String() != second.Body.String() || retried.Body.String() != first.Body.String() || retried.Header().Get("Idempotent-Replayed") != "true" {
+		t.Fatalf("concurrent/retried responses: %d %s, %d %s, %d %s", first.Code, first.Body.String(), second.Code, second.Body.String(), retried.Code, retried.Body.String())
+	}
+	if got := integrityCount(t, h, `SELECT count(*) FROM deposits WHERE person_id=$1 AND payment_id IS NOT NULL`, pid); got != 1 {
+		t.Fatalf("linked deposits: %d", got)
+	}
+	if got := integrityCount(t, h, `SELECT count(*) FROM payments WHERE person_id=$1`, pid); got != 1 {
+		t.Fatalf("payments: %d", got)
+	}
+	if rec := book(key, 30); rec.Code != http.StatusConflict {
+		t.Fatalf("changed body: %d", rec.Code)
+	}
+	if rec := book(key+"-new", 40); rec.Code != http.StatusCreated || rec.Body.String() == first.Body.String() {
+		t.Fatalf("separate intent: %d %s", rec.Code, rec.Body.String())
+	}
+	depositIntegrityBalance(t, h, pid, 120)
+}
 
 func TestDepositRetentionFailureRollsBackMoneyAndAudit(t *testing.T) {
 	h := testHandler(t)

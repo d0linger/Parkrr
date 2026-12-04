@@ -1,16 +1,25 @@
 services:
   db:
-    image: postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+    build:
+      context: .
+      dockerfile: Dockerfile.postgres
+    image: parkrr-postgres:18
     container_name: parkrr-db
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${PARKRR_DB_USER:-parkrr}
-      POSTGRES_PASSWORD: ${PARKRR_DB_PASSWORD:?PARKRR_DB_PASSWORD must be set}
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${PARKRR_DB_BOOTSTRAP_PASSWORD:?set a separate cluster bootstrap password}
+      PARKRR_DB_USER: ${PARKRR_DB_USER:-parkrr}
+      PARKRR_DB_PASSWORD: ${PARKRR_DB_PASSWORD:?PARKRR_DB_PASSWORD must be set}
+      PARKRR_DB_OWNER_PASSWORD: ${PARKRR_DB_OWNER_PASSWORD:?set a separate migration owner password}
       POSTGRES_DB: ${PARKRR_DB_NAME:-parkrr}
+    configs:
+      - source: parkrr-db-roles
+        target: /docker-entrypoint-initdb.d/10-parkrr-roles.sql
     volumes:
       - parkrr-db-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${PARKRR_DB_USER:-parkrr} -d ${PARKRR_DB_NAME:-parkrr}"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ${PARKRR_DB_NAME:-parkrr}"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -25,6 +34,7 @@ services:
         VERSION: ${PARKRR_VERSION:-dev}
     image: parkrr:latest
     container_name: parkrr-app
+    stop_grace_period: 60s
     restart: unless-stopped
     depends_on:
       db:
@@ -34,6 +44,9 @@ services:
       # --- Database (bundled service) ---
       # Optional full URL for an EXTERNAL database; overrides the PARKRR_DB_* below.
       PARKRR_DATABASE_URL: ${PARKRR_DATABASE_URL:-}
+      PARKRR_DB_OWNER_USER: parkrr_owner
+      PARKRR_DB_OWNER_PASSWORD: ${PARKRR_DB_OWNER_PASSWORD:?set a separate migration owner password}
+      PARKRR_REQUIRE_RESTRICTED_DB_ROLE: "true"
       PARKRR_DB_HOST: db
       PARKRR_DB_PORT: "5432"
       PARKRR_DB_USER: ${PARKRR_DB_USER:-parkrr}
@@ -132,3 +145,22 @@ volumes:
 
 networks:
   parkrr-net:
+
+configs:
+  parkrr-db-roles:
+    content: |
+      \set ON_ERROR_STOP on
+      \getenv runtime_user PARKRR_DB_USER
+      \getenv runtime_pass PARKRR_DB_PASSWORD
+      \getenv owner_pass PARKRR_DB_OWNER_PASSWORD
+      \getenv db_name POSTGRES_DB
+      BEGIN;
+      CREATE ROLE parkrr_owner LOGIN PASSWORD :'owner_pass';
+      CREATE ROLE :"runtime_user" LOGIN PASSWORD :'runtime_pass';
+      ALTER DATABASE :"db_name" OWNER TO parkrr_owner;
+      REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+      GRANT USAGE ON SCHEMA public TO :"runtime_user";
+      ALTER DEFAULT PRIVILEGES FOR ROLE parkrr_owner GRANT USAGE ON SCHEMAS TO :"runtime_user";
+      ALTER DEFAULT PRIVILEGES FOR ROLE parkrr_owner GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO :"runtime_user";
+      ALTER DEFAULT PRIVILEGES FOR ROLE parkrr_owner GRANT USAGE, SELECT ON SEQUENCES TO :"runtime_user";
+      COMMIT;

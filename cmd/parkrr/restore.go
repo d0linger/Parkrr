@@ -66,7 +66,7 @@ func runRestore(args []string) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
-	lease, err := database.TryAcquireRestoreLease(ctx, cfg.DatabaseURL)
+	lease, err := database.TryAcquireRestoreLease(ctx, cfg.MaintenanceDatabaseURL)
 	if errors.Is(err, database.ErrApplicationActive) {
 		fmt.Fprintln(os.Stderr, "restore refused: stop every running Parkrr application instance first")
 		return 1
@@ -76,7 +76,7 @@ func runRestore(args []string) int {
 		return 1
 	}
 	defer func() { _ = lease.Release() }()
-	pool, err := database.Connect(ctx, cfg.DatabaseURL)
+	pool, err := database.Connect(ctx, cfg.MaintenanceDatabaseURL)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "could not connect to the database:", err)
 		return 1
@@ -87,13 +87,13 @@ func runRestore(args []string) int {
 	// the process dies, the committed restore already carries it, and a retry that
 	// finds the restore uncommitted captures the original state again.
 	live := handlers.CaptureLiveLinks(ctx, pool)
-	if err := backup.RestoreFileThen(ctx, cfg.DatabaseURL, file, cfg.BackupKey, live.RestoreEpilogue()); err != nil {
+	if err := backup.RestoreFileThen(ctx, cfg.MaintenanceDatabaseURL, file, cfg.BackupKey, live.RestoreEpilogue()); err != nil {
 		fmt.Fprintln(os.Stderr, "restore failed:", err)
 		return 1
 	}
 	// pg_restore recreated every table; drop connections holding cached plans.
 	pool.Reset()
-	if err := database.Migrate(ctx, pool); err != nil {
+	if err := database.MigrateForRequests(ctx, pool, cfg.RequestDatabaseUser); err != nil {
 		fmt.Fprintln(os.Stderr, "restored, but schema migration failed:", err)
 		return 1
 	}

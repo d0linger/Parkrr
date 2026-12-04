@@ -18,6 +18,7 @@ import (
 
 	"github.com/preining/parkrr/internal/database"
 	"github.com/preining/parkrr/internal/handlers"
+	"github.com/preining/parkrr/internal/worker"
 )
 
 func writeJSONStatus(w http.ResponseWriter, status int, v any) {
@@ -201,10 +202,12 @@ func registerObservability(mux *http.ServeMux, pool *pgxpool.Pool, metricsToken 
 // Pauschalen have all ended AND been fully paid, tidying finished-and-settled
 // agreements out of the active lists. It sweeps once at startup and hourly.
 func startFlatRateArchival(h *handlers.Handler, stop <-chan struct{}) {
+	parent, cancelWorker := worker.UntilStop(stop)
+	defer cancelWorker()
 	ticker := time.NewTicker(1 * time.Hour)
 	defer ticker.Stop()
 	sweep := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 		defer cancel()
 		if n, err := h.ArchiveSettledExpiredVehicles(ctx, 0); err != nil {
 			slog.Warn("flat-rate archival failed", "err", err)
@@ -229,10 +232,12 @@ func startFlatRateArchival(h *handlers.Handler, stop <-chan struct{}) {
 // request a pure read (finding L-02) and captures the trend even on days nobody
 // opens the dashboard.
 func startOccupancySnapshot(h *handlers.Handler, stop <-chan struct{}) {
+	parent, cancelWorker := worker.UntilStop(stop)
+	defer cancelWorker()
 	ticker := time.NewTicker(1 * time.Hour)
 	defer ticker.Stop()
 	snap := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 		defer cancel()
 		if err := h.RecordOccupancySnapshot(ctx); err != nil {
 			slog.Warn("occupancy snapshot failed", "err", err)
@@ -262,6 +267,8 @@ type auditFn func(ctx context.Context, action, entity string, id int64, summary 
 // say "keep <= 0 disables retention", which was true before the short tier existed
 // and is now contradicted by the guard below.)
 func StartAuditRetention(pool *pgxpool.Pool, keep, shortKeep time.Duration, stop <-chan struct{}, rec auditFn) {
+	parent, cancelWorker := worker.UntilStop(stop)
+	defer cancelWorker()
 	// The two windows are independent knobs: "keep the trail forever, but do not
 	// hoard a year of login rows" is a legitimate setting (keep=0, shortKeep=365).
 	// Returning on keep<=0 alone would silently disable the short tier too.
@@ -275,7 +282,7 @@ func StartAuditRetention(pool *pgxpool.Pool, keep, shortKeep time.Duration, stop
 		// Generous budget: PruneAuditLog commits per batch, so a run that does not
 		// finish inside it keeps everything it already removed and simply resumes on
 		// the next tick. The deadline bounds one run, it does not discard its work.
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 		defer cancel()
 		n, err := database.PruneAuditLog(ctx, pool, keep, shortKeep)
 		// Never silent: retention failing is how an audit table grows without bound,

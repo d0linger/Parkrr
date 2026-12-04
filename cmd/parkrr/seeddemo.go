@@ -46,13 +46,13 @@ func runSeedDemo(args []string) int {
 	time.Local = cfg.Location
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	pool, err := database.Connect(ctx, cfg.DatabaseURL)
+	pool, err := database.Connect(ctx, cfg.MaintenanceDatabaseURL)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "connect:", err)
 		return 1
 	}
 	defer pool.Close()
-	if err := database.Migrate(ctx, pool); err != nil {
+	if err := database.MigrateForRequests(ctx, pool, cfg.RequestDatabaseUser); err != nil {
 		fmt.Fprintln(os.Stderr, "migrate:", err)
 		return 1
 	}

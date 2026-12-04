@@ -20,6 +20,7 @@ func TestParseCamt053RejectsUnsupportedAmounts(t *testing.T) {
 		{name: "infinity", amount: "+Inf", currency: "EUR"},
 		{name: "too large", amount: "1000000000000", currency: "EUR"},
 		{name: "foreign currency", amount: "50.00", currency: "USD"},
+		{name: "missing currency", amount: "50.00"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			doc := `<Document><BkToCstmrStmt><Stmt><Ntry><Amt Ccy="` + tc.currency + `">` + tc.amount + `</Amt>` +
@@ -29,6 +30,21 @@ func TestParseCamt053RejectsUnsupportedAmounts(t *testing.T) {
 				t.Fatalf("unsupported bank amount accepted: %+v", got)
 			}
 		})
+	}
+}
+
+func TestParseCamt053RequiresBookedCredit(t *testing.T) {
+	for _, status := range []string{"", "<Sts>PDNG</Sts>", "<Sts>BOOK</Sts>", "<Sts><Cd>BOOK</Cd></Sts>"} {
+		doc := `<Document><BkToCstmrStmt><Stmt><Ntry><Amt Ccy="EUR">15</Amt><CdtDbtInd>CRDT</CdtDbtInd>` +
+			status + `<BookgDt><Dt>2026-10-10</Dt></BookgDt></Ntry></Stmt></BkToCstmrStmt></Document>`
+		credits, skipped, err := parseCamt053([]byte(doc))
+		want := 0
+		if strings.Contains(status, "BOOK") {
+			want = 1
+		}
+		if err != nil || len(credits) != want || skipped != 1-want {
+			t.Errorf("status %q yielded %d credits, %d skipped, error %v", status, len(credits), skipped, err)
+		}
 	}
 }
 

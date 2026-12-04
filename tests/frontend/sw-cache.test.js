@@ -8,12 +8,17 @@ const vm = require('node:vm');
 
 // Runs the real service worker against in-memory fetch/Cache Storage stubs and
 // reports what it intercepted and what it stored.
-function loadWorker(networkResponse) {
+function loadWorker(networkResponse, entries = new Map()) {
   const source = fs.readFileSync(path.join(__dirname, '../../web/static/sw.js'), 'utf8');
   const handlers = {};
   const stored = [];
   const cache = {
-    put: async (req) => { stored.push(req.url); },
+    put: async (req, res) => { stored.push(req.url); entries.set(req.url, res); },
+    match: async (req, options) => {
+      const url = new URL(req.url || req, 'https://parkrr.test');
+      if (options?.ignoreSearch) url.search = '';
+      return entries.get(url.href);
+    },
     addAll: async () => {},
   };
   const context = {
@@ -44,9 +49,9 @@ function loadWorker(networkResponse) {
         respondWith: (p) => { responded = p; },
         waitUntil: (p) => { waits.push(p); },
       });
-      if (responded) await responded;
+      const result = await responded;
       await Promise.all(waits);
-      return { intercepted: responded !== null };
+      return { intercepted: responded !== null, result };
     },
   };
 }
@@ -75,4 +80,15 @@ test('ordinary same-origin assets are still cached for offline use', async () =>
   const sw = loadWorker(() => response(''));
   await sw.request('/js/app.js');
   assert.deepEqual(sw.stored, ['https://parkrr.test/js/app.js']);
+});
+
+test('offline modules are served only for their exact fingerprint', async () => {
+  const asset = response('immutable');
+  const entries = new Map([
+    ['https://parkrr.test/js/app.js', asset],
+    ['https://parkrr.test/js/app.js?v=abcdef0123', asset],
+  ]);
+  const sw = loadWorker(() => { throw Error('offline'); }, entries);
+  assert.equal((await sw.request('/js/app.js?v=abcdef0123')).result, asset);
+  assert.equal((await sw.request('/js/app.js?v=1234567890')).result.ok, false);
 });

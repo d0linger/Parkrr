@@ -42,6 +42,9 @@ func TestPayQR(t *testing.T) {
 	req.SetPathValue("id", strconv.FormatInt(iv.ID, 10))
 	w := httptest.NewRecorder()
 	h.PayQR(w, req)
+	if got := w.Header().Get("Cache-Control"); got != "private, no-store" {
+		t.Errorf("payment QR cache policy = %q", got)
+	}
 	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "image/png" {
 		t.Fatalf("pay-qr: %d %q", w.Code, w.Header().Get("Content-Type"))
 	}

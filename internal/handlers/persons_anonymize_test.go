@@ -9,17 +9,7 @@ import (
 	"time"
 )
 
-// mail_log hängt an keinem Fremdschlüssel der Person; anonymisiert wird über die
-// Empfängerzeile. Verglichen wurde dabei einmal per ILIKE '%' || $1 || '%', und das
-// traf zweierlei zu viel:
-//
-//   - eine fremde Adresse, in der die eigene als Teilstring steckt, und
-//   - die Jokerzeichen % und _, die in einer Adresse syntaktisch erlaubt sind. Eine
-//     Person mit der Adresse "%@%" hätte beim Löschen die Empfängerspalte des GANZEN
-//     Protokolls geleert — und diese Adresse kann ein Kunde im Portal selbst wünschen.
-//
-// Der Test hält beide Grenzen fest UND die eigentliche Pflicht: die EIGENE Zeile muss
-// anonymisiert werden, auch wenn sie in einer Empfängerliste steht.
+// Only messages recorded for this person may be changed by deletion.
 func TestMailLogAnonymisierungTrifftGenauDieEigeneAdresse(t *testing.T) {
 	h := testHandler(t)
 	ctx := t.Context()
@@ -39,15 +29,20 @@ func TestMailLogAnonymisierungTrifftGenauDieEigeneAdresse(t *testing.T) {
 	// und eine, in der die eigene Adresse nur als Teilstring steckt.
 	rows := map[string]string{
 		"fremd":      "susan-" + tag + "@example.at",
-		"eigen":      "a-" + tag + "@example.at, " + wildcard,
+		"eigen":      wildcard,
+		"mehrere":    "a-" + tag + "@example.at, " + wildcard,
 		"teilstueck": "x" + wildcard + "y@example.at",
 	}
 	ids := map[string]int64{}
 	for name, rec := range rows {
 		var id int64
+		var owner *int64
+		if name == "eigen" {
+			owner = &pid
+		}
 		if err := h.Pool.QueryRow(ctx,
-			`INSERT INTO mail_log (recipients, subject, ok) VALUES ($1,$2,true) RETURNING id`,
-			rec, "Testlauf "+tag).Scan(&id); err != nil {
+			`INSERT INTO mail_log (recipients, subject, ok, person_id) VALUES ($1,$2,true,$3) RETURNING id`,
+			rec, "Testlauf "+tag, owner).Scan(&id); err != nil {
 			t.Fatalf("mail_log %s: %v", name, err)
 		}
 		ids[name] = id
@@ -66,7 +61,7 @@ func TestMailLogAnonymisierungTrifftGenauDieEigeneAdresse(t *testing.T) {
 		t.Fatalf("Löschen: %d — %s", rec.Code, rec.Body.String())
 	}
 
-	want := map[string]bool{"fremd": false, "eigen": true, "teilstueck": false}
+	want := map[string]bool{"fremd": false, "eigen": true, "teilstueck": false, "mehrere": false}
 	for name, anonymized := range want {
 		var got string
 		if err := h.Pool.QueryRow(ctx, `SELECT recipients FROM mail_log WHERE id=$1`, ids[name]).Scan(&got); err != nil {
@@ -82,16 +77,7 @@ func TestMailLogAnonymisierungTrifftGenauDieEigeneAdresse(t *testing.T) {
 	}
 }
 
-// Beide Seiten des Vergleichs muessen getrimmt werden, nicht nur die gespeicherte
-// Empfaengerzeile. Der Versandweg schreibt die BEREINIGTE Adresse ins Protokoll
-// (reminders.go trimmt vor dem Senden, mail.cleanAddrs parst zusaetzlich nach
-// RFC 5322), waehrend persons.email Leerraum tragen kann: portal_requests uebernimmt
-// den Kundenwunsch ungetrimmt. Verglichen wurde einmal `lower($1)` gegen
-// `lower(trim(x))` — eine Person mit " kunde@x.at" bekam gemeldet, sie sei geloescht,
-// waehrend ihre Adresse im Protokoll stehen blieb. Eine verfehlte Loeschung ohne
-// Fehlermeldung, und genau die Sorte, die niemand bemerkt.
-//
-// Der Tabulator gehoert dazu: PostgreSQLs trim() entfernt nur Leerzeichen.
+// Matching uses the customer ID even when the profile address contains whitespace.
 func TestMailLogAnonymisierungTrimmtAuchDieGespeicherteAdresse(t *testing.T) {
 	h := testHandler(t)
 	ctx := t.Context()
@@ -108,8 +94,8 @@ func TestMailLogAnonymisierungTrimmtAuchDieGespeicherteAdresse(t *testing.T) {
 	}
 	var logID int64
 	if err := h.Pool.QueryRow(ctx,
-		`INSERT INTO mail_log (recipients, subject, ok) VALUES ($1,$2,true) RETURNING id`,
-		clean, "Testlauf "+tag).Scan(&logID); err != nil {
+		`INSERT INTO mail_log (recipients, subject, ok, person_id) VALUES ($1,$2,true,$3) RETURNING id`,
+		clean, "Testlauf "+tag, pid).Scan(&logID); err != nil {
 		t.Fatalf("mail_log: %v", err)
 	}
 	t.Cleanup(func() { _, _ = h.Pool.Exec(context.Background(), `DELETE FROM mail_log WHERE id=$1`, logID) })

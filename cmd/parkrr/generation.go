@@ -141,16 +141,26 @@ func newMailer(pool *pgxpool.Pool, cfg *config.Config) mail.Sender {
 		Username: cfg.SMTPUsername, Password: cfg.SMTPPassword,
 		From: cfg.SMTPFrom, FromName: cfg.SMTPFromName, TLS: cfg.SMTPTLS,
 	})
-	return mail.WithLog(sender, func(to []string, subject string, ok bool, sendErr error) {
+	return mail.WithLog(sender, func(personID int64, to []string, subject string, ok bool, sendErr error) {
 		logCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		errText := ""
 		if sendErr != nil {
 			errText = sendErr.Error()
 		}
+		// Serialize customer delivery logging with erasure. If erasure won, retain
+		// only the outcome. A canceled sender context cannot cancel this write.
 		if _, err := pool.Exec(logCtx,
-			`INSERT INTO mail_log (recipients, subject, ok, error) VALUES ($1,$2,$3,$4)`,
-			strings.Join(to, ", "), subject, ok, errText); err != nil {
+			`WITH owner AS (
+				SELECT id FROM persons WHERE id=$5 AND NOT anonymized FOR SHARE
+			)
+			INSERT INTO mail_log (recipients, subject, ok, error, person_id)
+			SELECT CASE WHEN visible THEN $1 ELSE 'anonymisiert' END,
+			       CASE WHEN visible THEN $2 ELSE 'anonymisiert' END,
+			       $3, CASE WHEN visible THEN $4 ELSE '' END, id
+			FROM (SELECT ($5::bigint=0 OR id IS NOT NULL) AS visible, id
+			      FROM (VALUES (1)) AS one(n) LEFT JOIN owner ON true) delivery`,
+			strings.Join(to, ", "), subject, ok, errText, personID); err != nil {
 			slog.Warn("mail_log write failed", "err", err)
 		}
 	})

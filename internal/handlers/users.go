@@ -186,7 +186,7 @@ func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 	// Übergabeprotokollen, siehe Migration 052.)
 	disabling := req.Disabled != nil && *req.Disabled
 	if role != models.RoleAdmin || disabling {
-		count, targetIsAdmin, aerr := adminsRemaining(r.Context(), tx, id)
+		count, targetIsAdmin, aerr := adminsRemaining(r.Context(), tx, id, h.PasskeyOnly)
 		if aerr != nil {
 			writeError(w, http.StatusInternalServerError, "could not update user")
 			return
@@ -294,7 +294,7 @@ func (h *Handler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
-	count, targetIsAdmin, aerr := adminsRemaining(r.Context(), tx, id)
+	count, targetIsAdmin, aerr := adminsRemaining(r.Context(), tx, id, h.PasskeyOnly)
 	if aerr != nil {
 		writeError(w, http.StatusInternalServerError, "could not delete user")
 		return
@@ -354,6 +354,17 @@ func (h *Handler) ResetUserTOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
+	if h.PasskeyOnly {
+		count, targetIsAdmin, err := adminsRemaining(r.Context(), tx, id, true)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not check remaining admins")
+			return
+		}
+		if targetIsAdmin && count <= 1 {
+			writeError(w, http.StatusConflict, "Der letzte anmeldefähige Administrator muss seinen Passkey behalten.")
+			return
+		}
+	}
 	// Auch eine halb begonnene TOTP-Einrichtung verwerfen (AUTH-04): sonst fände
 	// ein TOTPEnable, das vor dem Reset lief und auf die Zeilensperre wartet, nach
 	// dem Commit noch ein gültiges pending_totp_secret und schaltete 2FA mit dem
@@ -415,7 +426,7 @@ func (h *Handler) ResetUserTOTP(w http.ResponseWriter, r *http.Request) {
 // und der einzige Weg zurück (PUT /api/users/{id}) liegt hinter admin().
 // Aus demselben Grund zählt ein bereits gesperrter Zielbenutzer nicht als
 // "letzter Admin": ihn zu löschen oder zu degradieren nimmt niemandem den Zugang.
-func adminsRemaining(ctx context.Context, tx pgx.Tx, id int64) (count int, targetIsAdmin bool, err error) {
+func adminsRemaining(ctx context.Context, tx pgx.Tx, id int64, passkeyOnly bool) (count int, targetIsAdmin bool, err error) {
 	rows, err := tx.Query(ctx, `SELECT id, disabled FROM users WHERE is_admin ORDER BY id FOR UPDATE`)
 	if err != nil {
 		return 0, false, err
@@ -435,7 +446,22 @@ func adminsRemaining(ctx context.Context, tx pgx.Tx, id int64) (count int, targe
 			targetIsAdmin = true
 		}
 	}
-	return count, targetIsAdmin, rows.Err()
+	if err := rows.Err(); err != nil {
+		return 0, false, err
+	}
+	if passkeyOnly && targetIsAdmin && count > 1 {
+		// Read credentials after acquiring the admin locks so a concurrent reset's
+		// committed deletes are visible in this statement's snapshot.
+		var usable int
+		var targetUsable bool
+		err := tx.QueryRow(ctx, `SELECT count(*), COALESCE(bool_or(u.id=$1), false)
+			FROM users u WHERE u.is_admin AND NOT u.disabled AND EXISTS
+			(SELECT 1 FROM webauthn_credentials c WHERE c.user_id=u.id)`, id).Scan(&usable, &targetUsable)
+		if err != nil || targetUsable {
+			return usable, targetUsable, err
+		}
+	}
+	return count, targetIsAdmin, nil
 }
 
 func handleUserUpdateErr(w http.ResponseWriter, err error) {

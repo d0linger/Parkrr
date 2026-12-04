@@ -144,10 +144,44 @@ func Connect(ctx context.Context, url string) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
+// CheckRequestRole catches legacy cluster credentials before they reach a handler.
+func CheckRequestRole(ctx context.Context, pool *pgxpool.Pool) error {
+	var privileged bool
+	err := pool.QueryRow(ctx, `SELECT r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication
+		OR r.rolbypassrls OR pg_has_role(r.oid, d.datdba, 'MEMBER')
+		OR has_schema_privilege(r.oid, 'public', 'CREATE')
+		FROM pg_roles r JOIN pg_database d ON d.datname = current_database()
+		WHERE r.rolname = current_user`).Scan(&privileged)
+	if err != nil {
+		return fmt.Errorf("check request database role: %w", err)
+	}
+	if privileged {
+		return errors.New("request database role has administrative or schema ownership privileges; complete the database role upgrade in docs/operations.md")
+	}
+	return nil
+}
+
 // migrationLockKey is a fixed advisory-lock key ("prkr") that serializes schema
 // migrations across application instances, so two pods starting at once cannot
 // apply the same migration concurrently.
 const migrationLockKey int64 = 0x70726b72
+
+// MigrateForRequests keeps the authoritative migration ledger read-only for a
+// separate request role, including after a logical restore recreates the table.
+func MigrateForRequests(ctx context.Context, owner *pgxpool.Pool, requestRole string) error {
+	if err := Migrate(ctx, owner); err != nil {
+		return err
+	}
+	if requestRole == "" {
+		return nil
+	}
+	_, err := owner.Exec(ctx, "REVOKE INSERT, UPDATE, DELETE ON public.schema_migrations FROM "+
+		pgx.Identifier{requestRole}.Sanitize())
+	if err != nil {
+		return fmt.Errorf("protect migration ledger: %w", err)
+	}
+	return nil
+}
 
 // Migrate applies all embedded SQL migrations that have not yet run. It holds a
 // Postgres advisory lock for the duration so only one instance migrates at a

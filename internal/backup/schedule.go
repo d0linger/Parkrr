@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/preining/parkrr/internal/worker"
 )
 
 // AuditFunc records a system-initiated backup action. It is injected rather than
@@ -570,7 +571,7 @@ func StartScheduler(stop <-chan struct{}, pool *pgxpool.Pool, dbURL, key, dir st
 	// Browser-Wiederherstellung wartete dann bis zu einer halben Stunde auf einen
 	// pg_dump von Daten, die gleich ersetzt werden — mit geschlossenem Zugang für
 	// alle. Jetzt beendet das Schließen von stop pg_dump, Upload und Prüfung sofort.
-	runCtx, cancelRuns := contextUntil(stop)
+	runCtx, cancelRuns := worker.UntilStop(stop)
 	defer cancelRuns()
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
@@ -586,20 +587,6 @@ func StartScheduler(stop <-chan struct{}, pool *pgxpool.Pool, dbURL, key, dir st
 			schedulerTick(runCtx, pool, dbURL, key, dir, s3, &lastVol, &lastS3, alert)
 		}
 	}
-}
-
-// contextUntil returns a context that is cancelled as soon as stop closes (or
-// cancel is called, which also ends the watcher goroutine).
-func contextUntil(stop <-chan struct{}) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		select {
-		case <-stop:
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
-	return ctx, cancel
 }
 
 // EffectiveLast returns the later of the persisted last-run and the in-memory

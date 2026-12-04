@@ -107,7 +107,7 @@ test('Portal: Vertrag erst lesen, dann annehmen', async ({ page }) => {
   await mockUI(page, { role: 'editor', overrides: { ...overrides,
     '/portal/summary': { ...overrides['/portal/summary'], contract: { version: 2, title: 'Einstellvertrag' },
       vehicles: [{ id: 1, label: 'Demo Wohnmobil 1', status: 'stored' }] },
-    '/portal/contract': route => route.fulfill({ contentType: 'application/pdf', body: '%PDF-1.4\n%%EOF' }),
+    '/portal/contract': route => route.fulfill({ contentType: 'application/pdf', headers: { 'X-Contract-Preview': 'fixture-reviewed-terms' }, body: '%PDF-1.4\n%%EOF' }),
     '/portal/contract/accept': route => { accepted = bodyOf(route); return json({ id: 1, version: 2 }, 201)(route); } } });
   await open(page, 'portal/demo');
   const card = page.locator('.portal-contract');
@@ -118,5 +118,5 @@ test('Portal: Vertrag erst lesen, dann annehmen', async ({ page }) => {
   await (await popup).close();
   await expect(accept).toBeEnabled();
   await accept.click();
-  await expect.poll(() => accepted).toEqual({ vehicle_id: 1, version: 2 });
+  await expect.poll(() => accepted).toEqual({ vehicle_id: 1, version: 2, preview: 'fixture-reviewed-terms' });
 });

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/preining/parkrr/internal/handlers"
+	"github.com/preining/parkrr/internal/worker"
 )
 
 // StartMailQueue treibt die Mail-Warteschlange (Ausbau 36): alle 30 Sekunden oder
@@ -16,6 +17,8 @@ import (
 // ebenfalls aus). Ohne SMTP verschickt der Lauf nichts; wartende
 // Mails bleiben liegen, bis SMTP eingerichtet ist.
 func StartMailQueue(h *handlers.Handler, stop <-chan struct{}) {
+	parent, cancelWorker := worker.UntilStop(stop)
+	defer cancelWorker()
 	if h.OutboxKick == nil {
 		h.OutboxKick = make(chan struct{}, 1)
 	}
@@ -28,7 +31,7 @@ func StartMailQueue(h *handlers.Handler, stop <-chan struct{}) {
 				slog.Error("mail-queue: Panic im Lauf", "panic", p, "stack", string(debug.Stack()))
 			}
 		}()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 		defer cancel()
 		if time.Since(lastDunning) >= time.Hour {
 			lastDunning = time.Now()

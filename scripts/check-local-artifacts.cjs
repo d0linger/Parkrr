@@ -16,6 +16,7 @@ const generatedDir = /(?:^|[-_.])(?:screenshots?|mockups?|mockup-data|captures?|
 const imageAsset = p => /^web\/static\/(?:icons|img)\//.test(p);
 
 function pathReason(p) {
+  if (p === 'deploy/monitoring/metrics_token' || p.startsWith('audit-results/')) return 'private operational data';
   if (/^docs\/(?:anwendungsreview|screenshots)(?:\/|$)/i.test(p) ||
       /^\.impeccable\/(?:review|critique)(?:\/|$)/i.test(p) ||
       /^\.impeccable\/[^/]+\.html$/i.test(p) ||

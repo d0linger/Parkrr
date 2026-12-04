@@ -230,7 +230,7 @@ func TestContractTemplateAndPortalAcceptance(t *testing.T) {
 		return c
 	}
 	v1 := save(`{"title":"Einstellvertrag","body":"Zwischen {{betreiber}} und {{name}} über {{kennzeichen}} ab {{beginn}} bis {{ende}}."}`)
-	if f, _, err := h.contractFields(ctx, vid); err != nil || !strings.Contains(fillContract("{{ende}} {{ kennzeichen }}", f), "31.03.2027 S-") {
+	if f, _, err := h.contractFields(ctx, h.Pool, vid); err != nil || !strings.Contains(fillContract("{{ende}} {{ kennzeichen }}", f), "31.03.2027 S-") {
 		t.Fatalf("Platzhalter: %v %v", f, err)
 	}
 	pdf := callJSON(h, h.VehicleContractPDF, http.MethodGet, "/api/vehicles/x/contract.pdf", strconv.FormatInt(vid, 10), nil)
@@ -239,8 +239,9 @@ func TestContractTemplateAndPortalAcceptance(t *testing.T) {
 	}
 
 	token := createPortalLink(t, h, pid)
+	var preview string
 	accept := func(vehicle int64, version int) *httptest.ResponseRecorder {
-		b, _ := json.Marshal(map[string]any{"vehicle_id": vehicle, "version": version})
+		b, _ := json.Marshal(map[string]any{"vehicle_id": vehicle, "version": version, "preview": preview})
 		req := httptest.NewRequest(http.MethodPost, "/api/portal/contract/accept", bytes.NewReader(b))
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
@@ -248,7 +249,8 @@ func TestContractTemplateAndPortalAcceptance(t *testing.T) {
 		h.PortalAcceptContract(w, req)
 		return w
 	}
-	v2 := save(`{"title":"Einstellvertrag","body":"Neue Fassung für {{name}}."}`)
+	v2 := save(`{"title":"Einstellvertrag","body":"Neue Fassung für {{name}}, Preis {{preis}}."}`)
+	preview = readContractPreview(t, h, token, vid)
 	if v2.Version != v1.Version+1 {
 		t.Fatalf("neue Version: %d nach %d", v2.Version, v1.Version)
 	}
@@ -258,6 +260,13 @@ func TestContractTemplateAndPortalAcceptance(t *testing.T) {
 	if c := accept(otherVehicle, v2.Version).Code; c != http.StatusNotFound {
 		t.Fatalf("fremdes Gefährt: %d, want 404", c)
 	}
+	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET rate=rate+3 WHERE id=$1`, vid); err != nil {
+		t.Fatal(err)
+	}
+	if c := accept(vid, v2.Version).Code; c != http.StatusConflict {
+		t.Fatalf("changed price accepted under the previous preview: %d", c)
+	}
+	preview = readContractPreview(t, h, token, vid)
 	if w := accept(vid, v2.Version); w.Code != http.StatusCreated {
 		t.Fatalf("annehmen: %d %s", w.Code, w.Body.String())
 	}
@@ -275,6 +284,47 @@ func TestContractTemplateAndPortalAcceptance(t *testing.T) {
 	list := callJSON(h, h.PersonContracts, http.MethodGet, "/api/persons/x/contracts", strconv.FormatInt(pid, 10), nil)
 	if !strings.Contains(list.Body.String(), `"via":"portal"`) {
 		t.Fatalf("Annahmen der Person: %s", list.Body.String())
+	}
+}
+
+func readContractPreview(t *testing.T, h *Handler, token string, vehicleID int64) string {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/api/portal/contract?vehicle_id="+strconv.FormatInt(vehicleID, 10), nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	h.PortalContractPDF(rec, req)
+	digest := rec.Header().Get("X-Contract-Preview")
+	if rec.Code != http.StatusOK || len(digest) != 64 {
+		t.Fatalf("could not read contract preview: %d", rec.Code)
+	}
+	return digest
+}
+
+func TestContractPriceMatchesAgreedRate(t *testing.T) {
+	h := testHandler(t)
+	_, vid, _ := seasonFixture(t, h, "")
+	for _, tc := range []struct {
+		name, period string
+		rate         float64
+		override     any
+		want         float64
+	}{
+		{"free booking", "monthly", 0, 0, 0},
+		{"legacy override", "yearly", 0, 35, 35},
+		{"fixed rate", "monthly", 60, 35, 60},
+		{"monthly fallback", "monthly", 0, nil, 70},
+		{"yearly fallback", "yearly", 0, nil, 700},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := h.Pool.Exec(t.Context(), `UPDATE vehicles SET billing_period=$2, rate=$3, cost_override=$4 WHERE id=$1`,
+				vid, tc.period, tc.rate, tc.override); err != nil {
+				t.Fatal(err)
+			}
+			fields, _, err := h.contractFields(t.Context(), h.Pool, vid)
+			if err != nil || fields["preis"] != pdfMoney(tc.want) {
+				t.Fatalf("contract price = %q, want %q (err %v)", fields["preis"], pdfMoney(tc.want), err)
+			}
+		})
 	}
 }
 
@@ -367,5 +417,106 @@ func TestIndexationAppliesFromNextPeriod(t *testing.T) {
 	}
 	if c := callJSON(h, h.DeleteRateChange, http.MethodDelete, "/api/vehicle-rate-changes/x", strconv.FormatInt(changes[0].ID, 10), nil).Code; c != http.StatusConflict {
 		t.Fatalf("eine geltende Änderung zurücknehmen: %d, want 409", c)
+	}
+}
+
+func TestIndexationRequiresForwardMonthButAllowsFallingCPI(t *testing.T) {
+	h := testHandler(t)
+	_, _, cat := seasonFixture(t, h, "")
+	for _, pair := range []struct {
+		month string
+		value int
+	}{{"2091-02", 90}, {"2091-03", 100}, {"2091-04", 90}} {
+		if _, err := h.Pool.Exec(t.Context(), `INSERT INTO cpi_values(month,value) VALUES ($1::text::date,$2)`, pair.month+"-01", pair.value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		_, _ = h.Pool.Exec(context.Background(), `DELETE FROM cpi_values WHERE month BETWEEN '2091-02-01' AND '2091-04-01'`)
+	})
+	if _, err := h.Pool.Exec(t.Context(), `UPDATE categories SET index_base_month='2091-03-01', index_threshold=5, default_monthly_cost=100 WHERE id=$1`, cat); err != nil {
+		t.Fatal(err)
+	}
+	for _, month := range []string{"2091-02", "2091-03", "2091-04"} {
+		body := `{"month":"` + month + `","category_ids":[` + strconv.FormatInt(cat, 10) + `]}`
+		w := callJSONRaw(h, h.ApplyIndexation, http.MethodPost, "/api/indexation/apply", "", body)
+		var applied struct{ Categories int }
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &applied) != nil {
+			t.Fatalf("applying %s: %d %s", month, w.Code, w.Body.String())
+		}
+		var base string
+		var price float64
+		if err := h.Pool.QueryRow(t.Context(), `SELECT to_char(index_base_month,'YYYY-MM'), default_monthly_cost FROM categories WHERE id=$1`, cat).Scan(&base, &price); err != nil {
+			t.Fatal(err)
+		}
+		if month == "2091-04" {
+			if applied.Categories != 1 || base != month || price != 90 {
+				t.Fatalf("forward CPI: %d %s %v", applied.Categories, base, price)
+			}
+		} else if applied.Categories != 0 || base != "2091-03" || price != 100 {
+			t.Fatalf("historic CPI: %d %s %v", applied.Categories, base, price)
+		}
+	}
+}
+
+func TestIndexationRejectsTransferredVehicle(t *testing.T) {
+	h := testHandler(t)
+	h.Mail = &attachSender{}
+	h.Now = func() time.Time { return monthsDay("2092-09-16") }
+	oldOwner, vid, cat := seasonFixture(t, h, "")
+	newOwner := createIntegrationPerson(t, h)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if _, err := h.Pool.Exec(ctx, `UPDATE persons SET email='cpi-fixture@example.invalid' WHERE id=$1`, oldOwner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Pool.Exec(ctx, `INSERT INTO cpi_values(month,value) VALUES ('2092-07-01',100), ('2092-08-01',110)`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = h.Pool.Exec(context.Background(), `DELETE FROM cpi_values WHERE month IN ('2092-07-01','2092-08-01')`)
+	})
+	if _, err := h.Pool.Exec(ctx, `UPDATE categories SET index_base_month='2092-07-01', index_threshold=5 WHERE id=$1`, cat); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := h.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(ctx, `UPDATE vehicles SET person_id=$1 WHERE id=$2`, newOwner, vid); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		body := `{"month":"2092-08","category_ids":[` + strconv.FormatInt(cat, 10) + `],"notify":true}`
+		req := httptest.NewRequest(http.MethodPost, "/api/indexation/apply", strings.NewReader(body)).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ApplyIndexation(rec, req)
+		result <- rec
+	}()
+	waitForLockWait(ctx, t, h, "%SELECT person_id FROM vehicles WHERE id=$1%FOR SHARE%")
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case w := <-result:
+		if w.Code != http.StatusConflict {
+			t.Fatalf("applying stale owner: %d %s", w.Code, w.Body.String())
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	var changes, notices int
+	var base string
+	if err := h.Pool.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM vehicle_rate_changes WHERE vehicle_id=$1),
+		(SELECT count(*) FROM mail_outbox WHERE kind='price_change' AND ref_id=$1),
+		to_char(index_base_month,'YYYY-MM') FROM categories WHERE id=$2`, vid, cat).Scan(&changes, &notices, &base); err != nil {
+		t.Fatal(err)
+	}
+	if changes != 0 || notices != 0 || base != "2092-07" {
+		t.Fatalf("stale plan committed %d changes, %d notices, base month %s", changes, notices, base)
 	}
 }

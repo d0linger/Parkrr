@@ -204,53 +204,10 @@ func (h *Handler) UpdatePerson(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
-// anonymizeUnlinkedTraces entfernt den Personenbezug aus den beiden Tabellen, die
-// KEINEN Fremdschlüssel auf die Person haben — sie fallen deshalb weder durch ein
-// ON DELETE CASCADE noch durch das Überschreiben der Personenzeile weg. Löschen und
-// Anonymisieren müssen hier zwingend dasselbe tun; als zwei Abschriften nebeneinander
-// hätte die nächste Änderung (ein weiterer Empfänger, ein anderes Trennzeichen in
-// mail.Send) nur eine von beiden erreicht, und die Adresse bliebe auf dem einen Weg
-// stehen, während sie auf dem anderen verschwindet.
-//
-// spot_occupancy_history: die Geschichte des PLATZES (wann war er belegt) ist eine
-// Aussage über die Sache und bleibt; wer dort stand, geht. vehicle_label ist häufig
-// das Kennzeichen und damit selbst personenbezogen.
-//
-// mail_log kennt keine Person, nur Adressen — und zwar in ZWEI Spalten: recipients
-// und error (der SMTP-Fehlertext nennt die abgewiesene Adresse, PRT-03). Gesucht
-// wird nach JEDER Adresse, die die Person je hatte (personKnownEmails), nicht nur
-// nach der heutigen: Mahnungen und Portal-Links an eine inzwischen geänderte
-// Adresse stünden sonst weiter im Protokoll.
-//
-// recipients wird ELEMENTWEISE gegen die Liste verglichen, die mail.Send mit ", "
-// zusammensetzt — nicht per ILIKE '%...%'. Ein Teilstring-Vergleich traf zweierlei
-// zu viel: eine fremde Adresse, in der die eigene steckt ("an@x.at" in
-// "susan@x.at"), und — schlimmer — die Jokerzeichen % und _, die in einer Adresse
-// syntaktisch erlaubt sind und ILIKE zum Platzhalter machen. Eine Person mit der
-// Adresse "%@%" hätte beim Löschen die Empfängerspalte des GANZEN Protokolls
-// geleert, und den Wunsch nach genau dieser Adresse kann ein Kunde im Portal selbst
-// stellen. Derselbe Fehler war in der Audit-Suche (audit.go) schon gefunden.
-// Betreff, Zeitpunkt und Erfolg bleiben als Versandnachweis stehen. In error wird
-// nur die Adresse ersetzt (mail.RedactAddrs, an Adressgrenzen), der SMTP-Status
-// bleibt als Diagnose.
-//
-// Alle Adressen werden getrimmt und kleingeschrieben verglichen. Der Versandweg
-// schreibt die BEREINIGTE Adresse ins Protokoll (reminders.go trimmt vor dem Senden,
-// mail.cleanAddrs parst sie zusätzlich nach RFC 5322), die Spalte persons.email
-// dagegen kann Leerraum tragen: portal_requests übernimmt den Kundenwunsch
-// ungetrimmt. TrimSpace in Go statt trim() in SQL: PostgreSQLs trim() entfernt nur
-// Leerzeichen, kein Tabulator, kein Zeilenumbruch.
-//
-// Die strpos-Vorschaltung ist reine Beschleunigung und verändert die Menge nicht: ein
-// Listenelement, das der Adresse GLEICH ist, steckt zwangsläufig auch als Teilstring
-// in der Zeile. Ohne sie läuft der unnest je Zeile des ganzen Protokolls — mail_log
-// unterliegt keiner Aufräumfrist und wächst unbegrenzt, und die Anweisung steckt in
-// der Löschtransaktion, die am statement_timeout hängt.
-//
-// Muss laufen, SOLANGE die Quellen in personKnownEmails noch lesbar sind: vor dem
-// Leeren der portal_requests und vor dem Überschreiben von invoice_reminders.
+// Scrub delivery records by the customer recorded when sending. Addresses can
+// be shared and do not establish ownership of legacy or operator messages.
 func anonymizeUnlinkedTraces(
-	ctx context.Context, q pgx.Tx, personID int64, prevEmail string,
+	ctx context.Context, q pgx.Tx, personID int64,
 ) error {
 	if _, err := q.Exec(ctx,
 		`UPDATE spot_occupancy_history
@@ -258,22 +215,8 @@ func anonymizeUnlinkedTraces(
          WHERE person_id = $1`, personID); err != nil {
 		return err
 	}
-	addrs, err := personKnownEmails(ctx, q, personID, prevEmail)
-	if err != nil {
+	if err := scrubPersonMail(ctx, q, personID); err != nil {
 		return err
-	}
-	if len(addrs) > 0 {
-		if _, err := q.Exec(ctx,
-			`UPDATE mail_log SET recipients = 'anonymisiert'
-             WHERE EXISTS (SELECT 1 FROM unnest($1::text[]) AS a
-                            WHERE strpos(lower(recipients), a) > 0)
-               AND EXISTS (SELECT 1 FROM unnest(string_to_array(recipients, ',')) AS x
-                            WHERE lower(btrim(x, E' \t\r\n')) = ANY ($1::text[]))`, addrs); err != nil {
-			return err
-		}
-		if err := scrubMailLogErrors(ctx, q, addrs); err != nil {
-			return err
-		}
 	}
 	// Ownership identifies these recipients, not the current email value.
 	if _, err := q.Exec(ctx,
@@ -285,7 +228,7 @@ func anonymizeUnlinkedTraces(
 	// Mail-Warteschlange (Ausbau 36): Empfänger, Text und Anhang gehen; was noch
 	// wartete, wird nicht mehr verschickt. Art, Zeitpunkt und Ausgang bleiben als
 	// Versandnachweis wie im mail_log.
-	_, err = q.Exec(ctx,
+	_, err := q.Exec(ctx,
 		`UPDATE mail_outbox
 		    SET recipient = 'anonymisiert', body = '', attachment = NULL,
 		        last_error = CASE WHEN status IN ('queued', 'sending') THEN 'Person anonymisiert, nicht gesendet' ELSE last_error END,
@@ -300,91 +243,27 @@ func anonymizeUnlinkedTraces(
 	return err
 }
 
-// personKnownEmails sammelt jede Adresse, die für die Person je bekannt war
-// (getrimmt, kleingeschrieben, ohne Dubletten): die heutige, die Empfänger ihrer
-// Mahnungen (invoice_reminders, per Rechnungseigentum), die in Portal-Wünschen
-// genannten und die alten wie neuen Werte aus den Änderungen am Personensatz im
-// Audit-Protokoll (Anlegen, UpdatePerson, übernommene Kundenwünsche).
-func personKnownEmails(ctx context.Context, q pgx.Tx, personID int64, current string) ([]string, error) {
-	rows, err := q.Query(ctx,
-		`SELECT x FROM (
-            SELECT unnest(string_to_array(r.sent_to, ',')) AS x
-              FROM invoice_reminders r JOIN invoices i ON i.id = r.invoice_id
-             WHERE i.person_id = $1
-            UNION ALL
-            SELECT payload->>'email' FROM portal_requests WHERE person_id = $1
-            UNION ALL
-            SELECT recipient FROM mail_outbox WHERE person_id = $1
-            UNION ALL
-            SELECT e.v
-              FROM audit_log a
-             CROSS JOIN LATERAL (VALUES (a.changes->'email'->>'old'),
-                                        (a.changes->'email'->>'new')) AS e(v)
-             WHERE a.entity = 'person' AND a.entity_id = $1
-               AND jsonb_typeof(a.changes->'email') = 'object'
-         ) s
-         WHERE x IS NOT NULL AND strpos(x, '@') > 0`, personID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	seen := map[string]bool{}
-	var out []string
-	add := func(a string) {
-		a = strings.ToLower(strings.TrimSpace(a))
-		if a == "" || !strings.Contains(a, "@") || seen[a] {
-			return
-		}
-		seen[a] = true
-		out = append(out, a)
-	}
-	add(current)
-	for rows.Next() {
-		var a string
-		if err := rows.Scan(&a); err != nil {
-			return nil, err
-		}
-		add(a)
-	}
-	return out, rows.Err()
-}
-
-// scrubMailLogErrors ersetzt die Adressen in mail_log.error. Die Ersetzung läuft in
-// Go (mail.RedactAddrs) statt als regexp_replace: dieselbe Grenzregel wie beim
-// Schreiben des Protokolls, und keine Adresse wird je als Muster interpretiert.
-func scrubMailLogErrors(ctx context.Context, q pgx.Tx, addrs []string) error {
-	rows, err := q.Query(ctx,
-		`SELECT id, error FROM mail_log
-          WHERE error <> ''
-            AND EXISTS (SELECT 1 FROM unnest($1::text[]) AS a WHERE strpos(lower(error), a) > 0)`, addrs)
+func scrubPersonMail(ctx context.Context, tx pgx.Tx, personID int64) error {
+	rows, err := tx.Query(ctx, `SELECT id, recipients, error FROM mail_log WHERE person_id=$1 AND error <> ''`, personID)
 	if err != nil {
 		return err
 	}
-	type hit struct {
-		id  int64
-		msg string
+	type mailFailure struct {
+		ID                  int64
+		Recipients, Message string
 	}
-	var hits []hit
-	for rows.Next() {
-		var ht hit
-		if err := rows.Scan(&ht.id, &ht.msg); err != nil {
-			rows.Close()
-			return err
-		}
-		if red := mail.RedactAddrs(ht.msg, addrs); red != ht.msg {
-			hits = append(hits, hit{id: ht.id, msg: red})
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+	failures, err := pgx.CollectRows(rows, pgx.RowToStructByPos[mailFailure])
+	if err != nil {
 		return err
 	}
-	for _, ht := range hits {
-		if _, err := q.Exec(ctx, `UPDATE mail_log SET error = $2 WHERE id = $1`, ht.id, ht.msg); err != nil {
+	for _, f := range failures {
+		redacted := mail.RedactAddrs(f.Message, strings.Split(f.Recipients, ","))
+		if _, err := tx.Exec(ctx, `UPDATE mail_log SET error=$2 WHERE id=$1`, f.ID, redacted); err != nil {
 			return err
 		}
 	}
-	return nil
+	_, err = tx.Exec(ctx, `UPDATE mail_log SET person_id=NULL, recipients='anonymisiert', subject='anonymisiert' WHERE person_id=$1`, personID)
+	return err
 }
 
 // DeletePerson removes a person and (via cascade) their vehicles.
@@ -418,20 +297,26 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 	// RETURNING captures who was deleted, atomically with the delete — once the row
 	// is gone an id-only audit entry could never be resolved back to a person.
 	//
-	// Zwei Nebentabellen hängen BEWUSST an keinem Fremdschlüssel und überleben die
-	// Kaskade deshalb: spot_occupancy_history (Migration 061 verzichtet ausdrücklich
-	// auf CASCADE, damit die Platzgeschichte Gefährt und Person überdauert) und
-	// mail_log (kennt nur die Empfängerzeile). Beide tragen Personenbezug und müssen
-	// vor dem DELETE entschärft werden — danach ist die alte Adresse nicht mehr
-	// abrufbar. Der Platz behält seine Belegungszeiten, verliert aber den Namen.
+	// Lock the person while scrubbing retained operational records and deleting the account.
 	var delFirst, delLast, delEmail string
+	errLegacyAttachment := errors.New("unverified legacy vehicle attachment")
 	err := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
-		var prevEmail string
-		if e := tx.QueryRow(r.Context(), `SELECT email FROM persons WHERE id=$1 FOR UPDATE`, id).
-			Scan(&prevEmail); e != nil {
+		var lockedID int64
+		if e := tx.QueryRow(r.Context(), `SELECT id FROM persons WHERE id=$1 FOR UPDATE`, id).
+			Scan(&lockedID); e != nil {
 			return e
 		}
-		if e := anonymizeUnlinkedTraces(r.Context(), tx, id, prevEmail); e != nil {
+		// Deleting either the backfilled owner or the vehicle owner cascades to
+		// this document. Retain it until staff have reviewed the attribution.
+		var legacy bool
+		if e := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM attachments a JOIN vehicles v ON v.id=a.vehicle_id
+			WHERE (a.owner_person_id=$1 OR v.person_id=$1) AND (a.created_at > `+recordedOwnerSince+`) IS NOT TRUE)`, id).Scan(&legacy); e != nil {
+			return e
+		}
+		if legacy {
+			return errLegacyAttachment
+		}
+		if e := anonymizeUnlinkedTraces(r.Context(), tx, id); e != nil {
 			return e
 		}
 		return tx.QueryRow(r.Context(),
@@ -439,6 +324,10 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 			Scan(&delFirst, &delLast, &delEmail)
 	})
 	if err != nil {
+		if errors.Is(err, errLegacyAttachment) {
+			writeError(w, http.StatusConflict, "Bitte zuerst die Zuordnung historischer Gefährt-Anhänge prüfen.")
+			return
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "person not found")
 			return
@@ -491,17 +380,16 @@ func (h *Handler) AnonymizePerson(w http.ResponseWriter, r *http.Request) {
 	// Anwendung, und sie blieben bisher stehen (Hundert 39). Was NICHT mit gelöscht
 	// wird und warum, steht unten am UPDATE.
 	var wasAnon bool
-	var prevEmail string
 	txErr := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
 		if e := tx.QueryRow(r.Context(),
-			`WITH prev AS (SELECT anonymized, email FROM persons WHERE id=$1)
+			`WITH prev AS (SELECT anonymized FROM persons WHERE id=$1)
 			 UPDATE persons
 			    SET first_name = 'Anonymisiert', last_name = '#' || id,
 			        email = '', phone = '', address = '', notes = '',
 			        anonymized = TRUE, updated_at = now()
 			  WHERE id = $1 AND NOT anonymized
-			  RETURNING (SELECT anonymized FROM prev), (SELECT email FROM prev)`, id).
-			Scan(&wasAnon, &prevEmail); e != nil {
+			  RETURNING (SELECT anonymized FROM prev)`, id).
+			Scan(&wasAnon); e != nil {
 			return e
 		}
 		if _, e := tx.Exec(r.Context(),
@@ -513,10 +401,7 @@ func (h *Handler) AnonymizePerson(w http.ResponseWriter, r *http.Request) {
 		// gekommen und wurden dabei übersehen; drei davon hängen NICHT am Fremdschlüssel
 		// der Person, überleben also auch ein DELETE (siehe DeletePerson).
 		//
-		// ZUERST die Spuren ohne Fremdschlüssel: anonymizeUnlinkedTraces sucht die
-		// früheren Adressen der Person auch in den Portal-Wünschen (PRT-03) — die
-		// müssen also noch lesbar sein.
-		if e := anonymizeUnlinkedTraces(r.Context(), tx, id, prevEmail); e != nil {
+		if e := anonymizeUnlinkedTraces(r.Context(), tx, id); e != nil {
 			return e
 		}
 		// portal_requests: die payload trägt bei contact_update die GEWÜNSCHTE neue
@@ -535,8 +420,8 @@ func (h *Handler) AnonymizePerson(w http.ResponseWriter, r *http.Request) {
 		// blieben die Unterlagen eines Vorbesitzers stehen, und die des neuen Halters
 		// verschwänden mit der Löschung eines anderen.
 		if _, e := tx.Exec(r.Context(),
-			`DELETE FROM attachments
-			  WHERE person_id = $1 OR owner_person_id = $1`, id); e != nil {
+			`DELETE FROM attachments WHERE id IN (SELECT id FROM `+recordedAttachments+` a
+			  WHERE `+attachmentBelongsToPerson+`)`, id); e != nil {
 			return e
 		}
 		// Übergabeprotokolle sind seit Migration 051 unveränderlich. SET LOCAL öffnet
@@ -553,7 +438,7 @@ func (h *Handler) AnonymizePerson(w http.ResponseWriter, r *http.Request) {
 		_, e := tx.Exec(r.Context(),
 			`UPDATE handover_protocols
 			    SET signer_name = 'Anonymisiert', signature = NULL
-			  WHERE person_id = $1
+			  WHERE person_id = $1 AND created_at > `+recordedOwnerSince+`
 			    AND (signer_name <> 'Anonymisiert' OR signature IS NOT NULL)`, id)
 		return e
 	})

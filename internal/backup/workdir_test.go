@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"github.com/preining/parkrr/internal/worker"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -120,7 +121,7 @@ func TestStagingPatternKeepsTheRecoverableShape(t *testing.T) {
 // BAK-04: closing the generation's stop channel must cancel a running backup.
 func TestContextUntilStopCancelsTheRun(t *testing.T) {
 	stop := make(chan struct{})
-	ctx, cancel := contextUntil(stop)
+	ctx, cancel := worker.UntilStop(stop)
 	defer cancel()
 	if ctx.Err() != nil {
 		t.Fatal("context cancelled before stop")

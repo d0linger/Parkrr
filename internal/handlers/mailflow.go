@@ -255,7 +255,8 @@ func (h *Handler) RetryOutbox(w http.ResponseWriter, r *http.Request) {
 	}
 	ct, err := h.Pool.Exec(r.Context(),
 		`UPDATE mail_outbox SET status='queued', attempts=0, next_attempt_at=now(), last_error='',
-		        attachment=COALESCE($2, attachment) WHERE id=$1 AND status='failed'`, id, attArg)
+		        attachment=COALESCE($2, attachment) WHERE id=$1 AND status='failed'
+		        AND recipient <> 'anonymisiert'`, id, attArg)
 	if err != nil {
 		if isUniqueViolation(err) {
 			writeError(w, http.StatusConflict, "Für diese Rechnung ist bereits eine Mahnung unterwegs")
@@ -434,8 +435,8 @@ func (h *Handler) QueueDueReminders(ctx context.Context) (int, error) {
 		ref, pid := x.id, x.pid
 		if _, err := enqueueMail(ctx, h.Pool, outboxRow{Kind: "reminder", RefID: &ref, PersonID: &pid, Level: level,
 			Recipient: trim(x.email), Subject: reminderSubject(level, iv.Number), Body: h.reminderBody(iv, x.name, level)}); err != nil {
-			if isUniqueViolation(err) {
-				continue // inzwischen von einem anderen Lauf eingereiht
+			if isUniqueViolation(err) || errors.Is(err, errMailNoAddress) {
+				continue
 			}
 			return queued, err
 		}

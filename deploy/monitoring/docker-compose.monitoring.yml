@@ -16,9 +16,9 @@ services:
     restart: unless-stopped
     volumes:
       - ./deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      # If you use a metrics token, drop it in deploy/monitoring/metrics_token
-      # and uncomment the authorization block in prometheus.yml:
-      # - ./deploy/monitoring/metrics_token:/etc/prometheus/metrics_token:ro
+      # For authenticated scraping, set PARKRR_METRICS_TOKEN_FILE to a private
+      # file outside the checkout and enable authorization in prometheus.yml:
+      # - ${PARKRR_METRICS_TOKEN_FILE:?set an absolute path outside the checkout}:/etc/prometheus/metrics_token:ro
       - prometheus-data:/prometheus
     command:
       - --config.file=/etc/prometheus/prometheus.yml

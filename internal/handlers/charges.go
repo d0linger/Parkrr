@@ -374,7 +374,7 @@ func (h *Handler) chargeChartData(ctx context.Context, personID int64, year int,
 // validateCharge normalizes and validates a charge request and returns the parsed
 // charged_on. badMsg carries a 400 reason (empty when valid); a non-nil error
 // signals a 500. A bound vehicle must belong to the same person.
-func (h *Handler) validateCharge(ctx context.Context, req *chargeRequest) (time.Time, string, error) {
+func (h *Handler) validateCharge(ctx context.Context, q rowQuerier, req *chargeRequest) (time.Time, string, error) {
 	req.Description = trim(req.Description)
 	if req.PersonID <= 0 || req.Description == "" {
 		return time.Time{}, "person_id and description are required", nil
@@ -397,7 +397,7 @@ func (h *Handler) validateCharge(ctx context.Context, req *chargeRequest) (time.
 	}
 	if req.VehicleID != nil {
 		var owner int64
-		err := h.Pool.QueryRow(ctx, `SELECT person_id FROM vehicles WHERE id=$1`, *req.VehicleID).Scan(&owner)
+		err := q.QueryRow(ctx, `SELECT person_id FROM vehicles WHERE id=$1`, *req.VehicleID).Scan(&owner)
 		if err == pgx.ErrNoRows || (err == nil && owner != req.PersonID) {
 			return time.Time{}, "vehicle does not belong to that person", nil
 		}
@@ -430,7 +430,7 @@ func (h *Handler) CreateCharge(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	chargedOn, badMsg, serr := h.validateCharge(r.Context(), &req)
+	chargedOn, badMsg, serr := h.validateCharge(r.Context(), h.Pool, &req)
 	if serr != nil {
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
@@ -471,11 +471,7 @@ func (h *Handler) CreateCharge(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = tx.Rollback(r.Context()) }()
 	var id int64
 	if idem.key == "" {
-		err = tx.QueryRow(r.Context(),
-			`INSERT INTO charges (person_id, vehicle_id, description, amount, quantity, charged_on)
-			 VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-			req.PersonID, req.VehicleID, req.Description, req.Amount, req.Quantity, chargedOn,
-		).Scan(&id)
+		id, err = insertChargeTx(r.Context(), tx, req, chargedOn)
 	} else {
 		err = tx.QueryRow(r.Context(),
 			`INSERT INTO charges (person_id, vehicle_id, description, amount, quantity, charged_on,
@@ -506,10 +502,7 @@ func (h *Handler) CreateCharge(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not create charge")
 		return
 	}
-	if err := h.auditCreatedTx(r.Context(), tx, r, "charge", id, "added charge "+req.Description, map[string]any{
-		"description": req.Description, "amount": req.Amount, "quantity": req.Quantity,
-		"person_id": req.PersonID, "charged_on": req.ChargedOn,
-	}); err != nil {
+	if err := h.auditChargeCreation(r, tx, id, req); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not create charge")
 		return
 	}
@@ -518,6 +511,23 @@ func (h *Handler) CreateCharge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
+}
+
+func insertChargeTx(ctx context.Context, tx pgx.Tx, req chargeRequest, chargedOn time.Time) (int64, error) {
+	var id int64
+	err := tx.QueryRow(ctx,
+		`INSERT INTO charges (person_id, vehicle_id, description, amount, quantity, charged_on)
+			 VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
+		req.PersonID, req.VehicleID, req.Description, req.Amount, req.Quantity, chargedOn,
+	).Scan(&id)
+	return id, err
+}
+
+func (h *Handler) auditChargeCreation(r *http.Request, tx pgx.Tx, id int64, req chargeRequest) error {
+	return h.auditCreatedTx(r.Context(), tx, r, "charge", id, "added charge "+req.Description, map[string]any{
+		"description": req.Description, "amount": req.Amount, "quantity": req.Quantity,
+		"person_id": req.PersonID, "charged_on": req.ChargedOn,
+	})
 }
 
 // UpdateCharge edits an extra line item; the paid state is left unchanged.
@@ -532,7 +542,7 @@ func (h *Handler) UpdateCharge(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	chargedOn, badMsg, serr := h.validateCharge(r.Context(), &req)
+	chargedOn, badMsg, serr := h.validateCharge(r.Context(), h.Pool, &req)
 	if serr != nil {
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
@@ -647,46 +657,7 @@ func (h *Handler) DeleteCharge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
-	var lockedID int64
-	if !lockFinancialSource(w, r, tx, "charge", id, 0) {
-		return
-	}
-	if err := tx.QueryRow(r.Context(), `SELECT id FROM charges WHERE id=$1 FOR UPDATE`, id).Scan(&lockedID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "charge not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "could not delete charge")
-		return
-	}
-	if inv, ierr := h.refFinanciallyLocked(r.Context(), tx, "charge", id); ierr != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete charge")
-		return
-	} else if inv {
-		writeError(w, http.StatusConflict, "Zusatzkosten sind Teil einer ausgestellten Rechnung und können nicht gelöscht werden (Storno statt Löschen).")
-		return
-	}
-	// Money row: the trail must retain what was removed (amount, who, when).
-	var dDesc string
-	var dAmount, dQty float64
-	var dPerson int64
-	var dOn time.Time
-	err = tx.QueryRow(r.Context(),
-		`DELETE FROM charges WHERE id=$1 RETURNING description, amount, quantity, person_id, charged_on`, id).
-		Scan(&dDesc, &dAmount, &dQty, &dPerson, &dOn)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "charge not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "could not delete charge")
-		return
-	}
-	if err := h.auditDeletedTx(r.Context(), tx, r, "charge", id, "deleted charge "+dDesc, map[string]any{
-		"description": dDesc, "amount": dAmount, "quantity": dQty,
-		"person_id": dPerson, "charged_on": dOn.Format("2006-01-02"),
-	}); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete charge")
+	if !h.deleteChargeTx(w, r, tx, id) {
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
@@ -694,6 +665,52 @@ func (h *Handler) DeleteCharge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (h *Handler) deleteChargeTx(w http.ResponseWriter, r *http.Request, tx pgx.Tx, id int64) bool {
+	var lockedID int64
+	if !lockFinancialSource(w, r, tx, "charge", id, 0) {
+		return false
+	}
+	if err := tx.QueryRow(r.Context(), `SELECT id FROM charges WHERE id=$1 FOR UPDATE`, id).Scan(&lockedID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "charge not found")
+			return false
+		}
+		writeError(w, http.StatusInternalServerError, "could not delete charge")
+		return false
+	}
+	if inv, ierr := h.refFinanciallyLocked(r.Context(), tx, "charge", id); ierr != nil {
+		writeError(w, http.StatusInternalServerError, "could not delete charge")
+		return false
+	} else if inv {
+		writeError(w, http.StatusConflict, "Zusatzkosten sind Teil einer ausgestellten Rechnung und können nicht gelöscht werden (Storno statt Löschen).")
+		return false
+	}
+	// Money row: the trail must retain what was removed (amount, who, when).
+	var dDesc string
+	var dAmount, dQty float64
+	var dPerson int64
+	var dOn time.Time
+	err := tx.QueryRow(r.Context(),
+		`DELETE FROM charges WHERE id=$1 RETURNING description, amount, quantity, person_id, charged_on`, id).
+		Scan(&dDesc, &dAmount, &dQty, &dPerson, &dOn)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "charge not found")
+			return false
+		}
+		writeError(w, http.StatusInternalServerError, "could not delete charge")
+		return false
+	}
+	if err := h.auditDeletedTx(r.Context(), tx, r, "charge", id, "deleted charge "+dDesc, map[string]any{
+		"description": dDesc, "amount": dAmount, "quantity": dQty,
+		"person_id": dPerson, "charged_on": dOn.Format("2006-01-02"),
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not delete charge")
+		return false
+	}
+	return true
 }
 
 // SetChargePaid toggles a standalone charge's own paid flag. A charge bound to a

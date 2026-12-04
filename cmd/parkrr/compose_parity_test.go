@@ -11,18 +11,47 @@ import (
 
 // composeSpec contains the Compose settings that must agree in both deployments.
 type composeSpec struct {
+	Configs map[string]struct {
+		Content string `yaml:"content"`
+	} `yaml:"configs"`
 	Services struct {
 		DB struct {
-			Image   string   `yaml:"image"`
-			Volumes []string `yaml:"volumes"`
+			Build struct {
+				Dockerfile string `yaml:"dockerfile"`
+			} `yaml:"build"`
+			Environment map[string]string `yaml:"environment"`
+			Image       string            `yaml:"image"`
+			Volumes     []string          `yaml:"volumes"`
 		} `yaml:"db"`
 		// Pointer so an entirely MISSING services.app is nil (not a zero-value that
 		// would falsely compare equal to another missing one) — the test then fails.
 		App *struct {
-			Environment map[string]string `yaml:"environment"`
-			Volumes     []string          `yaml:"volumes"`
+			StopGracePeriod string            `yaml:"stop_grace_period"`
+			Environment     map[string]string `yaml:"environment"`
+			Volumes         []string          `yaml:"volumes"`
 		} `yaml:"app"`
 	} `yaml:"services"`
+}
+
+func TestComposeRoleAndDrainSettings(t *testing.T) {
+	base := decodeCompose(t, "../../docker-compose.yml")
+	for _, path := range []string{"../../docker-compose.yml", "../../docker-compose.ghcr.yml"} {
+		spec := decodeCompose(t, path)
+		app := spec.Services.App
+		if app == nil || app.StopGracePeriod != "60s" || app.Environment["PARKRR_REQUIRE_RESTRICTED_DB_ROLE"] != "true" {
+			t.Fatalf("%s: request-role guard and complete shutdown budget required", path)
+		}
+		if _, ok := app.Environment["PARKRR_DB_BOOTSTRAP_PASSWORD"]; ok {
+			t.Fatalf("%s: cluster bootstrap credential exposed to app", path)
+		}
+		if spec.Services.DB.Environment["POSTGRES_USER"] != "postgres" || app.Environment["PARKRR_DB_OWNER_USER"] != "parkrr_owner" {
+			t.Fatalf("%s: separate bootstrap and migration roles required", path)
+		}
+		init := spec.Configs["parkrr-db-roles"].Content
+		if init == "" || init != base.Configs["parkrr-db-roles"].Content {
+			t.Fatalf("%s: PostgreSQL role initialization differs", path)
+		}
+	}
 }
 
 // TestGHCRComposeParity guards against docker-compose.ghcr.yml drifting from the base
@@ -59,8 +88,13 @@ func TestGHCRComposeParity(t *testing.T) {
 func TestPostgreSQLComposeParity(t *testing.T) {
 	base := decodeCompose(t, "../../docker-compose.yml").Services.DB
 	ghcr := decodeCompose(t, "../../docker-compose.ghcr.yml").Services.DB
-	if !strings.HasPrefix(base.Image, "postgres:18-alpine@sha256:") || base.Image != ghcr.Image {
-		t.Errorf("both Compose files must use the same pinned PostgreSQL 18 Alpine image: base=%q ghcr=%q", base.Image, ghcr.Image)
+	recipe, err := os.ReadFile("../../Dockerfile.postgres")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base.Build.Dockerfile != "Dockerfile.postgres" || !strings.Contains(string(recipe), "FROM postgres:18-alpine@sha256:") ||
+		!strings.Contains(ghcr.Image, "${PARKRR_DB_TAG:-db18-latest}") {
+		t.Errorf("local and published Compose databases must use the patched PostgreSQL 18 recipe: base=%q ghcr=%q", base.Image, ghcr.Image)
 	}
 	wantMounts := []string{"parkrr-db-data:/var/lib/postgresql"}
 	if !reflect.DeepEqual(base.Volumes, wantMounts) || !reflect.DeepEqual(ghcr.Volumes, wantMounts) {

@@ -3100,7 +3100,7 @@ import { createRevenueChart } from './revenue-chart.js';
             const depCard = el('div', { class: 'card person-deposit' });
             page.append(depCard);
             const DEP = { erhalten: 'Erhalten', einbehalten: 'Einbehalten', zurueck: 'Zurückgezahlt' };
-            const depositForm = (kind, balance) => formModal({
+            const depositForm = (kind, balance, key = idempotencyKey()) => formModal({
                 title: kind === 'erhalten' ? 'Kaution erhalten' : kind === 'zurueck' ? 'Kaution zurückzahlen' : 'Kaution einbehalten',
                 submitLabel: kind === 'einbehalten' ? 'Einbehalten' : 'Buchen',
                 fields: [
@@ -3111,7 +3111,7 @@ import { createRevenueChart } from './revenue-chart.js';
                         : { name: 'method', label: 'Zahlungsart', type: 'select', value: 'ueberweisung', options: [{ value: 'ueberweisung', label: 'Überweisung' }, { value: 'bar', label: 'Bar' }, { value: 'sonstiges', label: 'Sonstiges' }] },
                 ].concat(kind === 'einbehalten' ? [] : [{ name: 'note', label: 'Notiz', type: 'textarea' }]),
                 save: async (d) => {
-                    await api.post('/persons/' + id + '/deposits', { kind, amount: Number(d.amount), booked_on: d.booked_on || null, method: d.method || '', note: d.note || '' });
+                    await api.post('/persons/' + id + '/deposits', { kind, amount: Number(d.amount), booked_on: d.booked_on || null, method: d.method || '', note: d.note || '' }, { 'Idempotency-Key': key });
                     toast(kind === 'einbehalten' ? 'Einbehalten und als Zahlung gebucht' : 'Gebucht', 'success');
                     if (kind === 'einbehalten') render();
                     else loadDeposits();
@@ -4513,7 +4513,6 @@ import { createRevenueChart } from './revenue-chart.js';
             toastAction(d.title + ' erledigt' + (res.charge_id ? ' · Position angelegt' : ''), 'Rückgängig', async () => {
                 try {
                     await api.del('/service-task-log/' + res.id);
-                    if (res.charge_id) await api.del('/charges/' + res.charge_id);
                     toast('Zurückgenommen');
                 } catch (err) { toast(err.message, 'error'); }
                 render();
@@ -8521,7 +8520,7 @@ import { createRevenueChart } from './revenue-chart.js';
         } catch (e) { toast(e.message, 'error'); }
     }
     async function resetUserMfa(u) {
-        if (!await confirmDialog('2FA zurücksetzen?', `Für „${u.username}" wird die Zwei-Faktor-Authentifizierung deaktiviert und alle Recovery-Codes gelöscht. Der Benutzer kann sich dann ohne 2FA anmelden und es neu einrichten.`, 'Zurücksetzen')) return;
+        if (!await confirmDialog('2FA zurücksetzen?', `Für „${u.username}" werden TOTP deaktiviert, alle Passkeys und Recovery-Codes gelöscht und alle Sitzungen beendet. Im Passkey-only-Modus ist danach keine Anmeldung mit diesem Konto möglich.`, 'Zurücksetzen')) return;
         try { await api.post('/users/' + u.id + '/reset-2fa'); toast('2FA zurückgesetzt', 'success'); render(); }
         catch (e) { toast(e.message, 'error'); }
     }
@@ -13451,6 +13450,7 @@ import { createRevenueChart } from './revenue-chart.js';
             try { const j = await res.json(); if (j && j.error) msg = j.error; } catch (e) { /* leer */ }
             const err = new Error(msg); err.status = res.status; throw err;
         }
+        if (as === 'response') return res;
         return as === 'json' ? res.json() : res.blob();
     }
     async function portalOpenPdf(token, id) {
@@ -13634,21 +13634,24 @@ import { createRevenueChart } from './revenue-chart.js';
                 el('p', { class: 'muted' }, esc(sum.contract.title) + ' · Version ' + sum.contract.version));
             sum.vehicles.filter((v) => v.status === 'stored' || v.status === 'reserved').forEach((v) => {
                 const done = v.contract_accepted === sum.contract.version;
+                let preview = '';
                 const state = el('span', { class: 'badge ' + (done ? 'badge-stored' : 'badge-reserved') }, done ? P9.contract_accepted : P9.contract_open);
                 const accept = el('button', { class: 'btn btn-primary btn-sm', type: 'button', disabled: true, title: P9.contract_hint }, P9.contract_accept);
                 const read = el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: async () => {
                     const win = window.open('', '_blank'); if (win) win.opener = null;
                     try {
-                        const url = URL.createObjectURL(await portalFetch(token, '/contract?vehicle_id=' + v.id, 'blob'));
+                        const response = await portalFetch(token, '/contract?vehicle_id=' + v.id, 'response');
+                        const url = URL.createObjectURL(await response.blob());
+                        preview = response.headers.get('X-Contract-Preview') || '';
                         if (win) win.location = url; else window.open(url, '_blank', 'noopener');
                         setTimeout(() => URL.revokeObjectURL(url), 60000);
-                        accept.disabled = false; accept.removeAttribute('title');
+                        accept.disabled = !preview; if (preview) accept.removeAttribute('title');
                     } catch (e) { if (win) win.close(); toast(e.message || P9.pdf_err, 'error'); }
                 } }, P9.contract_read);
                 accept.addEventListener('click', async () => {
                     accept.disabled = true;
-                    try { await portalFetch(token, '/contract/accept', 'json', { method: 'POST', body: JSON.stringify({ vehicle_id: v.id, version: sum.contract.version }) }); toast(P9.contract_done, 'success'); renderPortal(token); }
-                    catch (e) { accept.disabled = false; toast(e.message, 'error'); }
+                    try { await portalFetch(token, '/contract/accept', 'json', { method: 'POST', body: JSON.stringify({ vehicle_id: v.id, version: sum.contract.version, preview }) }); toast(P9.contract_done, 'success'); renderPortal(token); }
+                    catch (e) { accept.disabled = e.status === 409; toast(e.message, 'error'); if (e.status === 409) renderPortal(token); }
                 });
                 ccard.append(el('div', { class: 'portal-row' }, el('span', {}, esc(v.label), ' ', state),
                     done ? null : el('span', { class: 'portal-contract-actions' }, read, accept)));

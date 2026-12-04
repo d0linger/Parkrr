@@ -11,6 +11,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/preining/parkrr/internal/mail"
 )
 
 // remindSlots deckelt, wie viele Mahnungen GLEICHZEITIG eine Datenbankverbindung
@@ -138,6 +140,8 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "query failed", err)
 		return
 	}
+	deliveryCtx, flushMailLog := mail.BufferLog(r.Context())
+	defer flushMailLog()
 	defer conn.Release()
 	var gotLock bool
 	if err := conn.QueryRow(r.Context(),
@@ -201,9 +205,9 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 	subject := reminderSubject(level, iv.Number)
 	body := h.reminderBody(iv, trim(first+" "+last), level)
 
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(deliveryCtx, 20*time.Second)
 	defer cancel()
-	if err := h.Mail.Send(ctx, []string{email}, subject, body); err != nil {
+	if err := h.Mail.Send(mail.ForPerson(ctx, iv.PersonID), []string{email}, subject, body); err != nil {
 		slog.Error("remind invoice email failed", "invoice_id", iv.ID, "err", err)
 		writeError(w, http.StatusBadGateway, "E-Mail konnte nicht gesendet werden")
 		return

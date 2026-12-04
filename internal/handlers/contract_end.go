@@ -102,6 +102,9 @@ func (h *Handler) QueueContractEndNotices(ctx context.Context) (int, error) {
 			queued++
 			return nil
 		})
+		if errors.Is(err, errMailNoAddress) {
+			continue
+		}
 		if err != nil {
 			return queued, err
 		}

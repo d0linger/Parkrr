@@ -52,7 +52,7 @@ func (f failingSender) Send(context.Context, []string, string, string) error {
 func TestWithLogRedactsAddressesFromLoggedError(t *testing.T) {
 	orig := errors.New("mail: RCPT kunde@example.at: 550 5.1.1 <Kunde@Example.at>: unknown, alias of real.kunde@internal.example")
 	var logged error
-	s := WithLog(failingSender{err: orig}, func(_ []string, _ string, _ bool, sendErr error) {
+	s := WithLog(failingSender{err: orig}, func(_ int64, _ []string, _ string, _ bool, sendErr error) {
 		logged = sendErr
 	})
 	err := s.Send(context.Background(), []string{"kunde@example.at"}, "Betreff", "Text")

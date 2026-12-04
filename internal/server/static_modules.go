@@ -222,6 +222,21 @@ func assetVersions(fsys fs.FS, modules map[string][]byte) (map[string]string, er
 	return versions, err
 }
 
+// fingerprintWorkerAssets makes precache URLs match the shell and its imports.
+func fingerprintWorkerAssets(worker []byte, versions map[string]string) []byte {
+	for name, version := range versions {
+		if !strings.HasPrefix(name, "js/") && name != "css/style.css" {
+			continue
+		}
+		// The release minifier can change the quotes around a precache URL.
+		for _, quote := range []string{"'", `"`} {
+			ref := quote + "/" + name
+			worker = bytes.ReplaceAll(worker, []byte(ref+quote), []byte(ref+"?v="+version+quote))
+		}
+	}
+	return worker
+}
+
 // contentHash is the short content hash used in ?v= fingerprints.
 func contentHash(b []byte) string {
 	sum := sha256.Sum256(b)

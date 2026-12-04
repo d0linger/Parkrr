@@ -344,6 +344,10 @@ func (h *Handler) DeleteHandover(w http.ResponseWriter, r *http.Request) {
 // HandoverPDF renders a one-page handover protocol as an A4 PDF, embedding the
 // signature image when present.
 func (h *Handler) HandoverPDF(w http.ResponseWriter, r *http.Request) {
+	h.writeHandoverPDF(w, r, 0)
+}
+
+func (h *Handler) writeHandoverPDF(w http.ResponseWriter, r *http.Request, customerID int64) {
 	id, ok := pathID(r)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -364,10 +368,10 @@ func (h *Handler) HandoverPDF(w http.ResponseWriter, r *http.Request) {
 		        COALESCE(v.license_plate,''),
 		        COALESCE(trim(p.first_name || ' ' || p.last_name), '')
 		   FROM handover_protocols hp
-		   JOIN vehicles v ON v.id = hp.vehicle_id
-		   JOIN categories cat ON cat.id = v.category_id
+		   LEFT JOIN vehicles v ON v.id = hp.vehicle_id AND v.person_id = hp.person_id
+		   LEFT JOIN categories cat ON cat.id = v.category_id
 		   JOIN persons p ON p.id = hp.person_id
-		  WHERE hp.id = $1`, id,
+		  WHERE hp.id = $1 AND ($2::bigint=0 OR (hp.person_id=$2 AND hp.created_at > `+recordedOwnerSince+`))`, id, customerID,
 	).Scan(&direction, &notes, &signer, &createdAt, &sig, &vehicleID, &damages, &label, &plate, &person); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "protocol not found")
@@ -463,14 +467,14 @@ func (h *Handler) HandoverPDF(w http.ResponseWriter, r *http.Request) {
 	}
 	pdf.CellFormat(80, 5, tr(sn), "", 1, "L", false, 0, "")
 
-	photos, err := h.handoverPhotoData(r.Context(), id)
+	photos, err := h.handoverPhotoData(r.Context(), id, customerID != 0)
 	if err != nil {
 		serverError(w, r, "query failed", err)
 		return
 	}
 	var beforePhotos []handoverPhotoBytes
 	if before != nil {
-		beforePhotos, err = h.handoverPhotoData(r.Context(), before.ID)
+		beforePhotos, err = h.handoverPhotoData(r.Context(), before.ID, customerID != 0)
 	}
 	if err != nil {
 		serverError(w, r, "query failed", err)
@@ -620,9 +624,12 @@ type handoverRef struct {
 func (h *Handler) previousEinlagerung(ctx context.Context, vehicleID, beforeID int64, at time.Time) (*handoverRef, error) {
 	var ref handoverRef
 	err := h.Pool.QueryRow(ctx,
-		`SELECT id, created_at, damages FROM handover_protocols
-		  WHERE vehicle_id = $1 AND direction = 'einlagerung' AND id <> $2 AND created_at <= $3
-		  ORDER BY created_at DESC, id DESC LIMIT 1`, vehicleID, beforeID, at).Scan(&ref.ID, &ref.CreatedAt, &ref.Damages)
+		`SELECT prior.id, prior.created_at, prior.damages FROM (
+			SELECT id, created_at, damages, person_id FROM handover_protocols
+			WHERE vehicle_id=$1 AND direction='einlagerung' AND id<>$2 AND created_at <= $3
+			ORDER BY created_at DESC, id DESC LIMIT 1
+		) prior JOIN `+recordedHandovers+` current_ho ON current_ho.id=$2 AND current_ho.person_id=prior.person_id
+		WHERE prior.created_at > `+recordedOwnerSince, vehicleID, beforeID, at).Scan(&ref.ID, &ref.CreatedAt, &ref.Damages)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -639,9 +646,13 @@ type handoverPhotoBytes struct {
 	Data        []byte
 }
 
-func (h *Handler) handoverPhotoData(ctx context.Context, handoverID int64) ([]handoverPhotoBytes, error) {
+func (h *Handler) handoverPhotoData(ctx context.Context, handoverID int64, customerCopy bool) ([]handoverPhotoBytes, error) {
+	relation := "vehicle_photos"
+	if customerCopy {
+		relation = recordedPhotos
+	}
 	rows, err := h.Pool.Query(ctx,
-		`SELECT id, view, content_type, data FROM vehicle_photos WHERE handover_id = $1 ORDER BY id`, handoverID)
+		`SELECT id, view, content_type, data FROM `+relation+` ph WHERE handover_id = $1 ORDER BY id`, handoverID)
 	if err != nil {
 		return nil, err
 	}

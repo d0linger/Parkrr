@@ -114,6 +114,19 @@ func run() error {
 		return err
 	}
 	defer pool.Close()
+	if cfg.RequireRestrictedDBRole {
+		if err := database.CheckRequestRole(ctx, pool); err != nil {
+			return err
+		}
+	}
+	maintenance := pool
+	if cfg.MaintenanceDatabaseURL != cfg.DatabaseURL {
+		maintenance, err = database.Connect(ctx, cfg.MaintenanceDatabaseURL)
+		if err != nil {
+			return fmt.Errorf("connect migration owner: %w", err)
+		}
+		defer maintenance.Close()
+	}
 
 	// One shared lease prevents the offline restore CLI from running while this
 	// replica can serve requests or background jobs. A coordinated browser restore
@@ -130,7 +143,7 @@ func run() error {
 		}
 	}()
 
-	if err := database.Migrate(ctx, pool); err != nil {
+	if err := database.MigrateForRequests(ctx, maintenance, cfg.RequestDatabaseUser); err != nil {
 		return err
 	}
 	slog.Info("database migrations applied")
@@ -301,7 +314,7 @@ func run() error {
 		}
 		appLease = nil
 
-		safe, restoreErr := coordinateRestore(ctx, cfg.DatabaseURL, pool, restores, job)
+		safe, restoreErr := coordinateRestore(ctx, cfg.MaintenanceDatabaseURL, maintenance, restores, job)
 		if !safe {
 			return fmt.Errorf("restore %s did not reach a safe database state: %w", job.ID, restoreErr)
 		}
@@ -314,7 +327,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		if err := database.Migrate(ctx, pool); err != nil {
+		if err := database.MigrateForRequests(ctx, maintenance, cfg.RequestDatabaseUser); err != nil {
 			return err
 		}
 		// Restoring an older database must not roll back the environment-managed
