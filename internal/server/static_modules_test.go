@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"io/fs"
 	"net/http"
 	"regexp"
@@ -17,24 +18,148 @@ import (
 // template literal, or an import declaration below the module's first statement.
 var unversionedImport = regexp.MustCompile("[\"'`]\\./[A-Za-z0-9_.-]+\\.js[\"'`]")
 
-// dynamicImport is an import() call, whatever its argument.
+// dynamicImport is an import() call, whatever its argument. It is searched in
+// jsCode's output, where comments are blanks: import /* lazy */ (url) matches.
 var dynamicImport = regexp.MustCompile(`\bimport\s*\(`)
-
-// commentLine is a line holding only a comment, or the inside of a block comment.
-var commentLine = regexp.MustCompile(`(?m)^[ \t]*(//|/\*|\*).*$`)
-
-// trailingComment is a // comment after code ("://" in a URL is none).
-var trailingComment = regexp.MustCompile(`(?m)[ \t]//.*$`)
 
 // bareLoads lists what in a served module can still load a sibling by its bare
 // URL: a sibling path without a fingerprint, in any quote, and every dynamic
 // import(), whose argument fingerprintModules never rewrites (a template like
 // `./${name}.js` has no path to match). The SPA uses no import(); one would need
-// fingerprinting in static_modules.go first. Comments mentioning an import are
-// not calls and do not count.
+// fingerprinting in static_modules.go first. An import mentioned in a comment, a
+// string or a regex literal is no call and does not count.
 func bareLoads(body []byte) []string {
-	code := trailingComment.ReplaceAll(commentLine.ReplaceAll(body, nil), nil)
-	return append(unversionedImport.FindAllString(string(body), -1), dynamicImport.FindAllString(string(code), -1)...)
+	return append(unversionedImport.FindAllString(string(body), -1), dynamicImport.FindAllString(string(jsCode(body)), -1)...)
+}
+
+// regexAfter are the keywords after which a slash starts a regex literal.
+var regexAfter = map[string]bool{"return": true, "typeof": true, "instanceof": true, "in": true, "of": true,
+	"new": true, "delete": true, "void": true, "throw": true, "case": true, "do": true, "else": true,
+	"yield": true, "await": true}
+
+// jsCode returns src with the text of its comments, strings, template literals
+// and regex literals blanked out (newlines kept), so a pattern searched in the
+// result matches code only. Template substitutions (${…}) stay code. A slash
+// starts a regex literal where an expression may begin: at the start, after an
+// operator or opening punctuation, and after a keyword such as return; after a
+// name, a number, ")" or "]" it divides.
+func jsCode(src []byte) []byte {
+	out := bytes.Clone(src)
+	blank := func(from, to int) {
+		for i := from; i < to && i < len(out); i++ {
+			if out[i] != '\n' {
+				out[i] = ' '
+			}
+		}
+	}
+	var substs []int // the brace depth at which each open ${ closes
+	depth, regexOK := 0, true
+	// text blanks template text from i up to and including its closing backtick,
+	// or up to a ${ that opens a substitution, and returns the position after.
+	text := func(i int) int {
+		for i < len(src) {
+			switch {
+			case src[i] == '\\':
+				blank(i, i+2)
+				i += 2
+			case src[i] == '`':
+				regexOK = false
+				return i + 1
+			case src[i] == '$' && i+1 < len(src) && src[i+1] == '{':
+				substs = append(substs, depth)
+				depth++
+				regexOK = true
+				return i + 2
+			default:
+				blank(i, i+1)
+				i++
+			}
+		}
+		return i
+	}
+	for i := 0; i < len(src); {
+		c := src[i]
+		switch {
+		case bytes.HasPrefix(src[i:], []byte("//")):
+			end := bytes.IndexByte(src[i:], '\n')
+			if end < 0 {
+				end = len(src) - i
+			}
+			blank(i, i+end)
+			i += end
+		case bytes.HasPrefix(src[i:], []byte("/*")):
+			end := len(src)
+			if j := bytes.Index(src[i+2:], []byte("*/")); j >= 0 {
+				end = i + 2 + j + 2
+			}
+			blank(i, end)
+			i = end
+		case c == '\'' || c == '"':
+			end := closeQuoted(src, i+1, c)
+			blank(i+1, end)
+			i, regexOK = end+1, false
+		case c == '`':
+			i = text(i + 1)
+		case c == '/' && regexOK:
+			if end := closeQuoted(src, i+1, '/'); end < len(src) && src[end] == '/' {
+				blank(i+1, end)
+				i, regexOK = end+1, false
+			} else {
+				i++ // no closing slash on this line: a division after all
+			}
+		case c == '{':
+			depth++
+			i, regexOK = i+1, true
+		case c == '}':
+			depth--
+			if n := len(substs); n > 0 && substs[n-1] == depth {
+				substs = substs[:n-1]
+				i = text(i + 1)
+			} else {
+				i, regexOK = i+1, true
+			}
+		case isIdentByte(c):
+			j := i
+			for j < len(src) && isIdentByte(src[j]) {
+				j++
+			}
+			i, regexOK = j, regexAfter[string(src[i:j])]
+		case c == ')' || c == ']':
+			i, regexOK = i+1, false
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+			i++
+		default:
+			i, regexOK = i+1, true
+		}
+	}
+	return out
+}
+
+// closeQuoted returns the position of the quote closing the string or regex
+// literal whose text starts at i, skipping escapes and, in a regex, the slashes
+// of a [character class]. An unterminated literal ends at the line's end.
+func closeQuoted(src []byte, i int, quote byte) int {
+	inClass := false
+	for ; i < len(src); i++ {
+		switch c := src[i]; {
+		case c == '\\':
+			i++
+		case c == '\n':
+			return i
+		case quote == '/' && c == '[':
+			inClass = true
+		case quote == '/' && c == ']':
+			inClass = false
+		case c == quote && !inClass:
+			return i
+		}
+	}
+	return len(src)
+}
+
+// isIdentByte reports whether c can be part of a name, keyword or number.
+func isIdentByte(c byte) bool {
+	return c == '_' || c == '$' || c >= 0x80 || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 // versionedImport captures a fingerprinted relative specifier and its hash.
@@ -152,10 +277,30 @@ func TestBareLoadsFlagWhatTheRewriteLeaves(t *testing.T) {
 			t.Errorf("%s: the guard misses the bare load in %q", name, body)
 		}
 	}
-	comments := "// CSV bulk import (editor+)\n/*\n * import (later)\n */\n" +
-		"const x = 1; // import (x)\nconst u = \"https://example.org/\";\n"
-	if got := bareLoads(serve(comments)); got != nil {
-		t.Errorf("comments taken for loads: %v", got)
+}
+
+// bareLoads finds import() calls in code only: through comments placed between
+// the tokens, past strings that hold "//", and inside template substitutions,
+// but not in the text of comments, strings, templates or regex literals.
+func TestBareLoadsReadOnlyCode(t *testing.T) {
+	for src, want := range map[string]bool{
+		"const load = (url) => import /* lazy */ (url);":                        true,
+		"const load = (url) => import // lazy\n(url);":                          true,
+		`const label = "x // y"; const load = () => import(url);`:               true,
+		`const re = /["'/]/g; const load = () => import(url);`:                  true,
+		"const r = a / b; const load = () => import(url); const s = c / d;":     true,
+		"const t = `${import(url)}`;":                                           true,
+		"const t = `a ${`b ${c}`} d`; import(url);":                             true,
+		"// CSV bulk import (editor+)\nconst a = 1;":                            false,
+		"/*\n * import (later)\n */\nconst a = 1;":                              false,
+		"const x = 1; // import (x)":                                            false,
+		`const s = "import (x)", q = 'import (y)', u = "https://a.example/";`:   false,
+		"const t = `import (x) ${a} import (y)`;":                               false,
+		`const re = /import \(/; if (re.test(s)) { return /import\(/.source; }`: false,
+	} {
+		if got := bareLoads([]byte(src)) != nil; got != want {
+			t.Errorf("%q: flagged %v, want %v (code: %q)", src, got, want, jsCode([]byte(src)))
+		}
 	}
 }
 
