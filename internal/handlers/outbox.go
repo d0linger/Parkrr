@@ -327,7 +327,9 @@ func (h *Handler) sendOutboxRow(ctx context.Context, row outboxRow) error {
 }
 
 func (h *Handler) retryOrFail(ctx context.Context, row outboxRow, attempts int, sendErr error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	// Allow the bookkeeping write to wait through a transient database stall,
+	// even when shutdown interrupted delivery. Stay below the stale-claim window.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	msg := mail.RedactAddrs(sendErr.Error(), []string{row.Recipient})
 	if attempts > len(outboxBackoff) {

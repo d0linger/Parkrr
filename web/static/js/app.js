@@ -3105,7 +3105,25 @@ import { createRevenueChart } from './revenue-chart.js';
             const depCard = el('div', { class: 'card person-deposit' });
             page.append(depCard);
             const DEP = { erhalten: 'Erhalten', einbehalten: 'Einbehalten', zurueck: 'Zurückgezahlt' };
-            const depositForm = (kind, balance, key = idempotencyKey()) => formModal({
+            const pendingKey = 'parkrr.deposit.' + state.user.id + '.' + id;
+            const readPending = () => JSON.parse(sessionStorage.getItem(pendingKey));
+            const submitDeposit = async (attempt) => {
+                try {
+                    const receipt = await api.post('/persons/' + id + '/deposits', attempt.payload, { 'Idempotency-Key': attempt.key });
+                    if (!receipt?.id) throw new Error('Buchungsbestätigung fehlt.');
+                } catch (e) {
+                    // A validation rejection is definitive. A lost response or
+                    // server error must keep the original request available.
+                    if ([400, 404, 409, 422].includes(e.status)) sessionStorage.removeItem(pendingKey);
+                    await loadDeposits();
+                    throw e;
+                }
+                sessionStorage.removeItem(pendingKey);
+                toast(attempt.payload.kind === 'einbehalten' ? 'Einbehalten und als Zahlung gebucht' : 'Gebucht', 'success');
+                if (attempt.payload.kind === 'einbehalten') render();
+                else loadDeposits();
+            };
+            const depositForm = (kind, balance) => formModal({
                 title: kind === 'erhalten' ? 'Kaution erhalten' : kind === 'zurueck' ? 'Kaution zurückzahlen' : 'Kaution einbehalten',
                 submitLabel: kind === 'einbehalten' ? 'Einbehalten' : 'Buchen',
                 fields: [
@@ -3116,10 +3134,13 @@ import { createRevenueChart } from './revenue-chart.js';
                         : { name: 'method', label: 'Zahlungsart', type: 'select', value: 'ueberweisung', options: [{ value: 'ueberweisung', label: 'Überweisung' }, { value: 'bar', label: 'Bar' }, { value: 'sonstiges', label: 'Sonstiges' }] },
                 ].concat(kind === 'einbehalten' ? [] : [{ name: 'note', label: 'Notiz', type: 'textarea' }]),
                 save: async (d) => {
-                    await api.post('/persons/' + id + '/deposits', { kind, amount: Number(d.amount), booked_on: d.booked_on || null, method: d.method || '', note: d.note || '' }, { 'Idempotency-Key': key });
-                    toast(kind === 'einbehalten' ? 'Einbehalten und als Zahlung gebucht' : 'Gebucht', 'success');
-                    if (kind === 'einbehalten') render();
-                    else loadDeposits();
+                    const payload = { kind, amount: Number(d.amount), booked_on: d.booked_on || today(), method: d.method || '', note: d.note || '' };
+                    const attempt = readPending() || { key: idempotencyKey(), payload };
+                    if (JSON.stringify(attempt.payload) !== JSON.stringify(payload)) {
+                        throw new Error('Bitte das Formular schließen und die ausstehende Buchung zuerst bestätigen.');
+                    }
+                    sessionStorage.setItem(pendingKey, JSON.stringify(attempt));
+                    await submitDeposit(attempt);
                 },
             });
             const loadDeposits = async () => {
@@ -3141,7 +3162,23 @@ import { createRevenueChart } from './revenue-chart.js';
                             if (!await confirmDialog('Kautionsbuchung löschen?', DEP[e.kind] + ' ' + eur(e.amount) + ' vom ' + fmtDate(e.booked_on) + ' wird gelöscht.', 'Löschen')) return;
                             try { await api.del('/deposits/' + e.id); toast('Gelöscht', 'success'); loadDeposits(); } catch (err) { toast(err.message, 'error'); }
                         } }, icon('trash', 14)) : null))));
-                if (canManage()) depCard.append(el('div', { class: 'card-actions dep-actions' },
+                if (!canManage()) return;
+                let pending;
+                try { pending = readPending(); } catch {
+                    depCard.append(el('p', { class: 'card-meta' }, 'Der Sitzungsspeicher für sichere Kautionsbuchungen ist nicht verfügbar.'));
+                    return;
+                }
+                if (pending) {
+                    const retry = el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: async () => {
+                        retry.disabled = true;
+                        try { await submitDeposit(pending); } catch (e) { toast(e.message, 'error'); }
+                        finally { retry.disabled = false; }
+                    } }, 'Buchung bestätigen');
+                    depCard.append(el('p', { class: 'card-meta' }, 'Bestätigung ausstehend: ' + DEP[pending.payload.kind] + ' · ' +
+                        eur(pending.payload.amount) + ' · ' + fmtDate(pending.payload.booked_on) + '. Erneutes Bestätigen verwendet dieselbe Buchung.'), retry);
+                    return;
+                }
+                depCard.append(el('div', { class: 'card-actions dep-actions' },
                     el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => depositForm('erhalten', dep.balance) }, '+ Erhalten'),
                     open ? el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => depositForm('zurueck', dep.balance) }, 'Zurückzahlen') : null,
                     open ? el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => depositForm('einbehalten', dep.balance) }, 'Einbehalten') : null));
@@ -13488,6 +13525,7 @@ import { createRevenueChart } from './revenue-chart.js';
             req_pause: 'Kurz abholen (z. B. Urlaub)', req_from: 'Abholtag', req_back: 'Zurück am (leer = offen)',
             contract: 'Einstellvertrag', contract_read: 'Vertrag lesen', contract_accept: 'Gelesen und angenommen', contract_accepted: 'angenommen', contract_open: 'noch nicht angenommen',
             contract_hint: 'Bitte zuerst den Vertrag lesen, dann annehmen.', contract_done: 'Vielen Dank, der Vertrag ist angenommen.',
+            contract_popup: 'Bitte Pop-ups erlauben und den Vertrag erneut öffnen.',
             invoices: 'Rechnungen', no_invoices: 'Keine Rechnungen.', invoice: 'Rechnung ', open_part: 'offen ',
             pdf_err: 'Die Rechnung konnte nicht geladen werden.', skip: 'Zum Inhalt springen', title: 'Übersicht',
             scan_pay: 'Scan zum Bezahlen (SEPA)', qr_alt: 'SEPA-Zahlungs-QR', foot: 'Ihre Übersicht · bereitgestellt mit Parkrr',
@@ -13510,6 +13548,7 @@ import { createRevenueChart } from './revenue-chart.js';
             req_pause: 'Take it out for a while (e.g. holiday)', req_from: 'Pick-up day', req_back: 'Back on (empty = open)',
             contract: 'Storage contract', contract_read: 'Read contract', contract_accept: 'Read and accepted', contract_accepted: 'accepted', contract_open: 'not accepted yet',
             contract_hint: 'Please read the contract first, then accept it.', contract_done: 'Thank you, the contract is accepted.',
+            contract_popup: 'Please allow pop-ups and open the contract again.',
             invoices: 'Invoices', no_invoices: 'No invoices.', invoice: 'Invoice ', open_part: 'open ',
             pdf_err: 'The invoice could not be loaded.', skip: 'Skip to content', title: 'Overview',
             scan_pay: 'Scan to pay (SEPA)', qr_alt: 'SEPA payment QR', foot: 'Your overview · powered by Parkrr',
@@ -13643,15 +13682,24 @@ import { createRevenueChart } from './revenue-chart.js';
                 const state = el('span', { class: 'badge ' + (done ? 'badge-stored' : 'badge-reserved') }, done ? P9.contract_accepted : P9.contract_open);
                 const accept = el('button', { class: 'btn btn-primary btn-sm', type: 'button', disabled: true, title: P9.contract_hint }, P9.contract_accept);
                 const read = el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: async () => {
-                    const win = window.open('', '_blank'); if (win) win.opener = null;
+                    preview = '';
+                    accept.disabled = true;
+                    accept.title = P9.contract_hint;
+                    const win = window.open('', '_blank');
+                    if (!win) { toast(P9.contract_popup, 'warn'); return; }
+                    win.opener = null;
+                    read.disabled = true;
                     try {
                         const response = await portalFetch(token, '/contract?vehicle_id=' + v.id, 'response');
-                        const url = URL.createObjectURL(await response.blob());
-                        preview = response.headers.get('X-Contract-Preview') || '';
-                        if (win) win.location = url; else window.open(url, '_blank', 'noopener');
+                        const pdf = await response.blob();
+                        if (win.closed) { toast(P9.contract_popup, 'warn'); return; }
+                        const url = URL.createObjectURL(pdf);
                         setTimeout(() => URL.revokeObjectURL(url), 60000);
+                        win.location = url;
+                        preview = response.headers.get('X-Contract-Preview') || '';
                         accept.disabled = !preview; if (preview) accept.removeAttribute('title');
-                    } catch (e) { if (win) win.close(); toast(e.message || P9.pdf_err, 'error'); }
+                    } catch (e) { win.close(); toast(e.message || P9.pdf_err, 'error'); }
+                    finally { read.disabled = false; }
                 } }, P9.contract_read);
                 accept.addEventListener('click', async () => {
                     accept.disabled = true;

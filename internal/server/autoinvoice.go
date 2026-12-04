@@ -235,15 +235,9 @@ func runAutoInvoice(parent context.Context, pool *pgxpool.Pool, h *handlers.Hand
 	}
 
 	var created, skipped, failed, incomplete, processed int
-	var complianceStop, truncated bool
+	var complianceStop bool
 	for _, pid := range pids {
 		if ctx.Err() != nil {
-			// Die 15-Minuten-Grenze hat zugeschlagen. Ohne diesen Merker fiel der Lauf
-			// still in dieselbe Zusammenfassung wie ein vollständiger: "300 erstellt,
-			// 0 fehlgeschlagen" — nicht zu unterscheiden von einem Lauf, bei dem die
-			// übrigen 600 Personen schlicht nichts zu fakturieren hatten. Genau das,
-			// wogegen der Absatz weiter unten argumentiert.
-			truncated = true
 			break
 		}
 		req := httptest.NewRequest("POST", "/api/persons/"+strconv.FormatInt(pid, 10)+"/invoices",
@@ -295,7 +289,9 @@ func runAutoInvoice(parent context.Context, pool *pgxpool.Pool, h *handlers.Hand
 				ID int64 `json:"id"`
 			}
 			if json.Unmarshal(rec.Body.Bytes(), &made) == nil && made.ID > 0 {
-				h.QueueInvoiceMailAuto(ctx, made.ID)
+				queueCtx, cancelQueue := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				h.QueueInvoiceMailAuto(queueCtx, made.ID)
+				cancelQueue()
 			}
 		case rec.Code == 400 && outcome == handlers.OutcomeNoOpenItems:
 			skipped++
@@ -330,6 +326,7 @@ func runAutoInvoice(parent context.Context, pool *pgxpool.Pool, h *handlers.Hand
 		}
 	}
 
+	truncated := ctx.Err() != nil
 	slog.Info("auto-invoice: Lauf beendet",
 		"created", created, "skipped", skipped, "incomplete", incomplete, "failed", failed,
 		"aborted", complianceStop, "truncated", truncated, "persons", len(pids))
