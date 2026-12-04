@@ -330,7 +330,7 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if errors.Is(err, errProtectedAttachment) {
-			writeError(w, http.StatusConflict, "Gefährt-Anhänge sind historisch oder einer anderen Person zugeordnet. Bitte vor dem Löschen prüfen.")
+			writeError(w, http.StatusConflict, "Die Zuordnung von Gefährt-Anhängen ist ungeklärt oder verweist auf eine andere Person. Bitte vor dem Löschen prüfen.")
 			return
 		}
 		if errors.Is(err, pgx.ErrNoRows) {

@@ -12,6 +12,7 @@ function loadWorker(networkResponse, entries = new Map()) {
   const source = fs.readFileSync(path.join(__dirname, '../../web/static/sw.js'), 'utf8');
   const handlers = {};
   const stored = [];
+  const precached = [];
   const cache = {
     put: async (req, res) => { stored.push(req.url); entries.set(req.url, res); },
     match: async (req, options) => {
@@ -19,7 +20,7 @@ function loadWorker(networkResponse, entries = new Map()) {
       if (options?.ignoreSearch) url.search = '';
       return entries.get(url.href);
     },
-    addAll: async () => {},
+    addAll: async (urls) => { precached.push(...urls); },
   };
   const context = {
     URL,
@@ -40,6 +41,7 @@ function loadWorker(networkResponse, entries = new Map()) {
   vm.runInNewContext(source, context);
   return {
     stored,
+    precached,
     install() {
       let installed;
       handlers.install({ waitUntil: (p) => { installed = p; } });
@@ -61,7 +63,9 @@ function loadWorker(networkResponse, entries = new Map()) {
 }
 
 test('install precaches without forcing activation over open tabs', async () => {
-  await loadWorker(() => response('')).install();
+  const worker = loadWorker(() => response(''));
+  await worker.install();
+  assert.ok(worker.precached.includes('/js/app.js'));
 });
 
 function response(cacheControl) {
