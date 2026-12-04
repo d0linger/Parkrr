@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -62,10 +61,18 @@ func invoiceMailBody(iv invoice, name string) string {
 // queueInvoiceMail legt die Rechnung samt PDF in die Warteschlange und gibt die
 // Empfängeradresse zurück.
 func (h *Handler) queueInvoiceMail(ctx context.Context, invoiceID int64) (string, int64, error) {
+	email, id, err := h.queueInvoiceMailFrom(ctx, h.Pool, invoiceID)
+	if err == nil {
+		h.KickOutbox()
+	}
+	return email, id, err
+}
+
+func (h *Handler) queueInvoiceMailFrom(ctx context.Context, q dbQuerier, invoiceID int64) (string, int64, error) {
 	if h.Mail == nil || !h.Mail.Enabled() {
 		return "", 0, errMailDisabled
 	}
-	iv, found, err := h.fetchInvoice(ctx, invoiceID)
+	iv, found, err := fetchInvoiceFrom(ctx, q, invoiceID)
 	if err != nil {
 		return "", 0, err
 	}
@@ -76,7 +83,7 @@ func (h *Handler) queueInvoiceMail(ctx context.Context, invoiceID int64) (string
 		return "", 0, errMailCanceled
 	}
 	var email, first, last string
-	if err := h.Pool.QueryRow(ctx, `SELECT email, first_name, last_name FROM persons WHERE id=$1`, iv.PersonID).
+	if err := q.QueryRow(ctx, `SELECT email, first_name, last_name FROM persons WHERE id=$1`, iv.PersonID).
 		Scan(&email, &first, &last); err != nil {
 		return "", 0, err
 	}
@@ -90,13 +97,12 @@ func (h *Handler) queueInvoiceMail(ctx context.Context, invoiceID int64) (string
 	}
 	pid := iv.PersonID
 	ref := iv.ID
-	id, err := enqueueMail(ctx, h.Pool, outboxRow{Kind: "invoice", RefID: &ref, PersonID: &pid, Recipient: email,
+	id, err := enqueueMail(ctx, q, outboxRow{Kind: "invoice", RefID: &ref, PersonID: &pid, Recipient: email,
 		Subject: "Rechnung " + iv.Number, Body: invoiceMailBody(iv, trim(first+" "+last)),
 		AttName: "Rechnung " + iv.Number + ".pdf", Att: pdf})
 	if err != nil {
 		return "", 0, err
 	}
-	h.KickOutbox()
 	return email, id, nil
 }
 
@@ -448,19 +454,6 @@ func (h *Handler) QueueDueReminders(ctx context.Context) (int, error) {
 		h.KickOutbox()
 	}
 	return queued, nil
-}
-
-// QueueInvoiceMailAuto ist der Versand nach dem automatischen Rechnungslauf. Er gilt
-// nur, wenn „Rechnungen automatisch senden“ an ist; Personen ohne Adresse werden
-// übersprungen (die Rechnung steht trotzdem in Parkrr).
-func (h *Handler) QueueInvoiceMailAuto(ctx context.Context, invoiceID int64) {
-	m, err := h.loadMailAutomation(ctx)
-	if err != nil || !m.AutoSendInvoices {
-		return
-	}
-	if _, _, err := h.queueInvoiceMail(ctx, invoiceID); err != nil && !errors.Is(err, errMailNoAddress) && !errors.Is(err, errMailDisabled) {
-		slog.Warn("auto-invoice: Rechnung nicht eingereiht", "invoice_id", invoiceID, "err", err)
-	}
 }
 
 // ---------- Sammel-Erinnerung (Ausbau 1) ----------

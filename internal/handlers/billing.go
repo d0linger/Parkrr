@@ -726,6 +726,16 @@ func invoiceComplianceDetail(s billingSettings, buyerName, buyerAddress string, 
 // for a Kleinunternehmer (§ 6 Abs 1 Z 27 UStG); otherwise USt on top of the net
 // line totals.
 func (h *Handler) CreateInvoice(w http.ResponseWriter, r *http.Request) {
+	h.createInvoice(w, r, false)
+}
+
+// CreateAutomaticInvoice commits any configured delivery with the invoice.
+// A lost commit acknowledgement therefore cannot separate the two records.
+func (h *Handler) CreateAutomaticInvoice(w http.ResponseWriter, r *http.Request) {
+	h.createInvoice(w, r, true)
+}
+
+func (h *Handler) createInvoice(w http.ResponseWriter, r *http.Request, automatic bool) {
 	pid, ok := pathID(r)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -756,6 +766,7 @@ func (h *Handler) CreateInvoice(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var out invoice
+	var queued bool
 	txErr := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
 		// The gapless-number row is the global invoice lock. Acquire it before
 		// reading or locking any person/source rows so invoice, payment, and Storno
@@ -891,6 +902,19 @@ func (h *Handler) CreateInvoice(w http.ResponseWriter, r *http.Request) {
 			LeistungFrom: &lf, LeistungTo: &lt,
 			Subtotal: subtotal, UStRate: rate, TaxAmount: tax, Total: total,
 			Kleinunternehmer: s.Kleinunternehmer, Seller: seller, Buyer: buyer, Note: trim(req.Note)}
+		if automatic && h.Mail != nil && h.Mail.Enabled() {
+			var enabled bool
+			if err := tx.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM mail_automation WHERE id=1 AND auto_send_invoices)`).Scan(&enabled); err != nil {
+				return err
+			}
+			if enabled {
+				_, _, err := h.queueInvoiceMailFrom(r.Context(), tx, invID)
+				if err != nil && !errors.Is(err, errMailNoAddress) && !errors.Is(err, errMailDisabled) {
+					return err
+				}
+				queued = err == nil
+			}
+		}
 		// Audit inside the tx: the immutable document and its trail commit together.
 		// An issued invoice is an immutable document — keep its defining values.
 		return h.auditChangeTx(r.Context(), tx, r, "create", "invoice", invID,
@@ -946,6 +970,9 @@ func (h *Handler) CreateInvoice(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusInternalServerError, "could not create invoice")
 		return
+	}
+	if queued {
+		h.KickOutbox()
 	}
 	writeJSON(w, http.StatusCreated, out)
 }
@@ -1667,9 +1694,13 @@ func (h *Handler) AllInvoices(w http.ResponseWriter, r *http.Request) {
 // found is false (with nil error) when no invoice has that id. Shared by the
 // JSON GetInvoice endpoint and the PDF renderer.
 func (h *Handler) fetchInvoice(ctx context.Context, id int64) (invoice, bool, error) {
+	return fetchInvoiceFrom(ctx, h.Pool, id)
+}
+
+func fetchInvoiceFrom(ctx context.Context, q dbQuerier, id int64) (invoice, bool, error) {
 	var iv invoice
 	var sellerJSON, buyerJSON []byte
-	if err := h.Pool.QueryRow(ctx,
+	if err := q.QueryRow(ctx,
 		`SELECT i.id, i.number, i.person_id, i.issued_on, i.due_on, i.subtotal, i.ust_rate, i.tax_amount, i.total,
 		        i.kleinunternehmer, i.seller_snapshot, i.buyer_snapshot, i.note, i.canceled, i.cancels_id, i.paid_amount,
 		        i.leistung_from, i.leistung_to, COALESCE(c.number, ''),
@@ -1695,7 +1726,7 @@ func (h *Handler) fetchInvoice(ctx context.Context, id int64) (invoice, bool, er
 	_ = json.Unmarshal(sellerJSON, &iv.Seller)
 	_ = json.Unmarshal(buyerJSON, &iv.Buyer)
 
-	rows, err := h.Pool.Query(ctx,
+	rows, err := q.Query(ctx,
 		`SELECT pos, description, quantity, unit_amount, line_total FROM invoice_items
 		   WHERE invoice_id=$1 ORDER BY pos`, id)
 	if err != nil {

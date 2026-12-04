@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http/httptest"
@@ -269,7 +268,7 @@ func runAutoInvoice(parent context.Context, pool *pgxpool.Pool, h *handlers.Hand
 						"person_id", pid, "panic", p, "stack", string(debug.Stack()))
 				}
 			}()
-			h.CreateInvoice(rec, req)
+			h.CreateAutomaticInvoice(rec, req)
 			return true
 		}()
 		if !ran {
@@ -283,16 +282,6 @@ func runAutoInvoice(parent context.Context, pool *pgxpool.Pool, h *handlers.Hand
 		switch {
 		case rec.Code == 201:
 			created++
-			// Ausbau 19: bei eingeschaltetem Rechnungsversand die neue Rechnung in die
-			// Mail-Warteschlange. Ein Fehler dabei ändert nichts an der Rechnung.
-			var made struct {
-				ID int64 `json:"id"`
-			}
-			if json.Unmarshal(rec.Body.Bytes(), &made) == nil && made.ID > 0 {
-				queueCtx, cancelQueue := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-				h.QueueInvoiceMailAuto(queueCtx, made.ID)
-				cancelQueue()
-			}
 		case rec.Code == 400 && outcome == handlers.OutcomeNoOpenItems:
 			skipped++
 		case rec.Code == 409 && outcome == handlers.OutcomeRaced:
@@ -367,5 +356,5 @@ func runAutoInvoice(parent context.Context, pool *pgxpool.Pool, h *handlers.Hand
 	}
 	// Vollstaendig heisst: jede Person der Liste wurde angefasst. Beide Abbrueche
 	// lassen eine Periode ganz oder halb offen und sollen wiederholt werden.
-	return !truncated && !complianceStop
+	return !truncated && !complianceStop && failed == 0
 }

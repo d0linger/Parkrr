@@ -98,6 +98,27 @@ test('Kaution: verlorene Bestätigung nach Neuladen mit demselben Schlüssel wie
   expect(posts[1]).toEqual(posts[0]);
 });
 
+test('Kaution: eine verspätete Bestätigung erhält den neueren Versuch', async ({ page }) => {
+  const key = 'parkrr.deposit.1.1';
+  const first = { key: 'first', payload: { kind: 'erhalten', amount: 10, booked_on: '2026-10-16' } };
+  const next = { key: 'next', payload: { ...first.payload, amount: 20 } };
+  await page.addInitScript(({ key, first }) => {
+    if (!sessionStorage.getItem(key)) sessionStorage.setItem(key, JSON.stringify(first));
+  }, { key, first });
+  await mockUI(page, { role: 'editor', overrides: { ...overrides,
+    '/persons/1/deposits': async route => {
+      if (route.request().method() !== 'POST') return json({ balance: 0, entries: [] })(route);
+      expect(route.request().headers()['idempotency-key']).toBe(first.key);
+      await page.evaluate(({ key, next }) => sessionStorage.setItem(key, JSON.stringify(next)), { key, next });
+      return json({ id: 9 }, 201)(route);
+    } } });
+  await open(page, 'person/1');
+  const card = page.locator('.person-deposit');
+  await card.getByRole('button', { name: 'Buchung bestätigen' }).click();
+  await expect(card).toContainText('20,00 €');
+  expect(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), key)).toEqual(next);
+});
+
 test('Wertsicherung: Vorschau zeigt alt und neu, Anpassen ohne Mail ist Standard', async ({ page }) => {
   let applied = null;
   await mockUI(page, { role: 'editor', overrides: { ...overrides,

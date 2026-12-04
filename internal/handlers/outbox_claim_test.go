@@ -98,6 +98,22 @@ func TestOutboxRetryCannotRestoreErasedInvoiceAttachment(t *testing.T) {
 	}
 }
 
+func TestOutboxWriteContextPreservesRunWindow(t *testing.T) {
+	run, stop := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer stop()
+	write, cancel := outboxWriteContext(run)
+	defer cancel()
+	runEnd, _ := run.Deadline()
+	writeEnd, ok := write.Deadline()
+	if !ok || writeEnd.Before(runEnd.Add(-time.Second)) || writeEnd.After(runEnd.Add(time.Second)) {
+		t.Fatalf("write deadline %v, run deadline %v", writeEnd, runEnd)
+	}
+	stop()
+	if write.Err() != nil {
+		t.Fatalf("stopping delivery also stopped bookkeeping: %v", write.Err())
+	}
+}
+
 func TestOutboxLeavesUnstartedDeliveryQueued(t *testing.T) {
 	h := testHandler(t)
 	_, iv := mailInvoiceFixture(t, h, "fixture@example.invalid")

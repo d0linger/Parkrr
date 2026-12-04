@@ -326,10 +326,19 @@ func (h *Handler) sendOutboxRow(ctx context.Context, row outboxRow) error {
 	return mail.SendAll(sctx, h.Mail, []string{row.Recipient}, row.Subject, row.Body, atts)
 }
 
+// A transient database stall can last for the rest of the delivery run. Allow
+// that time to persist the outcome. An expired or stopped run gets a separate
+// grace period. Both limits stay below the stale claim sweep.
+func outboxWriteContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	window := 30 * time.Second
+	if deadline, ok := ctx.Deadline(); ok && ctx.Err() == nil {
+		window = max(window, min(5*time.Minute, time.Until(deadline)))
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), window)
+}
+
 func (h *Handler) retryOrFail(ctx context.Context, row outboxRow, attempts int, sendErr error) {
-	// Allow the bookkeeping write to wait through a transient database stall,
-	// even when shutdown interrupted delivery. Stay below the stale-claim window.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	ctx, cancel := outboxWriteContext(ctx)
 	defer cancel()
 	msg := mail.RedactAddrs(sendErr.Error(), []string{row.Recipient})
 	if attempts > len(outboxBackoff) {
@@ -352,7 +361,7 @@ func (h *Handler) retryOrFail(ctx context.Context, row outboxRow, attempts int, 
 
 // requeueSoon gibt eine Zeile ohne Versandversuch zurück (der Versuch zählt nicht).
 func (h *Handler) requeueSoon(ctx context.Context, id int64, why string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	ctx, cancel := outboxWriteContext(ctx)
 	defer cancel()
 	if _, err := h.Pool.Exec(ctx,
 		`UPDATE mail_outbox SET status='queued', attempts=GREATEST(attempts-1, 0), next_attempt_at=now() + interval '1 minute', last_error=$2
@@ -399,7 +408,7 @@ func (h *Handler) markSent(ctx context.Context, row outboxRow, after func(contex
 }
 
 func (h *Handler) finishOutbox(ctx context.Context, id int64, status, msg string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	ctx, cancel := outboxWriteContext(ctx)
 	defer cancel()
 	if _, err := h.Pool.Exec(ctx,
 		`UPDATE mail_outbox SET status=$2, last_error=$3,

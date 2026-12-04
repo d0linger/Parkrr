@@ -3107,6 +3107,9 @@ import { createRevenueChart } from './revenue-chart.js';
             const DEP = { erhalten: 'Erhalten', einbehalten: 'Einbehalten', zurueck: 'Zurückgezahlt' };
             const pendingKey = 'parkrr.deposit.' + state.user.id + '.' + id;
             const readPending = () => JSON.parse(sessionStorage.getItem(pendingKey));
+            const clearPending = (key) => {
+                if (readPending()?.key === key) sessionStorage.removeItem(pendingKey);
+            };
             const submitDeposit = async (attempt) => {
                 try {
                     const receipt = await api.post('/persons/' + id + '/deposits', attempt.payload, { 'Idempotency-Key': attempt.key });
@@ -3114,11 +3117,11 @@ import { createRevenueChart } from './revenue-chart.js';
                 } catch (e) {
                     // A validation rejection is definitive. A lost response or
                     // server error must keep the original request available.
-                    if ([400, 404, 409, 422].includes(e.status)) sessionStorage.removeItem(pendingKey);
+                    if ([400, 404, 409, 422].includes(e.status)) clearPending(attempt.key);
                     await loadDeposits();
                     throw e;
                 }
-                sessionStorage.removeItem(pendingKey);
+                clearPending(attempt.key);
                 toast(attempt.payload.kind === 'einbehalten' ? 'Einbehalten und als Zahlung gebucht' : 'Gebucht', 'success');
                 if (attempt.payload.kind === 'einbehalten') render();
                 else loadDeposits();
