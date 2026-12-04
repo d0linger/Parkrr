@@ -368,7 +368,7 @@ func (h *Handler) writeHandoverPDF(w http.ResponseWriter, r *http.Request, custo
 		        COALESCE(v.license_plate,''),
 		        COALESCE(trim(p.first_name || ' ' || p.last_name), '')
 		   FROM handover_protocols hp
-		   LEFT JOIN vehicles v ON v.id = hp.vehicle_id AND v.person_id = hp.person_id
+		   LEFT JOIN vehicles v ON v.id = hp.vehicle_id AND ($2::bigint=0 OR v.person_id = hp.person_id)
 		   LEFT JOIN categories cat ON cat.id = v.category_id
 		   JOIN persons p ON p.id = hp.person_id
 		  WHERE hp.id = $1 AND ($2::bigint=0 OR (hp.person_id=$2 AND hp.created_at > `+recordedOwnerSince+`))`, id, customerID,

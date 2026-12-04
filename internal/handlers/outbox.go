@@ -291,9 +291,7 @@ func (h *Handler) deliverReminder(ctx context.Context, row outboxRow, attempts i
 	if err != nil {
 		// SMTP has not been called. Even if the lookup timed out, persist its
 		// retry decision before releasing the recipient and reminder locks.
-		retryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		h.retryOrFail(retryCtx, row, attempts, err)
+		h.retryOrFail(ctx, row, attempts, err)
 		return
 	}
 	if reason != "" {
@@ -329,6 +327,8 @@ func (h *Handler) sendOutboxRow(ctx context.Context, row outboxRow) error {
 }
 
 func (h *Handler) retryOrFail(ctx context.Context, row outboxRow, attempts int, sendErr error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	msg := mail.RedactAddrs(sendErr.Error(), []string{row.Recipient})
 	if attempts > len(outboxBackoff) {
 		// Like the retry and success paths: record the address actually tried.
@@ -397,6 +397,8 @@ func (h *Handler) markSent(ctx context.Context, row outboxRow, after func(contex
 }
 
 func (h *Handler) finishOutbox(ctx context.Context, id int64, status, msg string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	if _, err := h.Pool.Exec(ctx,
 		`UPDATE mail_outbox SET status=$2, last_error=$3,
 		        attachment=CASE WHEN $2 IN ('failed', 'sent') THEN NULL ELSE attachment END,

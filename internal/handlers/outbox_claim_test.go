@@ -125,6 +125,9 @@ func TestOutboxLeavesUnstartedDeliveryQueued(t *testing.T) {
 	if n := <-done; n != 1 {
 		t.Fatalf("interrupted worker processed %d deliveries", n)
 	}
+	if state, attempts, att, _ := outboxStatus(t, h, ids[0]); state != "queued" || attempts != 1 || !att {
+		t.Fatalf("interrupted message state=%s attempts=%d attachment=%t", state, attempts, att)
+	}
 	if state, attempts, att, _ := outboxStatus(t, h, ids[1]); state != "queued" || attempts != 0 || !att {
 		t.Fatalf("unstarted message state=%s attempts=%d attachment=%t", state, attempts, att)
 	}

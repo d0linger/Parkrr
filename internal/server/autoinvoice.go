@@ -349,7 +349,11 @@ func runAutoInvoice(parent context.Context, pool *pgxpool.Pool, h *handlers.Hand
 		summary += " — ABGEBROCHEN: Pflichtangaben des Ausstellers fehlen, verbleibende Personen wurden nicht fakturiert"
 	}
 	if truncated {
-		summary += " — ABGEBROCHEN an der Zeitgrenze von 15 Minuten: von " + strconv.Itoa(len(pids)) +
+		reason := "an der Zeitgrenze von 15 Minuten"
+		if errors.Is(ctx.Err(), context.Canceled) {
+			reason = "beim Herunterfahren"
+		}
+		summary += " — ABGEBROCHEN " + reason + ": von " + strconv.Itoa(len(pids)) +
 			" Personen wurden " + strconv.Itoa(processed) +
 			" bearbeitet, der Rest NICHT fakturiert"
 	}

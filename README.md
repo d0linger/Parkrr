@@ -111,7 +111,7 @@ cancellations that name the cancelled number, never silent edits.
 
 ## Quick start
 
-Requirements: Docker with Compose v2.
+Requirements: Docker with Compose 2.23.1 or later.
 
 ```bash
 git clone https://github.com/d0linger/Parkrr.git

@@ -250,7 +250,7 @@ func Load() (*Config, error) {
 	if owner != "" || ownerPassword != "" || cfg.RequireRestrictedDBRole {
 		dsn, err := url.Parse(cfg.DatabaseURL)
 		if err != nil || (dsn.Scheme != "postgres" && dsn.Scheme != "postgresql") || dsn.User == nil {
-			return nil, fmt.Errorf("separate database roles require a PostgreSQL connection URI with a request username")
+			return nil, fmt.Errorf("separate database roles require PARKRR_DATABASE_URL to be a PostgreSQL connection URI with a request username")
 		}
 		if owner == "" || ownerPassword == "" || owner == dsn.User.Username() {
 			return nil, fmt.Errorf("set PARKRR_DB_OWNER_USER and PARKRR_DB_OWNER_PASSWORD for a distinct maintenance role")

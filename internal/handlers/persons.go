@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -299,22 +300,26 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 	//
 	// Lock the person while scrubbing retained operational records and deleting the account.
 	var delFirst, delLast, delEmail string
-	errLegacyAttachment := errors.New("unverified legacy vehicle attachment")
+	errProtectedAttachment := errors.New("protected vehicle attachment")
 	err := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
 		var lockedID int64
 		if e := tx.QueryRow(r.Context(), `SELECT id FROM persons WHERE id=$1 FOR UPDATE`, id).
 			Scan(&lockedID); e != nil {
 			return e
 		}
-		// Deleting either the backfilled owner or the vehicle owner cascades to
-		// this document. Retain it until staff have reviewed the attribution.
-		var legacy bool
-		if e := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM attachments a JOIN vehicles v ON v.id=a.vehicle_id
-			WHERE (a.owner_person_id=$1 OR v.person_id=$1) AND (a.created_at > `+recordedOwnerSince+`) IS NOT TRUE)`, id).Scan(&legacy); e != nil {
+		// Lock the vehicles before checking their attachments. A concurrent upload
+		// or transfer must finish before this check or wait until deletion commits.
+		if _, e := tx.Exec(r.Context(), `SELECT id FROM vehicles WHERE person_id=$1 ORDER BY id FOR UPDATE`, id); e != nil {
 			return e
 		}
-		if legacy {
-			return errLegacyAttachment
+		var protected bool
+		if e := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM attachments a JOIN vehicles v ON v.id=a.vehicle_id
+			WHERE (v.person_id=$1 AND a.owner_person_id<>$1) OR
+			      ((a.owner_person_id=$1 OR v.person_id=$1) AND (a.created_at > `+recordedOwnerSince+`) IS NOT TRUE))`, id).Scan(&protected); e != nil {
+			return e
+		}
+		if protected {
+			return errProtectedAttachment
 		}
 		if e := anonymizeUnlinkedTraces(r.Context(), tx, id); e != nil {
 			return e
@@ -324,8 +329,8 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 			Scan(&delFirst, &delLast, &delEmail)
 	})
 	if err != nil {
-		if errors.Is(err, errLegacyAttachment) {
-			writeError(w, http.StatusConflict, "Bitte zuerst die Zuordnung historischer Gefährt-Anhänge prüfen.")
+		if errors.Is(err, errProtectedAttachment) {
+			writeError(w, http.StatusConflict, "Gefährt-Anhänge sind historisch oder einer anderen Person zugeordnet. Bitte vor dem Löschen prüfen.")
 			return
 		}
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -380,6 +385,11 @@ func (h *Handler) AnonymizePerson(w http.ResponseWriter, r *http.Request) {
 	// Anwendung, und sie blieben bisher stehen (Hundert 39). Was NICHT mit gelöscht
 	// wird und warum, steht unten am UPDATE.
 	var wasAnon bool
+	type retainedLegacy struct {
+		Signatures  int `json:"signatures"`
+		Attachments int `json:"attachments"`
+	}
+	var retained retainedLegacy
 	txErr := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
 		if e := tx.QueryRow(r.Context(),
 			`WITH prev AS (SELECT anonymized FROM persons WHERE id=$1)
@@ -435,12 +445,22 @@ func (h *Handler) AnonymizePerson(w http.ResponseWriter, r *http.Request) {
 		// zum Gefährt sind der Nachweis über die Sache, nicht über die Person, und
 		// gehören zur Aufbewahrung. Entfernt wird, wer unterschrieben hat — nach dem
 		// beim Anlegen festgeschriebenen Halter (PRT-01), nicht nach dem heutigen.
-		_, e := tx.Exec(r.Context(),
+		if _, e := tx.Exec(r.Context(),
 			`UPDATE handover_protocols
 			    SET signer_name = 'Anonymisiert', signature = NULL
 			  WHERE person_id = $1 AND created_at > `+recordedOwnerSince+`
-			    AND (signer_name <> 'Anonymisiert' OR signature IS NOT NULL)`, id)
-		return e
+			    AND (signer_name <> 'Anonymisiert' OR signature IS NOT NULL)`, id); e != nil {
+			return e
+		}
+		// Legacy snapshots may identify the upgrade-day owner only. Count records
+		// associated with either the snapshot or the person's current vehicle for review.
+		return tx.QueryRow(r.Context(), `SELECT
+			(SELECT count(*) FROM handover_protocols hp JOIN vehicles v ON v.id=hp.vehicle_id
+			  WHERE (hp.person_id=$1 OR v.person_id=$1) AND (hp.created_at > `+recordedOwnerSince+`) IS NOT TRUE
+			    AND (hp.signer_name NOT IN ('','Anonymisiert') OR hp.signature IS NOT NULL)),
+			(SELECT count(*) FROM attachments a JOIN vehicles v ON v.id=a.vehicle_id
+			  WHERE (a.owner_person_id=$1 OR v.person_id=$1) AND (a.created_at > `+recordedOwnerSince+`) IS NOT TRUE)`, id).
+			Scan(&retained.Signatures, &retained.Attachments)
 	})
 	if errors.Is(txErr, pgx.ErrNoRows) {
 		// Kein Treffer heißt: Person existiert nicht ODER war schon anonymisiert.
@@ -470,13 +490,18 @@ func (h *Handler) AnonymizePerson(w http.ResponseWriter, r *http.Request) {
 	// Der Eintrag hält NUR fest, DASS anonymisiert wurde — bewusst ohne die gelöschten
 	// Werte: audit_log ist append-only und wird sieben Jahre aufbewahrt. (Treckrr
 	// schreibt hier den alten Namen; hier bewusst nicht übernommen.)
-	h.auditChange(r, "anonymize", "person", id,
-		"Personendaten anonymisiert (DSGVO Art. 17) — Belege bleiben aufbewahrungspflichtig erhalten",
-		auditSnapshot(map[string]any{"anonymized": true}))
+	summary := "Personendaten anonymisiert (DSGVO Art. 17) — Belege bleiben aufbewahrungspflichtig erhalten"
+	if retained.Signatures+retained.Attachments > 0 {
+		summary += fmt.Sprintf(". Historische Zuordnung prüfen: %d Unterschriften, %d Anhänge.", retained.Signatures, retained.Attachments)
+	}
+	h.auditChange(r, "anonymize", "person", id, summary, auditSnapshot(map[string]any{"anonymized": true}))
 	p, gerr := h.getPerson(r.Context(), id)
 	if gerr != nil {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "anonymized"})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "anonymized", "retained_legacy": retained})
 		return
 	}
-	writeJSON(w, http.StatusOK, p)
+	writeJSON(w, http.StatusOK, struct {
+		models.Person
+		Retained retainedLegacy `json:"retained_legacy"`
+	}{p, retained})
 }

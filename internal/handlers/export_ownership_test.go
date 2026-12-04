@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"net/http"
@@ -232,6 +233,13 @@ func TestLegacyVehicleDocumentsRequireRecordedOwner(t *testing.T) {
 	}
 	if w := anonymize(t, h, pid); w.Code != http.StatusOK {
 		t.Fatalf("erasure returned %d: %s", w.Code, w.Body.String())
+	} else {
+		var result struct {
+			Retained struct{ Signatures, Attachments int } `json:"retained_legacy"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.Retained.Signatures != 1 || result.Retained.Attachments != 1 {
+			t.Fatalf("retained records: %+v, %v", result, err)
+		}
 	}
 	var signer string
 	var legacyAttachment, directAttachment bool
@@ -243,6 +251,41 @@ func TestLegacyVehicleDocumentsRequireRecordedOwner(t *testing.T) {
 	}
 	if signer != "legacy-signer" || !legacyAttachment || directAttachment {
 		t.Fatalf("wrong erasure result: signer=%q legacy attachment=%t direct attachment=%t", signer, legacyAttachment, directAttachment)
+	}
+}
+
+func TestTransferredVehicleDocuments(t *testing.T) {
+	h := testHandler(t)
+	ctx := t.Context()
+	original, vehicle, _ := seasonFixture(t, h, "")
+	current := createIntegrationPerson(t, h)
+	if _, err := h.Pool.Exec(ctx, `INSERT INTO attachments(vehicle_id,filename,content_type,byte_size,data)
+		VALUES ($1,'original.txt','text/plain',1,'x')`, vehicle); err != nil {
+		t.Fatal(err)
+	}
+	transfer := func(owner int64) {
+		t.Helper()
+		if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET person_id=$1 WHERE id=$2`, owner, vehicle); err != nil {
+			t.Fatal(err)
+		}
+	}
+	transfer(current)
+	w := callJSON(h, h.DeletePerson, http.MethodDelete, "/api/persons/x", strconv.FormatInt(current, 10), nil)
+	if w.Code != http.StatusConflict || !strings.Contains(personArchiveFile(t, personArchive(t, h, original), "anhaenge.json"), "original.txt") {
+		t.Fatalf("transferred document not protected: %d %s", w.Code, w.Body.String())
+	}
+	transfer(original)
+	protocol := createHandover(t, h, vehicle, `{"direction":"einlagerung"}`)
+	transfer(current)
+	w = uploadHandoverPhoto(t, h, protocol.ID, "vorne")
+	if w.Code != http.StatusCreated {
+		t.Fatalf("late upload: %d %s", w.Code, w.Body.String())
+	}
+	for _, owner := range []int64{original, current} {
+		photos := personArchiveFile(t, personArchive(t, h, owner), "fotos.json")
+		if strings.Contains(photos, "vorne.jpg") != (owner == original) {
+			t.Fatalf("wrong handover photos for customer %d: %s", owner, photos)
+		}
 	}
 }
 

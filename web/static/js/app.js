@@ -2572,8 +2572,13 @@ import { createRevenueChart } from './revenue-chart.js';
             'Anonymisieren');
         if (!ok) return;
         try {
-            await api.post('/persons/' + p.id + '/anonymize', {});
-            toast('Person anonymisiert · Belege bleiben erhalten', 'success');
+            const result = await api.post('/persons/' + p.id + '/anonymize', {});
+            const retained = result?.retained_legacy;
+            if (retained && (retained.signatures || retained.attachments)) {
+                toast(`Person anonymisiert. Historische Zuordnung prüfen: ${retained.signatures} Unterschriften, ${retained.attachments} Anhänge.`, 'warn');
+            } else {
+                toast('Person anonymisiert · Belege bleiben erhalten', 'success');
+            }
             render();
             return true;
         } catch (e) {
@@ -13196,8 +13201,8 @@ import { createRevenueChart } from './revenue-chart.js';
     // (Strg+Umschalt+R) → NEUES Fahrzeug.
     // Der verlässliche Unterschied: ein Hard-Reload UMGEHT den Service Worker, die
     // Seite ist dann nicht SW-kontrolliert → navigator.serviceWorker.controller ist
-    // null. Ein normaler Load/Soft-Reload unter aktivem SW (der hier skipWaiting +
-    // clients.claim macht) hat einen Controller. Also: Controller da → gespeichertes
+    // null. Ein normaler Load/Soft-Reload unter aktivem SW hat einen Controller.
+    // Also: Controller da → gespeichertes
     // Fahrzeug aus localStorage behalten; kein Controller (Hard-Reload / allererste
     // Wahl / kein SW) → neu würfeln und speichern. Ohne SW-Unterstützung immer behalten.
     // vehIndex cacht die Wahl für die Seitenlebensdauer, damit JEDES Glyph — Kopf-Logo,
@@ -13844,9 +13849,7 @@ import { createRevenueChart } from './revenue-chart.js';
         syncThemeColor();
         if ('serviceWorker' in navigator) {
             navigator.serviceWorker.register('/sw.js').then((reg) => {
-                // Ein neuer Worker übernimmt wegen skipWaiting()+clients.claim() mitten
-                // in der Sitzung. Statt still auszutauschen einmal anbieten, neu zu
-                // laden — sonst mischen sich alte Seite und neue Assets (PWA-66).
+                // Der neue Worker wartet, bis alle Tabs des alten Workers geschlossen sind.
                 reg.addEventListener('updatefound', () => {
                     const sw = reg.installing;
                     if (!sw) return;
@@ -13854,7 +13857,7 @@ import { createRevenueChart } from './revenue-chart.js';
                         // Nur wenn schon ein Controller lief, ist das ein UPDATE und
                         // keine Erstinstallation.
                         if (sw.state === 'installed' && navigator.serviceWorker.controller) {
-                            toastAction('Neue Version verfügbar', 'Neu laden', () => location.reload(), 15000);
+                            toast('Neue Version verfügbar. Zum Aktualisieren alle Parkrr-Tabs schließen und Parkrr erneut öffnen.', 'info');
                         }
                     });
                 });

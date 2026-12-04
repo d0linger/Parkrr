@@ -26,7 +26,6 @@ function loadWorker(networkResponse, entries = new Map()) {
     self: {
       location: { origin: 'https://parkrr.test' },
       addEventListener: (type, fn) => { handlers[type] = fn; },
-      skipWaiting: () => Promise.resolve(),
       clients: { claim: () => Promise.resolve() },
     },
     caches: {
@@ -41,6 +40,11 @@ function loadWorker(networkResponse, entries = new Map()) {
   vm.runInNewContext(source, context);
   return {
     stored,
+    install() {
+      let installed;
+      handlers.install({ waitUntil: (p) => { installed = p; } });
+      return installed;
+    },
     async request(url) {
       let responded = null;
       const waits = [];
@@ -55,6 +59,10 @@ function loadWorker(networkResponse, entries = new Map()) {
     },
   };
 }
+
+test('install precaches without forcing activation over open tabs', async () => {
+  await loadWorker(() => response('')).install();
+});
 
 function response(cacheControl) {
   const headers = new Map(cacheControl ? [['cache-control', cacheControl]] : []);

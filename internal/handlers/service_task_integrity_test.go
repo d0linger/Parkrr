@@ -86,6 +86,26 @@ func TestServiceBillingFailuresAreAtomic(t *testing.T) {
 			t.Fatalf("undo failure left %d linked rows", n)
 		}
 	})
+	t.Run("undo financially locked completion", func(t *testing.T) {
+		var paymentID int64
+		if err := h.Pool.QueryRow(ctx, `INSERT INTO payments (person_id,amount,paid_on)
+			VALUES ($1,15,CURRENT_DATE) RETURNING id`, pid).Scan(&paymentID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Pool.Exec(ctx, `INSERT INTO payment_allocations(payment_id,kind,ref_id,amount)
+			SELECT $1,'charge',charge_id,15 FROM service_task_log WHERE id=$2`, paymentID, logID); err != nil {
+			t.Fatal(err)
+		}
+		if got := undo(logID); got != http.StatusConflict {
+			t.Fatalf("undo status: %d", got)
+		}
+		if n := integrityCount(t, h, `SELECT count(*) FROM service_task_log l JOIN charges c ON c.id=l.charge_id WHERE l.id=$1`, logID); n != 1 {
+			t.Fatalf("locked undo left %d linked rows", n)
+		}
+		if _, err := h.Pool.Exec(ctx, `DELETE FROM payment_allocations WHERE payment_id=$1`, paymentID); err != nil {
+			t.Fatal(err)
+		}
+	})
 	if got := undo(logID); got != http.StatusOK {
 		t.Fatalf("undo retry: %d", got)
 	}
