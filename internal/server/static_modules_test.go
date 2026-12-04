@@ -380,20 +380,25 @@ func TestServerServesModulesUnderTheirFingerprints(t *testing.T) {
 	if bare := doReq(t, h, http.MethodGet, "/js/app.js", nil); bare.Body.String() != app.Body.String() {
 		t.Error("the bare /js/app.js serves other bytes than the fingerprinted one")
 	}
-	// A fingerprint of another release (a tab still on the previous build) gets
-	// today's bytes, which must not be cached under that URL: no-store, not
-	// immutable. A module and the stylesheet, served from memory and from disk.
+	// A fingerprint of other bytes (a tab still on the previous release, or the
+	// one a rollback returns to) never gets this build's bytes: a cache ignoring
+	// Cache-Control would keep them under that URL. It gets a 404, not to be
+	// stored. A module and the stylesheet, served from memory and from disk.
 	for _, ref := range []string{"/js/app.js", "/css/style.css"} {
 		cur := regexp.MustCompile(regexp.QuoteMeta(ref) + `\?v=([0-9a-f]{10})"`).FindStringSubmatch(shell)
 		if cur == nil {
 			t.Fatalf("the shell does not load a fingerprinted %s", ref)
 		}
-		if cc := doReq(t, h, http.MethodGet, ref+"?v="+cur[1], nil).Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
-			t.Errorf("%s?v=%s, the current fingerprint: Cache-Control %q, want immutable", ref, cur[1], cc)
+		current := doReq(t, h, http.MethodGet, ref+"?v="+cur[1], nil)
+		if cc := current.Header().Get("Cache-Control"); current.Code != http.StatusOK || !strings.Contains(cc, "immutable") {
+			t.Errorf("%s?v=%s, the current fingerprint: status %d, Cache-Control %q, want 200 and immutable", ref, cur[1], current.Code, cc)
 		}
 		stale := doReq(t, h, http.MethodGet, ref+"?v=0123456789", nil)
-		if cc := stale.Header().Get("Cache-Control"); stale.Code != http.StatusOK || cc != "no-store" {
-			t.Errorf("%s with a stale ?v=: status %d, Cache-Control %q, want 200 and no-store", ref, stale.Code, cc)
+		if cc := stale.Header().Get("Cache-Control"); stale.Code != http.StatusNotFound || cc != "no-store" {
+			t.Errorf("%s with a stale ?v=: status %d, Cache-Control %q, want 404 and no-store", ref, stale.Code, cc)
+		}
+		if body := current.Body.String(); len(body) < 64 || strings.Contains(stale.Body.String(), body[:64]) {
+			t.Errorf("%s with a stale ?v= served the asset's bytes", ref)
 		}
 	}
 	rc := regexp.MustCompile(`["']\./revenue-chart\.js\?v=([0-9a-f]{10})["']`).FindStringSubmatch(app.Body.String())

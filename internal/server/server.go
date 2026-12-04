@@ -528,15 +528,19 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 				_ = f.Close()
 				// Fingerprinted assets (carrying ?v=) are immutable: safe to cache
 				// aggressively because the URL changes whenever the content does.
-				// That holds only when ?v= names these bytes. A tab still running
-				// the previous release asks for its own fingerprints; it gets the
-				// current bytes, which no cache may keep under the old URL.
+				// That holds only when ?v= names these bytes. Another fingerprint
+				// (a tab still on the previous release, or the release a rollback
+				// returns to) names bytes this build does not have, so it gets none:
+				// today's bytes under the old URL would be kept by any cache that
+				// ignores Cache-Control, such as a proxy's asset cache. The tab
+				// fails to load instead of running a mix of two releases.
 				if v := r.URL.Query().Get("v"); v != "" {
-					if v == versions[path] {
-						w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-					} else {
+					if v != versions[path] {
 						w.Header().Set("Cache-Control", "no-store")
+						http.NotFound(w, r)
+						return
 					}
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 				}
 				// JS comes from memory, with its module imports fingerprinted; the
 				// bare URL (the service worker's offline shell) gets the same bytes.
