@@ -485,9 +485,19 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	}
 	// Asset fingerprinting: append a content hash to the JS/CSS references so a
 	// changed asset gets a new URL (cache-bust) while unchanged assets stay
-	// cacheable forever. Hashes are computed once from the embedded files.
-	indexHTML = fingerprintAsset(indexHTML, staticFS, "/js/geometry.js", "js/geometry.js")
-	indexHTML = fingerprintAsset(indexHTML, staticFS, "/js/app.js", "js/app.js")
+	// cacheable forever. Hashes are computed once from the embedded files. The JS
+	// files fingerprint their own module imports (static_modules.go), so app.js is
+	// hashed as served, imports included.
+	modules, err := fingerprintModules(staticFS)
+	if err != nil {
+		return nil, nil, err
+	}
+	versions, err := assetVersions(staticFS, modules)
+	if err != nil {
+		return nil, nil, err
+	}
+	indexHTML = fingerprintRef(indexHTML, "/js/geometry.js", modules["js/geometry.js"])
+	indexHTML = fingerprintRef(indexHTML, "/js/app.js", modules["js/app.js"])
 	indexHTML = fingerprintAsset(indexHTML, staticFS, "/css/style.css", "css/style.css")
 	// Expose the build version to the SPA (client-error telemetry reads this meta).
 	indexHTML = bytes.ReplaceAll(indexHTML, []byte("__APP_VERSION__"), []byte(Version))
@@ -518,8 +528,26 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 				_ = f.Close()
 				// Fingerprinted assets (carrying ?v=) are immutable: safe to cache
 				// aggressively because the URL changes whenever the content does.
-				if r.URL.Query().Get("v") != "" {
+				// That holds only when ?v= names these bytes. Another fingerprint
+				// (a tab still on the previous release, or the release a rollback
+				// returns to) names bytes this build does not have, so it gets none:
+				// today's bytes under the old URL would be kept by any cache that
+				// ignores Cache-Control, such as a proxy's asset cache. The tab
+				// fails to load instead of running a mix of two releases.
+				if v := r.URL.Query().Get("v"); v != "" {
+					if v != versions[path] {
+						w.Header().Set("Cache-Control", "no-store")
+						http.NotFound(w, r)
+						return
+					}
 					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				}
+				// JS comes from memory, with its module imports fingerprinted; the
+				// bare URL (the service worker's offline shell) gets the same bytes.
+				if b, ok := modules[path]; ok {
+					w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+					http.ServeContent(w, r, path, time.Time{}, bytes.NewReader(b))
+					return
 				}
 				// Neither Go's built-in table nor the Alpine image knows .webmanifest;
 				// the FileServer would sniff it as text/plain.
