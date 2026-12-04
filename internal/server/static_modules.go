@@ -12,25 +12,35 @@ import (
 	"strings"
 )
 
-// moduleImport matches a relative ES-module specifier in a static import or
-// re-export ("from './api.js'", minified `from"./api.js"`), a side-effect import
-// ("import './x.js'") or a dynamic import ("import('./x.js')"). The SPA's modules
-// import only siblings in the same directory; a specifier that already carries a
-// query string does not match.
-var moduleImport = regexp.MustCompile(`(\bfrom\s*|\bimport\s*\(?\s*)(["'])\./([A-Za-z0-9_.-]+\.js)(["'])`)
-
 // moduleDir is the directory of the SPA's JS files inside the static FS.
 const moduleDir = "js"
 
-// fingerprintModules returns every JS file in moduleDir, keyed by its path in fsys,
-// as it is served: each relative
-// module import points at a versioned URL ("./api.js" -> "./api.js?v=<hash>").
+// importDecl matches one import or re-export declaration at the start of the
+// remaining source, minified or not: import x from "./a.js", import {a as b}
+// from './a.js', import * as n from "./a.js", import x, {a} from './a.js',
+// import "./a.js", export * from './a.js', export {a} from "./a.js". The
+// specifier is group 1 (double quotes) or group 2 (single quotes).
+var importDecl = regexp.MustCompile(`^(?:import\s*(?:[\w$]+\s*,?\s*)?(?:\*\s*as\s+[\w$]+|\{[\w$\s,]*\})?\s*(?:from\s*)?|export\s*(?:\*(?:\s*as\s+[\w$]+)?|\{[\w$\s,]*\})\s*from\s*)(?:"([^"\n]*)"|'([^'\n]*)')\s*;?`)
+
+// siblingModule is a specifier fingerprintModules rewrites: a JS file in the same
+// directory, without a query yet.
+var siblingModule = regexp.MustCompile(`^\./[A-Za-z0-9_.-]+\.js$`)
+
+// fingerprintModules returns every JS file in moduleDir, keyed by its path in
+// fsys, as it is served: each module imports its siblings by a versioned URL
+// ("./api.js" -> "./api.js?v=<hash>").
 //
 // index.html already fingerprints app.js and style.css, but the modules app.js
 // imports were loaded by their bare URL. A cache that kept one of them across a
 // deploy (the browser's, or a reverse proxy's such as Nginx Proxy Manager's
 // "Cache Assets", which ignores Cache-Control) then handed the new app.js an old
 // module: the old line chart drawn with the new stylesheet.
+//
+// Only the import and re-export declarations heading a module are read (see
+// moduleImports), so comments and strings that merely look like imports never
+// count. A dynamic import() is not rewritten: finding it safely needs a full
+// JavaScript parser. The SPA has none, and a test fails if a module ever imports
+// a sibling by its bare URL.
 //
 // A module's hash is taken after its own imports are rewritten, so a change to
 // any module changes the URL of every module importing it, up to app.js — and,
@@ -69,30 +79,25 @@ func fingerprintModules(fsys fs.FS) (map[string][]byte, error) {
 		}
 		state[name] = visiting
 		src := raw[name]
-		for _, m := range moduleImport.FindAllSubmatch(src, -1) {
-			if !bytes.Equal(m[2], m[4]) {
+		var out []byte
+		last := 0
+		for _, spec := range moduleImports(src) {
+			specifier := string(src[spec[0]:spec[1]])
+			if !siblingModule.MatchString(specifier) {
 				continue
 			}
-			dep := string(m[3])
+			dep := strings.TrimPrefix(specifier, "./")
 			if _, ok := raw[dep]; !ok {
-				return fmt.Errorf("static modules: %s imports ./%s, which is not in %s", name, dep, dir)
+				return fmt.Errorf("static modules: %s imports %s, which is not in %s", name, specifier, dir)
 			}
 			if err := visit(dep, append(append([]string(nil), chain...), name)); err != nil {
 				return err
 			}
+			out = append(out, src[last:spec[1]]...)
+			out = append(out, "?v="+contentHash(served[path.Join(dir, dep)])...)
+			last = spec[1]
 		}
-		served[path.Join(dir, name)] = moduleImport.ReplaceAllFunc(src, func(match []byte) []byte {
-			m := moduleImport.FindSubmatch(match)
-			if !bytes.Equal(m[2], m[4]) {
-				return match
-			}
-			dep := string(m[3])
-			var out []byte
-			out = append(out, m[1]...)
-			out = append(out, m[2]...)
-			out = append(out, "./"+dep+"?v="+contentHash(served[path.Join(dir, dep)])...)
-			return append(out, m[4]...)
-		})
+		served[path.Join(dir, name)] = append(out, src[last:]...)
 		state[name] = done
 		return nil
 	}
@@ -102,6 +107,53 @@ func fingerprintModules(fsys fs.FS) (map[string][]byte, error) {
 		}
 	}
 	return served, nil
+}
+
+// moduleImports returns the byte ranges of the specifiers in the import and
+// re-export declarations that head src, with the whitespace and comments
+// between them. It stops at the first other statement; ES modules declare their
+// imports at the top, and esbuild keeps them there.
+func moduleImports(src []byte) [][2]int {
+	var specs [][2]int
+	pos := 0
+	for {
+		pos = skipTrivia(src, pos)
+		m := importDecl.FindSubmatchIndex(src[pos:])
+		if m == nil {
+			return specs
+		}
+		start, end := m[2], m[3]
+		if start < 0 {
+			start, end = m[4], m[5]
+		}
+		specs = append(specs, [2]int{pos + start, pos + end})
+		pos += m[1]
+	}
+}
+
+// skipTrivia returns the position after the whitespace and comments at pos.
+func skipTrivia(src []byte, pos int) int {
+	for pos < len(src) {
+		switch {
+		case src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\n' || src[pos] == '\r':
+			pos++
+		case bytes.HasPrefix(src[pos:], []byte("//")):
+			if i := bytes.IndexByte(src[pos:], '\n'); i >= 0 {
+				pos += i + 1
+			} else {
+				return len(src)
+			}
+		case bytes.HasPrefix(src[pos:], []byte("/*")):
+			if i := bytes.Index(src[pos+2:], []byte("*/")); i >= 0 {
+				pos += i + 4
+			} else {
+				return len(src)
+			}
+		default:
+			return pos
+		}
+	}
+	return pos
 }
 
 // contentHash is the short content hash used in ?v= fingerprints.

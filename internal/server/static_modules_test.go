@@ -19,10 +19,18 @@ var versionedImport = regexp.MustCompile(`["']\./([A-Za-z0-9_.-]+\.js)\?v=([0-9a
 
 func TestFingerprintModulesRewritesEveryImportForm(t *testing.T) {
 	leaf := "export const x = 1;\n"
+	app := "/* header */\n" +
+		`import{y as a}from"./lib.js";` + // minified named import
+		"import './leaf.js';\n" + // side effect
+		"// a note between the imports\n" +
+		`import * as all from "./leaf.js"; import def, { x as z } from './leaf.js'` + "\n" +
+		`export * from "./leaf.js";export { x } from './leaf.js';` + // re-exports
+		`import pkg from "some-package";` + // not a sibling: left alone, scanning goes on
+		`const s = "/js/leaf.js";` + "\n"
 	fsys := fstest.MapFS{
 		"js/leaf.js":   {Data: []byte(leaf)},
 		"js/lib.js":    {Data: []byte("import { x } from './leaf.js';\nexport const y = x;\n")},
-		"js/app.js":    {Data: []byte(`import{y as a}from"./lib.js";import './leaf.js';export * from "./leaf.js";const m = import('./lib.js');const s = "/js/leaf.js";` + "\n")},
+		"js/app.js":    {Data: []byte(app)},
 		"js/notes.txt": {Data: []byte("from './leaf.js'")},
 		"js/sub/x.js":  {Data: []byte("export {};\n")},
 	}
@@ -40,31 +48,58 @@ func TestFingerprintModulesRewritesEveryImportForm(t *testing.T) {
 	if lib := string(served["js/lib.js"]); !strings.Contains(lib, "from './leaf.js?v="+leafV+"'") {
 		t.Fatalf("lib.js: %s", lib)
 	}
-	app := string(served["js/app.js"])
-	for _, want := range []string{
-		`from"./lib.js?v=` + libV + `"`,      // minified static import
-		`import './leaf.js?v=` + leafV + `'`, // side-effect import
-		`from "./leaf.js?v=` + leafV + `"`,   // re-export
-		`import('./lib.js?v=` + libV + `')`,  // dynamic import
-		`const s = "/js/leaf.js";`,           // an absolute path is no import
-	} {
-		if !strings.Contains(app, want) {
-			t.Errorf("app.js lacks %s:\n%s", want, app)
-		}
+	want := strings.NewReplacer(`"./lib.js"`, `"./lib.js?v=`+libV+`"`, `'./leaf.js'`, `'./leaf.js?v=`+leafV+`'`,
+		`"./leaf.js"`, `"./leaf.js?v=`+leafV+`"`).Replace(app)
+	if got := string(served["js/app.js"]); got != want {
+		t.Fatalf("app.js served as\n%s\nwant\n%s", got, want)
 	}
-	if left := unversionedImport.FindAllString(app, -1); left != nil {
-		t.Errorf("unversioned imports left: %v", left)
-	}
+}
 
-	// A change to the leaf reaches app.js through lib.js, although app.js's own
-	// source and its direct import of lib.js did not change.
-	fsys["js/leaf.js"] = &fstest.MapFile{Data: []byte("export const x = 2;\n")}
-	again, err := fingerprintModules(fsys)
+// A change to the leaf of app.js -> lib.js -> leaf.js reaches app.js, although
+// app.js's own source did not change and it does not import the leaf itself.
+func TestFingerprintModulesPropagateThroughTheImportChain(t *testing.T) {
+	fsys := fstest.MapFS{
+		"js/leaf.js": {Data: []byte("export const x = 1;\n")},
+		"js/lib.js":  {Data: []byte("import { x } from './leaf.js';\nexport const y = x;\n")},
+		"js/app.js":  {Data: []byte("import { y } from './lib.js';\nconsole.log(y);\n")},
+	}
+	before, err := fingerprintModules(fsys)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if contentHash(again["js/lib.js"]) == libV || contentHash(again["js/app.js"]) == contentHash(served["js/app.js"]) {
-		t.Fatal("a changed leaf module must change the fingerprints of its importers up to app.js")
+	fsys["js/leaf.js"] = &fstest.MapFile{Data: []byte("export const x = 2;\n")}
+	after, err := fingerprintModules(fsys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"js/lib.js", "js/app.js"} {
+		if contentHash(after[name]) == contentHash(before[name]) {
+			t.Errorf("%s kept its fingerprint after its (transitive) import changed", name)
+		}
+	}
+}
+
+// Only the declarations heading a module count. Text that merely looks like an
+// import, in a comment or a string after the first statement, neither fakes a
+// cycle or a missing module nor gets rewritten; a dynamic import() stays as written.
+func TestFingerprintModulesIgnoreImportLookalikes(t *testing.T) {
+	lib := "export const y = 1;\n"
+	app := "import { y } from './lib.js';\n" +
+		"const help = \"import './gone.js'\";\n" +
+		"// import './app.js';\n" +
+		"/* export * from './gone.js' */\n" +
+		"const later = () => import('./lib.js');\n"
+	fsys := fstest.MapFS{
+		"js/lib.js": {Data: []byte(lib)},
+		"js/app.js": {Data: []byte(app)},
+	}
+	served, err := fingerprintModules(fsys)
+	if err != nil {
+		t.Fatalf("lookalikes were taken for imports: %v", err)
+	}
+	want := strings.Replace(app, "from './lib.js'", "from './lib.js?v="+contentHash([]byte(lib))+"'", 1)
+	if got := string(served["js/app.js"]); got != want {
+		t.Fatalf("app.js served as\n%s\nwant\n%s", got, want)
 	}
 }
 
