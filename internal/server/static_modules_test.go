@@ -17,6 +17,26 @@ import (
 // template literal, or an import declaration below the module's first statement.
 var unversionedImport = regexp.MustCompile("[\"'`]\\./[A-Za-z0-9_.-]+\\.js[\"'`]")
 
+// dynamicImport is an import() call, whatever its argument.
+var dynamicImport = regexp.MustCompile(`\bimport\s*\(`)
+
+// commentLine is a line holding only a comment, or the inside of a block comment.
+var commentLine = regexp.MustCompile(`(?m)^[ \t]*(//|/\*|\*).*$`)
+
+// trailingComment is a // comment after code ("://" in a URL is none).
+var trailingComment = regexp.MustCompile(`(?m)[ \t]//.*$`)
+
+// bareLoads lists what in a served module can still load a sibling by its bare
+// URL: a sibling path without a fingerprint, in any quote, and every dynamic
+// import(), whose argument fingerprintModules never rewrites (a template like
+// `./${name}.js` has no path to match). The SPA uses no import(); one would need
+// fingerprinting in static_modules.go first. Comments mentioning an import are
+// not calls and do not count.
+func bareLoads(body []byte) []string {
+	code := trailingComment.ReplaceAll(commentLine.ReplaceAll(body, nil), nil)
+	return append(unversionedImport.FindAllString(string(body), -1), dynamicImport.FindAllString(string(code), -1)...)
+}
+
 // versionedImport captures a fingerprinted relative specifier and its hash.
 var versionedImport = regexp.MustCompile(`["']\./([A-Za-z0-9_.-]+\.js)\?v=([0-9a-f]{10})["']`)
 
@@ -107,25 +127,35 @@ func TestFingerprintModulesIgnoreImportLookalikes(t *testing.T) {
 }
 
 // fingerprintModules rewrites only the declarations heading a module, so any
-// other load of a sibling keeps its bare URL. The guard over the embedded files
-// must flag each of them.
-func TestUnversionedImportFlagsWhatTheRewriteLeaves(t *testing.T) {
-	for name, src := range map[string]string{
-		"template literal": "const load = () => import(`./lib.js`);\n",
-		"dynamic import":   "const load = () => import('./lib.js');\n",
-		"late declaration": "console.log(1);\nimport { y } from \"./lib.js\";\n",
-	} {
-		fsys := fstest.MapFS{
+// other load of a sibling keeps its bare URL. bareLoads, the guard over the
+// embedded files, must flag each of them, but no comment that mentions an import.
+func TestBareLoadsFlagWhatTheRewriteLeaves(t *testing.T) {
+	serve := func(src string) []byte {
+		t.Helper()
+		served, err := fingerprintModules(fstest.MapFS{
 			"js/lib.js": {Data: []byte("export const y = 1;\n")},
 			"js/app.js": {Data: []byte(src)},
-		}
-		served, err := fingerprintModules(fsys)
+		})
 		if err != nil {
-			t.Fatalf("%s: %v", name, err)
+			t.Fatal(err)
 		}
-		if !unversionedImport.Match(served["js/app.js"]) {
-			t.Errorf("%s: the guard misses the bare sibling in %q", name, served["js/app.js"])
+		return served["js/app.js"]
+	}
+	for name, src := range map[string]string{
+		"template literal":      "const load = () => import(`./lib.js`);\n",
+		"interpolated template": "const load = (name) => import(`./${name}.js`);\n",
+		"quoted dynamic import": "const load = () => import('./lib.js');\n",
+		"spaced dynamic import": "const load = (url) => import (url);\n",
+		"late declaration":      "console.log(1);\nimport { y } from \"./lib.js\";\n",
+	} {
+		if body := serve(src); bareLoads(body) == nil {
+			t.Errorf("%s: the guard misses the bare load in %q", name, body)
 		}
+	}
+	comments := "// CSV bulk import (editor+)\n/*\n * import (later)\n */\n" +
+		"const x = 1; // import (x)\nconst u = \"https://example.org/\";\n"
+	if got := bareLoads(serve(comments)); got != nil {
+		t.Errorf("comments taken for loads: %v", got)
 	}
 }
 
@@ -179,8 +209,8 @@ func TestEmbeddedModulesCarryMatchingFingerprints(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, body := range served {
-		if left := unversionedImport.FindAllString(string(body), -1); left != nil {
-			t.Errorf("%s imports by bare URL: %v", name, left)
+		if left := bareLoads(body); left != nil {
+			t.Errorf("%s can load a sibling by its bare URL: %v", name, left)
 		}
 		for _, m := range versionedImport.FindAllStringSubmatch(string(body), -1) {
 			if dep, ok := served["js/"+m[1]]; !ok || contentHash(dep) != m[2] {

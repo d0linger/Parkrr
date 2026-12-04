@@ -39,8 +39,8 @@ var siblingModule = regexp.MustCompile(`^\./[A-Za-z0-9_.-]+\.js$`)
 // Only the import and re-export declarations heading a module are read (see
 // moduleImports), so comments and strings that merely look like imports never
 // count. A dynamic import() is not rewritten: finding it safely needs a full
-// JavaScript parser. The SPA has none, and a test fails if any module names a
-// sibling by its bare URL, in a string or a template literal.
+// JavaScript parser. The SPA has none: a test fails on any import() call in it,
+// and on any sibling path left without a fingerprint.
 //
 // A module's hash is taken after its own imports are rewritten, so a change to
 // any module changes the URL of every module importing it, up to app.js — and,
