@@ -33,16 +33,24 @@ func bareLoads(body []byte) []string {
 }
 
 // regexAfter are the keywords after which a slash starts a regex literal.
-var regexAfter = map[string]bool{"return": true, "typeof": true, "instanceof": true, "in": true, "of": true,
+// They are reserved words in a module; "of" is not, and may name a variable.
+var regexAfter = map[string]bool{"return": true, "typeof": true, "instanceof": true, "in": true,
 	"new": true, "delete": true, "void": true, "throw": true, "case": true, "do": true, "else": true,
 	"yield": true, "await": true}
 
+// statementParen are the keywords whose (condition) a regex literal may follow:
+// if (ok) /re/.test(s).
+var statementParen = map[string]bool{"if": true, "while": true, "for": true, "with": true}
+
 // jsCode returns src with the text of its comments, strings, template literals
 // and regex literals blanked out (newlines kept), so a pattern searched in the
-// result matches code only. Template substitutions (${…}) stay code. A slash
-// starts a regex literal where an expression may begin: at the start, after an
-// operator or opening punctuation, and after a keyword such as return; after a
-// name, a number, ")" or "]" it divides.
+// result matches code only. Template substitutions (${…}) stay code.
+//
+// A slash starts a regex literal where an expression may begin: at the start,
+// after an operator or opening punctuation, after a keyword such as return, and
+// after the ")" closing an if, while, for or with condition. It divides after a
+// name, a number, a property (counts.of, even a.return), a postfix ++ or --, "]"
+// and any other ")".
 func jsCode(src []byte) []byte {
 	out := bytes.Clone(src)
 	blank := func(from, to int) {
@@ -52,7 +60,8 @@ func jsCode(src []byte) []byte {
 			}
 		}
 	}
-	var substs []int // the brace depth at which each open ${ closes
+	var substs []int  // the brace depth at which each open ${ closes
+	var parens []bool // per open "(": whether it holds a statement's condition
 	depth, regexOK := 0, true
 	// text blanks template text from i up to and including its closing backtick,
 	// or up to a ${ that opens a substitution, and returns the position after.
@@ -123,9 +132,24 @@ func jsCode(src []byte) []byte {
 			for j < len(src) && isIdentByte(src[j]) {
 				j++
 			}
-			i, regexOK = j, regexAfter[string(src[i:j])]
-		case c == ')' || c == ']':
+			i, regexOK = j, !afterDot(out, i) && regexAfter[string(src[i:j])]
+		case c == '(':
+			word, wordAt := lastWord(out, i)
+			parens = append(parens, statementParen[word] && !afterDot(out, wordAt))
+			i, regexOK = i+1, true
+		case c == ')':
+			regexOK = false
+			if n := len(parens); n > 0 {
+				regexOK, parens = parens[n-1], parens[:n-1]
+			}
+			i++
+		case c == ']':
 			i, regexOK = i+1, false
+		case (c == '+' || c == '-') && i+1 < len(src) && src[i+1] == c:
+			// Postfix after an operand (i++ / 2), else prefix (++i).
+			b := skipBlanksBack(out, i)
+			postfix := b > 0 && (isIdentByte(out[b-1]) || out[b-1] == ')' || out[b-1] == ']')
+			i, regexOK = i+2, !postfix
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
 			i++
 		default:
@@ -133,6 +157,33 @@ func jsCode(src []byte) []byte {
 		}
 	}
 	return out
+}
+
+// skipBlanksBack returns the position just after the last code byte before i
+// in code, skipping whitespace (and comments, which code holds as blanks).
+func skipBlanksBack(code []byte, i int) int {
+	for i > 0 && (code[i-1] == ' ' || code[i-1] == '\t' || code[i-1] == '\n' || code[i-1] == '\r') {
+		i--
+	}
+	return i
+}
+
+// afterDot reports whether the name starting at i is a property, being preceded
+// by "." or "?." (counts.of), but not by a spread "...".
+func afterDot(code []byte, i int) bool {
+	b := skipBlanksBack(code, i)
+	return b > 0 && code[b-1] == '.' && (b < 2 || code[b-2] != '.')
+}
+
+// lastWord returns the name or keyword ending right before i in code, and where
+// it starts; "" if the last code before i is no name.
+func lastWord(code []byte, i int) (string, int) {
+	end := skipBlanksBack(code, i)
+	start := end
+	for start > 0 && isIdentByte(code[start-1]) {
+		start--
+	}
+	return string(code[start:end]), start
 }
 
 // closeQuoted returns the position of the quote closing the string or regex
@@ -281,22 +332,33 @@ func TestBareLoadsFlagWhatTheRewriteLeaves(t *testing.T) {
 
 // bareLoads finds import() calls in code only: through comments placed between
 // the tokens, past strings that hold "//", and inside template substitutions,
-// but not in the text of comments, strings, templates or regex literals.
+// but not in the text of comments, strings, templates or regex literals. Whether
+// a slash divides or opens a regex literal depends on the token before it.
 func TestBareLoadsReadOnlyCode(t *testing.T) {
 	for src, want := range map[string]bool{
-		"const load = (url) => import /* lazy */ (url);":                        true,
-		"const load = (url) => import // lazy\n(url);":                          true,
-		`const label = "x // y"; const load = () => import(url);`:               true,
-		`const re = /["'/]/g; const load = () => import(url);`:                  true,
-		"const r = a / b; const load = () => import(url); const s = c / d;":     true,
-		"const t = `${import(url)}`;":                                           true,
-		"const t = `a ${`b ${c}`} d`; import(url);":                             true,
+		"const load = (url) => import /* lazy */ (url);":                    true,
+		"const load = (url) => import // lazy\n(url);":                      true,
+		`const label = "x // y"; const load = () => import(url);`:           true,
+		`const re = /["'/]/g; const load = () => import(url);`:              true,
+		"const r = a / b; const load = () => import(url); const s = c / d;": true,
+		"const t = `${import(url)}`;":                                       true,
+		"const t = `a ${`b ${c}`} d`; import(url);":                         true,
+		// A slash after these divides; read as a regex, it would hide the call.
+		"const n = counts.of / 2; import(url); const m = 6 / 3;":        true,
+		"const of = 4; const n = of / 2; import(url); const m = 6 / 3;": true,
+		"const n = a?.return / 2; import(url); const m = 6 / 3;":        true,
+		"let i = 1; const n = i++ / 2; import(url); const m = 6 / 3;":   true,
+		"const n = f(x) / 2; import(url); const m = 6 / 3;":             true,
+		// After an if or while condition, a slash starts a regex literal.
+		`if (ok) /"/.test(s); import(url); const q = "a";`:                      true,
+		`while (ok) /'/.exec(s); import(url); const q = 'a';`:                   true,
 		"// CSV bulk import (editor+)\nconst a = 1;":                            false,
 		"/*\n * import (later)\n */\nconst a = 1;":                              false,
 		"const x = 1; // import (x)":                                            false,
 		`const s = "import (x)", q = 'import (y)', u = "https://a.example/";`:   false,
 		"const t = `import (x) ${a} import (y)`;":                               false,
 		`const re = /import \(/; if (re.test(s)) { return /import\(/.source; }`: false,
+		`if (ok) /import\(/.test(s); while (ok) /import\(/.exec(s);`:            false,
 	} {
 		if got := bareLoads([]byte(src)) != nil; got != want {
 			t.Errorf("%q: flagged %v, want %v (code: %q)", src, got, want, jsCode([]byte(src)))
