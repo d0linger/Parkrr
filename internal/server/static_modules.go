@@ -39,8 +39,9 @@ var siblingModule = regexp.MustCompile(`^\./[A-Za-z0-9_.-]+\.js$`)
 // Only the import and re-export declarations heading a module are read (see
 // moduleImports), so comments and strings that merely look like imports never
 // count. A dynamic import() is not rewritten: finding it safely needs a full
-// JavaScript parser. The SPA has none: a test fails on any import() call in it,
-// and on any sibling path left without a fingerprint.
+// JavaScript parser. The SPA has none: a test fails wherever the keyword import
+// may start a load below a module's heading declarations, and on any sibling
+// path left without a fingerprint.
 //
 // A module's hash is taken after its own imports are rewritten, so a change to
 // any module changes the URL of every module importing it, up to app.js — and,
@@ -81,7 +82,8 @@ func fingerprintModules(fsys fs.FS) (map[string][]byte, error) {
 		src := raw[name]
 		var out []byte
 		last := 0
-		for _, spec := range moduleImports(src) {
+		specs, _ := moduleImports(src)
+		for _, spec := range specs {
 			specifier := string(src[spec[0]:spec[1]])
 			if !siblingModule.MatchString(specifier) {
 				continue
@@ -111,18 +113,17 @@ func fingerprintModules(fsys fs.FS) (map[string][]byte, error) {
 
 // moduleImports returns the byte ranges of the specifiers in the import and
 // re-export declarations that head src, with the whitespace and comments
-// between them. It stops at the first other statement; ES modules declare their
-// imports at the top, and esbuild keeps them there. A declaration further down
-// is valid JavaScript but is not read; the test over the embedded files fails on
-// it.
-func moduleImports(src []byte) [][2]int {
-	var specs [][2]int
+// between them, and the position where that heading ends. It stops at the first
+// other statement; ES modules declare their imports at the top, and esbuild
+// keeps them there. A declaration further down is valid JavaScript but is not
+// read; the test over the embedded files fails on it.
+func moduleImports(src []byte) (specs [][2]int, end int) {
 	pos := 0
 	for {
 		pos = skipTrivia(src, pos)
 		m := importDecl.FindSubmatchIndex(src[pos:])
 		if m == nil {
-			return specs
+			return specs, pos
 		}
 		start, end := m[2], m[3]
 		if start < 0 {
@@ -140,11 +141,7 @@ func skipTrivia(src []byte, pos int) int {
 		case src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\n' || src[pos] == '\r':
 			pos++
 		case bytes.HasPrefix(src[pos:], []byte("//")):
-			if i := bytes.IndexByte(src[pos:], '\n'); i >= 0 {
-				pos += i + 1
-			} else {
-				return len(src)
-			}
+			pos = lineEnd(src, pos)
 		case bytes.HasPrefix(src[pos:], []byte("/*")):
 			if i := bytes.Index(src[pos+2:], []byte("*/")); i >= 0 {
 				pos += i + 4
@@ -156,6 +153,21 @@ func skipTrivia(src []byte, pos int) int {
 		}
 	}
 	return pos
+}
+
+// lineEnd returns the position of the terminator ending the line at pos, as
+// JavaScript counts them (\n, \r, U+2028, U+2029), or len(src). A // comment
+// ends there; code after a U+2028 is no longer part of it.
+func lineEnd(src []byte, pos int) int {
+	for i := pos; i < len(src); i++ {
+		switch {
+		case src[i] == '\n' || src[i] == '\r':
+			return i
+		case src[i] == 0xE2 && i+2 < len(src) && src[i+1] == 0x80 && (src[i+2] == 0xA8 || src[i+2] == 0xA9):
+			return i
+		}
+	}
+	return len(src)
 }
 
 // contentHash is the short content hash used in ?v= fingerprints.

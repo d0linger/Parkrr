@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"regexp"
@@ -18,199 +19,101 @@ import (
 // template literal, or an import declaration below the module's first statement.
 var unversionedImport = regexp.MustCompile("[\"'`]\\./[A-Za-z0-9_.-]+\\.js[\"'`]")
 
-// dynamicImport is an import() call, whatever its argument. It is searched in
-// jsCode's output, where comments are blanks: import /* lazy */ (url) matches.
-var dynamicImport = regexp.MustCompile(`\bimport\s*\(`)
-
 // bareLoads lists what in a served module can still load a sibling by its bare
-// URL: a sibling path without a fingerprint, in any quote, and every dynamic
-// import(), whose argument fingerprintModules never rewrites (a template like
-// `./${name}.js` has no path to match). The SPA uses no import(); one would need
-// fingerprinting in static_modules.go first. An import mentioned in a comment, a
-// string or a regex literal is no call and does not count.
+// URL: a sibling path without a fingerprint, in any quote, and every place below
+// the module's heading declarations where the keyword import may start a load
+// fingerprintModules does not rewrite. That covers an import() call, whatever
+// its argument (a template like `./${name}.js` has no path to match), and an
+// import declaration further down. The SPA has neither; one would need
+// fingerprinting in static_modules.go first.
 func bareLoads(body []byte) []string {
-	return append(unversionedImport.FindAllString(string(body), -1), dynamicImport.FindAllString(string(jsCode(body)), -1)...)
+	return append(unversionedImport.FindAllString(string(body), -1), lateImports(body)...)
 }
 
-// regexAfter are the keywords after which a slash starts a regex literal.
-// They are reserved words in a module; "of" is not, and may name a variable.
-var regexAfter = map[string]bool{"return": true, "typeof": true, "instanceof": true, "in": true,
-	"new": true, "delete": true, "void": true, "throw": true, "case": true, "do": true, "else": true,
-	"yield": true, "await": true}
+// importProse is text in the SPA that names an import where the bytes around
+// the word cannot rule out the keyword. None of it is valid code, so allowing
+// it hides no load. Add to it only text that cannot be code.
+var importProse = []string{
+	"CSV bulk import (editor+)",     // app.js, a comment
+	"surfaced as an import failure", // app.js, a comment
+	"zuordnen import'",              // app.js, the end of a search keyword string
+}
 
-// statementParen are the keywords whose (condition) a regex literal may follow:
-// if (ok) /re/.test(s).
-var statementParen = map[string]bool{"if": true, "while": true, "for": true, "with": true}
-
-// jsCode returns src with the text of its comments, strings, template literals
-// and regex literals blanked out (newlines kept), so a pattern searched in the
-// result matches code only. Template substitutions (${…}) stay code.
+// lateImports lists, as "line N: …", each place below the heading declarations
+// of body where the keyword import may start a module load.
 //
-// A slash starts a regex literal where an expression may begin: at the start,
-// after an operator or opening punctuation, after a keyword such as return, and
-// after the ")" closing an if, while, for or with condition. It divides after a
-// name, a number, a property (counts.of, even a.return), a postfix ++ or --, "]"
-// and any other ")".
-func jsCode(src []byte) []byte {
-	out := bytes.Clone(src)
-	blank := func(from, to int) {
-		for i := from; i < to && i < len(out); i++ {
-			if out[i] != '\n' {
-				out[i] = ' '
-			}
+// It reads raw bytes, with no notion of comments, strings or regex literals, so
+// none of them can hide a call from it. That is complete because import is a
+// reserved word: it cannot be spelled with escapes, so every load contains these
+// six bytes. The price is that text merely naming an import counts too, unless
+// the bytes around the word rule out the keyword (mayStartLoad) or importProse
+// lists it. A false hit fails the test, visibly; a missed load would not.
+func lateImports(body []byte) []string {
+	const word = "import"
+	_, i := moduleImports(body)
+	var hits []string
+	for {
+		j := bytes.Index(body[i:], []byte(word))
+		if j < 0 {
+			return hits
+		}
+		at := i + j
+		i = at + len(word)
+		if !mayStartLoad(body, at, at+len(word)) || isImportProse(body, at) {
+			continue
+		}
+		from, to := max(0, at-24), min(len(body), at+len(word)+16)
+		hits = append(hits, fmt.Sprintf("line %d: %q", bytes.Count(body[:at], []byte("\n"))+1, body[from:to]))
+	}
+}
+
+// mayStartLoad reports whether the word import at body[at:end] may be the
+// keyword starting an import() call or an import declaration. The keyword is
+// only ever followed by "(", ".meta", whitespace or a comment, or, starting a
+// declaration, by "{", "*" or a quote. Anything else rules it out.
+func mayStartLoad(body []byte, at, end int) bool {
+	p, n := byte(' '), byte(' ') // the edges of the file count as whitespace
+	if at > 0 {
+		p = body[at-1]
+	}
+	if end < len(body) {
+		n = body[end]
+	}
+	switch {
+	case isASCIINameByte(p) || isASCIINameByte(n):
+		return false // part of a longer name: importieren, reimport
+	case p == '.' && (at < 2 || body[at-2] != '.'):
+		return false // a property, api.import or a?.import (a spread ... is no dot)
+	case n == '.':
+		return false // import.meta, which loads nothing
+	case n == '(' || n <= ' ' || n >= 0x80:
+		return true // a call, or whitespace (any, Unicode too) before the next token
+	case n == '/':
+		return end+1 < len(body) && (body[end+1] == '/' || body[end+1] == '*') // a comment
+	case n == '{' || n == '*' || n == '"' || n == '\'':
+		// Only a declaration goes on like this, and it starts a statement: at the
+		// start of a line, after whitespace, ";", "}" or a comment's "*/".
+		return p <= ' ' || p >= 0x80 || p == ';' || p == '}' || p == '/'
+	}
+	return false // "-", ":", ",", ")" and the like: import-errors, '/import/x'
+}
+
+// isImportProse reports whether the word import at body[at:] is part of a
+// phrase listed in importProse.
+func isImportProse(body []byte, at int) bool {
+	for _, phrase := range importProse {
+		off := strings.Index(phrase, "import")
+		if at >= off && bytes.HasPrefix(body[at-off:], []byte(phrase)) {
+			return true
 		}
 	}
-	var substs []int  // the brace depth at which each open ${ closes
-	var parens []bool // per open "(": whether it holds a statement's condition
-	depth, regexOK := 0, true
-	// text blanks template text from i up to and including its closing backtick,
-	// or up to a ${ that opens a substitution, and returns the position after.
-	text := func(i int) int {
-		for i < len(src) {
-			switch {
-			case src[i] == '\\':
-				blank(i, i+2)
-				i += 2
-			case src[i] == '`':
-				regexOK = false
-				return i + 1
-			case src[i] == '$' && i+1 < len(src) && src[i+1] == '{':
-				substs = append(substs, depth)
-				depth++
-				regexOK = true
-				return i + 2
-			default:
-				blank(i, i+1)
-				i++
-			}
-		}
-		return i
-	}
-	for i := 0; i < len(src); {
-		c := src[i]
-		switch {
-		case bytes.HasPrefix(src[i:], []byte("//")):
-			end := bytes.IndexByte(src[i:], '\n')
-			if end < 0 {
-				end = len(src) - i
-			}
-			blank(i, i+end)
-			i += end
-		case bytes.HasPrefix(src[i:], []byte("/*")):
-			end := len(src)
-			if j := bytes.Index(src[i+2:], []byte("*/")); j >= 0 {
-				end = i + 2 + j + 2
-			}
-			blank(i, end)
-			i = end
-		case c == '\'' || c == '"':
-			end := closeQuoted(src, i+1, c)
-			blank(i+1, end)
-			i, regexOK = end+1, false
-		case c == '`':
-			i = text(i + 1)
-		case c == '/' && regexOK:
-			if end := closeQuoted(src, i+1, '/'); end < len(src) && src[end] == '/' {
-				blank(i+1, end)
-				i, regexOK = end+1, false
-			} else {
-				i++ // no closing slash on this line: a division after all
-			}
-		case c == '{':
-			depth++
-			i, regexOK = i+1, true
-		case c == '}':
-			depth--
-			if n := len(substs); n > 0 && substs[n-1] == depth {
-				substs = substs[:n-1]
-				i = text(i + 1)
-			} else {
-				i, regexOK = i+1, true
-			}
-		case isIdentByte(c):
-			j := i
-			for j < len(src) && isIdentByte(src[j]) {
-				j++
-			}
-			i, regexOK = j, !afterDot(out, i) && regexAfter[string(src[i:j])]
-		case c == '(':
-			word, wordAt := lastWord(out, i)
-			parens = append(parens, statementParen[word] && !afterDot(out, wordAt))
-			i, regexOK = i+1, true
-		case c == ')':
-			regexOK = false
-			if n := len(parens); n > 0 {
-				regexOK, parens = parens[n-1], parens[:n-1]
-			}
-			i++
-		case c == ']':
-			i, regexOK = i+1, false
-		case (c == '+' || c == '-') && i+1 < len(src) && src[i+1] == c:
-			// Postfix after an operand (i++ / 2), else prefix (++i).
-			b := skipBlanksBack(out, i)
-			postfix := b > 0 && (isIdentByte(out[b-1]) || out[b-1] == ')' || out[b-1] == ']')
-			i, regexOK = i+2, !postfix
-		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
-			i++
-		default:
-			i, regexOK = i+1, true
-		}
-	}
-	return out
+	return false
 }
 
-// skipBlanksBack returns the position just after the last code byte before i
-// in code, skipping whitespace (and comments, which code holds as blanks).
-func skipBlanksBack(code []byte, i int) int {
-	for i > 0 && (code[i-1] == ' ' || code[i-1] == '\t' || code[i-1] == '\n' || code[i-1] == '\r') {
-		i--
-	}
-	return i
-}
-
-// afterDot reports whether the name starting at i is a property, being preceded
-// by "." or "?." (counts.of), but not by a spread "...".
-func afterDot(code []byte, i int) bool {
-	b := skipBlanksBack(code, i)
-	return b > 0 && code[b-1] == '.' && (b < 2 || code[b-2] != '.')
-}
-
-// lastWord returns the name or keyword ending right before i in code, and where
-// it starts; "" if the last code before i is no name.
-func lastWord(code []byte, i int) (string, int) {
-	end := skipBlanksBack(code, i)
-	start := end
-	for start > 0 && isIdentByte(code[start-1]) {
-		start--
-	}
-	return string(code[start:end]), start
-}
-
-// closeQuoted returns the position of the quote closing the string or regex
-// literal whose text starts at i, skipping escapes and, in a regex, the slashes
-// of a [character class]. An unterminated literal ends at the line's end.
-func closeQuoted(src []byte, i int, quote byte) int {
-	inClass := false
-	for ; i < len(src); i++ {
-		switch c := src[i]; {
-		case c == '\\':
-			i++
-		case c == '\n':
-			return i
-		case quote == '/' && c == '[':
-			inClass = true
-		case quote == '/' && c == ']':
-			inClass = false
-		case c == quote && !inClass:
-			return i
-		}
-	}
-	return len(src)
-}
-
-// isIdentByte reports whether c can be part of a name, keyword or number.
-func isIdentByte(c byte) bool {
-	return c == '_' || c == '$' || c >= 0x80 || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+// isASCIINameByte reports whether c is an ASCII byte JavaScript allows in a
+// name. Other bytes may be Unicode whitespace, so they never extend a name here.
+func isASCIINameByte(c byte) bool {
+	return c == '_' || c == '$' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 // versionedImport captures a fingerprinted relative specifier and its hash.
@@ -330,38 +233,37 @@ func TestBareLoadsFlagWhatTheRewriteLeaves(t *testing.T) {
 	}
 }
 
-// bareLoads finds import() calls in code only: through comments placed between
-// the tokens, past strings that hold "//", and inside template substitutions,
-// but not in the text of comments, strings, templates or regex literals. Whether
-// a slash divides or opens a regex literal depends on the token before it.
-func TestBareLoadsReadOnlyCode(t *testing.T) {
+// bareLoads flags the keyword import wherever it may start a load, whatever
+// surrounds it, including each case that fooled the comment-, string- and
+// regex-aware scanner it replaced. Text that merely names an import is flagged
+// too where the bytes around the word allow the keyword: on purpose, the price
+// of reading raw bytes. Where they rule it out, or importProse lists it, it is
+// not.
+func TestBareLoadsFlagEveryImportKeyword(t *testing.T) {
 	for src, want := range map[string]bool{
-		"const load = (url) => import /* lazy */ (url);":                    true,
-		"const load = (url) => import // lazy\n(url);":                      true,
-		`const label = "x // y"; const load = () => import(url);`:           true,
-		`const re = /["'/]/g; const load = () => import(url);`:              true,
-		"const r = a / b; const load = () => import(url); const s = c / d;": true,
-		"const t = `${import(url)}`;":                                       true,
-		"const t = `a ${`b ${c}`} d`; import(url);":                         true,
-		// A slash after these divides; read as a regex, it would hide the call.
-		"const n = counts.of / 2; import(url); const m = 6 / 3;":        true,
-		"const of = 4; const n = of / 2; import(url); const m = 6 / 3;": true,
-		"const n = a?.return / 2; import(url); const m = 6 / 3;":        true,
-		"let i = 1; const n = i++ / 2; import(url); const m = 6 / 3;":   true,
-		"const n = f(x) / 2; import(url); const m = 6 / 3;":             true,
-		// After an if or while condition, a slash starts a regex literal.
-		`if (ok) /"/.test(s); import(url); const q = "a";`:                      true,
-		`while (ok) /'/.exec(s); import(url); const q = 'a';`:                   true,
-		"// CSV bulk import (editor+)\nconst a = 1;":                            false,
-		"/*\n * import (later)\n */\nconst a = 1;":                              false,
-		"const x = 1; // import (x)":                                            false,
-		`const s = "import (x)", q = 'import (y)', u = "https://a.example/";`:   false,
-		"const t = `import (x) ${a} import (y)`;":                               false,
-		`const re = /import \(/; if (re.test(s)) { return /import\(/.source; }`: false,
-		`if (ok) /import\(/.test(s); while (ok) /import\(/.exec(s);`:            false,
+		"const n = counts.of / 2; import(url); const m = 6 / 3;":                                        true,
+		"for (const x of /\"/.source) {} import(url); const q = \"\";":                                  true,
+		"async function f(xs) { for await (const x of xs) /\"/.test(x); import(url); const q = \"\"; }": true,
+		"const load = (url) => import /* lazy */ (url);":                                                true,
+		"const load = (url) => import/* lazy */(url);":                                                  true,
+		"const load = (url) => import// lazy\n(url);":                                                   true,
+		`const label = "x // y"; const load = () => import(url);`:                                       true,
+		"const load = (url) => import (url);":                                                           true,
+		"const load = (url) => import (url);":                                                           true,
+		"const n = x-import(url), all = [...import(url)];":                                              true,
+		"console.log(1);\nimport{ y }from'some-pkg';":                                                   true,
+		"console.log(1);/* c */import*as m from'some-pkg';":                                             true,
+		"// a note import(url);":                                                                        true, // U+2028 ends the comment
+		`const s = "import (x)";`:                                                                       true, // a string, flagged on purpose
+		"const a = 1; // load it later: import (x)":                                                     true, // a comment, likewise
+		"const meta = import.meta.url;":                                                                 false,
+		"api.import(file); a?.import(file);":                                                            false,
+		"const cls = 'import-errors', url = '/import/persons', up = '/bank-import';":                    false,
+		"const audit = { import: 'Import' }, w = importieren + reimport;":                               false,
+		"const a = 1; // CSV bulk import (editor+): opens a dialog":                                     false,
 	} {
-		if got := bareLoads([]byte(src)) != nil; got != want {
-			t.Errorf("%q: flagged %v, want %v (code: %q)", src, got, want, jsCode([]byte(src)))
+		if got := bareLoads([]byte(src)); (got != nil) != want {
+			t.Errorf("%q: flagged %v, want flagged %v", src, got, want)
 		}
 	}
 }
