@@ -2,13 +2,14 @@ package backup
 
 import (
 	"context"
-	"github.com/preining/parkrr/internal/worker"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/preining/parkrr/internal/worker"
 )
 
 // isolateTempDir points os.TempDir() at a private directory, so a sweep in this

@@ -410,7 +410,7 @@ func (h *Handler) finishOutbox(ctx context.Context, id int64, status, msg string
 func (h *Handler) reminderStillDue(ctx context.Context, invoiceID int64, level int) (string, error) {
 	iv, found, err := h.fetchInvoice(ctx, invoiceID)
 	if err != nil {
-		return "", errors.New("Rechnung nicht lesbar")
+		return "", errors.New("konnte Rechnung nicht lesen")
 	}
 	if !found || iv.Canceled || iv.CancelsID != nil {
 		return "Rechnung storniert", nil
@@ -420,7 +420,7 @@ func (h *Handler) reminderStillDue(ctx context.Context, invoiceID int64, level i
 	}
 	var prior int
 	if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM invoice_reminders WHERE invoice_id=$1`, invoiceID).Scan(&prior); err != nil {
-		return "", errors.New("Mahnstand nicht lesbar")
+		return "", errors.New("konnte Mahnstand nicht lesen")
 	}
 	if want := min(prior+1, 3); want != level {
 		return "inzwischen wurde von Hand gemahnt", nil

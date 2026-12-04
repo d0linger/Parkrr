@@ -21,18 +21,20 @@ func TestOutboxEnqueueSerializesWithErasure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(context.Background()) }()
 	if _, err := tx.Exec(ctx, `UPDATE persons SET anonymized=true WHERE id=$1`, pid); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
+	finished := make(chan struct{})
 	go func() {
+		defer close(finished)
 		_, err := enqueueMail(ctx, h.Pool, row)
 		done <- err
 	}()
 	waitLocked(t, ctx, h, "%INSERT INTO mail_outbox%", func() bool {
 		select {
-		case <-done:
+		case <-finished:
 			return true
 		default:
 			return false
@@ -71,7 +73,7 @@ func TestOutboxRetryCannotRestoreErasedInvoiceAttachment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(context.Background()) }()
 	if err := anonymizeUnlinkedTraces(ctx, tx, pid); err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +150,7 @@ func TestReminderLookupTimeoutPreservesQueuedAttachment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(context.Background()) }()
 	if _, err := tx.Exec(ctx, `LOCK TABLE invoice_reminders IN ACCESS EXCLUSIVE MODE`); err != nil {
 		t.Fatal(err)
 	}
