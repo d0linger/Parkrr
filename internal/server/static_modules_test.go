@@ -248,12 +248,12 @@ func TestBareLoadsFlagEveryImportKeyword(t *testing.T) {
 		"const load = (url) => import/* lazy */(url);":                                                  true,
 		"const load = (url) => import// lazy\n(url);":                                                   true,
 		`const label = "x // y"; const load = () => import(url);`:                                       true,
-		"const load = (url) => import (url);":                                                           true,
-		"const load = (url) => import (url);":                                                           true,
+		"const load = (url) => import\u00a0(url);":                                                      true,
+		"const load = (url) => import\u2028(url);":                                                      true,
 		"const n = x-import(url), all = [...import(url)];":                                              true,
 		"console.log(1);\nimport{ y }from'some-pkg';":                                                   true,
 		"console.log(1);/* c */import*as m from'some-pkg';":                                             true,
-		"// a note import(url);":                                                                        true, // U+2028 ends the comment
+		"// a note\u2028import(url);":                                                                   true, // U+2028 ends the comment
 		`const s = "import (x)";`:                                                                       true, // a string, flagged on purpose
 		"const a = 1; // load it later: import (x)":                                                     true, // a comment, likewise
 		"const meta = import.meta.url;":                                                                 false,
@@ -264,6 +264,30 @@ func TestBareLoadsFlagEveryImportKeyword(t *testing.T) {
 	} {
 		if got := bareLoads([]byte(src)); (got != nil) != want {
 			t.Errorf("%q: flagged %v, want flagged %v", src, got, want)
+		}
+	}
+}
+
+// JavaScript ends a // comment at LF, CR, U+2028 and U+2029, and allows any
+// Unicode space between the tokens of a declaration. The heading is read past
+// all of them, so every import in it is fingerprinted; LF is the control.
+func TestFingerprintModulesReadJavaScriptWhitespace(t *testing.T) {
+	for name, sep := range map[string]string{"LF": "\n", "CR": "\r", "CRLF": "\r\n", "U+2028": "\u2028", "U+2029": "\u2029"} {
+		app := "// note" + sep + "import { x } from './lib.js';" + sep +
+			"// more" + sep + "import\u00a0{\u2028x as y\ufeff}\u3000from\u2029\"./lib.js\";" + sep + "console.log(x, y);\n"
+		served, err := fingerprintModules(fstest.MapFS{
+			"js/lib.js": {Data: []byte("export const x = 1;\n")},
+			"js/app.js": {Data: []byte(app)},
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		got := served["js/app.js"]
+		if n := len(versionedImport.FindAll(got, -1)); n != 2 {
+			t.Errorf("%s: %d of 2 imports fingerprinted: %q", name, n, got)
+		}
+		if left := bareLoads(got); left != nil {
+			t.Errorf("%s: bare loads left: %v", name, left)
 		}
 	}
 }
@@ -334,7 +358,8 @@ func TestEmbeddedModulesCarryMatchingFingerprints(t *testing.T) {
 
 // Through the real server: the shell names app.js by the hash of what /js/app.js
 // serves, and app.js names the revenue chart by the hash of what that URL serves.
-// Versioned responses are immutable; the bare URL serves the same bytes.
+// Versioned responses are immutable only under their own fingerprint; the bare
+// URL serves the same bytes.
 func TestServerServesModulesUnderTheirFingerprints(t *testing.T) {
 	h := newTestServer(t)
 	shell := doReq(t, h, http.MethodGet, "/", nil).Body.String()
@@ -354,6 +379,22 @@ func TestServerServesModulesUnderTheirFingerprints(t *testing.T) {
 	}
 	if bare := doReq(t, h, http.MethodGet, "/js/app.js", nil); bare.Body.String() != app.Body.String() {
 		t.Error("the bare /js/app.js serves other bytes than the fingerprinted one")
+	}
+	// A fingerprint of another release (a tab still on the previous build) gets
+	// today's bytes, which must not be cached under that URL: no-store, not
+	// immutable. A module and the stylesheet, served from memory and from disk.
+	for _, ref := range []string{"/js/app.js", "/css/style.css"} {
+		cur := regexp.MustCompile(regexp.QuoteMeta(ref) + `\?v=([0-9a-f]{10})"`).FindStringSubmatch(shell)
+		if cur == nil {
+			t.Fatalf("the shell does not load a fingerprinted %s", ref)
+		}
+		if cc := doReq(t, h, http.MethodGet, ref+"?v="+cur[1], nil).Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+			t.Errorf("%s?v=%s, the current fingerprint: Cache-Control %q, want immutable", ref, cur[1], cc)
+		}
+		stale := doReq(t, h, http.MethodGet, ref+"?v=0123456789", nil)
+		if cc := stale.Header().Get("Cache-Control"); stale.Code != http.StatusOK || cc != "no-store" {
+			t.Errorf("%s with a stale ?v=: status %d, Cache-Control %q, want 200 and no-store", ref, stale.Code, cc)
+		}
 	}
 	rc := regexp.MustCompile(`["']\./revenue-chart\.js\?v=([0-9a-f]{10})["']`).FindStringSubmatch(app.Body.String())
 	if rc == nil {

@@ -492,6 +492,10 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	if err != nil {
 		return nil, nil, err
 	}
+	versions, err := assetVersions(staticFS, modules)
+	if err != nil {
+		return nil, nil, err
+	}
 	indexHTML = fingerprintRef(indexHTML, "/js/geometry.js", modules["js/geometry.js"])
 	indexHTML = fingerprintRef(indexHTML, "/js/app.js", modules["js/app.js"])
 	indexHTML = fingerprintAsset(indexHTML, staticFS, "/css/style.css", "css/style.css")
@@ -524,8 +528,15 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 				_ = f.Close()
 				// Fingerprinted assets (carrying ?v=) are immutable: safe to cache
 				// aggressively because the URL changes whenever the content does.
-				if r.URL.Query().Get("v") != "" {
-					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				// That holds only when ?v= names these bytes. A tab still running
+				// the previous release asks for its own fingerprints; it gets the
+				// current bytes, which no cache may keep under the old URL.
+				if v := r.URL.Query().Get("v"); v != "" {
+					if v == versions[path] {
+						w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+					} else {
+						w.Header().Set("Cache-Control", "no-store")
+					}
 				}
 				// JS comes from memory, with its module imports fingerprinted; the
 				// bare URL (the service worker's offline shell) gets the same bytes.

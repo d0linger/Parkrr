@@ -10,17 +10,29 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // moduleDir is the directory of the SPA's JS files inside the static FS.
 const moduleDir = "js"
 
+// jsSpaceClass is the inside of a regexp character class matching one
+// JavaScript whitespace or line terminator, Unicode ones included (ECMAScript
+// WhiteSpace and LineTerminator); Go's \s knows only the ASCII ones. jsSpace is
+// the same set, byte-wise.
+const jsSpaceClass = `\t\n\v\f\r\x{FEFF}\x{2028}\x{2029}\p{Zs}`
+
 // importDecl matches one import or re-export declaration at the start of the
 // remaining source, minified or not: import x from "./a.js", import {a as b}
 // from './a.js', import * as n from "./a.js", import x, {a} from './a.js',
 // import "./a.js", export * from './a.js', export {a} from "./a.js". The
-// specifier is group 1 (double quotes) or group 2 (single quotes).
-var importDecl = regexp.MustCompile(`^(?:import\s*(?:[\w$]+\s*,?\s*)?(?:\*\s*as\s+[\w$]+|\{[\w$\s,]*\})?\s*(?:from\s*)?|export\s*(?:\*(?:\s*as\s+[\w$]+)?|\{[\w$\s,]*\})\s*from\s*)(?:"([^"\n]*)"|'([^'\n]*)')\s*;?`)
+// specifier is group 1 (double quotes) or group 2 (single quotes). Every \s
+// below stands for any JavaScript whitespace (jsSpaceClass).
+var importDecl = regexp.MustCompile(strings.ReplaceAll(
+	`^(?:import\s*(?:[\w$]+\s*,?\s*)?(?:\*\s*as\s+[\w$]+|\{(?:[\w$,]|\s)*\})?\s*(?:from\s*)?|`+
+		`export\s*(?:\*(?:\s*as\s+[\w$]+)?|\{(?:[\w$,]|\s)*\})\s*from\s*)(?:"([^"\n\r]*)"|'([^'\n\r]*)')\s*;?`,
+	`\s`, `[`+jsSpaceClass+`]`))
 
 // siblingModule is a specifier fingerprintModules rewrites: a JS file in the same
 // directory, without a query yet.
@@ -134,12 +146,11 @@ func moduleImports(src []byte) (specs [][2]int, end int) {
 	}
 }
 
-// skipTrivia returns the position after the whitespace and comments at pos.
+// skipTrivia returns the position after the whitespace, line terminators and
+// comments at pos, as JavaScript counts them (see jsSpace).
 func skipTrivia(src []byte, pos int) int {
 	for pos < len(src) {
 		switch {
-		case src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\n' || src[pos] == '\r':
-			pos++
 		case bytes.HasPrefix(src[pos:], []byte("//")):
 			pos = lineEnd(src, pos)
 		case bytes.HasPrefix(src[pos:], []byte("/*")):
@@ -149,10 +160,29 @@ func skipTrivia(src []byte, pos int) int {
 				return len(src)
 			}
 		default:
-			return pos
+			n := jsSpace(src[pos:])
+			if n == 0 {
+				return pos
+			}
+			pos += n
 		}
 	}
 	return pos
+}
+
+// jsSpace returns the byte length of the JavaScript whitespace or line
+// terminator b starts with, or 0: tab, vertical tab, form feed, LF, CR, U+FEFF,
+// U+2028, U+2029 and every Unicode space separator (Zs), the space included.
+func jsSpace(b []byte) int {
+	r, n := utf8.DecodeRune(b)
+	switch r {
+	case '\t', '\v', '\f', '\n', '\r', '\ufeff', '\u2028', '\u2029':
+		return n
+	}
+	if unicode.Is(unicode.Zs, r) {
+		return n
+	}
+	return 0
 }
 
 // lineEnd returns the position of the terminator ending the line at pos, as
@@ -168,6 +198,28 @@ func lineEnd(src []byte, pos int) int {
 		}
 	}
 	return len(src)
+}
+
+// assetVersions returns the ?v= fingerprint of every file in fsys as it is
+// served: a JS module (in modules) after its imports are fingerprinted, any other
+// file as stored. Only a request whose ?v= equals the file's fingerprint names
+// these bytes and may be cached as immutable.
+func assetVersions(fsys fs.FS, modules map[string][]byte) (map[string]string, error) {
+	versions := map[string]string{}
+	err := fs.WalkDir(fsys, ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, ok := modules[name]
+		if !ok {
+			if b, err = fs.ReadFile(fsys, name); err != nil {
+				return err
+			}
+		}
+		versions[name] = contentHash(b)
+		return nil
+	})
+	return versions, err
 }
 
 // contentHash is the short content hash used in ?v= fingerprints.
