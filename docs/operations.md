@@ -149,6 +149,17 @@ material. For vehicle-linked handovers and attachments the cutoff is the recorde
 time of migration 077, including the interval between migrations 076 and 077.
 Attachments assigned directly to a person keep their recorded owner.
 
+Anonymizing or deleting a customer also removes waitlist entries linked to that
+person. On upgrade, migration 093 clears entries still linked to an anonymized
+customer. For an older waitlist entry whose link was already cleared, use the
+original conversion record to establish ownership before taking action.
+
+One customer ZIP export can run per app process. The archive is staged privately
+on the configured backup volume (or in the system temp directory when no backup
+directory is configured). Allow up to 512 MiB of free staging space. An export
+can include up to 16,384 entries and 512 MiB of content. HTTP 429 means another
+export is running. HTTP 507 means storage or an archive limit was reached.
+
 ## Tax module
 
 Tax-book activation is optional: set `PARKRR_TAX_WRITES_ENABLED=true` and restart
@@ -316,6 +327,11 @@ image already runs as a **non-root** user (the `parkrr` user, uid 10001),
 photos live in the database, and the DB uses a **named volume**. The published
 port (`${PARKRR_HTTP_PORT:-8080}:8080`) is ≥ 1024, so no extra capability is
 required to bind it.
+
+For workstation development over HTTP, set `PARKRR_HTTP_PORT=127.0.0.1:8099`
+in the local Compose environment. Check `docker compose port app 8080` after
+startup. It should report `127.0.0.1:8099`. Use the hardened overlay below.
+For shared access, serve HTTPS through the trusted proxy and enable Secure cookies.
 
 **Rootless Docker (Ubuntu):**
 

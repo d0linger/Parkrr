@@ -132,7 +132,7 @@ jobs:
 
       - name: Run govulncheck
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
+          go -C .github/tools/govulncheck install -mod=readonly golang.org/x/vuln/cmd/govulncheck
           govulncheck ./...
 
   # Publish on branch/tag pushes and manual dispatch only. This is the ONLY job
@@ -303,7 +303,7 @@ jobs:
           IMAGE_REF: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}@${{ steps.candidate.outputs.digest }}
         run: |
           set -euo pipefail
-          go install golang.org/x/vuln/cmd/govulncheck@latest
+          go -C .github/tools/govulncheck install -mod=readonly golang.org/x/vuln/cmd/govulncheck
           expected_go=$(awk '$1 == "toolchain" {print $2}' go.mod)
           for arch in amd64 arm64; do
             docker pull --platform "linux/$arch" "$IMAGE_REF"
