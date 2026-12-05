@@ -28,10 +28,11 @@ jobs:
           cache-dependency-path: |
             go.sum
             .github/tools/gosec/go.sum
+            .github/tools/govulncheck/go.sum
 
       - name: Run govulncheck
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
+          go -C .github/tools/govulncheck install -mod=readonly golang.org/x/vuln/cmd/govulncheck
           govulncheck ./...
 
       - name: Scan gosec dependencies

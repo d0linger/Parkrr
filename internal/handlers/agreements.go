@@ -926,7 +926,7 @@ func (h *Handler) DeleteAgreement(w http.ResponseWriter, r *http.Request) {
 			`SELECT id, label, license_plate, status, person_id FROM vehicles
 			  WHERE id IN (SELECT vehicle_id FROM flat_rate_period_vehicles WHERE period_id=$1)
 			    AND id NOT IN (SELECT vehicle_id FROM flat_rate_period_vehicles WHERE period_id <> $1)
-			  FOR UPDATE`, id)
+			  ORDER BY id FOR UPDATE`, id)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "could not delete vehicles")
 			return
@@ -950,9 +950,24 @@ func (h *Handler) DeleteAgreement(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "could not delete vehicles")
 			return
 		}
-		if _, err := tx.Exec(ctx,
-			`DELETE FROM vehicles WHERE id IN (SELECT vehicle_id FROM flat_rate_period_vehicles WHERE period_id=$1)
-			   AND id NOT IN (SELECT vehicle_id FROM flat_rate_period_vehicles WHERE period_id <> $1)`, id); err != nil {
+		ids := make([]int64, 0, len(vehicles))
+		for _, v := range vehicles {
+			// The billing lock taken above belongs to the agreement owner. Treat
+			// a legacy cross-customer membership as a conflict requiring review.
+			if v.personID != pid {
+				writeError(w, http.StatusConflict, "Gefährt gehört zu einer anderen Person und kann nicht mit der Pauschale gelöscht werden.")
+				return
+			}
+			if !h.allowVehicleDeletion(w, r, tx, v.id) {
+				return
+			}
+			ids = append(ids, v.id)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM vehicles WHERE id=ANY($1)`, ids); err != nil {
+			if isForeignKeyViolation(err) {
+				writeError(w, http.StatusConflict, "Fahrzeug hat geschützte Belege oder Übergabeprotokolle und kann nicht gelöscht werden.")
+				return
+			}
 			writeError(w, http.StatusInternalServerError, "could not delete vehicles")
 			return
 		}

@@ -9,6 +9,7 @@ const SHELL = [
     '/',
     '/css/style.css',
     '/css/print.css',
+    '/js/route-modules.js',
     '/js/geometry.js',
     '/js/api.js',
     '/js/tax-review.js',

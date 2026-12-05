@@ -114,6 +114,60 @@ func TestOutboxWriteContextPreservesRunWindow(t *testing.T) {
 	}
 }
 
+func TestOutboxBookkeepingWaitsPastRequestStatementTimeout(t *testing.T) {
+	h := testHandler(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	pid := createIntegrationPerson(t, h)
+	row := outboxRow{Kind: "invoice", PersonID: &pid, Recipient: "fixture@example.invalid", Att: []byte("fixture")}
+	id, err := enqueueMail(ctx, h.Pool, row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanupMailRows(t, h, id)
+	if _, err := h.Pool.Exec(ctx, `UPDATE mail_outbox SET status='sending', attempts=1 WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := h.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(ctx, `SELECT id FROM mail_outbox WHERE id=$1 FOR UPDATE`, id); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); h.requeueSoon(ctx, id, "fixture retry") }()
+	waitLocked(t, ctx, h, "UPDATE mail_outbox SET status='queued'%", func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	})
+	select {
+	case <-done:
+		t.Fatal("bookkeeping stopped before the row became available")
+	case <-time.After(11 * time.Second):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if state, attempts, att, _ := outboxStatus(t, h, id); state != "queued" || attempts != 0 || !att {
+		t.Fatalf("requeued row: state=%s attempts=%d attachment=%t", state, attempts, att)
+	}
+	h.finishOutbox(ctx, id, "sent", "stale completion")
+	if state, _, att, _ := outboxStatus(t, h, id); state != "queued" || !att {
+		t.Fatal("late completion overwrote the current queue state")
+	}
+}
+
 func TestOutboxLeavesUnstartedDeliveryQueued(t *testing.T) {
 	h := testHandler(t)
 	_, iv := mailInvoiceFixture(t, h, "fixture@example.invalid")

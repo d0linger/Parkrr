@@ -32,7 +32,7 @@ type appGeneration struct {
 }
 
 func startAppGeneration(
-	pool *pgxpool.Pool,
+	pool, maintenance *pgxpool.Pool,
 	authMgr *auth.Manager,
 	webAuthn *auth.WebAuthnService,
 	cfg *config.Config,
@@ -100,7 +100,7 @@ func startAppGeneration(
 	apiHandler.OutboxKick = make(chan struct{}, 1)
 	startWorker(func() { server.StartMailQueue(apiHandler, g.stop) })
 	startWorker(func() {
-		server.StartAuditRetention(pool,
+		server.StartAuditRetention(maintenance,
 			time.Duration(cfg.AuditRetentionDays)*24*time.Hour,
 			time.Duration(cfg.AuditRetentionShortDays)*24*time.Hour,
 			g.stop, sysAudit)

@@ -34,6 +34,13 @@ var importDecl = regexp.MustCompile(strings.ReplaceAll(
 		`export\s*(?:\*(?:\s*as\s+[\w$]+)?|\{(?:[\w$,]|\s)*\})\s*from\s*)(?:"([^"\n\r]*)"|'([^'\n\r]*)')\s*;?`,
 	`\s`, `[`+jsSpaceClass+`]`))
 
+// lazyDecl recognizes the literal, zero-argument loaders at the head of
+// route-modules.js. Other dynamic loads are rejected by the embedded asset test.
+const lazySpecifier = `(\./[A-Za-z0-9_.-]+\.js(?:\?v=[0-9a-f]{10})?)`
+
+var lazyDecl = regexp.MustCompile(`^export\s+const\s+[A-Za-z_$][\w$]*\s*=\s*\(\s*\)\s*=>\s*import\s*\(\s*(?:"` +
+	lazySpecifier + `"|'` + lazySpecifier + `')\s*\)\s*;?`)
+
 // siblingModule is a specifier fingerprintModules rewrites: a JS file in the same
 // directory, without a query yet.
 var siblingModule = regexp.MustCompile(`^\./[A-Za-z0-9_.-]+\.js$`)
@@ -50,8 +57,8 @@ var siblingModule = regexp.MustCompile(`^\./[A-Za-z0-9_.-]+\.js$`)
 //
 // Only the import and re-export declarations heading a module are read (see
 // moduleImports), so comments and strings that merely look like imports never
-// count. A dynamic import() is not rewritten: finding it safely needs a full
-// JavaScript parser. The SPA has none: a test fails wherever the keyword import
+// count. Literal route loader declarations are handled explicitly. Arbitrary
+// dynamic imports require a JavaScript parser and remain unsupported: a test fails wherever the keyword import
 // may start a load below a module's heading declarations, and on any sibling
 // path left without a fingerprint.
 //
@@ -134,6 +141,9 @@ func moduleImports(src []byte) (specs [][2]int, end int) {
 	for {
 		pos = skipTrivia(src, pos)
 		m := importDecl.FindSubmatchIndex(src[pos:])
+		if m == nil {
+			m = lazyDecl.FindSubmatchIndex(src[pos:])
+		}
 		if m == nil {
 			return specs, pos
 		}

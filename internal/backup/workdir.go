@@ -92,6 +92,7 @@ func StagingFilePattern() string { return "restore-" + hostTag + "-*.dump.enc" }
 // werden je angefasst — os.TempDir() gehört nicht Parkrr allein.
 var workFilePatterns = []string{
 	"parkrr-restore-*.dump",
+	"parkrr-person-export-*.zip",
 	"parkrr-s3-*.dump.enc", // DownloadS3File und RunS3 (parkrr-s3-upload-*)
 	"parkrr-download-*.dump.enc",
 }

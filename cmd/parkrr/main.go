@@ -234,7 +234,7 @@ func run() error {
 	backup.SweepWorkFiles(cfg.BackupDir, keepStaged)
 	var generation *appGeneration
 	if pending == nil {
-		generation, err = startAppGeneration(pool, authMgr, webAuthn, cfg, s3, mailer, restores)
+		generation, err = startAppGeneration(pool, maintenance, authMgr, webAuthn, cfg, s3, mailer, restores)
 		if err != nil {
 			return err
 		}
@@ -335,7 +335,7 @@ func run() error {
 		if err := bootstrapAdmin(ctx, pool, cfg); err != nil {
 			return err
 		}
-		generation, err = startAppGeneration(pool, authMgr, webAuthn, cfg, s3, mailer, restores)
+		generation, err = startAppGeneration(pool, maintenance, authMgr, webAuthn, cfg, s3, mailer, restores)
 		if err != nil {
 			return err
 		}

@@ -210,6 +210,9 @@ func (h *Handler) UpdatePerson(w http.ResponseWriter, r *http.Request) {
 func anonymizeUnlinkedTraces(
 	ctx context.Context, q pgx.Tx, personID int64,
 ) error {
+	if _, err := q.Exec(ctx, `DELETE FROM waitlist WHERE person_id=$1 AND status='uebernommen' AND NOT ownership_review_required`, personID); err != nil {
+		return err
+	}
 	if _, err := q.Exec(ctx,
 		`UPDATE spot_occupancy_history
          SET vehicle_label = 'Anonymisiert', person_id = NULL
@@ -277,35 +280,29 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 	// BAO §132: recorded payments are money-in Grundaufzeichnungen and must be kept.
 	// The payments/charges FKs cascade, so a person with a booked payment would have
 	// it silently wiped on delete — block that (invoices are already FK-RESTRICTed).
-	var hasPayments bool
-	if err := h.Pool.QueryRow(r.Context(),
-		`SELECT EXISTS(SELECT 1 FROM payments WHERE person_id=$1)`, id).Scan(&hasPayments); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete person")
-		return
-	}
-	if hasPayments {
-		writeError(w, http.StatusConflict,
-			"Person hat erfasste Zahlungen und kann nicht gelöscht werden (Aufbewahrungspflicht).")
-		return
-	}
-	if open, err := h.openAccessLoans(r.Context(), id); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete person")
-		return
-	} else if open != "" {
-		writeError(w, http.StatusConflict, "Person hat noch Zugangsmittel: "+open+". Erst zurücknehmen.")
-		return
-	}
-	// RETURNING captures who was deleted, atomically with the delete — once the row
-	// is gone an id-only audit entry could never be resolved back to a person.
-	//
-	// Lock the person while scrubbing retained operational records and deleting the account.
-	var delFirst, delLast, delEmail string
+	var openLoans string
+	errPayments := errors.New("recorded payments")
+	errLoans := errors.New("open access loans")
 	errProtectedAttachment := errors.New("protected vehicle attachment")
 	err := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
 		var lockedID int64
 		if e := tx.QueryRow(r.Context(), `SELECT id FROM persons WHERE id=$1 FOR UPDATE`, id).
 			Scan(&lockedID); e != nil {
 			return e
+		}
+		var hasPayments bool
+		if e := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM payments WHERE person_id=$1)`, id).Scan(&hasPayments); e != nil {
+			return e
+		}
+		if hasPayments {
+			return errPayments
+		}
+		var e error
+		if openLoans, e = openAccessLoans(r.Context(), tx, id); e != nil {
+			return e
+		}
+		if openLoans != "" {
+			return errLoans
 		}
 		// Lock the vehicles before checking their attachments. A concurrent upload
 		// or transfer must finish before this check or wait until deletion commits.
@@ -314,8 +311,8 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 		}
 		var protected bool
 		if e := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM attachments a JOIN vehicles v ON v.id=a.vehicle_id
-			WHERE (v.person_id=$1 AND a.owner_person_id<>$1) OR
-			      ((a.owner_person_id=$1 OR v.person_id=$1) AND (a.created_at > `+recordedOwnerSince+`) IS NOT TRUE))`, id).Scan(&protected); e != nil {
+			WHERE (v.person_id=$1 AND `+protectedVehicleAttachment+`)
+			   OR (a.owner_person_id=$1 AND (a.created_at > `+recordedOwnerSince+`) IS NOT TRUE))`, id).Scan(&protected); e != nil {
 			return e
 		}
 		if protected {
@@ -324,11 +321,20 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 		if e := anonymizeUnlinkedTraces(r.Context(), tx, id); e != nil {
 			return e
 		}
-		return tx.QueryRow(r.Context(),
-			`DELETE FROM persons WHERE id = $1 RETURNING first_name, last_name, email`, id).
-			Scan(&delFirst, &delLast, &delEmail)
+		if _, e := tx.Exec(r.Context(), `DELETE FROM persons WHERE id=$1`, id); e != nil {
+			return e
+		}
+		return h.auditDeletedTx(r.Context(), tx, r, "person", id, "Person gelöscht", map[string]any{"id": id})
 	})
 	if err != nil {
+		if errors.Is(err, errPayments) {
+			writeError(w, http.StatusConflict, "Person hat erfasste Zahlungen und kann nicht gelöscht werden (Aufbewahrungspflicht).")
+			return
+		}
+		if errors.Is(err, errLoans) {
+			writeError(w, http.StatusConflict, "Person hat noch Zugangsmittel: "+openLoans+". Erst zurücknehmen.")
+			return
+		}
 		if errors.Is(err, errProtectedAttachment) {
 			writeError(w, http.StatusConflict, "Die Zuordnung von Gefährt-Anhängen ist ungeklärt oder verweist auf eine andere Person. Bitte vor dem Löschen prüfen.")
 			return
@@ -347,10 +353,6 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not delete person")
 		return
 	}
-	name := strings.TrimSpace(delFirst + " " + delLast)
-	h.auditDeleted(r, "person", id, "deleted person "+name, map[string]any{
-		"first_name": delFirst, "last_name": delLast, "email": delEmail,
-	})
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
@@ -454,13 +456,20 @@ func (h *Handler) AnonymizePerson(w http.ResponseWriter, r *http.Request) {
 		}
 		// Legacy snapshots may identify the upgrade-day owner only. Count records
 		// associated with either the snapshot or the person's current vehicle for review.
-		return tx.QueryRow(r.Context(), `SELECT
+		if e := tx.QueryRow(r.Context(), `SELECT
 			(SELECT count(*) FROM handover_protocols hp JOIN vehicles v ON v.id=hp.vehicle_id
 			  WHERE (hp.person_id=$1 OR v.person_id=$1) AND (hp.created_at > `+recordedOwnerSince+`) IS NOT TRUE
 			    AND (hp.signer_name NOT IN ('','Anonymisiert') OR hp.signature IS NOT NULL)),
 			(SELECT count(*) FROM attachments a JOIN vehicles v ON v.id=a.vehicle_id
 			  WHERE (a.owner_person_id=$1 OR v.person_id=$1) AND (a.created_at > `+recordedOwnerSince+`) IS NOT TRUE)`, id).
-			Scan(&retained.Signatures, &retained.Attachments)
+			Scan(&retained.Signatures, &retained.Attachments); e != nil {
+			return e
+		}
+		summary := "Personendaten anonymisiert (DSGVO Art. 17) — Belege bleiben aufbewahrungspflichtig erhalten"
+		if retained.Signatures+retained.Attachments > 0 {
+			summary += fmt.Sprintf(". Historische Zuordnung prüfen: %d Unterschriften, %d Anhänge.", retained.Signatures, retained.Attachments)
+		}
+		return h.auditChangeTx(r.Context(), tx, r, "anonymize", "person", id, summary, auditSnapshot(map[string]any{"anonymized": true}))
 	})
 	if errors.Is(txErr, pgx.ErrNoRows) {
 		// Kein Treffer heißt: Person existiert nicht ODER war schon anonymisiert.
@@ -487,14 +496,6 @@ func (h *Handler) AnonymizePerson(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not anonymize person")
 		return
 	}
-	// Der Eintrag hält NUR fest, DASS anonymisiert wurde — bewusst ohne die gelöschten
-	// Werte: audit_log ist append-only und wird sieben Jahre aufbewahrt. (Treckrr
-	// schreibt hier den alten Namen; hier bewusst nicht übernommen.)
-	summary := "Personendaten anonymisiert (DSGVO Art. 17) — Belege bleiben aufbewahrungspflichtig erhalten"
-	if retained.Signatures+retained.Attachments > 0 {
-		summary += fmt.Sprintf(". Historische Zuordnung prüfen: %d Unterschriften, %d Anhänge.", retained.Signatures, retained.Attachments)
-	}
-	h.auditChange(r, "anonymize", "person", id, summary, auditSnapshot(map[string]any{"anonymized": true}))
 	p, gerr := h.getPerson(r.Context(), id)
 	if gerr != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "anonymized", "retained_legacy": retained})

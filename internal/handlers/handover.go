@@ -492,6 +492,7 @@ func (h *Handler) writeHandoverPDF(w http.ResponseWriter, r *http.Request, custo
 	fname := "Uebergabeprotokoll-" + strconv.FormatInt(id, 10) + ".pdf"
 	w.Header().Set("Content-Type", "application/pdf")
 	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Disposition", `inline; filename="`+fname+`"`)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)

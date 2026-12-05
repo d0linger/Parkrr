@@ -1698,24 +1698,32 @@ func (h *Handler) fetchInvoice(ctx context.Context, id int64) (invoice, bool, er
 }
 
 func fetchInvoiceFrom(ctx context.Context, q dbQuerier, id int64) (invoice, bool, error) {
-	var iv invoice
-	var sellerJSON, buyerJSON []byte
-	if err := q.QueryRow(ctx,
-		`SELECT i.id, i.number, i.person_id, i.issued_on, i.due_on, i.subtotal, i.ust_rate, i.tax_amount, i.total,
+	iv, err := scanInvoice(q.QueryRow(ctx, invoiceWithItemsSQL+` WHERE i.id=$1`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return invoice{}, false, nil
+	}
+	return iv, err == nil, err
+}
+
+// The detail endpoint and customer export render the same immutable snapshots.
+const invoiceWithItemsSQL = `SELECT i.id, i.number, i.person_id, i.issued_on, i.due_on, i.subtotal, i.ust_rate, i.tax_amount, i.total,
 		        i.kleinunternehmer, i.seller_snapshot, i.buyer_snapshot, i.note, i.canceled, i.cancels_id, i.paid_amount,
 		        i.leistung_from, i.leistung_to, COALESCE(c.number, ''),
 		        (SELECT count(*) FROM invoice_reminders ir WHERE ir.invoice_id = i.id),
-		        (SELECT max(ir.sent_at) FROM invoice_reminders ir WHERE ir.invoice_id = i.id)
-		   FROM invoices i LEFT JOIN invoices c ON c.id = i.cancels_id
-		  WHERE i.id=$1`, id,
-	).Scan(&iv.ID, &iv.Number, &iv.PersonID, &iv.IssuedOn, &iv.DueOn, &iv.Subtotal, &iv.UStRate,
+		        (SELECT max(ir.sent_at) FROM invoice_reminders ir WHERE ir.invoice_id = i.id),
+		        (SELECT COALESCE(jsonb_agg(jsonb_build_object('pos', x.pos, 'description', x.description,
+		                 'quantity', x.quantity, 'unit_amount', x.unit_amount, 'line_total', x.line_total) ORDER BY x.pos), '[]')
+		           FROM invoice_items x WHERE x.invoice_id = i.id)
+		   FROM invoices i LEFT JOIN invoices c ON c.id = i.cancels_id`
+
+func scanInvoice(row pgx.Row) (invoice, error) {
+	var iv invoice
+	var sellerJSON, buyerJSON []byte
+	if err := row.Scan(&iv.ID, &iv.Number, &iv.PersonID, &iv.IssuedOn, &iv.DueOn, &iv.Subtotal, &iv.UStRate,
 		&iv.TaxAmount, &iv.Total, &iv.Kleinunternehmer, &sellerJSON, &buyerJSON, &iv.Note,
 		&iv.Canceled, &iv.CancelsID, &iv.PaidAmount, &iv.LeistungFrom, &iv.LeistungTo, &iv.CancelsNumber,
-		&iv.ReminderCount, &iv.LastRemindedAt); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return invoice{}, false, nil
-		}
-		return invoice{}, false, err
+		&iv.ReminderCount, &iv.LastRemindedAt, &iv.Items); err != nil {
+		return invoice{}, err
 	}
 	// Invariant: a canceled/storno invoice keeps a positive Total-PaidAmount here,
 	// so OpenAmount alone does NOT mean "payable" — callers must also check
@@ -1726,25 +1734,7 @@ func fetchInvoiceFrom(ctx context.Context, q dbQuerier, id int64) (invoice, bool
 	_ = json.Unmarshal(sellerJSON, &iv.Seller)
 	_ = json.Unmarshal(buyerJSON, &iv.Buyer)
 
-	rows, err := q.Query(ctx,
-		`SELECT pos, description, quantity, unit_amount, line_total FROM invoice_items
-		   WHERE invoice_id=$1 ORDER BY pos`, id)
-	if err != nil {
-		return invoice{}, false, err
-	}
-	defer rows.Close()
-	iv.Items = []invoiceItem{}
-	for rows.Next() {
-		var it invoiceItem
-		if err := rows.Scan(&it.Pos, &it.Description, &it.Quantity, &it.UnitAmount, &it.LineTotal); err != nil {
-			return invoice{}, false, err
-		}
-		iv.Items = append(iv.Items, it)
-	}
-	if rows.Err() != nil {
-		return invoice{}, false, rows.Err()
-	}
-	return iv, true, nil
+	return iv, nil
 }
 
 func (h *Handler) GetInvoice(w http.ResponseWriter, r *http.Request) {

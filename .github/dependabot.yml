@@ -5,6 +5,7 @@ updates:
     directories:
       - "/"
       - "/.github/tools/gosec"
+      - "/.github/tools/govulncheck"
     schedule:
       interval: "weekly"
       day: "monday"
