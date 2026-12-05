@@ -351,8 +351,8 @@ func TestEmbeddedModulesCarryMatchingFingerprints(t *testing.T) {
 			}
 		}
 	}
-	if !regexp.MustCompile(`["']\./revenue-chart\.js\?v=[0-9a-f]{10}["']`).Match(served["js/app.js"]) {
-		t.Fatal("app.js does not import the revenue chart by a fingerprinted URL")
+	if !regexp.MustCompile(`["']\./revenue-chart\.js\?v=[0-9a-f]{10}["']`).Match(served["js/route-modules.js"]) {
+		t.Fatal("route modules do not load the revenue chart by its fingerprint")
 	}
 }
 
@@ -416,7 +416,15 @@ func TestServerServesModulesUnderTheirFingerprints(t *testing.T) {
 			t.Errorf("%s with a stale ?v= served the asset's bytes", ref)
 		}
 	}
-	rc := regexp.MustCompile(`["']\./revenue-chart\.js\?v=([0-9a-f]{10})["']`).FindStringSubmatch(app.Body.String())
+	loaderURL := regexp.MustCompile(`["']\./route-modules\.js\?v=([0-9a-f]{10})["']`).FindStringSubmatch(app.Body.String())
+	if loaderURL == nil {
+		t.Fatal("app.js has no fingerprinted route loaders")
+	}
+	loaders := doReq(t, h, http.MethodGet, "/js/route-modules.js?v="+loaderURL[1], nil)
+	if loaders.Code != http.StatusOK || contentHash(loaders.Body.Bytes()) != loaderURL[1] {
+		t.Fatal("incorrect route loader fingerprint")
+	}
+	rc := regexp.MustCompile(`["']\./revenue-chart\.js\?v=([0-9a-f]{10})["']`).FindStringSubmatch(loaders.Body.String())
 	if rc == nil {
 		t.Fatal("app.js does not import the revenue chart by a fingerprinted URL")
 	}

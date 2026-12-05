@@ -5,11 +5,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Ausbau 28: jede Tabelle mit Personenbezug (Spalte person_id oder owner_person_id)
@@ -41,6 +44,42 @@ func TestPersonExportCoversEveryPersonTable(t *testing.T) {
 	rows.Close()
 	if len(missing) > 0 {
 		t.Fatalf("Tabellen mit Personenbezug fehlen in der Datenauskunft (personExportSections): %s", strings.Join(missing, ", "))
+	}
+}
+
+func TestPersonExportQuotasAndCancellation(t *testing.T) {
+	h := testHandler(t)
+	id := createIntegrationPerson(t, h)
+	const size = 1 << 20
+	// Each row fits the normal upload limit. Together the rows exceed a small
+	// archive budget even if the underlying bytes are highly compressible.
+	if _, err := h.Pool.Exec(t.Context(), `INSERT INTO attachments(person_id,filename,content_type,byte_size,data)
+		SELECT $1, i::text, 'application/pdf', $2::integer, repeat('x',$2)::bytea FROM generate_series(1,16) i`, id, size); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+	if _, err := h.buildPersonArchive(req, io.Discard, id, "", time.Now(), 2*size); !errors.Is(err, errPersonExportLimit) {
+		t.Fatalf("expected size limit, got %v", err)
+	}
+	if _, err := h.buildPersonArchive(req, io.Discard, id, "", time.Now(), 20*size); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := h.buildPersonArchive(req.WithContext(ctx), io.Discard, id, "", time.Now(), 20*size); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled export returned %v", err)
+	}
+}
+
+func TestPersonExportBusyBeforeDatabaseAccess(t *testing.T) {
+	personExportSlot <- struct{}{}
+	defer func() { <-personExportSlot }()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.SetPathValue("id", "1")
+	rec := httptest.NewRecorder()
+	new(Handler).PersonDataExport(rec, req)
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("busy response: %v", rec.Result())
 	}
 }
 
@@ -116,7 +155,9 @@ func TestPersonDataExportZip(t *testing.T) {
 	if !photo {
 		t.Error("Foto des Gefährts fehlt im Paket")
 	}
-	var mails []exportMail
+	var mails []struct {
+		Subject string `json:"subject"`
+	}
 	_ = json.Unmarshal(files["mail_protokoll.json"], &mails)
 	if len(mails) != 1 || mails[0].Subject != "Rechnung R-1" {
 		t.Errorf("Mail-Protokoll der Person: %s", files["mail_protokoll.json"])

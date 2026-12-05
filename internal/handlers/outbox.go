@@ -337,14 +337,34 @@ func outboxWriteContext(ctx context.Context) (context.Context, context.CancelFun
 	return context.WithTimeout(context.WithoutCancel(ctx), window)
 }
 
-func (h *Handler) retryOrFail(ctx context.Context, row outboxRow, attempts int, sendErr error) {
+// Bookkeeping has its own recovery window. Override the pool's ten-second
+// request timeout only inside this transaction. Commit or rollback restores it.
+func (h *Handler) withOutboxWrite(ctx context.Context, write func(context.Context, pgx.Tx) error) error {
 	ctx, cancel := outboxWriteContext(ctx)
 	defer cancel()
+	return pgx.BeginFunc(ctx, h.Pool, func(tx pgx.Tx) error {
+		deadline, _ := ctx.Deadline()
+		timeout := max(int64(1), time.Until(deadline).Milliseconds())
+		if _, err := tx.Exec(ctx, `SELECT set_config('statement_timeout', $1, true)`, strconv.FormatInt(timeout, 10)); err != nil {
+			return err
+		}
+		return write(ctx, tx)
+	})
+}
+
+func (h *Handler) updateOutbox(ctx context.Context, query string, args ...any) error {
+	return h.withOutboxWrite(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, args...)
+		return err
+	})
+}
+
+func (h *Handler) retryOrFail(ctx context.Context, row outboxRow, attempts int, sendErr error) {
 	msg := mail.RedactAddrs(sendErr.Error(), []string{row.Recipient})
 	if attempts > len(outboxBackoff) {
 		// Like the retry and success paths: record the address actually tried.
-		if _, err := h.Pool.Exec(ctx,
-			`UPDATE mail_outbox SET status='failed', attachment=NULL, last_error=$2, recipient=$3 WHERE id=$1`,
+		if err := h.updateOutbox(ctx,
+			`UPDATE mail_outbox SET status='failed', attachment=NULL, last_error=$2, recipient=$3 WHERE id=$1 AND status='sending'`,
 			row.ID, "Endgültig fehlgeschlagen nach "+strconv.Itoa(attempts)+" Versuchen: "+msg, row.Recipient); err != nil {
 			slog.Warn("outbox: Abschluss nicht schreibbar", "id", row.ID, "err", err)
 		}
@@ -352,8 +372,8 @@ func (h *Handler) retryOrFail(ctx context.Context, row outboxRow, attempts int, 
 	}
 	wait := outboxBackoff[attempts-1]
 	// recipient: the address actually tried (holdRecipient may have updated it).
-	if _, err := h.Pool.Exec(ctx,
-		`UPDATE mail_outbox SET status='queued', next_attempt_at=now() + make_interval(secs => $2), last_error=$3, recipient=$4 WHERE id=$1`,
+	if err := h.updateOutbox(ctx,
+		`UPDATE mail_outbox SET status='queued', next_attempt_at=now() + make_interval(secs => $2), last_error=$3, recipient=$4 WHERE id=$1 AND status='sending'`,
 		row.ID, wait.Seconds(), msg, row.Recipient); err != nil {
 		slog.Warn("outbox: Wiederholung nicht planbar", "id", row.ID, "err", err)
 	}
@@ -361,9 +381,7 @@ func (h *Handler) retryOrFail(ctx context.Context, row outboxRow, attempts int, 
 
 // requeueSoon gibt eine Zeile ohne Versandversuch zurück (der Versuch zählt nicht).
 func (h *Handler) requeueSoon(ctx context.Context, id int64, why string) {
-	ctx, cancel := outboxWriteContext(ctx)
-	defer cancel()
-	if _, err := h.Pool.Exec(ctx,
+	if err := h.updateOutbox(ctx,
 		`UPDATE mail_outbox SET status='queued', attempts=GREATEST(attempts-1, 0), next_attempt_at=now() + interval '1 minute', last_error=$2
 		  WHERE id=$1 AND status='sending'`,
 		id, why); err != nil {
@@ -376,12 +394,11 @@ func (h *Handler) requeueSoon(ctx context.Context, id int64, why string) {
 // verloren gehen. Läuft, solange holdRecipient die Person noch sperrt — danach
 // schriebe es die Adresse in eine Zeile zurück, die eine Anonymisierung geleert hat.
 func (h *Handler) markSent(ctx context.Context, row outboxRow, after func(context.Context, pgx.Tx) error) {
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	err := pgx.BeginFunc(wctx, h.Pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(wctx,
-			`UPDATE mail_outbox SET status='sent', sent_at=now(), attachment=NULL, last_error='', recipient=$2 WHERE id=$1`,
-			row.ID, row.Recipient); err != nil {
+	err := h.withOutboxWrite(ctx, func(wctx context.Context, tx pgx.Tx) error {
+		result, err := tx.Exec(wctx,
+			`UPDATE mail_outbox SET status='sent', sent_at=now(), attachment=NULL, last_error='', recipient=$2 WHERE id=$1 AND status='sending'`,
+			row.ID, row.Recipient)
+		if err != nil || result.RowsAffected() == 0 {
 			return err
 		}
 		if row.Kind == "invoice" && row.RefID != nil {
@@ -403,18 +420,16 @@ func (h *Handler) markSent(ctx context.Context, row outboxRow, after func(contex
 	})
 	if err != nil {
 		slog.Error("outbox: zugestellt, aber Buchung fehlgeschlagen", "id", row.ID, "kind", row.Kind, "err", err)
-		h.finishOutbox(wctx, row.ID, "sent", "Zugestellt, aber nicht vollständig verbucht")
+		h.finishOutbox(ctx, row.ID, "sent", "Zugestellt, aber nicht vollständig verbucht")
 	}
 }
 
 func (h *Handler) finishOutbox(ctx context.Context, id int64, status, msg string) {
-	ctx, cancel := outboxWriteContext(ctx)
-	defer cancel()
-	if _, err := h.Pool.Exec(ctx,
+	if err := h.updateOutbox(ctx,
 		`UPDATE mail_outbox SET status=$2, last_error=$3,
 		        attachment=CASE WHEN $2 IN ('failed', 'sent') THEN NULL ELSE attachment END,
 		        sent_at=CASE WHEN $2='sent' THEN COALESCE(sent_at, now()) ELSE sent_at END
-		  WHERE id=$1`, id, status, msg); err != nil {
+		  WHERE id=$1 AND status='sending'`, id, status, msg); err != nil {
 		slog.Warn("outbox: Abschluss nicht schreibbar", "id", id, "err", err)
 	}
 }

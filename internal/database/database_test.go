@@ -2,11 +2,13 @@ package database
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -26,6 +28,95 @@ func testPool(t *testing.T) *pgxpool.Pool {
 	}
 	t.Cleanup(pool.Close)
 	return pool
+}
+
+func TestMaintenancePrivilegesAfterUpgradeOrRestore(t *testing.T) {
+	pool := testPool(t)
+	ctx := t.Context()
+	var canCreateRole bool
+	if err := pool.QueryRow(ctx, "SELECT rolsuper OR rolcreaterole FROM pg_roles WHERE rolname=current_user").Scan(&canCreateRole); err != nil {
+		t.Fatal(err)
+	}
+	if !canCreateRole {
+		t.Skip("role-separation fixture requires CREATEROLE")
+	}
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	roleName := fmt.Sprintf("parkrr_request_test_%d", time.Now().UnixNano())
+	role := pgx.Identifier{roleName}.Sanitize()
+	if _, err := pool.Exec(ctx, "CREATE ROLE "+role); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanup := context.Background()
+		if _, err := pool.Exec(cleanup, "DROP OWNED BY "+role); err != nil {
+			t.Error(err)
+		}
+		if _, err := pool.Exec(cleanup, "DROP ROLE "+role); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, grant := range []string{
+		"GRANT USAGE ON SCHEMA public TO ",
+		"GRANT SELECT, INSERT, UPDATE, DELETE ON public.audit_log TO ",
+		"GRANT EXECUTE ON FUNCTION public.parkrr_prune_audit_batch(timestamptz,boolean) TO ",
+	} {
+		if _, err := pool.Exec(ctx, grant+role); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := MigrateForRequests(ctx, pool, roleName); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(ctx, "SET LOCAL ROLE "+role); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, "SET LOCAL parkrr.purge = 'on'"); err != nil {
+		t.Fatal(err)
+	}
+	var insert, del, exec, purge bool
+	if err := tx.QueryRow(ctx, `SELECT has_table_privilege('public.audit_log','INSERT'),
+		has_table_privilege('public.audit_log','DELETE'),
+		has_function_privilege('public.parkrr_prune_audit_batch(timestamptz,boolean)','EXECUTE'),
+		public.parkrr_purge_allowed()`).Scan(&insert, &del, &exec, &purge); err != nil {
+		t.Fatal(err)
+	}
+	if !insert || del || exec || purge {
+		t.Fatalf("request privileges: insert=%t delete=%t prune=%t document purge=%t", insert, del, exec, purge)
+	}
+	if _, err := tx.Exec(ctx, "RESET ROLE"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRow(ctx, "SELECT public.parkrr_purge_allowed()").Scan(&purge); err != nil || !purge {
+		t.Fatalf("maintenance purge exception unavailable: allowed=%t err=%v", purge, err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO audit_log(username,action,entity,summary,created_at) VALUES
+		($1,'create','invoice','protected booking',now()-interval '10 years'),
+		($1,'remind','invoice','old reminder',now()-interval '2 years'),
+		($1,'login','auth','recent login',now())`, roleName); err != nil {
+		t.Fatal(err)
+	}
+	for _, tier := range []struct {
+		days  int
+		short bool
+	}{{2555, false}, {365, true}} {
+		if _, err := tx.Exec(ctx, `SELECT public.parkrr_prune_audit_batch(now()-make_interval(days=>$1), $2)`, tier.days, tier.short); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var survivors string
+	if err := tx.QueryRow(ctx, `SELECT string_agg(action,',' ORDER BY action) FROM audit_log WHERE username=$1`, roleName).Scan(&survivors); err != nil {
+		t.Fatal(err)
+	}
+	if survivors != "create,login" {
+		t.Fatalf("audit records surviving both tiers: %s", survivors)
+	}
 }
 
 func TestMigrateIdempotent(t *testing.T) {

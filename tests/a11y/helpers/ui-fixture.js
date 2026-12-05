@@ -45,6 +45,10 @@ async function mockUI(page, { delay = 0, role = 'editor', loggedIn = true, overr
       requests.push({ path: key, method: route.request().method(), at: Date.now() });
       if (delay) await new Promise(resolve => setTimeout(resolve, delay));
       if (typeof data[key] === 'function') return data[key](route);
+      if (route.request().method() === 'GET' && /^\/vehicles\/\d+$/.test(key) && data[key] === undefined && Array.isArray(data['/vehicles'])) {
+        const vehicle = data['/vehicles'].find(v => v.id === Number(key.split('/')[2]));
+        return route.fulfill({ status: vehicle ? 200 : 404, json: vehicle || { error: 'vehicle not found' } });
+      }
       const status = key === '/auth/me' && !loggedIn ? 401 : 200;
       return route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data[key] ?? []) });
     }

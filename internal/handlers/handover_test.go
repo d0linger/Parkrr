@@ -107,6 +107,9 @@ func TestHandoverProtocolLifecycle(t *testing.T) {
 	preq.SetPathValue("id", hid)
 	pw := httptest.NewRecorder()
 	h.HandoverPDF(pw, preq)
+	if got := pw.Header().Get("Cache-Control"); got != "private, no-store" {
+		t.Errorf("handover PDF Cache-Control = %q", got)
+	}
 	if pw.Code != http.StatusOK || !bytes.HasPrefix(pw.Body.Bytes(), []byte("%PDF-")) {
 		t.Fatalf("pdf: %d prefix=%q", pw.Code, pw.Body.Bytes()[:min(6, pw.Body.Len())])
 	}

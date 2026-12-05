@@ -19,6 +19,7 @@ const openNew = async (page, route) => {
   await page.goto(origin + '/#/' + route);
   await page.getByRole('button', { name: ADD[route], exact: true }).click();
   await expect(page.locator('#modal')).toBeVisible();
+  if (route === 'vehicles' || route === 'finance') await page.locator('#f_person_id').selectOption('1');
 };
 const save = async (page, writes) => {
   await page.locator('#modal-submit').click();
@@ -208,7 +209,7 @@ test('editing a vehicle never reprices or changes slider-managed status and rese
   const vehicle = { ...overrides['/vehicles'][0], rate: 47, needs_power: true, notes: 'Bestehend', planner_symbol: 'PKW', reserved_until: '2026-09-09' };
   const archivedCategory = { ...overrides['/categories'][0], archived: true };
   await mockUI(page, { overrides: { ...overrides, '/categories': [archivedCategory], '/vehicles': [vehicle],
-    '/vehicles/1': route => { writes.push(route.request().postDataJSON()); return route.fulfill({ json: vehicle }); },
+    '/vehicles/1': route => { if (route.request().method() === 'PUT') writes.push(route.request().postDataJSON()); return route.fulfill({ json: vehicle }); },
   } });
   await page.goto(origin + '/#/vehicles/1');
   await page.getByRole('button', { name: 'Bearbeiten', exact: true }).click();
@@ -225,7 +226,7 @@ test('editing a legacy vehicle uses its effective rate instead of turning it int
   const writes = [];
   const vehicle = { ...overrides['/vehicles'][0], rate: 0, cost_override: null, effective_rate: 85 };
   await mockUI(page, { overrides: { ...overrides, '/vehicles': [vehicle],
-    '/vehicles/1': route => { writes.push(route.request().postDataJSON()); return route.fulfill({ json: vehicle }); },
+    '/vehicles/1': route => { if (route.request().method() === 'PUT') writes.push(route.request().postDataJSON()); return route.fulfill({ json: vehicle }); },
   } });
   await page.goto(origin + '/#/vehicles/1');
   await page.getByRole('button', { name: 'Bearbeiten', exact: true }).click();

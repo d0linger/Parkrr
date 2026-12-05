@@ -172,15 +172,35 @@ func MigrateForRequests(ctx context.Context, owner *pgxpool.Pool, requestRole st
 	if err := Migrate(ctx, owner); err != nil {
 		return err
 	}
-	if requestRole == "" {
+	// pg_restore --no-privileges recreates functions with default PUBLIC
+	// execute access. Reapply both table and function ACLs on every startup.
+	return pgx.BeginFunc(ctx, owner, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "REVOKE EXECUTE ON FUNCTION public.parkrr_prune_audit_batch(timestamptz, boolean) FROM PUBLIC"); err != nil {
+			return fmt.Errorf("protect audit retention function: %w", err)
+		}
+		if requestRole == "" {
+			return nil
+		}
+		role := pgx.Identifier{requestRole}.Sanitize()
+		for _, sql := range []string{
+			"REVOKE INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER ON public.schema_migrations FROM ",
+			"REVOKE UPDATE, DELETE, TRUNCATE, TRIGGER ON public.audit_log FROM ",
+			"REVOKE EXECUTE ON FUNCTION public.parkrr_prune_audit_batch(timestamptz, boolean) FROM ",
+		} {
+			if _, err := tx.Exec(ctx, sql+role); err != nil {
+				return fmt.Errorf("protect maintenance privileges: %w", err)
+			}
+		}
+		var unsafe bool
+		if err := tx.QueryRow(ctx, `SELECT has_table_privilege($1, 'public.audit_log', 'UPDATE, DELETE, TRUNCATE, TRIGGER')
+			OR has_function_privilege($1, 'public.parkrr_prune_audit_batch(timestamptz,boolean)', 'EXECUTE')`, requestRole).Scan(&unsafe); err != nil {
+			return fmt.Errorf("check audit privileges: %w", err)
+		}
+		if unsafe {
+			return errors.New("request role inherits audit maintenance privileges; remove the inherited grant")
+		}
 		return nil
-	}
-	_, err := owner.Exec(ctx, "REVOKE INSERT, UPDATE, DELETE ON public.schema_migrations FROM "+
-		pgx.Identifier{requestRole}.Sanitize())
-	if err != nil {
-		return fmt.Errorf("protect migration ledger: %w", err)
-	}
-	return nil
+	})
 }
 
 // Migrate applies all embedded SQL migrations that have not yet run. It holds a
@@ -360,25 +380,6 @@ func preflightSettlementUniqueness(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
-// auditKeepForeverEntities are never pruned at any age: invoice issuance/Storno,
-// payment and its reversal, billing-settings changes (UID / USt-rate / Nummernkreis)
-// and per-period Pauschale/Nebenkosten settlements. For a person-level charge the
-// audit row is the ONLY record that a period was paid, so these explain documents
-// and receipts kept for 7 years (BAO §132).
-var auditKeepForeverEntities = []string{"invoice", "payment", "billing", "flatrate", "recurring_charge"}
-
-// auditShortLivedActions age out on the SHORT window instead of the long one:
-// authentication and operational noise that is never a business transaction.
-//
-// The categorisation is deliberately an allow-list, so an action added later
-// defaults to the LONG window — losing the trail of a change is far worse than
-// keeping some noise. Two entries are pointedly NOT here:
-//   - "restore": a database restore is the most security-relevant admin action
-//     there is, not ops noise;
-//   - "security": the passkey-clone warning is technically auth, but it is an
-//     indication of compromise and belongs in the long window.
-var auditShortLivedActions = []string{"login", "logout", "backup", "remind", "import"}
-
 // auditPruneBatch caps how many rows a single DELETE statement removes.
 //
 // The size matters because audit_log carries a FOR EACH ROW plpgsql trigger
@@ -396,11 +397,10 @@ var auditShortLivedActions = []string{"login", "logout", "backup", "remind", "im
 const auditPruneBatch = 20000
 
 // PruneAuditLog applies the retention policy. Each batch runs in its own
-// transaction that opts into the append-only guard's retention exception (see
-// migration 008), so this is the single sanctioned path for removing audit rows.
+// maintenance transaction through the database retention policy (migration 094).
 //
 // keep is the long window (records of who changed what). shortKeep, when > 0 and
-// shorter than keep, additionally ages out auditShortLivedActions early; pass 0 to
+// shorter than keep, additionally ages out approved short-lived actions. Pass 0 to
 // disable the short tier so everything follows keep. Returns the total pruned.
 //
 // Per-batch commits are deliberate: retention is idempotent, so partial progress is
@@ -411,12 +411,7 @@ func PruneAuditLog(ctx context.Context, pool *pgxpool.Pool, keep, shortKeep time
 	// keep <= 0 means "keep the trail forever" — skip the long pass entirely; the
 	// short tier below is an independent setting and still applies.
 	if keep > 0 {
-		n, err := pruneAuditBatched(ctx, pool,
-			`DELETE FROM audit_log WHERE id IN (
-			     SELECT id FROM audit_log
-			      WHERE created_at < $1 AND entity <> ALL($2)
-			      LIMIT $3)`,
-			time.Now().Add(-keep), auditKeepForeverEntities)
+		n, err := pruneAuditBatched(ctx, pool, time.Now().Add(-keep), false)
 		total += n
 		if err != nil {
 			return total, err
@@ -425,21 +420,16 @@ func PruneAuditLog(ctx context.Context, pool *pgxpool.Pool, keep, shortKeep time
 	// Short tier: auth/ops noise only, and only when it actually shortens the
 	// window (a shortKeep >= keep would be a no-op the long pass already covered).
 	//
-	// Deliberately NOT filtered by auditKeepForeverEntities. That list protects
+	// The short tier filters by action. That list protects
 	// records of account by ENTITY, but a short-lived ACTION is noise whatever it
 	// references: a payment reminder is logged under entity 'invoice' because it
 	// concerns that invoice, yet the mail is not the record — the invoice is. With
 	// the entity filter the highest-volume noise category on a reminder-sending
 	// deployment was the one category the tier provably could not touch.
-	// auditShortLivedActions is the authority here, and it is an allow-list with a
-	// test demanding a documented reason per entry.
+	// Migration 094 enforces the action allowlist with a documented reason per entry
+	// pinned in the retention tests.
 	if shortKeep > 0 && (keep <= 0 || shortKeep < keep) {
-		n, err := pruneAuditBatched(ctx, pool,
-			`DELETE FROM audit_log WHERE id IN (
-			     SELECT id FROM audit_log
-			      WHERE created_at < $1 AND action = ANY($2)
-			      LIMIT $3)`,
-			time.Now().Add(-shortKeep), auditShortLivedActions)
+		n, err := pruneAuditBatched(ctx, pool, time.Now().Add(-shortKeep), true)
 		total += n
 		if err != nil {
 			return total, err
@@ -451,7 +441,7 @@ func PruneAuditLog(ctx context.Context, pool *pgxpool.Pool, keep, shortKeep time
 // pruneAuditBatched runs one retention pass to completion in bounded batches. The
 // cutoff is computed once by the caller so the set being deleted cannot grow while
 // the loop drains it, which is what guarantees termination.
-func pruneAuditBatched(ctx context.Context, pool *pgxpool.Pool, sql string, cutoff time.Time, list []string) (int64, error) {
+func pruneAuditBatched(ctx context.Context, pool *pgxpool.Pool, cutoff time.Time, shortTier bool) (int64, error) {
 	var total int64
 	for {
 		// Stop cleanly on a cancelled/expired context rather than letting the next
@@ -460,18 +450,7 @@ func pruneAuditBatched(ctx context.Context, pool *pgxpool.Pool, sql string, cuto
 			return total, err
 		}
 		var n int64
-		err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-			// The guard flag is transaction-scoped, so it must be re-set per batch.
-			if _, err := tx.Exec(ctx, `SET LOCAL parkrr.allow_audit_prune = 'on'`); err != nil {
-				return err
-			}
-			ct, err := tx.Exec(ctx, sql, cutoff, list, auditPruneBatch)
-			if err != nil {
-				return err
-			}
-			n = ct.RowsAffected()
-			return nil
-		})
+		err := pool.QueryRow(ctx, `SELECT public.parkrr_prune_audit_batch($1, $2)`, cutoff, shortTier).Scan(&n)
 		if err != nil {
 			return total, err
 		}
