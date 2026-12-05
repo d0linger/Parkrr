@@ -505,10 +505,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     // ---------- form modal ----------
     // Client-side validation mirroring the server's rules, for fast feedback.
     function validateField(f, rawValue) {
-        if (f.type === 'checkbox' || f.type === 'select') return '';
+        if (f.type === 'checkbox') return '';
         const v = String(rawValue ?? '').trim();
         if (f.required && !v) return t('validation.required');
-        if (!v) return '';
+        if (!v || f.type === 'select') return '';
         if (f.type === 'email' || f.name === 'email') {
             if (!EMAIL_RE.test(v)) return t('validation.email');
         }
@@ -602,7 +602,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                     (f.required || f.anyOf) ? el('span', { 'aria-hidden': 'true' }, ' *') : null));
                 let input;
                 if (f.type === 'select') {
-                    input = el('select', { id, name: f.name });
+                    input = el('select', { id, name: f.name, required: !!f.required });
                     // A customer supplied by a booking or its parent may be outside the capped lookup page.
                     if (f.name === 'person_id' && f.required && !f.value && !f.options.some((o) => o.value === '')) {
                         input.append(el('option', { value: '', selected: true, disabled: true }, 'Person wählen …'));
@@ -10162,8 +10162,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             modal.addEventListener('close', () => {
                 modal.remove();
                 if (!root.isConnected || document.querySelector('dialog[open]')) return;
-                const target = trigger?.isConnected ? trigger : label ? root.querySelector('[aria-label="' + CSS.escape(label) + '"]') : null;
-                target?.focus();
+                if (trigger?.isConnected) trigger.focus();
+                else if (label) root.querySelector('[aria-label="' + CSS.escape(label) + '"]')?.focus();
             }, { once: true });
             modal.addEventListener('click', (ev) => { if (ev.target === modal) close(); });
             modal.showModal();
