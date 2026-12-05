@@ -2,12 +2,15 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestCustomerErasureWaitlistAndAuditAtomicity(t *testing.T) {
@@ -81,6 +84,74 @@ func TestCustomerErasureWaitlistAndAuditAtomicity(t *testing.T) {
 	}
 }
 
+func TestReopenedWaitlistUsesNewApplicant(t *testing.T) {
+	for _, status := range []string{"offen", "abgesagt"} {
+		t.Run(status, func(t *testing.T) {
+			h := testHandler(t)
+			ctx := t.Context()
+			request := waitlistIn{Name: "First Applicant", Email: "shared@example.invalid", Consent: true, Status: "offen"}
+			created := callJSON(h, h.CreateWaitlist, http.MethodPost, "/api/waitlist", "", request)
+			var entry waitlistEntry
+			if err := json.Unmarshal(created.Body.Bytes(), &entry); err != nil || created.Code != http.StatusCreated || entry.ID == 0 {
+				t.Fatalf("create: %d %s", created.Code, created.Body.String())
+			}
+			t.Cleanup(func() { _, _ = h.Pool.Exec(context.Background(), `DELETE FROM waitlist WHERE id=$1`, entry.ID) })
+			entryID := strconv.FormatInt(entry.ID, 10)
+			convert := func() int64 {
+				t.Helper()
+				rec := callJSON(h, h.ConvertWaitlist, http.MethodPost, "/api/waitlist/x/convert", entryID, nil)
+				var result struct {
+					PersonID int64 `json:"person_id"`
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != http.StatusOK || result.PersonID == 0 {
+					t.Fatalf("convert: %d %s", rec.Code, rec.Body.String())
+				}
+				purgePersonByID(t, h, result.PersonID)
+				return result.PersonID
+			}
+			update := func(want int) {
+				t.Helper()
+				rec := callJSON(h, h.UpdateWaitlist, http.MethodPut, "/api/waitlist/x", entryID, request)
+				if rec.Code != want {
+					t.Fatalf("update to %s: %d %s", request.Status, rec.Code, rec.Body.String())
+				}
+			}
+			first := convert()
+			request.Status, request.Note = "uebernommen", "first-private-note"
+			update(http.StatusOK)
+			if !strings.Contains(personArchiveFile(t, personArchive(t, h, first), "warteliste.json"), request.Note) {
+				t.Fatal("metadata edit detached the original applicant")
+			}
+			request.Name, request.Note = "Second Applicant", "second-private-note"
+			update(http.StatusConflict)
+			request.Status = status
+			update(http.StatusOK)
+			reopened, err := h.getWaitlist(ctx, h.Pool, entry.ID)
+			if err != nil || reopened.PersonID != nil || reopened.Name != request.Name {
+				t.Fatalf("reopened request: %+v, %v", reopened, err)
+			}
+			if strings.Contains(personArchiveFile(t, personArchive(t, h, first), "warteliste.json"), request.Note) {
+				t.Fatal("former applicant's export contains the new applicant")
+			}
+			if status == "offen" {
+				if rec := anonymize(t, h, first); rec.Code != http.StatusOK {
+					t.Fatalf("anonymize: %d %s", rec.Code, rec.Body.String())
+				}
+			} else {
+				if rec := callJSON(h, h.DeletePerson, http.MethodDelete, "/api/persons/x", strconv.FormatInt(first, 10), nil); rec.Code != http.StatusOK {
+					t.Fatalf("delete: %d %s", rec.Code, rec.Body.String())
+				}
+				request.Status = "offen"
+				update(http.StatusOK)
+			}
+			second := convert()
+			if first == second || !strings.Contains(personArchiveFile(t, personArchive(t, h, second), "warteliste.json"), request.Note) {
+				t.Fatal("new conversion did not assign the surviving request to the second applicant")
+			}
+		})
+	}
+}
+
 func TestWaitlistMigrationOnlyRemovesAttributableErasedCustomers(t *testing.T) {
 	h := testHandler(t)
 	ctx := t.Context()
@@ -89,10 +160,12 @@ func TestWaitlistMigrationOnlyRemovesAttributableErasedCustomers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `CREATE TEMP TABLE persons(id bigint, anonymized boolean);
-		CREATE TEMP TABLE waitlist(id bigint, person_id bigint);
-		INSERT INTO persons VALUES (1,true),(2,false);
-		INSERT INTO waitlist VALUES (11,1),(12,2),(13,NULL)`); err != nil {
+	if _, err := tx.Exec(ctx, `CREATE TEMP TABLE persons(id bigint, anonymized boolean, created_at timestamptz DEFAULT now());
+		CREATE TEMP TABLE waitlist(id bigint, person_id bigint, status text, updated_at timestamptz DEFAULT now());
+		INSERT INTO persons(id,anonymized) VALUES (1,true),(2,false);
+		INSERT INTO waitlist(id,person_id,status) VALUES (11,1,'uebernommen'),(12,2,'uebernommen'),(13,NULL,'uebernommen'),
+			(14,1,'offen'),(15,2,'abgesagt');
+		INSERT INTO waitlist VALUES (16,1,'uebernommen',now()+interval '1 day')`); err != nil {
 		t.Fatal(err)
 	}
 	migration, err := os.ReadFile("../database/migrations/093_erase_converted_waitlist.sql")
@@ -102,10 +175,13 @@ func TestWaitlistMigrationOnlyRemovesAttributableErasedCustomers(t *testing.T) {
 	if _, err := tx.Exec(ctx, string(migration)); err != nil {
 		t.Fatal(err)
 	}
-	var kept []int64
-	if err := tx.QueryRow(ctx, `SELECT array_agg(id ORDER BY id) FROM waitlist`).Scan(&kept); err != nil ||
-		len(kept) != 2 || kept[0] != 12 || kept[1] != 13 {
-		t.Fatalf("migration kept %v: %v", kept, err)
+	var correct bool
+	if err := tx.QueryRow(ctx, `SELECT count(*)=5 AND
+		count(*) FILTER (WHERE id=12 AND person_id=2 AND NOT ownership_review_required)=1 AND
+		count(*) FILTER (WHERE id=13 AND person_id IS NULL AND NOT ownership_review_required)=1 AND
+		count(*) FILTER (WHERE id IN (14,15,16) AND person_id IS NULL AND ownership_review_required)=3
+		FROM waitlist`).Scan(&correct); err != nil || !correct {
+		t.Fatalf("migration changed an unproven request or lost its review flag: %v", err)
 	}
 }
 
@@ -222,6 +298,16 @@ func TestAccessCustodyRechecksCommittedLoan(t *testing.T) {
 		t.Run(operation, func(t *testing.T) {
 			h := testHandler(t)
 			ctx := t.Context()
+			// Exercise the three-connection configuration even when CI's fixture
+			// uses a larger default. The lock holder also observes the two waiters.
+			cfg := h.Pool.Config()
+			cfg.MaxConns = 3
+			pool, err := pgxpool.NewWithConfig(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(pool.Close)
+			h = New(pool)
 			customer := createIntegrationPerson(t, h)
 			label := fmt.Sprintf("Regression %d", customer)
 			var medium int64
@@ -244,7 +330,7 @@ func TestAccessCustodyRechecksCommittedLoan(t *testing.T) {
 				issue <- callJSON(h, h.IssueAccessMedium, http.MethodPost, "/api/access-media/x/issue",
 					strconv.FormatInt(medium, 10), map[string]any{"person_id": customer}).Code
 			}()
-			waitLocked(t, ctx, h, "INSERT INTO access_media_loans%", func() bool { return len(issue) > 0 })
+			waitLockedOn(t, ctx, tx, "INSERT INTO access_media_loans%", func() bool { return len(issue) > 0 })
 			done := make(chan int, 1)
 			var waiting string
 			if operation == "delete customer" {
@@ -262,7 +348,7 @@ func TestAccessCustodyRechecksCommittedLoan(t *testing.T) {
 					}
 				}()
 			}
-			waitLocked(t, ctx, h, waiting, func() bool { return len(done) > 0 })
+			waitLockedOn(t, ctx, tx, waiting, func() bool { return len(done) > 0 })
 			if err := tx.Commit(ctx); err != nil {
 				t.Fatal(err)
 			}

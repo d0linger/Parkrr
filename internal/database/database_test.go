@@ -34,7 +34,8 @@ func TestMaintenancePrivilegesAfterUpgradeOrRestore(t *testing.T) {
 	pool := testPool(t)
 	ctx := t.Context()
 	var canCreateRole bool
-	if err := pool.QueryRow(ctx, "SELECT rolsuper OR rolcreaterole FROM pg_roles WHERE rolname=current_user").Scan(&canCreateRole); err != nil {
+	var serverVersion int
+	if err := pool.QueryRow(ctx, "SELECT rolsuper OR rolcreaterole, current_setting('server_version_num')::integer FROM pg_roles WHERE rolname=current_user").Scan(&canCreateRole, &serverVersion); err != nil {
 		t.Fatal(err)
 	}
 	if !canCreateRole {
@@ -57,6 +58,14 @@ func TestMaintenancePrivilegesAfterUpgradeOrRestore(t *testing.T) {
 			t.Error(err)
 		}
 	})
+	// PostgreSQL 16+ grants the role's creator ADMIN without SET membership.
+	membership := "GRANT " + role + " TO CURRENT_USER"
+	if serverVersion >= 160000 {
+		membership += " WITH SET TRUE, INHERIT FALSE"
+	}
+	if _, err := pool.Exec(ctx, membership); err != nil {
+		t.Fatal(err)
+	}
 	for _, grant := range []string{
 		"GRANT USAGE ON SCHEMA public TO ",
 		"GRANT SELECT, INSERT, UPDATE, DELETE ON public.audit_log TO ",

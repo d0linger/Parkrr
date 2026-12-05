@@ -35,6 +35,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
 
     // ---------- utilities ----------
     const $ = (sel, root = document) => root.querySelector(sel);
+    const modalIsOpen = () => !!document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]');
     const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
     const el = (tag, attrs = {}, ...children) => {
         const node = document.createElement(tag);
@@ -10015,7 +10016,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         let spaceDown = false; // Space held → left-drag pans instead of moving a block
         const keyHandler = (e) => {
             if (!root.isConnected) { window.removeEventListener('keydown', keyHandler); return; }
-            if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) {
+            if (modalIsOpen()) {
                 if (shortcutModal?.open && e.key === '?') { e.preventDefault(); shortcutModal.close(); }
                 return;
             }
@@ -13355,7 +13356,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     // Vorher lud diese Funktion /persons und /vehicles vollständig und filterte mit
     // .includes() — das kannte nur zwei Objektarten und verzieh keinen Vertipper.
     function openCommandPalette() {
-        if (!state.user || document.getElementById('cmdk')) return;
+        if (!state.user || modalIsOpen()) return;
         const opener = document.activeElement;
         const overlay = el('div', { id: 'cmdk', class: 'cmdk', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Suche' });
         // Combobox-Muster: der Fokus bleibt im Eingabefeld, die Auswahl wandert über
@@ -13973,7 +13974,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         if (!state.user || e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return;
         const t = e.target;
         if (t && t.closest && t.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]')) return;
-        if (document.querySelector('dialog[open]') || !$('#portal-view').hidden) return;
+        if (modalIsOpen() || !$('#portal-view').hidden) return;
         const route = parseHash().name;
         if (route === 'hall' || route === 'garage') return;
         const k = e.key === '?' ? '?' : (e.key || '').toLowerCase();

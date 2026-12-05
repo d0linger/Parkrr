@@ -26,7 +26,7 @@ $$;
 
 -- Each call commits a bounded batch through its caller's transaction. Keep the
 -- exemptions and short-window allowlist in the database with the delete.
-CREATE FUNCTION public.parkrr_prune_audit_batch(cutoff timestamptz, short_tier boolean) RETURNS bigint
+CREATE OR REPLACE FUNCTION public.parkrr_prune_audit_batch(cutoff timestamptz, short_tier boolean) RETURNS bigint
 LANGUAGE plpgsql STRICT SECURITY INVOKER SET search_path = pg_catalog, pg_temp
 SET parkrr.allow_audit_prune = 'on' AS $$
 DECLARE

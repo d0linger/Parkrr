@@ -70,7 +70,7 @@ var personExportSections = []personExportSection{
 	{"kautionen.json", "deposits", `SELECT to_jsonb(t) - 'idempotency_actor' - 'idempotency_key' - 'request_fingerprint' FROM deposits t WHERE t.person_id = $1 ORDER BY t.id`},
 	{"kontobuchungen.json", "bank_transactions", `SELECT to_jsonb(t) FROM bank_transactions t WHERE t.person_id = $1 ORDER BY t.id`},
 	{"vertragsannahmen.json", "contract_acceptances", `SELECT to_jsonb(t) || jsonb_build_object('version', c.version, 'titel', c.title) FROM contract_acceptances t JOIN contract_templates c ON c.id = t.template_id WHERE t.person_id = $1 ORDER BY t.id`},
-	{"warteliste.json", "waitlist", `SELECT to_jsonb(t) FROM waitlist t WHERE t.person_id = $1 ORDER BY t.id`},
+	{"warteliste.json", "waitlist", `SELECT to_jsonb(t) FROM waitlist t WHERE t.person_id=$1 AND t.status='uebernommen' AND NOT t.ownership_review_required ORDER BY t.id`},
 	{"status_verlauf.json", "vehicle_status_history", `SELECT to_jsonb(t) FROM vehicle_status_history t WHERE t.owner_person_id = $1 ORDER BY t.id`},
 	{"serviceaufgaben.json", "service_task_log", `SELECT to_jsonb(t) FROM service_task_log t WHERE t.owner_person_id = $1 ORDER BY t.id`},
 	{"ruhezeiten.json", "vehicle_pauses", `SELECT to_jsonb(t) FROM vehicle_pauses t WHERE t.owner_person_id = $1 ORDER BY t.id`},
@@ -214,7 +214,7 @@ func (h *Handler) buildPersonArchive(r *http.Request, dst io.Writer, id int64, n
 		if len(order) >= personExportFileLimit {
 			return nil, errPersonExportLimit
 		}
-		method := uint16(zip.Deflate)
+		method := zip.Deflate
 		if strings.Contains(name, "/") {
 			// Photos, PDFs and uploaded documents already have their own encoding.
 			method = zip.Store

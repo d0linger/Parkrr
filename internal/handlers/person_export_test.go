@@ -71,6 +71,27 @@ func TestPersonExportQuotasAndCancellation(t *testing.T) {
 	}
 }
 
+func TestPersonExportLimitsUncompressedJSON(t *testing.T) {
+	h := testHandler(t)
+	id := createIntegrationPerson(t, h)
+	const notesSize = 1 << 20
+	const limit = notesSize / 4
+	if _, err := h.Pool.Exec(t.Context(), "UPDATE persons SET notes = repeat('x', $2) WHERE id = $1", id, notesSize); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+	var archive bytes.Buffer
+	if _, err := h.buildPersonArchive(req, &archive, id, "", time.Now(), 2*notesSize); err != nil {
+		t.Fatal(err)
+	}
+	if archive.Len() >= limit {
+		t.Fatalf("compressed ZIP is %d bytes, need less than %d to isolate the JSON limit", archive.Len(), limit)
+	}
+	if _, err := h.buildPersonArchive(req, io.Discard, id, "", time.Now(), limit); !errors.Is(err, errPersonExportLimit) {
+		t.Fatalf("uncompressed JSON over budget: got %v, want errPersonExportLimit", err)
+	}
+}
+
 func TestPersonExportBusyBeforeDatabaseAccess(t *testing.T) {
 	personExportSlot <- struct{}{}
 	defer func() { <-personExportSlot }()

@@ -107,6 +107,11 @@ test('planner help contains focus and shields editing shortcuts', async ({ page 
   await page.keyboard.press('?');
   const dialog = page.getByRole('dialog', { name: 'Tastaturkürzel' });
   await expect(dialog.getByRole('button', { name: 'Schließen' })).toBeFocused();
+  for (const shortcut of ['Control+k', 'Meta+k']) {
+    await page.keyboard.press(shortcut);
+    await expect(page.locator('#cmdk')).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: 'Schließen' })).toBeFocused();
+  }
   await page.keyboard.press('f');
   await expect(page.locator('#toast')).not.toHaveText('Eingepasst');
   await page.keyboard.press('Delete');
@@ -114,6 +119,9 @@ test('planner help contains focus and shields editing shortcuts', async ({ page 
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
   await expect(planner).toBeFocused();
+  await page.keyboard.press('Control+k');
+  await expect(page.getByRole('dialog', { name: 'Suche' })).toBeVisible();
+  await page.keyboard.press('Escape');
   expect(requests.filter(r => ['POST', 'PUT', 'DELETE'].includes(r.method) && r.path.startsWith('/halls/'))).toEqual([]);
 });
 

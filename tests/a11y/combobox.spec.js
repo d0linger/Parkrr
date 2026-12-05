@@ -73,6 +73,7 @@ test('Zusatzkosten: Dienste-Liste zeigt alle Dienste trotz Text im Feld, freier 
   await mockUI(page, { overrides: { ...overrides } });
   await page.goto(origin + '/#/finance');
   await page.getByRole('button', { name: '+ Position', exact: true }).click();
+  await page.locator('#f_person_id').selectOption('1');
   const field = page.getByRole('combobox', { name: /^Bezeichnung/ });
   // Freier Text: beim Tippen ist nichts vorgewählt, Enter ersetzt „Strom“ nicht durch
   // „Stromanschluss“ und schickt das Formular ab (der Pflicht-Betrag fehlt noch).

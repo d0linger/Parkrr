@@ -149,10 +149,15 @@ material. For vehicle-linked handovers and attachments the cutoff is the recorde
 time of migration 077, including the interval between migrations 076 and 077.
 Attachments assigned directly to a person keep their recorded owner.
 
-Anonymizing or deleting a customer also removes waitlist entries linked to that
-person. On upgrade, migration 093 clears entries still linked to an anonymized
-customer. For an older waitlist entry whose link was already cleared, use the
-original conversion record to establish ownership before taking action.
+Anonymizing or deleting a customer removes their linked converted waitlist entries.
+Reopening or cancelling a converted entry detaches it from that customer. Converting
+the reopened request creates a new customer. Migration 093 clears unchanged conversions
+linked to already anonymized customers. It detaches legacy links on reopened requests
+and on entries edited after conversion, since their applicant may have changed.
+Operators can list their IDs with `SELECT id FROM waitlist WHERE ownership_review_required`
+and verify the original conversion and subsequent edits before taking action. These
+requests retain their existing twelve-month expiry. A shared email is insufficient
+to establish ownership.
 
 One customer ZIP export can run per app process. The archive is staged privately
 on the configured backup volume (or in the system temp directory when no backup
@@ -328,9 +333,10 @@ photos live in the database, and the DB uses a **named volume**. The published
 port (`${PARKRR_HTTP_PORT:-8080}:8080`) is ≥ 1024, so no extra capability is
 required to bind it.
 
-For workstation development over HTTP, set `PARKRR_HTTP_PORT=127.0.0.1:8099`
-in the local Compose environment. Check `docker compose port app 8080` after
-startup. It should report `127.0.0.1:8099`. Use the hardened overlay below.
+For workstation development over HTTP, set both `PARKRR_HTTP_PORT=127.0.0.1:8099`
+and `PARKRR_SECURE_COOKIES=false` in the local Compose environment. Check
+`docker compose port app 8080` after startup. It should report
+`127.0.0.1:8099`. Use the hardened overlay below.
 For shared access, serve HTTPS through the trusted proxy and enable Secure cookies.
 
 **Rootless Docker (Ubuntu):**

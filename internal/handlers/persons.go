@@ -210,7 +210,7 @@ func (h *Handler) UpdatePerson(w http.ResponseWriter, r *http.Request) {
 func anonymizeUnlinkedTraces(
 	ctx context.Context, q pgx.Tx, personID int64,
 ) error {
-	if _, err := q.Exec(ctx, `DELETE FROM waitlist WHERE person_id=$1`, personID); err != nil {
+	if _, err := q.Exec(ctx, `DELETE FROM waitlist WHERE person_id=$1 AND status='uebernommen' AND NOT ownership_review_required`, personID); err != nil {
 		return err
 	}
 	if _, err := q.Exec(ctx,

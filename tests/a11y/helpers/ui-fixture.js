@@ -11,7 +11,7 @@ const categories = [{ id: 1, name: 'Wohnmobil', price_monthly: 85, price_yearly:
 const vehicles = persons.slice(0, 12).map((p, i) => ({
   id: i + 1, person_id: p.id, category_id: 1, label: 'Demo Wohnmobil ' + (i + 1),
   license_plate: 'DEMO-' + i, status: i % 3 ? 'stored' : 'reserved', paid: i % 2 === 0,
-  billing_period: 'monthly', start_date: '2026-01-01', effective_rate: 85, accrued: 680,
+  billing_period: 'monthly', start_date: '2026-01-01', rate: 85, effective_rate: 85, accrued_cost: 680, accrued: 680,
 }));
 const overview = {
   year: 2026, total_persons: 24, active_vehicles: 12, total_vehicles: 18, total_categories: 1,
@@ -45,8 +45,9 @@ async function mockUI(page, { delay = 0, role = 'editor', loggedIn = true, overr
       requests.push({ path: key, method: route.request().method(), at: Date.now() });
       if (delay) await new Promise(resolve => setTimeout(resolve, delay));
       if (typeof data[key] === 'function') return data[key](route);
-      if (route.request().method() === 'GET' && /^\/vehicles\/\d+$/.test(key) && data[key] === undefined && Array.isArray(data['/vehicles'])) {
-        const vehicle = data['/vehicles'].find(v => v.id === Number(key.split('/')[2]));
+      if (route.request().method() === 'GET' && /^\/vehicles\/\d+$/.test(key) && data[key] === undefined) {
+        const fleet = data['/vehicles'];
+        const vehicle = Array.isArray(fleet) && fleet.find(v => v.id === Number(key.split('/')[2]));
         return route.fulfill({ status: vehicle ? 200 : 404, json: vehicle || { error: 'vehicle not found' } });
       }
       const status = key === '/auth/me' && !loggedIn ? 401 : 200;
