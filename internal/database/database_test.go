@@ -58,10 +58,11 @@ func TestMaintenancePrivilegesAfterUpgradeOrRestore(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	// PostgreSQL 16+ grants the role's creator ADMIN without SET membership.
+	// PostgreSQL 16+ grants the creator ADMIN alone. The fixture enters the
+	// request role with SET ROLE and needs its privileges again for DROP OWNED.
 	membership := "GRANT " + role + " TO CURRENT_USER"
 	if serverVersion >= 160000 {
-		membership += " WITH SET TRUE, INHERIT FALSE"
+		membership += " WITH SET TRUE, INHERIT TRUE"
 	}
 	if _, err := pool.Exec(ctx, membership); err != nil {
 		t.Fatal(err)
@@ -118,6 +119,10 @@ func TestMaintenancePrivilegesAfterUpgradeOrRestore(t *testing.T) {
 		if _, err := tx.Exec(ctx, `SELECT public.parkrr_prune_audit_batch(now()-make_interval(days=>$1), $2)`, tier.days, tier.short); err != nil {
 			t.Fatal(err)
 		}
+	}
+	var pruneFlag string
+	if err := tx.QueryRow(ctx, "SELECT COALESCE(current_setting('parkrr.allow_audit_prune', true), '')").Scan(&pruneFlag); err != nil || pruneFlag == "on" {
+		t.Fatalf("audit pruning escaped the maintenance call: flag=%q err=%v", pruneFlag, err)
 	}
 	var survivors string
 	if err := tx.QueryRow(ctx, `SELECT string_agg(action,',' ORDER BY action) FROM audit_log WHERE username=$1`, roleName).Scan(&survivors); err != nil {

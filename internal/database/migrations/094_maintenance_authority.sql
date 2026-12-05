@@ -27,20 +27,24 @@ $$;
 -- Each call commits a bounded batch through its caller's transaction. Keep the
 -- exemptions and short-window allowlist in the database with the delete.
 CREATE OR REPLACE FUNCTION public.parkrr_prune_audit_batch(cutoff timestamptz, short_tier boolean) RETURNS bigint
-LANGUAGE plpgsql STRICT SECURITY INVOKER SET search_path = pg_catalog, pg_temp
-SET parkrr.allow_audit_prune = 'on' AS $$
+LANGUAGE plpgsql STRICT SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     deleted bigint;
+    previous_prune text := current_setting('parkrr.allow_audit_prune', true);
 BEGIN
     IF cutoff >= statement_timestamp() THEN
         RAISE EXCEPTION 'audit retention cutoff must be in the past';
     END IF;
+    -- Set custom parameters inside the transaction. A non-superuser owner
+    -- cannot attach an unregistered custom parameter to the function DDL.
+    PERFORM set_config('parkrr.allow_audit_prune', 'on', true);
     DELETE FROM public.audit_log WHERE id IN (
         SELECT id FROM public.audit_log WHERE created_at < cutoff
            AND CASE WHEN short_tier THEN action IN ('login', 'logout', 'backup', 'remind', 'import')
                     ELSE entity NOT IN ('invoice', 'payment', 'billing', 'flatrate', 'recurring_charge') END
         LIMIT 20000);
     GET DIAGNOSTICS deleted = ROW_COUNT;
+    PERFORM set_config('parkrr.allow_audit_prune', COALESCE(previous_prune, ''), true);
     RETURN deleted;
 END;
 $$;
