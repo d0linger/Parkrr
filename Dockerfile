@@ -37,7 +37,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 # Alpine (not distroless) so pg_dump/pg_restore are available for the encrypted
 # backup feature. The tools match the PostgreSQL 18 server.
 # Runs as a dedicated non-root user.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS runtime
 
 # `apk upgrade` first: `apk add` never lifts an already-satisfied base-image
 # package, so libcrypto3/libssl3, busybox etc. would otherwise stay on the
