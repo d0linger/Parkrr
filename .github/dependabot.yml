@@ -65,11 +65,19 @@ updates:
       prefix: "docker"
     # Go release-line upgrades must update go.mod and all CI compilers together.
     # Keep patch/digest updates visible; check-go-version.cjs enforces alignment.
+    # Dockerfile.postgres pins the database image: as in the docker-compose
+    # entry below, a PostgreSQL major upgrade needs a data migration and
+    # matching backup tools. The image's data directory changes with the major
+    # (/var/lib/postgresql/<major>/docker), so a bare tag bump starts an empty
+    # cluster next to the existing one.
     ignore:
       - dependency-name: "golang"
         update-types:
           - "version-update:semver-major"
           - "version-update:semver-minor"
+      - dependency-name: "postgres"
+        update-types:
+          - "version-update:semver-major"
 
   # npm — accessibility test tooling (Playwright + axe-core), lockfile committed.
   - package-ecosystem: "npm"
