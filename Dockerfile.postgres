@@ -4,7 +4,7 @@ FROM golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924f
 RUN CGO_ENABLED=0 go install -trimpath github.com/tianon/gosu@v0.0.0-20261025094355-29b939aa5bd4
 
 # Retain the upstream PostgreSQL major, entrypoint, PGDATA layout and extensions.
-FROM postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71 AS database
+FROM postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f AS database
 RUN apk upgrade --no-cache
 COPY --from=gosu /go/bin/gosu /usr/local/bin/gosu
 RUN gosu --version && test "$(gosu postgres id -u)" = "$(id -u postgres)"
