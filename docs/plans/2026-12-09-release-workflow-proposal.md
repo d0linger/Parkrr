@@ -9,7 +9,9 @@ is authoritative:
 
 - QEMU is set up only in the arm64 scan jobs.
 - The check gate waits up to 15 minutes for checks still running. A check counts as finished once it has a conclusion: on `b2e1c84` GitHub left the finished, successful "Frontend unit tests" at status `in_progress`, which would have blocked the promotion.
-- `latest`/`main` of both images move after one shared main check, so app and database tags never end up on different commits.
+- `latest`/`main` of both images move after one shared main check, so a newer commit on `main` cannot split the pair. The two images still move in separate registry operations. If the job fails between them, re-running it moves both again.
+- A `v*` tag run also gets `latest` from `docker/metadata-action` (stable versions). It moves `latest` only while `main` still points at the tagged commit; its version tags move either way.
+- The check gate collects every page and counts only the newest check run per app and name. `filter=latest` deduplicates only within one workflow run.
 
 ## What changes for you
 

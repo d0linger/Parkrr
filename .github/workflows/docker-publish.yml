@@ -161,9 +161,10 @@ jobs:
       db: ${{ steps.database.outputs.digest }}
       metadata: ${{ steps.meta.outputs.json }}
     steps:
-      # A v* tag promotes the semver tags. Publish a tag only when its commit is
-      # on the default branch, so a tag on any other commit (pushed, or picked
-      # for a manual dispatch) cannot release unreviewed source.
+      # A v* tag promotes the semver tags, and latest while main still points
+      # at it. Publish a tag only when its commit is on the default branch, so a
+      # tag on any other commit (pushed, or picked for a manual dispatch) cannot
+      # release unreviewed source.
       - name: Require release tags on the default branch
         if: github.ref_type == 'tag'
         shell: bash
@@ -449,6 +450,9 @@ jobs:
       # this commit: they attach to whatever main points at when they run.
       # A check counts as finished once it has a conclusion: GitHub has left a
       # finished, successful check at status in_progress before (b2e1c84).
+      # filter=latest deduplicates only within one workflow run, so a failed
+      # check from an earlier run of this commit stays listed beside its passing
+      # rerun. Only the newest run per app and name counts, across all pages.
       - name: Require every other check on this commit to pass
         shell: bash
         env:
@@ -456,9 +460,10 @@ jobs:
         run: |
           set -euo pipefail
           for _ in $(seq 30); do
-            checks=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?filter=latest&per_page=100" \
-              --jq '.check_runs[] | select(.name != "Promote the verified digests" and .name != "Dependabot")
-                    | "\(.conclusion // "running") \(.name)"')
+            checks=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?filter=latest&per_page=100" |
+              jq -r '[.[].check_runs[]] | group_by([.app.id, .name]) | map(max_by(.id)) | .[]
+                     | select(.name != "Promote the verified digests" and .name != "Dependabot")
+                     | "\(.conclusion // "running") \(.name)"')
             failed=$(grep -vE '^(running|success|skipped|neutral) ' <<< "$checks" || true)
             pending=$(grep -E '^running ' <<< "$checks" || true)
             if [[ -n $failed ]]; then
@@ -489,17 +494,20 @@ jobs:
           set -euo pipefail
           # A slow or late-approved run must not move latest and main back over
           # a newer commit, so main is read again right before those tags move.
-          # A v* tag names its own commit, which the build job found on main.
-          require_main() {
-            if [[ $GITHUB_REF_TYPE == tag ]]; then return 0; fi
-            local current
-            current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
-            if [[ $current != "$GITHUB_SHA" ]]; then
-              echo "::error::main has moved on to $current, so latest and main stay where they are. Approve the run of that commit, or run this workflow on main."
-              exit 1
-            fi
+          main_now=
+          main_is_here() {
+            main_now=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) ||
+              { echo "::error::Could not read main; nothing more was promoted."; exit 1; }
+            [[ $main_now == "$GITHUB_SHA" ]]
           }
-          require_main
+          # A branch run stops before any tag moves. A v* tag run names its own
+          # commit, which the build job found on main: its version tags move
+          # either way, and latest (added by metadata-action for a stable
+          # version) only under the check further down.
+          if [[ $GITHUB_REF_TYPE != tag ]] && ! main_is_here; then
+            echo "::error::main has moved on to $main_now, so nothing was promoted. Approve the run of that commit, or run this workflow on main."
+            exit 1
+          fi
           # A retag keeps the digest of an image index, which is what buildx
           # pushed, and with it the attestations. Anything else would get a new
           # digest, so both images are checked before any tag moves.
@@ -535,7 +543,15 @@ jobs:
           }
           retag db18- "$DB_DIGEST" "${fixed[@]}"
           retag "" "$APP_DIGEST" "${fixed[@]}"
-          require_main
+          if ((${#moving[@]} > 0)) && ! main_is_here; then
+            if [[ $GITHUB_REF_TYPE == tag ]]; then
+              echo "::warning::main has moved on to $main_now, so latest stays where it is. The version tags of $GITHUB_REF_NAME are published."
+              moving=()
+            else
+              echo "::error::main has moved on to $main_now, so latest and main stay where they are. Approve the run of that commit, or run this workflow on main."
+              exit 1
+            fi
+          fi
           retag db18- "$DB_DIGEST" "${moving[@]}"
           retag "" "$APP_DIGEST" "${moving[@]}"
           {

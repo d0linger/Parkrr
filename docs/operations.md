@@ -68,10 +68,17 @@ advisory report. It then signs the build provenance of the image and attests a
 CycloneDX SBOM to each platform image. Tags move only after you approve the job
 *Promote the verified digests* in the `release` environment (Actions → the run →
 *Review deployments*). Until then `latest`, `main` and `db18-latest` stay on the
-previous release. The job also waits for every other check on the commit and
-refuses a commit that `main` no longer points at, so approve the newest run. If
-an older run is still waiting for review, reject it; the newest run's request
-follows.
+previous release. The job also waits for every other check on the commit, and
+`latest` and `main` move only while `main` still points at that commit, so
+approve the newest run. A branch run whose commit is no longer the head of
+`main` moves nothing. A `v*` tag run always publishes its version tags, but
+moves `latest` only under the same check. If an older run is still waiting for
+review, reject it; the newest run's request follows. If the newest run's
+promotion shows *cancelled*, an older run took its place in the queue: start
+the workflow again on `main` (Actions → *Docker (GHCR multi-arch image)* →
+*Run workflow*). The app and database tags move in two registry operations. If
+the job fails between them, re-run it after fixing the cause: it moves both
+again.
 Database tags in the same repository use a `db18-` prefix. The run summary
 lists `PARKRR_TAG` and `PARKRR_DB_TAG` with tag and digest from the same release.
 Pin both. Check the provenance with
