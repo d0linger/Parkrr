@@ -68,17 +68,24 @@ advisory report. It then signs the build provenance of the image and attests a
 CycloneDX SBOM to each platform image. Tags move only after you approve the job
 *Promote the verified digests* in the `release` environment (Actions → the run →
 *Review deployments*). Until then `latest`, `main` and `db18-latest` stay on the
-previous release. The job also waits for every other check on the commit, and
-`latest` and `main` move only while `main` still points at that commit, so
-approve the newest run. A branch run whose commit is no longer the head of
-`main` moves nothing. A `v*` tag run always publishes its version tags, but
-moves `latest` only under the same check. If an older run is still waiting for
-review, reject it; the newest run's request follows. If the newest run's
-promotion shows *cancelled*, an older run took its place in the queue: start
-the workflow again on `main` (Actions → *Docker (GHCR multi-arch image)* →
-*Run workflow*). The app and database tags move in two registry operations. If
-the job fails between them, re-run it after fixing the cause: it moves both
-again.
+previous release. The job also waits for every other check on the commit.
+Approve the newest run: a branch run reads `main` before it moves any tag, and
+every run reads it again before it moves `latest` and `main` of both images. A
+branch run whose commit is no longer the head of `main` stops at the first
+check and moves nothing. If `main` moves on between the two checks, the run has
+already published its `sha-` tags, which only name that commit, and stops
+before `latest`. A `v*` tag run always publishes its version tags, but moves
+`latest` only if the second check passes. The check is not atomic: if `main`
+moves on just after it, the run still moves `latest` to its own commit, and the
+newer run moves it forward once you approve that one. If an older run is still
+waiting for review, reject it; the newest run's request follows. If the newest
+run's promotion shows *cancelled*, an older run took its place in the queue:
+start the workflow again on `main` (Actions → *Docker (GHCR multi-arch image)*
+→ *Run workflow*). The app and database tags move in two registry operations.
+If the job fails between them, re-run it after fixing the cause: it moves both
+again. If `main` has moved on since, a re-run no longer moves `latest`;
+approve the newest run on `main` instead, or start the workflow there, and it
+moves both.
 Database tags in the same repository use a `db18-` prefix. The run summary
 lists `PARKRR_TAG` and `PARKRR_DB_TAG` with tag and digest from the same release.
 Pin both. Check the provenance with
