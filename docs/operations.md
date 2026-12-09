@@ -69,7 +69,9 @@ CycloneDX SBOM to each platform image. Tags move only after you approve the job
 *Promote the verified digests* in the `release` environment (Actions → the run →
 *Review deployments*). Until then `latest`, `main` and `db18-latest` stay on the
 previous release. The job also waits for every other check on the commit and
-refuses a commit that `main` no longer points at, so approve the newest run.
+refuses a commit that `main` no longer points at, so approve the newest run. If
+an older run is still waiting for review, reject it; the newest run's request
+follows.
 Database tags in the same repository use a `db18-` prefix. The run summary
 lists `PARKRR_TAG` and `PARKRR_DB_TAG` with tag and digest from the same release.
 Pin both. Check the provenance with
