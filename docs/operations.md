@@ -60,11 +60,22 @@ Before users write to the new target, rollback means starting the retained old
 deployment with its original volume and credentials. After new writes, keep
 the new data and reconcile those transactions before any reversal.
 
-**Image promotion.** The GHCR job retains per-architecture package reports for
-the application and PostgreSQL, the app binary advisory report, and both
-candidate digests. Both images carry SBOMs. Database tags in the same repository
-use a `db18-` prefix. Pin `PARKRR_TAG` and `PARKRR_DB_TAG` to their respective
-tag and digest from the same release. For local builds refresh the base packages
+**Image promotion.** A push to `main`, or a `v*` tag on `main`, builds both
+images as candidates under tags no host follows. One job per image and
+architecture scans the pushed digest and keeps its evidence for 30 days: the
+package report, the Alpine version checks and, for the app, the binary
+advisory report. It then signs the build provenance of the image and attests a
+CycloneDX SBOM to each platform image. Tags move only after you approve the job
+*Promote the verified digests* in the `release` environment (Actions → the run →
+*Review deployments*). Until then `latest`, `main` and `db18-latest` stay on the
+previous release. The job also waits for every other check on the commit and
+refuses a commit that `main` no longer points at, so approve the newest run.
+Database tags in the same repository use a `db18-` prefix. The run summary
+lists `PARKRR_TAG` and `PARKRR_DB_TAG` with tag and digest from the same release.
+Pin both. Check the provenance with
+`gh attestation verify oci://ghcr.io/d0linger/parkrr@sha256:DIGEST --repo d0linger/Parkrr`.
+For an SBOM, add `--predicate-type https://cyclonedx.org/bom` and use the
+platform digest that `docker buildx imagetools inspect` lists. For local builds refresh the base packages
 with `docker compose build --pull --no-cache app db`. On the Compose host run
 `bash scripts/check-deployed-image.sh parkrr-app APP_REPO@sha256:DIGEST parkrr-db DB_REPO@sha256:DIGEST GIT_SHA`
 with Docker and jq available. This compares both running digests and revisions,
@@ -385,8 +396,10 @@ hardened more conservatively (it keeps the few capabilities its entrypoint needs
 
 ## Prebuilt image from GHCR
 
-`docker-publish.yml` publishes a multi-arch image to `ghcr.io/<owner>/parkrr` on
-every push to `main` (and for `v*` tags). Start without a local build:
+`docker-publish.yml` publishes a multi-arch image to `ghcr.io/<owner>/parkrr` for
+every push to `main` (and for `v*` tags) once the release is approved, see
+[image promotion](#database-roles-and-upgrades). A stack that follows `latest`
+changes only after that approval. Start without a local build:
 
 ```bash
 cp .env.example .env   # set the required values (admin password, session secret …)
