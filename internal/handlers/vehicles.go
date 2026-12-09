@@ -778,6 +778,17 @@ func (h *Handler) allowVehicleDeletion(w http.ResponseWriter, r *http.Request, t
 		writeError(w, http.StatusConflict, "Fahrzeug ist Teil einer Rechnung oder Zahlung und kann nicht gelöscht werden.")
 		return false
 	}
+	// Migration 077 kept the settlement of vehicles marked paid before payments were
+	// recorded. No payment row refers to them, so the stored state is the evidence.
+	var paid bool
+	if err := tx.QueryRow(r.Context(), `SELECT paid FROM vehicles WHERE id=$1`, id).Scan(&paid); err != nil {
+		serverError(w, r, "could not check vehicle settlement", err)
+		return false
+	}
+	if paid {
+		writeError(w, http.StatusConflict, "Fahrzeug ist als bezahlt erfasst. Erst die Bezahlung zurücknehmen, dann löschen.")
+		return false
+	}
 	var protected bool
 	if err := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM attachments a
 		JOIN vehicles v ON v.id=a.vehicle_id WHERE v.id=$1 AND `+protectedVehicleAttachment+`)`, id).Scan(&protected); err != nil {

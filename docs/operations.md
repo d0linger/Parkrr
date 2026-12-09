@@ -150,10 +150,13 @@ time of migration 077, including the interval between migrations 076 and 077.
 Attachments assigned directly to a person keep their recorded owner.
 
 Anonymizing or deleting a customer removes their linked converted waitlist entries.
-Reopening or cancelling a converted entry detaches it from that customer. Converting
-the reopened request creates a new customer. Migration 093 clears unchanged conversions
-linked to already anonymized customers. It detaches legacy links on reopened requests
-and on entries edited after conversion, since their applicant may have changed.
+Reopening or cancelling a converted entry detaches it from that customer. That edit
+must carry the entry's current version, so a form opened before the conversion gets
+HTTP 409 instead of undoing it. Converting the reopened request creates a new customer.
+Migration 093 permanently deletes unchanged converted entries linked to already
+anonymized customers; back up the database before upgrading. It only detaches legacy
+links on reopened requests and on entries edited after conversion, since their
+applicant may have changed.
 Operators can list their IDs with `SELECT id FROM waitlist WHERE ownership_review_required`
 and verify the original conversion and subsequent edits before taking action. These
 requests retain their existing twelve-month expiry. A shared email is insufficient

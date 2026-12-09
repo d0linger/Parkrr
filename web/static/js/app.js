@@ -4475,7 +4475,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                 const payload = { name: d.name, email: d.email, phone: d.phone, category_id: d.category_id ? Number(d.category_id) : null,
                     wanted_from: d.wanted_from || null, wanted_until: d.wanted_until || null, length_m: num(d.length_m), width_m: num(d.width_m),
                     note: d.note, consent: !!d.consent, status: existing?.status || 'offen' };
-                if (existing) await api.put('/waitlist/' + existing.id, payload); else await api.post('/waitlist', payload);
+                // The loaded version: a conversion made meanwhile must not be undone by this form.
+                if (existing) await api.put('/waitlist/' + existing.id, { ...payload, expected_updated_at: existing.updated_at });
+                else await api.post('/waitlist', payload);
                 toast('Warteliste gespeichert', 'success'); render();
             },
         });
@@ -4517,7 +4519,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                                 // Nur die Felder, die der Server kennt (unbekannte lehnt er ab).
                                 const body = { name: e.name, email: e.email, phone: e.phone, category_id: e.category_id, length_m: e.length_m, width_m: e.width_m,
                                     wanted_from: e.wanted_from ? e.wanted_from.slice(0, 10) : null, wanted_until: e.wanted_until ? e.wanted_until.slice(0, 10) : null,
-                                    note: e.note, consent: e.consent, status: 'abgesagt' };
+                                    note: e.note, consent: e.consent, status: 'abgesagt', expected_updated_at: e.updated_at };
                                 try { await api.put('/waitlist/' + e.id, body); toast('Abgesagt', 'success'); render(); }
                                 catch (err) { toast(err.message, 'error'); }
                             } }, 'Absagen') : null,

@@ -111,12 +111,34 @@ func TestReopenedWaitlistUsesNewApplicant(t *testing.T) {
 			}
 			update := func(want int) {
 				t.Helper()
+				current, err := h.getWaitlist(ctx, h.Pool, entry.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				request.ExpectedUpdatedAt = &current.UpdatedAt
 				rec := callJSON(h, h.UpdateWaitlist, http.MethodPut, "/api/waitlist/x", entryID, request)
 				if rec.Code != want {
 					t.Fatalf("update to %s: %d %s", request.Status, rec.Code, rec.Body.String())
 				}
 			}
+			// An edit form opened before the conversion still carries status "offen".
+			loaded, err := h.getWaitlist(ctx, h.Pool, entry.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
 			first := convert()
+			stale := request
+			stale.Note, stale.ExpectedUpdatedAt = "stale-form-note", &loaded.UpdatedAt
+			if rec := callJSON(h, h.UpdateWaitlist, http.MethodPut, "/api/waitlist/x", entryID, stale); rec.Code != http.StatusConflict {
+				t.Fatalf("stale form: %d %s", rec.Code, rec.Body.String())
+			}
+			stale.ExpectedUpdatedAt = nil
+			if rec := callJSON(h, h.UpdateWaitlist, http.MethodPut, "/api/waitlist/x", entryID, stale); rec.Code != http.StatusConflict {
+				t.Fatalf("unversioned detach: %d %s", rec.Code, rec.Body.String())
+			}
+			if kept, err := h.getWaitlist(ctx, h.Pool, entry.ID); err != nil || kept.PersonID == nil || *kept.PersonID != first || kept.Note == stale.Note {
+				t.Fatalf("stale edit changed the conversion: %+v, %v", kept, err)
+			}
 			request.Status, request.Note = "uebernommen", "first-private-note"
 			update(http.StatusOK)
 			if !strings.Contains(personArchiveFile(t, personArchive(t, h, first), "warteliste.json"), request.Note) {
@@ -186,7 +208,7 @@ func TestWaitlistMigrationOnlyRemovesAttributableErasedCustomers(t *testing.T) {
 }
 
 func TestProtectedVehiclesSurviveAgreementCleanup(t *testing.T) {
-	for _, reason := range []string{"payment", "previous owner", "legacy attachment"} {
+	for _, reason := range []string{"payment", "legacy paid", "previous owner", "legacy attachment"} {
 		t.Run(reason, func(t *testing.T) {
 			h := testHandler(t)
 			ctx := t.Context()
@@ -206,6 +228,11 @@ func TestProtectedVehiclesSurviveAgreementCleanup(t *testing.T) {
 				_, err := h.Pool.Exec(ctx, `WITH p AS (INSERT INTO payments(person_id,amount) VALUES($1,10) RETURNING id)
 					INSERT INTO payment_allocations(payment_id,kind,ref_id,amount) SELECT id,'vehicle',$2,10 FROM p`, owner, second)
 				if err != nil {
+					t.Fatal(err)
+				}
+			case "legacy paid":
+				// Settled before payments were recorded (migration 077): no payment row.
+				if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET paid=true, paid_through='2026-01-31' WHERE id=$1`, second); err != nil {
 					t.Fatal(err)
 				}
 			default:
@@ -230,7 +257,7 @@ func TestProtectedVehiclesSurviveAgreementCleanup(t *testing.T) {
 			if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM vehicles v JOIN flat_rate_period_vehicles pv ON pv.vehicle_id=v.id WHERE pv.period_id=$1`, agreement).Scan(&n); err != nil || n != 2 {
 				t.Fatalf("rollback left %d agreement vehicles: %v", n, err)
 			}
-			if reason != "payment" {
+			if reason != "payment" && reason != "legacy paid" {
 				if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM attachments WHERE vehicle_id=$1`, second).Scan(&n); err != nil || n != 1 {
 					t.Fatalf("remaining protected attachments=%d, err=%v", n, err)
 				}

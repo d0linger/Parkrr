@@ -31,6 +31,7 @@ type waitlistEntry struct {
 	Status       string     `json:"status"`
 	PersonID     *int64     `json:"person_id"`
 	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
 type waitlistIn struct {
@@ -45,15 +46,17 @@ type waitlistIn struct {
 	Note        string   `json:"note"`
 	Consent     bool     `json:"consent"`
 	Status      string   `json:"status"`
+	// ExpectedUpdatedAt is the version an edit was based on (updated_at as loaded).
+	ExpectedUpdatedAt *time.Time `json:"expected_updated_at,omitempty"`
 }
 
 const waitlistCols = `w.id, w.name, w.email, w.phone, w.category_id, COALESCE(c.name, ''), w.length_m, w.width_m,
-	w.wanted_from, w.wanted_until, w.note, w.consent, w.status, w.person_id, w.created_at`
+	w.wanted_from, w.wanted_until, w.note, w.consent, w.status, w.person_id, w.created_at, w.updated_at`
 
 func scanWaitlist(row rowScanner) (waitlistEntry, error) {
 	var e waitlistEntry
 	err := row.Scan(&e.ID, &e.Name, &e.Email, &e.Phone, &e.CategoryID, &e.CategoryName, &e.LengthM, &e.WidthM,
-		&e.WantedFrom, &e.WantedUntil, &e.Note, &e.Consent, &e.Status, &e.PersonID, &e.CreatedAt)
+		&e.WantedFrom, &e.WantedUntil, &e.Note, &e.Consent, &e.Status, &e.PersonID, &e.CreatedAt, &e.UpdatedAt)
 	return e, err
 }
 
@@ -203,6 +206,14 @@ func (h *Handler) UpdateWaitlist(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		serverError(w, r, "query failed", err)
+		return
+	}
+	// A form resubmits the status it loaded. If the entry was converted meanwhile,
+	// that stale status would read as a reopen and detach the new customer. Reject
+	// an outdated version, and require a current one before detaching a conversion.
+	stale := pw.in.ExpectedUpdatedAt != nil && !pw.in.ExpectedUpdatedAt.Equal(old.UpdatedAt)
+	if stale || (old.PersonID != nil && pw.in.Status != "uebernommen" && pw.in.ExpectedUpdatedAt == nil) {
+		writeError(w, http.StatusConflict, "Der Eintrag wurde inzwischen geändert. Bitte neu laden und erneut speichern.")
 		return
 	}
 	personID := old.PersonID

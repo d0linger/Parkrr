@@ -110,7 +110,7 @@ test('Kundenwünsche: Verlängerung übernehmen speichert das Gefährt und schli
 test('Warteliste: eintragen mit Einwilligung, absagen nur mit bekannten Feldern', async ({ page }) => {
   const writes = [];
   const entry = { id: 3, name: 'Lena Integration', email: 'lena@example.invalid', phone: '', category_id: 1, category_name: 'Wohnmobil',
-    length_m: 6.2, width_m: null, wanted_from: '2026-11-01', wanted_until: null, note: '', consent: true, status: 'offen', person_id: null, created_at: '2026-10-01T08:00:00Z' };
+    length_m: 6.2, width_m: null, wanted_from: '2026-11-01', wanted_until: null, note: '', consent: true, status: 'offen', person_id: null, created_at: '2026-10-01T08:00:00Z', updated_at: '2026-10-02T09:30:00.123456Z' };
   await mockUI(page, { role: 'editor', overrides: { ...overrides,
     '/waitlist': route => {
       if (route.request().method() === 'POST') { writes.push(['POST', bodyOf(route)]); return json({ ...entry, id: 4 }, 201)(route); }
@@ -121,8 +121,10 @@ test('Warteliste: eintragen mit Einwilligung, absagen nur mit bekannten Feldern'
   await expect(page.locator('#page .card')).toContainText('Lena Integration');
   await page.getByRole('button', { name: 'Absagen' }).click();
   await expect.poll(() => writes.length).toBe(1);
-  expect(Object.keys(writes[0][1]).sort()).toEqual(['category_id', 'consent', 'email', 'length_m', 'name', 'note', 'phone', 'status', 'wanted_from', 'wanted_until', 'width_m']);
+  expect(Object.keys(writes[0][1]).sort()).toEqual(['category_id', 'consent', 'email', 'expected_updated_at', 'length_m', 'name', 'note', 'phone', 'status', 'wanted_from', 'wanted_until', 'width_m']);
   expect(writes[0][1].status).toBe('abgesagt');
+  // The version as loaded: a cancellation must not undo a conversion made meanwhile.
+  expect(writes[0][1].expected_updated_at).toBe(entry.updated_at);
   await page.getByRole('button', { name: '+ Eintrag' }).click();
   await page.locator('#modal').getByRole('textbox', { name: 'Name' }).fill('Max Neu');
   await page.locator('#modal').getByRole('textbox', { name: 'E-Mail' }).fill('max@example.invalid');
