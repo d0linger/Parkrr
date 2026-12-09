@@ -67,8 +67,9 @@ func TestRestoreOlderArchiveThenMigrate(t *testing.T) {
 		END $$;
 		DROP FUNCTION parkrr_bump_overview_revision();
 		DROP SEQUENCE overview_revision_seq;
+		DROP FUNCTION public.parkrr_prune_audit_batch(timestamptz,boolean);
 		DELETE FROM schema_migrations
-		 WHERE version IN ('072_overview_revision.sql', '074_overview_revision_fixes.sql')`)
+		 WHERE version IN ('072_overview_revision.sql', '074_overview_revision_fixes.sql', '094_maintenance_authority.sql')`)
 
 	// The "pre-upgrade" backup.
 	const key = "older-archive-restore-test-key"
@@ -140,6 +141,21 @@ func TestRestoreOlderArchiveThenMigrate(t *testing.T) {
 	}
 	if jobs != 1 {
 		t.Errorf("parkrr_control.restore_jobs rows = %d, want 1 (restore state must survive)", jobs)
+	}
+	// On the documented fallback path the older ledger replaces the current
+	// one but pg_restore --clean leaves functions absent from the archive intact.
+	// Recreate precisely that post-restore state and verify the function's ACL.
+	run(`DELETE FROM schema_migrations WHERE version='094_maintenance_authority.sql';
+		GRANT EXECUTE ON FUNCTION public.parkrr_prune_audit_batch(timestamptz,boolean) TO PUBLIC`)
+	if err := database.Migrate(ctx, pool); err != nil {
+		t.Fatalf("reapply 094 with a surviving function: %v", err)
+	}
+	var publicExecute bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_proc p,
+		aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl
+		WHERE p.oid='public.parkrr_prune_audit_batch(timestamptz,boolean)'::regprocedure
+		AND acl.grantee=0 AND acl.privilege_type='EXECUTE')`).Scan(&publicExecute); err != nil || publicExecute {
+		t.Fatalf("pruning function after in-place replay: public execute=%v error=%v", publicExecute, err)
 	}
 	run(`DELETE FROM parkrr_control.restore_jobs`)
 }

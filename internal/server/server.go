@@ -282,6 +282,7 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 
 	// --- Vehicles ---
 	route("GET /api/vehicles", authed(hf(h.ListVehicles)))
+	route("GET /api/vehicles/{id}", authed(hf(h.GetVehicle)))
 	route("GET /api/vehicles/duplicates", authed(hf(h.VehicleDuplicates)))
 	route("POST /api/vehicles", editor(hf(h.CreateVehicle)))
 	route("PUT /api/vehicles/{id}", editor(hf(h.UpdateVehicle)))
@@ -497,7 +498,6 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	if err != nil {
 		return nil, nil, err
 	}
-	indexHTML = fingerprintRef(indexHTML, "/js/geometry.js", modules["js/geometry.js"])
 	indexHTML = fingerprintRef(indexHTML, "/js/app.js", modules["js/app.js"])
 	indexHTML = fingerprintAsset(indexHTML, staticFS, "/css/style.css", "css/style.css")
 	// Expose the build version to the SPA (client-error telemetry reads this meta).

@@ -59,6 +59,16 @@ func (h *Handler) getAccessMedium(ctx context.Context, id int64) (accessMedium, 
 	return scanAccessMedium(h.Pool.QueryRow(ctx, accessMediumSelect+` WHERE m.id = $1`, id))
 }
 
+// Read the loan in a new statement after acquiring the medium lock. A loan
+// that committed while waiting must be visible to the retirement check.
+func lockAccessMedium(ctx context.Context, tx pgx.Tx, id int64) (accessMedium, error) {
+	var lockedID int64
+	if err := tx.QueryRow(ctx, `SELECT id FROM access_media WHERE id=$1 FOR UPDATE`, id).Scan(&lockedID); err != nil {
+		return accessMedium{}, err
+	}
+	return scanAccessMedium(tx.QueryRow(ctx, accessMediumSelect+` WHERE m.id=$1`, id))
+}
+
 func parseAccessMedium(in *accessMediumIn) string {
 	in.Label, in.Note = trim(in.Label), trim(in.Note)
 	if _, ok := accessKindLabel[in.Kind]; !ok {
@@ -151,7 +161,14 @@ func (h *Handler) UpdateAccessMedium(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, msg)
 		return
 	}
-	old, err := h.getAccessMedium(r.Context(), id)
+	ctx := r.Context()
+	tx, err := h.Pool.Begin(ctx)
+	if err != nil {
+		serverError(w, r, "could not save", err)
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	old, err := lockAccessMedium(ctx, tx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
@@ -164,7 +181,7 @@ func (h *Handler) UpdateAccessMedium(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "Erst zurücknehmen, dann ausmustern: noch ausgegeben an "+old.PersonName)
 		return
 	}
-	_, err = h.Pool.Exec(r.Context(),
+	_, err = tx.Exec(ctx,
 		`UPDATE access_media SET kind=$2, label=$3, hall_id=$4, note=$5, retired=$6, updated_at=now() WHERE id=$1`,
 		id, in.Kind, in.Label, in.HallID, in.Note, in.Retired)
 	if isUniqueViolation(err) {
@@ -181,8 +198,15 @@ func (h *Handler) UpdateAccessMedium(w http.ResponseWriter, r *http.Request) {
 	}
 	next := old
 	next.Kind, next.Label, next.HallID, next.Note, next.Retired = in.Kind, in.Label, in.HallID, in.Note, in.Retired
-	h.auditChange(r, "update", "access_medium", id, accessKindLabel[in.Kind]+" "+in.Label+" geändert",
-		diffFields(old, next, "hall_name", "loan_id", "person_id", "person_name", "issued_on", "loan_count"))
+	if err := h.auditChangeTx(ctx, tx, r, "update", "access_medium", id, accessKindLabel[in.Kind]+" "+in.Label+" geändert",
+		diffFields(old, next, "hall_name", "loan_id", "person_id", "person_name", "issued_on", "loan_count")); err != nil {
+		serverError(w, r, "could not record access medium update", err)
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		serverError(w, r, "could not save", err)
+		return
+	}
 	m, err := h.getAccessMedium(r.Context(), id)
 	if err != nil {
 		serverError(w, r, "query failed", err)
@@ -199,17 +223,15 @@ func (h *Handler) DeleteAccessMedium(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
-	var kind, label string
-	err := h.Pool.QueryRow(r.Context(),
-		`DELETE FROM access_media m WHERE m.id = $1
-		   AND NOT EXISTS (SELECT 1 FROM access_media_loans l WHERE l.medium_id = m.id)
-		 RETURNING kind, label`, id).Scan(&kind, &label)
+	ctx := r.Context()
+	tx, err := h.Pool.Begin(ctx)
+	if err != nil {
+		serverError(w, r, "could not delete", err)
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	m, err := lockAccessMedium(ctx, tx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		var exists bool
-		if qerr := h.Pool.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM access_media WHERE id = $1)`, id).Scan(&exists); qerr == nil && exists {
-			writeError(w, http.StatusConflict, "Wurde schon ausgegeben – ausmustern statt löschen, damit nachvollziehbar bleibt, wer es hatte.")
-			return
-		}
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
@@ -217,8 +239,23 @@ func (h *Handler) DeleteAccessMedium(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "could not delete", err)
 		return
 	}
-	h.auditDeleted(r, "access_medium", id, accessKindLabel[kind]+" "+label+" gelöscht",
-		map[string]any{"kind": kind, "label": label})
+	if m.LoanCount > 0 {
+		writeError(w, http.StatusConflict, "Wurde schon ausgegeben – ausmustern statt löschen, damit nachvollziehbar bleibt, wer es hatte.")
+		return
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM access_media WHERE id=$1`, id); err != nil {
+		serverError(w, r, "could not delete", err)
+		return
+	}
+	if err := h.auditDeletedTx(ctx, tx, r, "access_medium", id, accessKindLabel[m.Kind]+" "+m.Label+" gelöscht",
+		map[string]any{"kind": m.Kind, "label": m.Label}); err != nil {
+		serverError(w, r, "could not record access medium deletion", err)
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		serverError(w, r, "could not delete", err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
@@ -252,7 +289,14 @@ func (h *Handler) IssueAccessMedium(w http.ResponseWriter, r *http.Request) {
 		}
 		issued = *d
 	}
-	m, err := h.getAccessMedium(r.Context(), id)
+	ctx := r.Context()
+	tx, err := h.Pool.Begin(ctx)
+	if err != nil {
+		serverError(w, r, "could not issue", err)
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	m, err := lockAccessMedium(ctx, tx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
@@ -266,9 +310,9 @@ func (h *Handler) IssueAccessMedium(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var loanID int64
-	err = h.Pool.QueryRow(r.Context(),
+	err = tx.QueryRow(ctx,
 		`INSERT INTO access_media_loans (medium_id, person_id, issued_on, note)
-		 SELECT $1, p.id, $3, $4 FROM persons p WHERE p.id = $2 AND NOT p.anonymized RETURNING id`,
+		 SELECT $1, p.id, $3, $4 FROM persons p WHERE p.id = $2 AND NOT p.anonymized FOR SHARE OF p RETURNING id`,
 		id, in.PersonID, issued, in.Note).Scan(&loanID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusBadRequest, "Person gibt es nicht")
@@ -282,8 +326,15 @@ func (h *Handler) IssueAccessMedium(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "could not save", err)
 		return
 	}
-	h.auditCreated(r, "access_loan", loanID, accessKindLabel[m.Kind]+" "+m.Label+" ausgegeben",
-		map[string]any{"medium_id": id, "person_id": in.PersonID, "issued_on": issued.Format(dateLayout)})
+	if err := h.auditCreatedTx(ctx, tx, r, "access_loan", loanID, accessKindLabel[m.Kind]+" "+m.Label+" ausgegeben",
+		map[string]any{"medium_id": id, "person_id": in.PersonID, "issued_on": issued.Format(dateLayout)}); err != nil {
+		serverError(w, r, "could not record access loan", err)
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		serverError(w, r, "could not issue", err)
+		return
+	}
 	out, err := h.getAccessMedium(r.Context(), id)
 	if err != nil {
 		serverError(w, r, "query failed", err)
@@ -409,9 +460,9 @@ func (h *Handler) PersonAccessMedia(w http.ResponseWriter, r *http.Request) {
 
 // openAccessLoans nennt, was eine Person noch an Zugangsmitteln hat (DeletePerson):
 // mit der Person verschwände sonst still der Nachweis, dass ein Schlüssel draußen ist.
-func (h *Handler) openAccessLoans(ctx context.Context, personID int64) (string, error) {
+func openAccessLoans(ctx context.Context, tx pgx.Tx, personID int64) (string, error) {
 	var names string
-	err := h.Pool.QueryRow(ctx,
+	err := tx.QueryRow(ctx,
 		`SELECT COALESCE(string_agg(CASE m.kind WHEN 'schluessel' THEN 'Schlüssel' WHEN 'handsender' THEN 'Handsender'
 		                                         WHEN 'karte' THEN 'Karte' ELSE 'Code' END || ' ' || m.label, ', ' ORDER BY m.label), '')
 		   FROM access_media_loans l JOIN access_media m ON m.id = l.medium_id

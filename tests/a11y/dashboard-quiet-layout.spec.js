@@ -235,6 +235,7 @@ for (const width of [1440, 390, 320]) {
     await page.getByRole('button', { name: '+ Gefährt', exact: true }).click();
     const modal = page.locator('#modal');
     await expect(modal).toBeVisible();
+    await modal.locator('#f_person_id').selectOption('1');
     await expect(modal.getByLabel('Kennzeichen', { exact: true })).toBeVisible();
     await expect(modal.getByLabel('Bezeichnung', { exact: true })).toBeHidden();
     await expect(modal.getByLabel('Notizen', { exact: true })).toBeHidden();

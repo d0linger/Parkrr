@@ -87,12 +87,16 @@ for (const role of ['admin', 'reader']) {
   test(`UI01 preserves ${role} rights for active and archived vehicle details`, async ({ page }) => {
     let archived = false;
     const fetchedStates = [];
+    const currentVehicle = () => {
+      const vehicle = { ...overrides['/vehicles'][0], archived };
+      if (archived) Object.assign(vehicle, { status: 'collected', reserved_from: null, reserved_until: null });
+      return vehicle;
+    };
     const requests = await arrange(page, 390, 'dark', { role, overrides: {
-      '/vehicles': route => {
+      '/vehicles': route => route.fulfill({ json: [currentVehicle()] }),
+      '/vehicles/1': route => {
         fetchedStates.push(archived);
-        const vehicle = { ...overrides['/vehicles'][0], archived };
-        if (archived) Object.assign(vehicle, { status: 'collected', reserved_from: null, reserved_until: null });
-        return route.fulfill({ json: [vehicle] });
+        return route.fulfill({ json: currentVehicle() });
       },
     } });
     for (const state of [false, true]) {

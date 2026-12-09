@@ -307,7 +307,7 @@ func TestLegacyVehicleAuditUsesOnlyRecordedOwnership(t *testing.T) {
 		(1, 'vehicle', 9, 'prior summary', '{"person_id":{"old":null,"new":1}}'::jsonb, NULL::bigint, NULL::bigint),
 		(2, 'vehicle', 9, 'private transfer label', '{"person_id":{"old":1,"new":2},"notes":{"old":"old note","new":"new note"}}'::jsonb, NULL, NULL),
 		(3, 'vehicle', 9, 'unproven summary', '{"notes":{"old":"x","new":"y"}}'::jsonb, NULL, NULL)
-	) SELECT * FROM (`
+	) SELECT jsonb_agg(exported_record) FROM (`
 	for _, tc := range []struct {
 		owner      int64
 		want, hide []string
@@ -316,7 +316,7 @@ func TestLegacyVehicleAuditUsesOnlyRecordedOwnership(t *testing.T) {
 		{2, []string{"new note"}, []string{"old note", "prior summary", "private transfer label", "unproven summary"}},
 	} {
 		var result string
-		if err := h.Pool.QueryRow(t.Context(), legacy+query+") AS exported", tc.owner).Scan(&result); err != nil {
+		if err := h.Pool.QueryRow(t.Context(), legacy+query+") AS exported(exported_record)", tc.owner).Scan(&result); err != nil {
 			t.Fatal(err)
 		}
 		for _, want := range tc.want {

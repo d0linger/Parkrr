@@ -1,7 +1,5 @@
 import { createAPI } from './api.js';
-import { createTaxReview } from './tax-review.js';
-import { createTaxImport } from './tax-import.js';
-import { createRevenueChart } from './revenue-chart.js';
+import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './route-modules.js';
 
 /* Parkrr SPA – vanilla JS, no external dependencies. */
 (() => {
@@ -37,6 +35,7 @@ import { createRevenueChart } from './revenue-chart.js';
 
     // ---------- utilities ----------
     const $ = (sel, root = document) => root.querySelector(sel);
+    const modalIsOpen = () => !!document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]');
     const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
     const el = (tag, attrs = {}, ...children) => {
         const node = document.createElement(tag);
@@ -507,10 +506,10 @@ import { createRevenueChart } from './revenue-chart.js';
     // ---------- form modal ----------
     // Client-side validation mirroring the server's rules, for fast feedback.
     function validateField(f, rawValue) {
-        if (f.type === 'checkbox' || f.type === 'select') return '';
+        if (f.type === 'checkbox') return '';
         const v = String(rawValue ?? '').trim();
         if (f.required && !v) return t('validation.required');
-        if (!v) return '';
+        if (!v || f.type === 'select') return '';
         if (f.type === 'email' || f.name === 'email') {
             if (!EMAIL_RE.test(v)) return t('validation.email');
         }
@@ -604,7 +603,13 @@ import { createRevenueChart } from './revenue-chart.js';
                     (f.required || f.anyOf) ? el('span', { 'aria-hidden': 'true' }, ' *') : null));
                 let input;
                 if (f.type === 'select') {
-                    input = el('select', { id, name: f.name });
+                    input = el('select', { id, name: f.name, required: !!f.required });
+                    // A customer supplied by a booking or its parent may be outside the capped lookup page.
+                    if (f.name === 'person_id' && f.required && !f.value && !f.options.some((o) => o.value === '')) {
+                        input.append(el('option', { value: '', selected: true, disabled: true }, 'Person wählen …'));
+                    } else if (f.name === 'person_id' && Number(f.value) > 0 && !f.options.some((o) => String(o.value) === String(f.value))) {
+                        input.append(el('option', { value: f.value, selected: true }, f.selectedLabel || ('Person #' + f.value)));
+                    }
                     for (const o of f.options) {
                         const opt = el('option', { value: o.value }, o.label);
                         if (String(o.value) === String(f.value)) opt.selected = true;
@@ -1384,6 +1389,15 @@ import { createRevenueChart } from './revenue-chart.js';
 
     // ================= ROUTER =================
     const routes = {};
+    async function loadRouteModule(loader) {
+        try { return await loader(); }
+        catch (cause) {
+            // A failed module fetch may be remembered for the lifetime of this document.
+            const error = new Error('Bestandteil der Ansicht konnte nicht geladen werden.', { cause });
+            error.reloadRequired = true;
+            throw error;
+        }
+    }
     // Set before navigate('hall/<id>') to focus a spot on arrival (the hash router
     // can't carry a ?query, so we pass it out-of-band). The hall planner reads + clears it.
     let pendingSpotFocus = null;
@@ -1520,7 +1534,9 @@ import { createRevenueChart } from './revenue-chart.js';
                 el('div', { class: 'page-head' }, el('h2', {}, 'Ansicht nicht geladen')),
                 el('p', {}, text),
                 tech ? el('details', { class: 'route-error-tech' }, el('summary', {}, 'Technische Details'), el('code', {}, tech)) : null,
-                el('button', { class: 'btn btn-primary', type: 'button', onclick: () => render() }, 'Erneut versuchen')));
+                el('button', { class: 'btn btn-primary', type: 'button', onclick: () => {
+                    if (err.reloadRequired) location.reload(); else render();
+                } }, 'Erneut versuchen')));
             syncPageTitle(host);
         } finally {
             if (mySeq === renderSeq) host.setAttribute('aria-busy', 'false');
@@ -2325,6 +2341,7 @@ import { createRevenueChart } from './revenue-chart.js';
 
         // Umsatz: Monatssäulen mit Zeitklammern, Prognose aufgesetzt und die Zusatzkosten
         // als Streifen unter derselben Monatsachse (vorher eine eigene Karte).
+        const { createRevenueChart } = await loadRouteModule(loadRevenueChart);
         const revCard = createRevenueChart(ov, { el, eur, api, chartLine });
         revCard.classList.add('dash-a-rev');
         grid.append(revCard);
@@ -2927,7 +2944,7 @@ import { createRevenueChart } from './revenue-chart.js';
                 activeVeh.length ? el('span', { class: 'sec-count' }, activeVeh.length) : null));
         // Ein Stil für alle Abschnitts-"Hinzufügen" (wie "+ Anhang", "+ Foto"): vorher
         // standen fünf gefüllte Hauptknöpfe, ein Geister- und ein Textknopf auf einer Seite.
-        if (canManage()) vh.append(el('button', { class: 'btn-sect', type: 'button', onclick: () => vehicleForm(null, id) }, '+ Gefährt'));
+        if (canManage()) vh.append(el('button', { class: 'btn-sect', type: 'button', onclick: () => vehicleForm(null, id, null, stats.person_name) }, '+ Gefährt'));
         page.append(vh);
         if (!activeVeh.length) page.append(el('p', { class: 'muted' }, 'Keine einzeln abgerechneten Gefährte.'));
         else activeVeh.forEach((v) => page.append(vehicleCard(v, { linkable: true, chargeInfo: chargeByVeh[v.id] })));
@@ -2943,7 +2960,7 @@ import { createRevenueChart } from './revenue-chart.js';
         const ch = el('div', { class: 'page-head section-head' },
             el('div', { class: 'sec-group' }, el('h3', { class: 'sec-eyebrow' }, 'Zusatzkosten'),
                 chCount ? el('span', { class: 'sec-count' }, chCount) : null));
-        if (canBill()) ch.append(el('button', { class: 'btn-sect', type: 'button', onclick: () => chargeForm(id) }, '+ Position'));
+        if (canBill()) ch.append(el('button', { class: 'btn-sect', type: 'button', onclick: () => chargeForm(id, null, stats.person_name) }, '+ Position'));
         page.append(ch);
         if (!chCount) page.append(el('p', { class: 'muted' }, 'Keine Zusatzkosten.'));
         else {
@@ -4142,6 +4159,7 @@ import { createRevenueChart } from './revenue-chart.js';
             el('div', { class: 'tax-limit-head' }, el('h3', {}, 'Kleinunternehmer · Umsatzprüfung'), el('b', {}, 'Nicht geprüft')),
             el('div', { class: 'card-meta' }, eur(rep.total_by_date) + ' erfasste Zahlungseingänge · kein Nachweis der Umsatzgrenze'),
             el('p', { class: 'card-meta' }, 'Leistungsumsätze, weitere unternehmerische Umsätze und das Vorjahr müssen gesondert geprüft werden. Parkrr ändert daraus weder Steuersatz noch bestehende Beträge.'));
+        const [{ createTaxReview }, { createTaxImport }] = await Promise.all([loadRouteModule(loadTaxReview), loadRouteModule(loadTaxImport)]);
         page.append(limitCard, createTaxReview(rep, { el, field: taxField, api, eur }),
             createTaxImport(rep, { el, field: taxField, api, eur }));
 
@@ -4490,7 +4508,7 @@ import { createRevenueChart } from './revenue-chart.js';
                                     await refreshLookups();
                                     toast('Person angelegt', 'success');
                                     navigate('persons/' + res.person_id);
-                                    setTimeout(() => vehicleForm(null, res.person_id, { category_id: e.category_id || undefined, start_date: e.wanted_from ? e.wanted_from.slice(0, 10) : undefined }), 400);
+                                    setTimeout(() => vehicleForm(null, res.person_id, { person_name: e.name, category_id: e.category_id || undefined, start_date: e.wanted_from ? e.wanted_from.slice(0, 10) : undefined }), 400);
                                 } catch (err) { toast(err.message, 'error'); }
                             } }, 'Übernehmen') : null,
                             e.person_id ? el('a', { class: 'btn btn-ghost btn-sm', href: '#/persons/' + e.person_id }, 'Person') : null,
@@ -4614,11 +4632,16 @@ import { createRevenueChart } from './revenue-chart.js';
     async function allHalls() {
         const garages = (await api.get('/garages')) || [];
         const lists = await Promise.all(garages.map((g) => api.get('/garages/' + g.id + '/halls')
-            .then((hs) => (hs || []).map((hl) => ({ id: hl.id, name: (garages.length > 1 ? g.name + ' · ' : '') + hl.name }))).catch(() => [])));
+            .then((hs) => (hs || []).map((hl) => ({ id: hl.id, name: (garages.length > 1 ? g.name + ' · ' : '') + hl.name })))));
         return lists.flat();
     }
     async function accessMediumForm(existing) {
-        const halls = await allHalls();
+        let halls;
+        try { halls = await allHalls(); }
+        catch (err) { toast(err.message || 'Hallen konnten nicht geladen werden.', 'error'); return; }
+        if (existing?.hall_id && !halls.some((hall) => hall.id === existing.hall_id)) {
+            halls.push({ id: existing.hall_id, name: existing.hall_name || ('Halle #' + existing.hall_id) });
+        }
         return formModal({
             title: existing ? 'Zugangsmittel bearbeiten' : 'Neues Zugangsmittel',
             fields: [
@@ -6381,7 +6404,7 @@ import { createRevenueChart } from './revenue-chart.js';
         syncCategory(); updateTotal();
     }
 
-    async function vehicleForm(existing, presetPerson, preset = null) {
+    async function vehicleForm(existing, presetPerson, preset = null, personLabel = '') {
         if (!state.persons.length) { toast('Zuerst eine Person anlegen', 'error'); return; }
         if (!state.categories.length) { toast('Zuerst einen Tarif anlegen', 'error'); return; }
         // The price is seeded from the Tarif but then locked onto the vehicle, so
@@ -6401,7 +6424,7 @@ import { createRevenueChart } from './revenue-chart.js';
         await formModal({
             title: existing ? 'Gefährt bearbeiten' : 'Neues Gefährt',
             fields: [
-                { name: 'person_id', label: 'Person', type: 'select', required: true, value: existing?.person_id ?? presetPerson ?? state.persons[0].id, options: state.persons.map((p) => ({ value: p.id, label: personName(p) })) },
+                { name: 'person_id', label: 'Person', type: 'select', required: true, value: existing?.person_id ?? presetPerson ?? '', selectedLabel: existing?.person_name || preset?.person_name || personLabel, options: state.persons.map((p) => ({ value: p.id, label: personName(p) })) },
                 { name: 'category_id', label: 'Tarif / Typ', type: 'select', required: true, value: initCat, options: state.categories.filter((c) => !c.archived || c.id === initCat).map((c) => ({ value: c.id, label: `${c.name} (${eur(c.default_monthly_cost)}/M, ${eur(c.default_yearly_cost)}/J)` + (c.archived ? ' · archiviert' : '') })) },
                 // Kennzeichen sichtbar ohne Aufklappen: beim Einstellen im Hof ist es das,
                 // was man vom Fahrzeug abliest. Die Bezeichnung bleibt optional.
@@ -6454,13 +6477,12 @@ import { createRevenueChart } from './revenue-chart.js';
     // ---------- VEHICLE DETAIL ----------
     routes.vehicle = async (page, id) => {
         await refreshLookups();
-        const [vehicles, photos, history, handovers, rateChanges, contract] = await Promise.all([
-            api.get('/vehicles'), api.get('/vehicles/' + id + '/photos'), api.get('/vehicles/' + id + '/history'),
+        const [v, photos, history, handovers, rateChanges, contract] = await Promise.all([
+            api.get('/vehicles/' + id).catch((err) => { if (err.status === 404) return null; throw err; }), api.get('/vehicles/' + id + '/photos'), api.get('/vehicles/' + id + '/history'),
             api.get('/vehicles/' + id + '/handovers').catch(() => null),
             api.get('/vehicles/' + id + '/rate-changes').catch(() => []),
             api.get('/contract-template').catch(() => null),
         ]);
-        const v = vehicles.find((x) => x.id === id);
         if (!v) { page.innerHTML = ''; page.append(emptyState('car', 'Gefährt nicht gefunden.')); return; }
         const vc = coverage(v);
         // Extra costs bound to this Gefährt (one-off + recurring), shown here so the
@@ -7382,15 +7404,15 @@ import { createRevenueChart } from './revenue-chart.js';
         return update;
     }
 
-    async function chargeForm(presetPerson, existing) {
+    async function chargeForm(presetPerson, existing, personLabel = '') {
         if (!state.persons.length) { toast('Zuerst eine Person anlegen', 'error'); return; }
         const services = state.services.filter((s) => !s.archived);
-        const initPerson = existing?.person_id ?? presetPerson ?? state.persons[0].id;
+        const initPerson = existing?.person_id ?? presetPerson ?? '';
         // Bindable vehicles: active + not archived, plus the charge's own bound one
         // (keepId) so editing a charge on an archived vehicle keeps the binding.
         const vehOpts = async (pid, keepId) => {
             let vs = [];
-            try { vs = await api.get('/vehicles?person_id=' + pid); }
+            try { if (pid) vs = await api.get('/vehicles?person_id=' + pid); }
             catch {
                 // Editing unrelated fields must not silently remove an existing
                 // binding when the optional vehicle list is temporarily unavailable.
@@ -7407,7 +7429,7 @@ import { createRevenueChart } from './revenue-chart.js';
         await formModal({
             title: existing ? 'Zusatzkosten bearbeiten' : 'Neue Zusatzkosten',
             fields: [
-                { name: 'person_id', label: 'Person', type: 'select', required: true, value: initPerson, options: state.persons.map((p) => ({ value: p.id, label: personName(p) })) },
+                { name: 'person_id', label: 'Person', type: 'select', required: true, value: initPerson, selectedLabel: existing?.person_name || personLabel, options: state.persons.map((p) => ({ value: p.id, label: personName(p) })) },
                 { name: 'billing', label: 'Abrechnung', type: 'select', value: 'once', options: [{ value: 'once', label: 'einmalig' }, { value: 'monthly', label: 'monatlich' }, { value: 'yearly', label: 'jährlich' }] },
                 { name: 'description', label: 'Bezeichnung', required: true, value: existing?.description ?? '', wide: true, placeholder: 'Leistung suchen oder frei eingeben', help: services.length ? 'Katalogvorschlag wählen: Der Preis wird übernommen und bleibt änderbar.' : null },
                 { name: 'amount', label: 'Betrag (€)', type: 'number', step: '0.01', required: true, value: existing?.amount ?? '', compact: true },
@@ -9604,7 +9626,7 @@ import { createRevenueChart } from './revenue-chart.js';
 
     // ---- the planner ----
     routes.hall = async (page, id) => {
-        const data = await api.get('/halls/' + id + '/plan');
+        const [data] = await Promise.all([api.get('/halls/' + id + '/plan'), loadRouteModule(loadGeometry)]);
         // Zuletzt geoeffnete Halle: Vorbelegung, wenn "Im Plan platzieren" fragen muss.
         try { localStorage.setItem('parkrr-last-hall', String(id)); } catch (e) { /* storage blocked */ }
         const [palette, halls, plannerIcons] = await Promise.all([api.get('/vehicles/unassigned'), api.get('/garages/' + data.hall.garage_id + '/halls'), api.get('/planner-icons').catch(() => [])]);
@@ -9994,7 +10016,12 @@ import { createRevenueChart } from './revenue-chart.js';
         let spaceDown = false; // Space held → left-drag pans instead of moving a block
         const keyHandler = (e) => {
             if (!root.isConnected) { window.removeEventListener('keydown', keyHandler); return; }
+            if (modalIsOpen()) {
+                if (shortcutModal?.open && e.key === '?') { e.preventDefault(); shortcutModal.close(); }
+                return;
+            }
             const m = e.ctrlKey || e.metaKey, tag = (e.target.tagName || '').toLowerCase(), typing = tag === 'input' || tag === 'textarea' || tag === 'select' || e.target.isContentEditable;
+            if (typing) return;
             // Bereit gewähltes Gefährt: Pfeile verschieben die Vorschau (⇧ = 0,1 m), Enter legt ab, Esc bricht ab.
             if (armed && !typing && !m && !e.altKey) {
                 const dir = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
@@ -10010,7 +10037,7 @@ import { createRevenueChart } from './revenue-chart.js';
             else if (m && e.key.toLowerCase() === 'y') { e.preventDefault(); doRedo(); }
             else if (m && !typing && e.key.toLowerCase() === 'c' && P.mode === 'plan' && canManageNow && (selSet.length || P.sel != null)) { e.preventDefault(); copySel(); } // Strg+C = Auswahl kopieren
             else if (m && !typing && e.key.toLowerCase() === 'v' && P.mode === 'plan' && canManageNow && gpClip && gpClip.items.length) { e.preventDefault(); pasteSel(); } // Strg+V = einfügen
-            else if (e.key === 'Escape') { if (shortcutModal) { e.preventDefault(); toggleShortcutHelp(); } else if (P.tool || P.chain || P.openStart || zoneDraw) { e.preventDefault(); cancelDrawing(); } else if (selSet.length) { e.preventDefault(); clearSelSet(); draw(); } else if (P.structSel || P.sel != null) { e.preventDefault(); P.structSel = null; P.sel = null; draw(); } else if (P.maxed) { toggleMax(false); } }
+            else if (e.key === 'Escape') { if (P.tool || P.chain || P.openStart || zoneDraw) { e.preventDefault(); cancelDrawing(); } else if (selSet.length) { e.preventDefault(); clearSelSet(); draw(); } else if (P.structSel || P.sel != null) { e.preventDefault(); P.structSel = null; P.sel = null; draw(); } else if (P.maxed) { toggleMax(false); } }
             else if (!typing && !m && e.key === '?') { e.preventDefault(); toggleShortcutHelp(); } // ? = Tastaturkürzel-Hilfe (QW3)
             else if (!typing && (e.key === 'Delete' || e.key === 'Backspace') && (selSet.length || (P.mode === 'plan' && (P.structSel || P.sel != null)))) { e.preventDefault(); deleteSel(); }
             else if (!typing && !m && e.key.toLowerCase() === 'f' && doorSel()) { e.preventDefault(); flipDoorSide(); } // F = Tür spiegeln (bei ausgewählter Tür)
@@ -10025,7 +10052,7 @@ import { createRevenueChart } from './revenue-chart.js';
         // QW3 — discoverable keyboard-shortcut overlay (open with "?" or the toolbar button).
         let shortcutModal = null;
         function toggleShortcutHelp() {
-            if (shortcutModal) { shortcutModal.remove(); shortcutModal = null; return; }
+            if (shortcutModal?.open) { shortcutModal.close(); return; }
             const rows = [
                 ['Ctrl / ⌘ + Z', 'Rückgängig'],
                 ['Ctrl / ⌘ + ⇧ + Z · Ctrl + Y', 'Wiederholen'],
@@ -10041,16 +10068,16 @@ import { createRevenueChart } from './revenue-chart.js';
                 ['Esc', 'Zeichnen abbrechen · Auswahl aufheben · Vollbild verlassen'],
                 ['?', 'Diese Hilfe öffnen / schließen'],
             ];
-            const modal = el('div', { class: 'gp-help-backdrop', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Tastaturkürzel' });
+            const modal = el('dialog', { class: 'gp-help-backdrop', 'aria-label': 'Tastaturkürzel' });
             const card = el('div', { class: 'gp-help-card' });
             card.append(el('div', { class: 'gp-help-head' }, el('h3', {}, '⌨ Tastaturkürzel'), el('button', { class: 'gp-help-x', 'aria-label': 'Schließen', onclick: () => toggleShortcutHelp() }, icon('close', 16))));
             const list = el('div', { class: 'gp-help-list' });
             rows.forEach(([k, d]) => { list.append(el('kbd', { class: 'gp-help-k' }, k), el('span', { class: 'gp-help-d' }, d)); });
             card.append(list, el('div', { class: 'gp-help-foot' }, 'Werkzeuge liegen rechts in der Leiste · „Passen" zentriert den Plan.'));
             modal.append(card);
-            modal.addEventListener('click', (ev) => { if (ev.target === modal) toggleShortcutHelp(); });
             (root || document.body).append(modal);
             shortcutModal = modal;
+            openPlannerDialog(modal);
         }
 
         // ---- FE1/FE2: plan export. A dedicated, self-contained renderer (inline styles, white
@@ -10129,38 +10156,30 @@ import { createRevenueChart } from './revenue-chart.js';
         // Overlays als echte Dialoge fuehren: Rolle, Escape, Fokus hinein und beim
         // Schliessen zurueck zum Ausloeser (Hundert A11Y-74). Der Shortcut-Overlay
         // hatte die Rollen schon, aber keine Fokusfuehrung.
-        function wireDialog(modal, card) {
-            const prev = document.activeElement;
-            const onKey = (ev) => {
-                // Der Dialog kann verschwinden, OHNE dass close() lief — ein Routenwechsel
-                // leert #page und nimmt ihn mit. Der Capture-Listener am Dokument bliebe
-                // dann liegen und verschluckte jedes weitere Escape der Sitzung: weder der
-                // Planer-Shortcut noch die Befehlspalette kaemen je wieder dran, und jeder
-                // erneute Aufruf legte einen weiteren tauben Faenger obendrauf. Deshalb
-                // zuerst pruefen, ob der Dialog ueberhaupt noch im Dokument haengt — wenn
-                // nicht, sich selbst abmelden und das Ereignis unberuehrt weiterlaufen lassen.
-                if (!modal.isConnected) { document.removeEventListener('keydown', onKey, true); return; }
-                if (ev.key === 'Escape') { ev.stopPropagation(); close(); }
-            };
-            function close() {
-                document.removeEventListener('keydown', onKey, true);
+        function openPlannerDialog(modal) {
+            const trigger = document.activeElement;
+            const label = trigger?.getAttribute('aria-label');
+            const close = () => modal.close();
+            modal.addEventListener('close', () => {
                 modal.remove();
-                try { if (prev && prev.focus) prev.focus(); } catch { /* weg */ }
-            }
-            document.addEventListener('keydown', onKey, true);
+                if (!root.isConnected || document.querySelector('dialog[open]')) return;
+                if (trigger?.isConnected) trigger.focus();
+                else if (label) root.querySelector('[aria-label="' + CSS.escape(label) + '"]')?.focus();
+            }, { once: true });
             modal.addEventListener('click', (ev) => { if (ev.target === modal) close(); });
-            setTimeout(() => { const f = card.querySelector('button, [href], input, select, textarea'); if (f) f.focus(); }, 0);
+            modal.showModal();
+            modal.querySelector('button').focus();
             return close;
         }
         function openExportMenu() {
             const opts = [['PNG (Bild)', exportPlanPNG], ['PDF (Drucken)', exportPlanPDF], ['SVG (Vektor)', exportPlanSVG], ['DXF (CAD)', exportPlanDXF]];
-            const modal = el('div', { class: 'gp-help-backdrop', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Exportieren' });
+            const modal = el('dialog', { class: 'gp-help-backdrop', 'aria-label': 'Exportieren' });
             const card = el('div', { class: 'gp-help-card', style: 'max-width:320px' });
             const list = el('div', { style: 'display:flex;flex-direction:column;gap:.4rem;padding:16px 18px' });
             card.append(el('div', { class: 'gp-help-head' }, el('h3', { class: 'gp-help-title' }, icon('download', 16), ' Exportieren'), el('button', { class: 'gp-help-x', 'aria-label': 'Schließen', onclick: () => close() }, icon('close', 16))));
             opts.forEach(([lab, fn]) => list.append(el('button', { class: 'gp-tbtn', style: 'justify-content:flex-start', onclick: () => { close(); fn(); } }, lab)));
             card.append(list); modal.append(card); (root || document.body).append(modal);
-            const close = wireDialog(modal, card);
+            const close = openPlannerDialog(modal);
         }
 
         // ---- FE3: reusable wall-layout templates (the building shape), stored client-side. ----
@@ -10218,7 +10237,7 @@ import { createRevenueChart } from './revenue-chart.js';
         }
         async function openTemplateMenu() {
             await fetchTemplates();
-            const modal = el('div', { class: 'gp-help-backdrop', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Wand-Vorlagen' });
+            const modal = el('dialog', { class: 'gp-help-backdrop', 'aria-label': 'Wand-Vorlagen' });
             const card = el('div', { class: 'gp-help-card', style: 'max-width:380px' });
             card.append(el('div', { class: 'gp-help-head' }, el('h3', { class: 'gp-help-title' }, icon('layers', 16), ' Wand-Vorlagen'), el('button', { class: 'gp-help-x', 'aria-label': 'Schließen', onclick: () => close() }, icon('close', 16))));
             const body = el('div', { style: 'display:flex;flex-direction:column;gap:.45rem;padding:16px 18px' });
@@ -10231,11 +10250,11 @@ import { createRevenueChart } from './revenue-chart.js';
                 row.append(el('button', { class: 'gp-help-x', title: 'Löschen', 'aria-label': 'Vorlage löschen', onclick: async () => { await deleteTemplate(t); close(); openTemplateMenu(); } }, icon('trash', 15)));
                 body.append(row);
             });
-            // Wie das Exportmenue nebenan ueber wireDialog: Escape schliesst, der Fokus
+            // Wie das Exportmenue nebenan ueber openPlannerDialog: Escape schliesst, der Fokus
             // wandert hinein und beim Schliessen zurueck zum Ausloeser. Ohne das war der
             // eine Dialog tastaturbedienbar und der andere zwei Funktionen weiter nicht.
             card.append(body); modal.append(card); (root || document.body).append(modal);
-            const close = wireDialog(modal, card);
+            const close = openPlannerDialog(modal);
         }
         window.addEventListener('keydown', keyHandler);
         window.addEventListener('keyup', keyUpHandler);
@@ -13337,7 +13356,7 @@ import { createRevenueChart } from './revenue-chart.js';
     // Vorher lud diese Funktion /persons und /vehicles vollständig und filterte mit
     // .includes() — das kannte nur zwei Objektarten und verzieh keinen Vertipper.
     function openCommandPalette() {
-        if (!state.user || document.getElementById('cmdk')) return;
+        if (!state.user || modalIsOpen()) return;
         const opener = document.activeElement;
         const overlay = el('div', { id: 'cmdk', class: 'cmdk', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Suche' });
         // Combobox-Muster: der Fokus bleibt im Eingabefeld, die Auswahl wandert über
@@ -13955,7 +13974,7 @@ import { createRevenueChart } from './revenue-chart.js';
         if (!state.user || e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return;
         const t = e.target;
         if (t && t.closest && t.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]')) return;
-        if (document.querySelector('dialog[open]') || !$('#portal-view').hidden) return;
+        if (modalIsOpen() || !$('#portal-view').hidden) return;
         const route = parseHash().name;
         if (route === 'hall' || route === 'garage') return;
         const k = e.key === '?' ? '?' : (e.key || '').toLowerCase();

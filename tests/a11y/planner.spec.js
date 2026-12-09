@@ -39,14 +39,11 @@ test.afterEach(async () => {
   trash.length = 0;
 });
 
-test('planner: login → seed a hall via API → Garagenplaner shell renders cleanly', async ({ page, context }) => {
-  const errors = [];
-  page.on('pageerror', (e) => errors.push(String(e)));
-
+async function openSeededPlanner(page) {
   await login(page);
 
   // CSRF token the server set at login (double-submit cookie).
-  const cookies = await context.cookies();
+  const cookies = await page.context().cookies();
   const csrf = (cookies.find((c) => c.name === 'parkrr_csrf') || {}).value;
   expect(csrf, 'CSRF cookie present after login').toBeTruthy();
   const post = (url, data) =>
@@ -64,9 +61,13 @@ test('planner: login → seed a hall via API → Garagenplaner shell renders cle
 
   // Open the planner for that hall.
   await page.goto('/#/hall/' + hall.id);
-
-  // Core editor UI must mount: the mode switch, the toolbar and the plan SVG.
   await expect(page.getByRole('button', { name: 'Garagenplaner' })).toBeVisible({ timeout: 15000 });
+}
+
+test('planner: login → seed a hall via API → Garagenplaner shell renders cleanly', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  await openSeededPlanner(page);
   await expect(page.locator('.gp-toolbar')).toBeVisible();
   await expect(page.locator('svg.gp-floor')).toBeVisible();
 
@@ -132,7 +133,7 @@ test('measure tool: arm + two canvas clicks render a ruler with no errors (UX2 +
 });
 
 test('dxf import: PG.parseDXF reads a LINE entity in the browser (FE3)', async ({ page }) => {
-  await login(page);
+  await openSeededPlanner(page);
   const n = await page.evaluate(() => {
     const dxf = '0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n5\n21\n0\n0\nENDSEC\n0\nEOF\n';
     return window.PG && window.PG.parseDXF ? window.PG.parseDXF(dxf).polylines.length : -1;
@@ -169,7 +170,7 @@ test('auto-arrange: the button opens the confirm dialog (regression: event passe
 });
 
 test('auto-arrange: PG.packRects runs in-browser and packs overlap-free (FE1)', async ({ page }) => {
-  await login(page);
+  await openSeededPlanner(page);
   const r = await page.evaluate(() => {
     if (!window.PG || !window.PG.packRects) return { err: 'no packRects' };
     const dims = { 1: { w: 5, h: 2 }, 2: { w: 4, h: 2 }, 3: { w: 2, h: 1 }, 4: { w: 3, h: 2 } };
