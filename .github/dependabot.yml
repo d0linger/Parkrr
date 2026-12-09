@@ -1,11 +1,12 @@
 version: 2
 updates:
-  # Go modules
+  # Go modules of the application. The scanner modules below have entries of
+  # their own: in one group, Dependabot carried the application's
+  # golang.org/x/crypto bump into .github/tools/gosec as well, GitHub refused
+  # that pull request ("invalid or unauthorized changes", 2026-12-09), and with
+  # it every Go update of the application.
   - package-ecosystem: "gomod"
-    directories:
-      - "/"
-      - "/.github/tools/gosec"
-      - "/.github/tools/govulncheck"
+    directory: "/"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -20,6 +21,56 @@ updates:
     # Batch routine minor/patch bumps into one PR; majors stay individual.
     groups:
       go-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # The pinned scanner modules, one entry each, so a refused update of one
+  # holds back nothing else. Their `tool` directive marks every requirement
+  # indirect, so Dependabot sees the scanners themselves (gosec,
+  # golang.org/x/vuln) only with dependency-type "all".
+  - package-ecosystem: "gomod"
+    directory: "/.github/tools/gosec"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Europe/Vienna"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "go"
+    commit-message:
+      prefix: "gomod"
+    allow:
+      - dependency-type: "all"
+    groups:
+      gosec-tool:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "gomod"
+    directory: "/.github/tools/govulncheck"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Europe/Vienna"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "go"
+    commit-message:
+      prefix: "gomod"
+    allow:
+      - dependency-type: "all"
+    groups:
+      govulncheck-tool:
         patterns:
           - "*"
         update-types:
