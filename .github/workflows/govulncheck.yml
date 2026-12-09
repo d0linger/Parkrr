@@ -27,15 +27,15 @@ jobs:
           cache: true
           cache-dependency-path: |
             go.sum
-            .github/tools/gosec/go.sum
-            .github/tools/govulncheck/go.sum
+            tools/gosec/go.sum
+            tools/govulncheck/go.sum
 
       - name: Run govulncheck
         run: |
-          go -C .github/tools/govulncheck install -mod=readonly golang.org/x/vuln/cmd/govulncheck
+          go -C tools/govulncheck install -mod=readonly golang.org/x/vuln/cmd/govulncheck
           govulncheck ./...
 
       - name: Scan gosec dependencies
         # Nested tool modules are outside the application scan. Check every
         # imported package, including code paths not reached by the CLI.
-        run: govulncheck -C .github/tools/gosec -scan=package github.com/securego/gosec/v2/cmd/gosec
+        run: govulncheck -C tools/gosec -scan=package github.com/securego/gosec/v2/cmd/gosec

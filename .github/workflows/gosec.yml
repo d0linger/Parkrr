@@ -26,11 +26,11 @@ jobs:
           cache: true
           cache-dependency-path: |
             go.sum
-            .github/tools/gosec/go.sum
+            tools/gosec/go.sum
 
       - name: Build pinned gosec
         run: |
-          go -C .github/tools/gosec build -mod=readonly -o "${RUNNER_TEMP}/gosec" github.com/securego/gosec/v2/cmd/gosec
+          go -C tools/gosec build -mod=readonly -o "${RUNNER_TEMP}/gosec" github.com/securego/gosec/v2/cmd/gosec
           go version -m "${RUNNER_TEMP}/gosec"
 
       - name: Run gosec
@@ -40,4 +40,4 @@ jobs:
         # reviewed exceptions (G124 cookies, G120 bounded multipart) are handled
         # with inline #nosec annotations.
         run: |
-          "${RUNNER_TEMP}/gosec" -concurrency=2 -exclude-dir=.github -exclude=G706 ./...
+          "${RUNNER_TEMP}/gosec" -concurrency=2 -exclude-dir=.github -exclude-dir=tools -exclude=G706 ./...

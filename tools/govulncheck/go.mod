@@ -1,4 +1,4 @@
-module github.com/preining/parkrr/.github/tools/govulncheck
+module github.com/preining/parkrr/tools/govulncheck
 
 go 1.26.0
 
