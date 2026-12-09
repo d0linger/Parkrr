@@ -365,7 +365,7 @@ for the checks and hook installation.
 | `govulncheck.yml` | known vulnerabilities (also weekly) |
 | `deadcode.yml` | dead / unreachable code (fails on findings) |
 | `gitleaks.yml` | secret scanning of the git history (also weekly) |
-| `docker-publish.yml` | multi-arch image (amd64 + arm64) to **GHCR** |
+| `docker-publish.yml` | multi-arch images (amd64 + arm64) to **GHCR**: scanned, signed, released after approval |
 | `dependency-review.yml` | dependency review + module graph |
 
 **Dependabot** keeps Go modules, GitHub Actions and Docker base images up to date.

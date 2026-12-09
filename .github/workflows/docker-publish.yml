@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 # Least privilege at the workflow level: contents:read only. packages:write is
-# granted ONLY to the push-only publish job below, so a compromised action can
+# granted ONLY to the push-only release jobs below, so a compromised action can
 # never obtain registry-write during a pull_request run (finding SH-01).
 permissions:
   contents: read
@@ -19,12 +19,15 @@ env:
   # Keep generated build records local to the runner, not GitHub artifacts.
   DOCKER_BUILD_RECORD_UPLOAD: "false"
 
-# Serialize runs per ref: a newer push cancels an in-flight run, so a slower older
-# build can never overwrite a newer image tag, and superseded checks stop cleanly
-# instead of lingering to the timeout (finding H-10).
+# Pull requests, other branches and tags: a newer push cancels the run in flight,
+# so superseded checks stop cleanly instead of lingering to the timeout. On main
+# every commit gets its own group and is never cancelled, so no run stops halfway
+# through moving tags or while it waits for approval. The promote job serializes
+# the tag moves and refuses a commit main no longer points at, so an older build
+# can never overwrite a newer image tag (finding H-10).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   # Read-only validation on pull requests: build the multi-arch image WITHOUT
@@ -135,21 +138,33 @@ jobs:
           go -C .github/tools/govulncheck install -mod=readonly golang.org/x/vuln/cmd/govulncheck
           govulncheck ./...
 
-  # Publish on branch/tag pushes and manual dispatch only. This is the ONLY job
-  # that holds packages:write, and it never runs for a pull_request. It publishes
-  # ONLY after the gate above is green, so a failing commit can't replace the image.
-  publish:
-    name: Build & Push (linux/amd64, linux/arm64)
+  # The release runs in three jobs: build candidates, scan and sign them, then
+  # move the release tags after approval. Only these jobs hold packages:write,
+  # and none of them runs for a pull_request.
+  #
+  # 1. Candidates only. They are pushed under tags of this run, which no host
+  #    follows, and only after the gate above is green.
+  build:
+    name: Build release candidates
     if: github.event_name != 'pull_request' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)
     needs: gates
     runs-on: ubuntu-latest
+    # A cold multi-arch build (arm64 under emulation, cache evicted) takes far
+    # longer than the usual ~11 minutes; a timeout also skips the cache export.
+    timeout-minutes: 120
     permissions:
       contents: read
       packages: write
+    outputs:
+      repository: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}
+      app: ${{ steps.candidate.outputs.digest }}
+      db: ${{ steps.database.outputs.digest }}
+      metadata: ${{ steps.meta.outputs.json }}
     steps:
-      # A v* tag promotes the semver tags and `latest`. Publish a tag only when its
-      # commit is on the default branch, so a tag on any other commit (pushed, or
-      # picked for a manual dispatch) cannot release unreviewed source.
+      # A v* tag promotes the semver tags, and latest while main still points
+      # at it. Publish a tag only when its commit is on the default branch, so a
+      # tag on any other commit (pushed, or picked for a manual dispatch) cannot
+      # release unreviewed source.
       - name: Require release tags on the default branch
         if: github.ref_type == 'tag'
         shell: bash
@@ -251,6 +266,48 @@ jobs:
           tags: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}:db18-candidate-${{ github.run_id }}-${{ github.run_attempt }}
           labels: ${{ steps.meta.outputs.labels }}
 
+  # 2. One job per image and architecture. Each gates the pushed candidate
+  #    digest, keeps its evidence and signs what it checked. Nothing is rebuilt.
+  scan:
+    name: Scan and attest (${{ matrix.component }}, ${{ matrix.arch }})
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read # scripts/check-alpine-fixes.sh and the pinned govulncheck module
+      packages: write # stores the attestations next to the image
+      id-token: write # the Sigstore signing identity of this workflow
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [app, db]
+        arch: [amd64, arm64]
+    env:
+      REPOSITORY: ${{ needs.build.outputs.repository }}
+      DIGEST: ${{ needs.build.outputs[matrix.component] }}
+      COMPONENT: ${{ matrix.component }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # The Alpine check below runs the arm64 image itself, which needs
+      # emulation on this amd64 runner.
+      - name: Set up QEMU (for arm64 emulation)
+        if: matrix.arch == 'arm64'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+
+      # Docker, the scanner and the attestations read the registry sign-in from
+      # here, so the token is offered to ghcr.io only.
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Install pinned Trivy
         shell: bash
         run: |
@@ -265,86 +322,255 @@ jobs:
           tar -xzf "$RUNNER_TEMP/trivy.tar.gz" \
             -C "$RUNNER_TEMP/parkrr-trivy" trivy
 
-      - name: Scan both candidate digests on both architectures
+      - name: Gate the candidate and write its SBOM
+        id: platform
         shell: bash
-        env:
-          IMAGE_REF: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}@${{ steps.candidate.outputs.digest }}
-          DATABASE_REF: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}@${{ steps.database.outputs.digest }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/parkrr-release"
-          printf 'app=%s\ndb=%s\nrevision=%s\n' "$IMAGE_REF" "$DATABASE_REF" "$GITHUB_SHA" > "$RUNNER_TEMP/parkrr-release/images.txt"
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+          ref="$REPOSITORY@$DIGEST"
+          out="$RUNNER_TEMP/parkrr-release"
+          mkdir -p "$out"
+          # The SBOM describes one platform image, so it is attested to that
+          # image's digest inside the multi-arch index.
+          platform_digest=$(docker buildx imagetools inspect --raw "$ref" | jq -er --arg arch "$ARCH" '
+            [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch)] |
+            if length == 1 then .[0].digest else error("expected one linux/\($arch) image") end')
+          [[ $platform_digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$platform_digest" >> "$GITHUB_OUTPUT"
+          printf 'image=%s\nplatform=linux/%s\nplatform_digest=%s\nrevision=%s\n' \
+            "$ref" "$ARCH" "$platform_digest" "$GITHUB_SHA" > "$out/$COMPONENT-$ARCH-image.txt"
+          trivy="$RUNNER_TEMP/parkrr-trivy/trivy"
           status=0
-          for component in app db; do
-            ref="$IMAGE_REF"
-            if [[ "$component" == db ]]; then ref="$DATABASE_REF"; fi
-            for arch in amd64 arm64; do
-              report="$RUNNER_TEMP/parkrr-release/$component-$arch-packages.json"
-              "$RUNNER_TEMP/parkrr-trivy/trivy" image --image-src remote \
-                --platform "linux/$arch" --scanners vuln --list-all-pkgs \
-                --format json --output "$report" "$ref"
-              jq -e '[.Results[]?.Vulnerabilities[]? |
-                select((.FixedVersion // "") != "" and (.Severity == "HIGH" or .Severity == "CRITICAL"))] |
-                length == 0' "$report" >/dev/null || status=1
-              docker run --rm --interactive --platform "linux/$arch" --read-only --network none \
-                --entrypoint /bin/sh "$ref" -s -- "$component" < scripts/check-alpine-fixes.sh |
-                tee "$RUNNER_TEMP/parkrr-release/$component-$arch-version-checks.txt" || status=1
-            done
-          done
+          report="$out/$COMPONENT-$ARCH-packages.json"
+          "$trivy" image --image-src remote --platform "linux/$ARCH" --scanners vuln \
+            --list-all-pkgs --format json --output "$report" "$ref"
+          jq -e '[.Results[]?.Vulnerabilities[]? |
+            select((.FixedVersion // "") != "" and (.Severity == "HIGH" or .Severity == "CRITICAL"))] |
+            length == 0' "$report" >/dev/null || status=1
+          docker run --rm --interactive --platform "linux/$ARCH" --read-only --network none \
+            --entrypoint /bin/sh "$ref" -s -- "$COMPONENT" < scripts/check-alpine-fixes.sh |
+            tee "$out/$COMPONENT-$ARCH-version-checks.txt" || status=1
+          "$trivy" image --image-src remote --platform "linux/$ARCH" \
+            --format cyclonedx --output "$out/$COMPONENT-$ARCH-sbom.cdx.json" "$ref"
           exit "$status"
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        if: matrix.component == 'app'
         with:
           go-version-file: go.mod
 
-      - name: Verify the shipped Go binaries and OCI revisions
+      - name: Verify the shipped Go binary and OCI revision
+        if: matrix.component == 'app'
         shell: bash
-        env:
-          IMAGE_REF: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}@${{ steps.candidate.outputs.digest }}
         run: |
           set -euo pipefail
           go -C .github/tools/govulncheck install -mod=readonly golang.org/x/vuln/cmd/govulncheck
           expected_go=$(awk '$1 == "toolchain" {print $2}' go.mod)
-          for arch in amd64 arm64; do
-            docker pull --platform "linux/$arch" "$IMAGE_REF"
-            cid=$(docker create --platform "linux/$arch" "$IMAGE_REF")
-            trap 'docker rm -f "$cid" >/dev/null' EXIT
-            binary="$RUNNER_TEMP/parkrr-$arch"
-            docker cp "$cid:/app/parkrr" "$binary"
-            revision=$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$cid")
-            test "$revision" = "$GITHUB_SHA"
-            test "$(go version "$binary" | awk '{print $NF}')" = "$expected_go"
-            go version -m "$binary" > "$RUNNER_TEMP/parkrr-release/$arch-build.txt"
-            govulncheck -mode=binary "$binary" | tee "$RUNNER_TEMP/parkrr-release/$arch-go-advisories.txt"
-            docker rm "$cid" >/dev/null
-            trap - EXIT
-          done
+          out="$RUNNER_TEMP/parkrr-release"
+          ref="$REPOSITORY@$DIGEST"
+          docker pull --platform "linux/$ARCH" "$ref"
+          cid=$(docker create --platform "linux/$ARCH" "$ref")
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          binary="$RUNNER_TEMP/parkrr-$ARCH"
+          docker cp "$cid:/app/parkrr" "$binary"
+          revision=$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$cid")
+          test "$revision" = "$GITHUB_SHA"
+          test "$(go version "$binary" | awk '{print $NF}')" = "$expected_go"
+          go version -m "$binary" > "$out/$ARCH-build.txt"
+          govulncheck -mode=binary "$binary" | tee "$out/$ARCH-go-advisories.txt"
 
       - name: Retain release verification evidence
-        if: always() && steps.candidate.outcome == 'success'
+        if: always() && steps.platform.outcome != 'skipped'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-verification-${{ github.sha }}
+          # One name per attempt, so a re-run can upload again.
+          name: release-verification-${{ matrix.component }}-${{ matrix.arch }}-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/parkrr-release/
           if-no-files-found: error
           retention-days: 30
 
-      - name: Promote scanned digest to release tags
+      # Both attestations name the pushed digests, never a rebuild. The index
+      # covers both architectures, so its provenance is signed once per image.
+      - name: Sign build provenance for the image index
+        if: matrix.arch == 'amd64'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.REPOSITORY }}
+          subject-digest: ${{ env.DIGEST }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest the SBOM of this platform image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.REPOSITORY }}
+          subject-digest: ${{ steps.platform.outputs.digest }}
+          sbom-path: ${{ runner.temp }}/parkrr-release/${{ matrix.component }}-${{ matrix.arch }}-sbom.cdx.json
+          push-to-registry: true
+          create-storage-record: false
+
+  # 3. The release tags (main, latest, sha-<commit>, version tags, and their
+  #    db18- twins) move to the scanned and attested digests without a rebuild:
+  #    only after approval in the release environment, only when every other
+  #    check on the commit passed, and only while main still points at it.
+  promote:
+    name: Promote the verified digests
+    needs: [build, scan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    # One promotion at a time, never cancelled midway. GitHub keeps one pending
+    # job per group: if an older commit's promotion replaces a newer one waiting
+    # here, the older one stops at the main check below and says so, and a
+    # manual run on main promotes the newest commit.
+    concurrency:
+      group: parkrr-release-promotion
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+      checks: read
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          cache-binary: false
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The other workflows of this commit (CI, a11y, linters, secret scan …)
+      # run beside this one. A failed check stops the promotion; checks still
+      # running get up to 15 minutes. Dependabot's update jobs are not checks of
+      # this commit: they attach to whatever main points at when they run.
+      # A check counts as finished once it has a conclusion: GitHub has left a
+      # finished, successful check at status in_progress before (b2e1c84).
+      # filter=latest deduplicates only within one workflow run, so a failed
+      # check from an earlier run of this commit stays listed beside its passing
+      # rerun. Only the newest run per app and name counts, across all pages.
+      - name: Require every other check on this commit to pass
         shell: bash
         env:
-          IMAGE_REF: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}@${{ steps.candidate.outputs.digest }}
-          DATABASE_REF: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}@${{ steps.database.outputs.digest }}
-          METADATA_JSON: ${{ steps.meta.outputs.json }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tags=()
-          database_tags=()
-          while IFS= read -r tag; do
-            if [[ -n "$tag" ]]; then
-              tags+=(--tag "$tag")
-              database_tags+=(--tag "${tag%:*}:db18-${tag##*:}")
+          for _ in $(seq 30); do
+            checks=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?filter=latest&per_page=100" |
+              jq -r '[.[].check_runs[]] | group_by([.app.id, .name]) | map(max_by(.id)) | .[]
+                     | select(.name != "Promote the verified digests" and .name != "Dependabot")
+                     | "\(.conclusion // "running") \(.name)"')
+            failed=$(grep -vE '^(running|success|skipped|neutral) ' <<< "$checks" || true)
+            pending=$(grep -E '^running ' <<< "$checks" || true)
+            if [[ -n $failed ]]; then
+              echo "::error::Not promoted: checks on this commit did not pass."
+              printf '%s\n' "$failed"
+              exit 1
             fi
+            if [[ -z $pending ]]; then
+              echo "Every other check on $GITHUB_SHA passed."
+              exit 0
+            fi
+            printf 'Waiting for:\n%s\n' "$pending"
+            sleep 30
+          done
+          echo "::error::Not promoted: checks were still running after 15 minutes. Re-run this job once they finish."
+          printf '%s\n' "$pending"
+          exit 1
+
+      - name: Promote only what main still points at
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ needs.build.outputs.repository }}
+          APP_DIGEST: ${{ needs.build.outputs.app }}
+          DB_DIGEST: ${{ needs.build.outputs.db }}
+          METADATA_JSON: ${{ needs.build.outputs.metadata }}
+        run: |
+          set -euo pipefail
+          # A slow or late-approved run must not move latest and main back over
+          # a newer commit, so main is read again right before those tags move.
+          main_now=
+          main_is_here() {
+            main_now=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) ||
+              { echo "::error::Could not read main; nothing more was promoted."; exit 1; }
+            [[ $main_now == "$GITHUB_SHA" ]]
+          }
+          # A branch run stops before any tag moves. A v* tag run names its own
+          # commit, which the build job found on main: its version tags move
+          # either way, and latest (added by metadata-action for a stable
+          # version) only under the check further down.
+          if [[ $GITHUB_REF_TYPE != tag ]] && ! main_is_here; then
+            echo "::error::main has moved on to $main_now, so nothing was promoted. Approve the run of that commit, or run this workflow on main."
+            exit 1
+          fi
+          # A retag keeps the digest of an image index, which is what buildx
+          # pushed, and with it the attestations. Anything else would get a new
+          # digest, so both images are checked before any tag moves.
+          index='^application/vnd\.(oci\.image\.index\.v1|docker\.distribution\.manifest\.list\.v2)\+json$'
+          for digest in "$APP_DIGEST" "$DB_DIGEST"; do
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+            [[ $(docker buildx imagetools inspect "$REPOSITORY@$digest" --format '{{.Manifest.MediaType}}') =~ $index ]]
+          done
+          # The tag names come from docker/metadata-action in the build job.
+          # sha-<commit> and version tags name their commit; latest and main move.
+          fixed=()
+          moving=()
+          while IFS= read -r tag; do
+            [[ -n $tag ]] || continue
+            case ${tag##*:} in
+              latest | main) moving+=("${tag##*:}") ;;
+              *) fixed+=("${tag##*:}") ;;
+            esac
           done < <(jq -r '.tags[]' <<< "$METADATA_JSON")
-          ((${#tags[@]} > 0))
-          docker buildx imagetools create "${database_tags[@]}" "$DATABASE_REF"
-          docker buildx imagetools create "${tags[@]}" "$IMAGE_REF"
+          ((${#fixed[@]} + ${#moving[@]} > 0))
+          # retag PREFIX DIGEST NAME...: point each PREFIX+NAME at DIGEST, then
+          # read every one back.
+          retag() {
+            local prefix=$1 digest=$2 name
+            shift 2
+            (($# > 0)) || return 0
+            local args=()
+            for name in "$@"; do args+=(--tag "$REPOSITORY:$prefix$name"); done
+            docker buildx imagetools create "${args[@]}" "$REPOSITORY@$digest"
+            for name in "$@"; do
+              [[ $(docker buildx imagetools inspect "$REPOSITORY:$prefix$name" --format '{{.Manifest.Digest}}') == "$digest" ]]
+            done
+          }
+          retag db18- "$DB_DIGEST" "${fixed[@]}"
+          retag "" "$APP_DIGEST" "${fixed[@]}"
+          if ((${#moving[@]} > 0)) && ! main_is_here; then
+            if [[ $GITHUB_REF_TYPE == tag ]]; then
+              echo "::warning::main has moved on to $main_now, so latest stays where it is. The version tags of $GITHUB_REF_NAME are published."
+              moving=()
+            else
+              echo "::error::main has moved on to $main_now, so latest and main stay where they are. Approve the run of that commit, or run this workflow on main."
+              exit 1
+            fi
+          fi
+          retag db18- "$DB_DIGEST" "${moving[@]}"
+          retag "" "$APP_DIGEST" "${moving[@]}"
+          {
+            echo "### Released \`${GITHUB_SHA::7}\`"
+            echo
+            echo "Tags: \`${fixed[*]} ${moving[*]}\` (database: the same with the \`db18-\` prefix)."
+            echo
+            echo 'Pin a deployment to exactly these images:'
+            echo
+            echo '```'
+            echo "PARKRR_TAG=sha-$GITHUB_SHA@$APP_DIGEST"
+            echo "PARKRR_DB_TAG=db18-sha-$GITHUB_SHA@$DB_DIGEST"
+            echo '```'
+            echo
+            echo "Verify the signed provenance: \`gh attestation verify oci://$REPOSITORY@$APP_DIGEST --repo $GITHUB_REPOSITORY\`"
+            echo
+            echo "Check the host after the update: \`bash scripts/check-deployed-image.sh parkrr-app $REPOSITORY@$APP_DIGEST parkrr-db $REPOSITORY@$DB_DIGEST $GITHUB_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Sign out of the container registry
+        if: always()
+        run: docker logout ghcr.io

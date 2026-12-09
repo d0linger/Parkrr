@@ -60,11 +60,38 @@ Before users write to the new target, rollback means starting the retained old
 deployment with its original volume and credentials. After new writes, keep
 the new data and reconcile those transactions before any reversal.
 
-**Image promotion.** The GHCR job retains per-architecture package reports for
-the application and PostgreSQL, the app binary advisory report, and both
-candidate digests. Both images carry SBOMs. Database tags in the same repository
-use a `db18-` prefix. Pin `PARKRR_TAG` and `PARKRR_DB_TAG` to their respective
-tag and digest from the same release. For local builds refresh the base packages
+**Image promotion.** A push to `main`, or a `v*` tag on `main`, builds both
+images as candidates under tags no host follows. One job per image and
+architecture scans the pushed digest and keeps its evidence for 30 days: the
+package report, the Alpine version checks and, for the app, the binary
+advisory report. It then signs the build provenance of the image and attests a
+CycloneDX SBOM to each platform image. Tags move only after you approve the job
+*Promote the verified digests* in the `release` environment (Actions → the run →
+*Review deployments*). Until then `latest`, `main` and `db18-latest` stay on the
+previous release. The job also waits for every other check on the commit.
+Approve the newest run: a branch run reads `main` before it moves any tag, and
+every run reads it again before it moves `latest` and `main` of both images. A
+branch run whose commit is no longer the head of `main` stops at the first
+check and moves nothing. If `main` moves on between the two checks, the run has
+already published its `sha-` tags, which only name that commit, and stops
+before `latest`. A `v*` tag run always publishes its version tags, but moves
+`latest` only if the second check passes. The check is not atomic: if `main`
+moves on just after it, the run still moves `latest` to its own commit, and the
+newer run moves it forward once you approve that one. If an older run is still
+waiting for review, reject it; the newest run's request follows. If the newest
+run's promotion shows *cancelled*, an older run took its place in the queue:
+start the workflow again on `main` (Actions → *Docker (GHCR multi-arch image)*
+→ *Run workflow*). The app and database tags move in two registry operations.
+If the job fails between them, re-run it after fixing the cause: it moves both
+again. If `main` has moved on since, a re-run no longer moves `latest`;
+approve the newest run on `main` instead, or start the workflow there, and it
+moves both.
+Database tags in the same repository use a `db18-` prefix. The run summary
+lists `PARKRR_TAG` and `PARKRR_DB_TAG` with tag and digest from the same release.
+Pin both. Check the provenance with
+`gh attestation verify oci://ghcr.io/d0linger/parkrr@sha256:DIGEST --repo d0linger/Parkrr`.
+For an SBOM, add `--predicate-type https://cyclonedx.org/bom` and use the
+platform digest that `docker buildx imagetools inspect` lists. For local builds refresh the base packages
 with `docker compose build --pull --no-cache app db`. On the Compose host run
 `bash scripts/check-deployed-image.sh parkrr-app APP_REPO@sha256:DIGEST parkrr-db DB_REPO@sha256:DIGEST GIT_SHA`
 with Docker and jq available. This compares both running digests and revisions,
@@ -385,8 +412,10 @@ hardened more conservatively (it keeps the few capabilities its entrypoint needs
 
 ## Prebuilt image from GHCR
 
-`docker-publish.yml` publishes a multi-arch image to `ghcr.io/<owner>/parkrr` on
-every push to `main` (and for `v*` tags). Start without a local build:
+`docker-publish.yml` publishes a multi-arch image to `ghcr.io/<owner>/parkrr` for
+every push to `main` (and for `v*` tags) once the release is approved, see
+[image promotion](#database-roles-and-upgrades). A stack that follows `latest`
+changes only after that approval. Start without a local build:
 
 ```bash
 cp .env.example .env   # set the required values (admin password, session secret …)
