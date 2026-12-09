@@ -263,6 +263,7 @@ Notes on the YAML:
 - **Gate query tested** on today's release commit `b2e1c84`. It listed only the old publish job, still running then, and two failed **Dependabot** update jobs. Without the exclusion above those two would have blocked the promotion. Neither is a check of the release:
   - `docker_compose` has failed since 7 December: Dependabot looks up the local image name `parkrr-postgres` on Docker Hub.
   - `go_modules` has failed since #268 added `/.github/tools/govulncheck` to `dependabot.yml`: *dependency_file_not_supported* while opening its PR. It runs as one group across three directories, so it currently blocks all Go updates. Both are separate follow-ups, not part of this change.
+  - Later on 2026-12-09: with separate entries the application's update went through (#278), but both scanner entries were refused again. The scanner modules moved from `.github/tools/` to `tools/`.
 
 ## Repository settings (needed before the workflow lands)
 

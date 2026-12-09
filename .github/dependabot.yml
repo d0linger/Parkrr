@@ -1,10 +1,7 @@
 version: 2
 updates:
   # Go modules of the application. The scanner modules below have entries of
-  # their own: in one group, Dependabot carried the application's
-  # golang.org/x/crypto bump into .github/tools/gosec as well, GitHub refused
-  # that pull request ("invalid or unauthorized changes", 2026-12-09), and with
-  # it every Go update of the application.
+  # their own, so a refused update of one holds back nothing else.
   - package-ecosystem: "gomod"
     directory: "/"
     schedule:
@@ -27,12 +24,14 @@ updates:
           - "minor"
           - "patch"
 
-  # The pinned scanner modules, one entry each, so a refused update of one
-  # holds back nothing else. Their `tool` directive marks every requirement
+  # The pinned scanner modules. They live in tools/, not .github/tools/: GitHub
+  # refused every Dependabot pull request that changed a go.mod under .github/
+  # ("invalid or unauthorized changes", 2026-12-09), grouped with the
+  # application or on its own. Their `tool` directive marks every requirement
   # indirect, so Dependabot sees the scanners themselves (gosec,
   # golang.org/x/vuln) only with dependency-type "all".
   - package-ecosystem: "gomod"
-    directory: "/.github/tools/gosec"
+    directory: "/tools/gosec"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -55,7 +54,7 @@ updates:
           - "patch"
 
   - package-ecosystem: "gomod"
-    directory: "/.github/tools/govulncheck"
+    directory: "/tools/govulncheck"
     schedule:
       interval: "weekly"
       day: "monday"

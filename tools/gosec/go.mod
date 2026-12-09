@@ -1,4 +1,4 @@
-module github.com/preining/parkrr/.github/tools/gosec
+module github.com/preining/parkrr/tools/gosec
 
 go 1.26.0
 

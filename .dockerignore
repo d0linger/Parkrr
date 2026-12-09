@@ -1,5 +1,6 @@
 .git
 .github
+/tools
 .gitignore
 .dockerignore
 .env

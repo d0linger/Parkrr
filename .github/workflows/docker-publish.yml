@@ -135,7 +135,7 @@ jobs:
 
       - name: Run govulncheck
         run: |
-          go -C .github/tools/govulncheck install -mod=readonly golang.org/x/vuln/cmd/govulncheck
+          go -C tools/govulncheck install -mod=readonly golang.org/x/vuln/cmd/govulncheck
           govulncheck ./...
 
   # The release runs in three jobs: build candidates, scan and sign them, then
@@ -365,7 +365,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          go -C .github/tools/govulncheck install -mod=readonly golang.org/x/vuln/cmd/govulncheck
+          go -C tools/govulncheck install -mod=readonly golang.org/x/vuln/cmd/govulncheck
           expected_go=$(awk '$1 == "toolchain" {print $2}' go.mod)
           out="$RUNNER_TEMP/parkrr-release"
           ref="$REPOSITORY@$DIGEST"
