@@ -1,9 +1,9 @@
 package database
 
 import (
-	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -16,7 +16,24 @@ import (
 // an action introduced later ages out on the LONG window by default. Losing the
 // record of a change is far worse than keeping some noise.
 
+const retentionMigration = "migrations/094_maintenance_authority.sql"
+
+func retentionPolicy(t *testing.T, expression string) []string {
+	t.Helper()
+	sql, err := migrationFS.ReadFile(retentionMigration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := regexp.MustCompile(expression).FindStringSubmatch(string(sql))
+	if len(found) != 2 {
+		t.Fatalf("missing retention policy %s", expression)
+	}
+	return strings.Split(strings.ReplaceAll(found[1], "'", ""), ", ")
+}
+
 func TestAuditRetentionTiersAreDisjoint(t *testing.T) {
+	auditKeepForeverEntities := retentionPolicy(t, `entity NOT IN \(([^)]+)\)`)
+	auditShortLivedActions := retentionPolicy(t, `action IN \(([^)]+)\)`)
 	for _, a := range auditShortLivedActions {
 		if slices.Contains(auditKeepForeverEntities, a) {
 			t.Errorf("%q appears in both the short-lived actions and the keep-forever entities", a)
@@ -25,6 +42,7 @@ func TestAuditRetentionTiersAreDisjoint(t *testing.T) {
 }
 
 func TestKeepForeverCoversEveryRecordOfAccount(t *testing.T) {
+	auditKeepForeverEntities := retentionPolicy(t, `entity NOT IN \(([^)]+)\)`)
 	// Entities whose audit rows are (or explain) records of account under BAO §132.
 	// For a person-level charge the audit row is the only record that a period was
 	// paid, so dropping one of these silently destroys a payment proof.
@@ -36,6 +54,7 @@ func TestKeepForeverCoversEveryRecordOfAccount(t *testing.T) {
 }
 
 func TestShortTierIsOnlyAuthAndOpsNoise(t *testing.T) {
+	auditShortLivedActions := retentionPolicy(t, `action IN \(([^)]+)\)`)
 	// Every short-lived action must be justifiable as "no business transaction".
 	allowed := map[string]string{
 		"login":  "authentication event",
@@ -53,6 +72,7 @@ func TestShortTierIsOnlyAuthAndOpsNoise(t *testing.T) {
 }
 
 func TestSecurityRelevantActionsStayOnTheLongWindow(t *testing.T) {
+	auditShortLivedActions := retentionPolicy(t, `action IN \(([^)]+)\)`)
 	// These look like auth/ops at a glance but are exactly what an investigation
 	// needs years later, so they must NOT be in the short tier.
 	for _, a := range []string{
@@ -71,6 +91,7 @@ func TestSecurityRelevantActionsStayOnTheLongWindow(t *testing.T) {
 // the sole thing standing between the retention job and a record of account. This
 // pins that no action which can constitute one ever enters it.
 func TestShortTierCannotReachRecordsOfAccount(t *testing.T) {
+	auditShortLivedActions := retentionPolicy(t, `action IN \(([^)]+)\)`)
 	for _, a := range []string{"create", "update", "delete", "restore", "revoke", "security"} {
 		if slices.Contains(auditShortLivedActions, a) {
 			t.Fatalf("action %q can carry a record of account (invoice/payment/billing/flatrate/"+
@@ -93,21 +114,9 @@ func TestShortTierCannotReachRecordsOfAccount(t *testing.T) {
 //
 // A reviewer cannot see any of that by reading a DELETE, hence this guard.
 func TestAuditDeletesStayBatched(t *testing.T) {
-	src, err := os.ReadFile("database.go")
-	if err != nil {
-		t.Fatalf("read database.go: %v", err)
-	}
-	// Match to the end of the raw-string SQL literal, not to the first ")" — the
-	// first paren closes `ALL($2)`, well before the LIMIT this is looking for.
-	stmts := regexp.MustCompile("(?s)DELETE FROM audit_log.*?`").FindAllString(string(src), -1)
-	if len(stmts) == 0 {
-		t.Fatal("no DELETE against audit_log found — has PruneAuditLog been renamed or moved?")
-	}
-	for _, s := range stmts {
-		if !strings.Contains(s, "LIMIT") {
-			t.Errorf("unbounded DELETE against audit_log — it must delete in batches or it will\n"+
-				"silently stop making ANY progress once the backlog exceeds statement_timeout:\n%s", s)
-		}
+	batch := retentionPolicy(t, `LIMIT (\d+)`)
+	if batch[0] != strconv.Itoa(auditPruneBatch) {
+		t.Fatalf("database batch %s differs from worker batch %d", batch[0], auditPruneBatch)
 	}
 }
 
@@ -131,6 +140,7 @@ func TestAuditPruneBatchStaysWellInsideStatementTimeout(t *testing.T) {
 // action in internal/backup — would silently delete the answer to "when did the
 // nightly backups stop?" after one year, while everything still compiles.
 func TestBackupFailureActionKeepsTheLongWindow(t *testing.T) {
+	auditShortLivedActions := retentionPolicy(t, `action IN \(([^)]+)\)`)
 	if !slices.Contains(auditShortLivedActions, "backup") {
 		t.Error(`"backup" should stay short-lived: a successful nightly run a year ago is noise`)
 	}

@@ -65,7 +65,9 @@ function loadWorker(networkResponse, entries = new Map()) {
 test('install precaches without forcing activation over open tabs', async () => {
   const worker = loadWorker(() => response(''));
   await worker.install();
-  assert.ok(worker.precached.includes('/js/app.js'));
+  for (const module of ['app', 'api', 'route-modules', 'geometry', 'tax-review', 'tax-import', 'revenue-chart']) {
+    assert.ok(worker.precached.includes('/js/' + module + '.js'), module + ' is available to the offline shell');
+  }
 });
 
 function response(cacheControl) {

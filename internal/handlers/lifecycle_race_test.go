@@ -24,10 +24,22 @@ import (
 // reports whether the competitor already returned, which means it never waited.
 func waitLocked(t *testing.T, ctx context.Context, h *Handler, like string, finished func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	waitLockedOn(t, ctx, h.Pool, like, finished)
+}
+
+func waitLockedOn(t *testing.T, ctx context.Context, observer rowQuerier, like string, finished func() bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	for {
+		if tx, ok := observer.(pgx.Tx); ok {
+			// pg_stat_activity is cached for the transaction, even between statements.
+			if _, err := tx.Exec(ctx, "SELECT pg_stat_clear_snapshot()"); err != nil {
+				t.Fatal(err)
+			}
+		}
 		var waiting bool
-		if err := h.Pool.QueryRow(ctx, `SELECT EXISTS (
+		if err := observer.QueryRow(ctx, `SELECT EXISTS (
 			SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
 			   AND wait_event_type='Lock' AND query LIKE $1)`, like).Scan(&waiting); err != nil {
 			t.Fatal(err)
@@ -37,9 +49,6 @@ func waitLocked(t *testing.T, ctx context.Context, h *Handler, like string, fini
 		}
 		if finished() {
 			t.Fatalf("finished without waiting on the lock (%s)", like)
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("never waited on the lock (%s)", like)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

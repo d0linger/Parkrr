@@ -199,7 +199,8 @@ func TestDashboardForecastRouteIntegration(t *testing.T) {
 		text string
 	}{
 		{name: "forecast module", path: "/js/revenue-chart.js", text: "export function createRevenueChart"},
-		{name: "app module import", path: "/js/app.js", text: "./revenue-chart.js"},
+		{name: "app route loader", path: "/js/app.js", text: "./route-modules.js"},
+		{name: "deferred chart import", path: "/js/route-modules.js", text: "./revenue-chart.js"},
 		{name: "service worker shell", path: "/sw.js", text: "/js/revenue-chart.js"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -13,6 +13,7 @@ const openCharge = async page => {
   await page.goto(origin + '/#/finance');
   await page.getByRole('button', { name: '+ Position', exact: true }).click();
   await expect(page.locator('#modal')).toBeVisible();
+  await page.locator('#f_person_id').selectOption('1');
 };
 
 test('optional end date validates while collapsed, preserves values and submits recurring payload', async ({ page }) => {

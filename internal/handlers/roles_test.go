@@ -17,7 +17,7 @@ import (
 // (Planer, Übergaben) — aber ohne Beträge. Die Buchhaltung sieht sie unverändert.
 func TestHallStaffSeesNoAmounts(t *testing.T) {
 	h := testHandler(t)
-	pid, _, catID := seasonFixture(t, h, "")
+	pid, vehicleID, catID := seasonFixture(t, h, "")
 	as := func(role string) *http.Request {
 		r := httptest.NewRequest(http.MethodGet, "/api/vehicles?person_id="+strconv.FormatInt(pid, 10), nil)
 		return r.WithContext(auth.ContextWithUser(r.Context(), &models.User{ID: 1, Role: role}))
@@ -31,6 +31,29 @@ func TestHallStaffSeesNoAmounts(t *testing.T) {
 			t.Fatalf("%s: %d Gefährte (%s)", role, len(out), w.Body.String())
 		}
 		return out
+	}
+	for _, role := range []string{models.RoleHall, models.RoleAccounting} {
+		r := as(role)
+		r.SetPathValue("id", strconv.FormatInt(vehicleID, 10))
+		w := httptest.NewRecorder()
+		h.GetVehicle(w, r)
+		var got models.Vehicle
+		if err := json.Unmarshal(w.Body.Bytes(), &got); w.Code != http.StatusOK || err != nil {
+			t.Fatalf("vehicle detail for %s: %d %v", role, w.Code, err)
+		}
+		want := list(role)[0]
+		if got.ID != want.ID || got.Rate != want.Rate || got.AccruedCost != want.AccruedCost || got.EffectiveRate != want.EffectiveRate {
+			t.Fatalf("vehicle detail for %s differs from the list projection", role)
+		}
+	}
+	for id, status := range map[string]int{"invalid": http.StatusBadRequest, "9223372036854775807": http.StatusNotFound} {
+		r := as(models.RoleHall)
+		r.SetPathValue("id", id)
+		w := httptest.NewRecorder()
+		h.GetVehicle(w, r)
+		if w.Code != status {
+			t.Errorf("vehicle detail %q returned %d, want %d", id, w.Code, status)
+		}
 	}
 	if v := list(models.RoleAccounting)[0]; v.Rate != 60 || v.AccruedCost <= 0 {
 		t.Fatalf("Buchhaltung sieht die Beträge: rate %v accrued %v", v.Rate, v.AccruedCost)

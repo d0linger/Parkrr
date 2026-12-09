@@ -55,6 +55,20 @@ func cleanupMailRows(t *testing.T, h *Handler, ids ...int64) {
 	})
 }
 
+// A worker can record a failed delivery only after claiming its queued row.
+func failTestMailDelivery(t *testing.T, h *Handler, id int64) {
+	t.Helper()
+	result, err := h.Pool.Exec(t.Context(), `UPDATE mail_outbox SET status='sending',
+		attempts=attempts+1, claimed_at=now() WHERE id=$1 AND status='queued'`, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RowsAffected() != 1 {
+		t.Fatalf("mail %d was unavailable for the fixture delivery", id)
+	}
+	h.finishOutbox(t.Context(), id, "failed", "Test relay unavailable")
+}
+
 func TestInvoiceMailingsExcludesVehicleNotifications(t *testing.T) {
 	h := testHandler(t)
 	ctx := context.Background()
@@ -118,7 +132,7 @@ func TestOutboxRejectsInvoiceCanceledBeforeDelivery(t *testing.T) {
 			}
 			cleanupMailRows(t, h, id)
 			if retryFirst {
-				h.finishOutbox(ctx, id, "failed", "Test relay unavailable")
+				failTestMailDelivery(t, h, id)
 				if w := retryOutboxRequest(h, id); w.Code != http.StatusOK {
 					t.Fatalf("retry before cancellation: %d %s", w.Code, w.Body.String())
 				}
@@ -151,7 +165,7 @@ func TestRetryOutboxRejectsCanceledInvoiceAndStorno(t *testing.T) {
 		t.Fatal(err)
 	}
 	cleanupMailRows(t, h, originalMail)
-	h.finishOutbox(ctx, originalMail, "failed", "Test relay unavailable")
+	failTestMailDelivery(t, h, originalMail)
 	storno := cancelMailInvoice(t, h, iv.ID)
 	stornoMail, err := enqueueMail(ctx, h.Pool, outboxRow{Kind: "invoice", RefID: &storno.ID, PersonID: &pid,
 		Recipient: "canceled.retry@example.com", Subject: "Storno", Body: "Test"})
@@ -159,12 +173,12 @@ func TestRetryOutboxRejectsCanceledInvoiceAndStorno(t *testing.T) {
 		t.Fatal(err)
 	}
 	cleanupMailRows(t, h, stornoMail)
-	h.finishOutbox(ctx, stornoMail, "failed", "Test relay unavailable")
+	failTestMailDelivery(t, h, stornoMail)
 	for _, id := range []int64{originalMail, stornoMail} {
 		if w := retryOutboxRequest(h, id); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "storniert") {
 			t.Errorf("retry canceled document: %d %s", w.Code, w.Body.String())
 		}
-		if st, attempts, att, msg := outboxStatus(t, h, id); st != "failed" || attempts != 0 || att || msg != "Test relay unavailable" {
+		if st, attempts, att, msg := outboxStatus(t, h, id); st != "failed" || attempts != 1 || att || msg != "Test relay unavailable" {
 			t.Errorf("rejected retry changed stopped row: status=%s attempts=%d attachment=%v error=%q", st, attempts, att, msg)
 		}
 	}
@@ -180,7 +194,7 @@ func TestRetryOutboxRejectsCanceledInvoiceAndStorno(t *testing.T) {
 		t.Fatal(err)
 	}
 	cleanupMailRows(t, h, correctedMail)
-	h.finishOutbox(ctx, correctedMail, "failed", "Test relay unavailable")
+	failTestMailDelivery(t, h, correctedMail)
 	if w := retryOutboxRequest(h, correctedMail); w.Code != http.StatusOK {
 		t.Fatalf("retry corrected invoice: %d %s", w.Code, w.Body.String())
 	}

@@ -31,6 +31,7 @@ type waitlistEntry struct {
 	Status       string     `json:"status"`
 	PersonID     *int64     `json:"person_id"`
 	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
 type waitlistIn struct {
@@ -45,15 +46,17 @@ type waitlistIn struct {
 	Note        string   `json:"note"`
 	Consent     bool     `json:"consent"`
 	Status      string   `json:"status"`
+	// ExpectedUpdatedAt is the version an edit was based on (updated_at as loaded).
+	ExpectedUpdatedAt *time.Time `json:"expected_updated_at,omitempty"`
 }
 
 const waitlistCols = `w.id, w.name, w.email, w.phone, w.category_id, COALESCE(c.name, ''), w.length_m, w.width_m,
-	w.wanted_from, w.wanted_until, w.note, w.consent, w.status, w.person_id, w.created_at`
+	w.wanted_from, w.wanted_until, w.note, w.consent, w.status, w.person_id, w.created_at, w.updated_at`
 
 func scanWaitlist(row rowScanner) (waitlistEntry, error) {
 	var e waitlistEntry
 	err := row.Scan(&e.ID, &e.Name, &e.Email, &e.Phone, &e.CategoryID, &e.CategoryName, &e.LengthM, &e.WidthM,
-		&e.WantedFrom, &e.WantedUntil, &e.Note, &e.Consent, &e.Status, &e.PersonID, &e.CreatedAt)
+		&e.WantedFrom, &e.WantedUntil, &e.Note, &e.Consent, &e.Status, &e.PersonID, &e.CreatedAt, &e.UpdatedAt)
 	return e, err
 }
 
@@ -188,7 +191,15 @@ func (h *Handler) UpdateWaitlist(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, msg)
 		return
 	}
-	old, err := h.getWaitlist(r.Context(), h.Pool, id)
+	ctx := r.Context()
+	tx, err := h.Pool.Begin(ctx)
+	if err != nil {
+		serverError(w, r, "could not save", err)
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	old, err := scanWaitlist(tx.QueryRow(ctx, `SELECT `+waitlistCols+` FROM waitlist w
+		LEFT JOIN categories c ON c.id=w.category_id WHERE w.id=$1 FOR UPDATE OF w`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
@@ -197,11 +208,26 @@ func (h *Handler) UpdateWaitlist(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "query failed", err)
 		return
 	}
-	if _, err := h.Pool.Exec(r.Context(),
+	// A form resubmits the status it loaded. If the entry was converted meanwhile,
+	// that stale status would read as a reopen and detach the new customer. Reject
+	// an outdated version, and require a current one before detaching a conversion.
+	stale := pw.in.ExpectedUpdatedAt != nil && !pw.in.ExpectedUpdatedAt.Equal(old.UpdatedAt)
+	if stale || (old.PersonID != nil && pw.in.Status != "uebernommen" && pw.in.ExpectedUpdatedAt == nil) {
+		writeError(w, http.StatusConflict, "Der Eintrag wurde inzwischen geändert. Bitte neu laden und erneut speichern.")
+		return
+	}
+	personID := old.PersonID
+	if pw.in.Status != "uebernommen" {
+		personID = nil
+	} else if personID != nil && (pw.in.Name != old.Name || pw.in.Email != old.Email || pw.in.Phone != old.Phone) {
+		writeError(w, http.StatusConflict, "Kontaktdaten im Personenstamm ändern. Für einen neuen Interessenten einen neuen Wartelisteneintrag anlegen.")
+		return
+	}
+	if _, err := tx.Exec(ctx,
 		`UPDATE waitlist SET name=$2, email=$3, phone=$4, category_id=$5, length_m=$6, width_m=$7, wanted_from=$8,
-		        wanted_until=$9, note=$10, consent=$11, status=$12, updated_at=now() WHERE id=$1`,
+		        wanted_until=$9, note=$10, consent=$11, status=$12, person_id=$13, updated_at=now() WHERE id=$1`,
 		id, pw.in.Name, pw.in.Email, pw.in.Phone, pw.in.CategoryID, pw.in.LengthM, pw.in.WidthM, pw.from, pw.until,
-		pw.in.Note, pw.in.Consent, pw.in.Status); err != nil {
+		pw.in.Note, pw.in.Consent, pw.in.Status, personID); err != nil {
 		if isForeignKeyViolation(err) {
 			writeError(w, http.StatusBadRequest, "Tarif gibt es nicht")
 			return
@@ -215,12 +241,23 @@ func (h *Handler) UpdateWaitlist(w http.ResponseWriter, r *http.Request) {
 	if old.Name != pw.in.Name || old.Email != pw.in.Email || old.Phone != pw.in.Phone || old.Note != pw.in.Note {
 		summary += " (Kontaktdaten geändert)"
 	}
-	h.auditChange(r, "update", "waitlist", id, summary, diffFields(
-		map[string]any{"status": old.Status, "category_id": old.CategoryID, "length_m": old.LengthM, "width_m": old.WidthM,
+	if err := h.auditChangeTx(ctx, tx, r, "update", "waitlist", id, summary, diffFields(
+		map[string]any{"status": old.Status, "person_id": old.PersonID, "category_id": old.CategoryID, "length_m": old.LengthM, "width_m": old.WidthM,
 			"wanted_from": waitlistDay(old.WantedFrom), "wanted_until": waitlistDay(old.WantedUntil), "consent": old.Consent},
-		map[string]any{"status": pw.in.Status, "category_id": pw.in.CategoryID, "length_m": pw.in.LengthM, "width_m": pw.in.WidthM,
-			"wanted_from": waitlistDay(pw.from), "wanted_until": waitlistDay(pw.until), "consent": pw.in.Consent}))
-	e, _ := h.getWaitlist(r.Context(), h.Pool, id)
+		map[string]any{"status": pw.in.Status, "person_id": personID, "category_id": pw.in.CategoryID, "length_m": pw.in.LengthM, "width_m": pw.in.WidthM,
+			"wanted_from": waitlistDay(pw.from), "wanted_until": waitlistDay(pw.until), "consent": pw.in.Consent})); err != nil {
+		serverError(w, r, "could not record waitlist change", err)
+		return
+	}
+	e, err := h.getWaitlist(ctx, tx, id)
+	if err != nil {
+		serverError(w, r, "could not read waitlist change", err)
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		serverError(w, r, "could not save", err)
+		return
+	}
 	writeJSON(w, http.StatusOK, e)
 }
 
@@ -275,7 +312,7 @@ func (h *Handler) ConvertWaitlist(w http.ResponseWriter, r *http.Request) {
 			first, last, e.Email, e.Phone, strings.TrimSpace("Von der Warteliste übernommen. "+e.Note)).Scan(&pid); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(r.Context(), `UPDATE waitlist SET status='uebernommen', person_id=$2, updated_at=now() WHERE id=$1`, id, pid); err != nil {
+		if _, err := tx.Exec(r.Context(), `UPDATE waitlist SET status='uebernommen', person_id=$2, ownership_review_required=false, updated_at=now() WHERE id=$1`, id, pid); err != nil {
 			return err
 		}
 		return h.auditCreatedTx(r.Context(), tx, r, "person", pid, "Person aus der Warteliste angelegt", map[string]any{"waitlist_id": id})

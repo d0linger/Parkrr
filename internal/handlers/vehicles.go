@@ -765,6 +765,43 @@ func (h *Handler) UpdateVehiclePlanner(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// The migration backfill cannot establish who owned an older attachment.
+// A later attachment stays with its recorded owner after a vehicle transfer.
+const protectedVehicleAttachment = `(a.owner_person_id <> v.person_id OR (a.created_at > ` + recordedOwnerSince + `) IS NOT TRUE)`
+
+// Call while holding the owner's billing lock and the vehicle row lock.
+func (h *Handler) allowVehicleDeletion(w http.ResponseWriter, r *http.Request, tx pgx.Tx, id int64) bool {
+	if locked, err := h.refFinanciallyLocked(r.Context(), tx, "vehicle", id); err != nil {
+		serverError(w, r, "could not check vehicle settlement", err)
+		return false
+	} else if locked {
+		writeError(w, http.StatusConflict, "Fahrzeug ist Teil einer Rechnung oder Zahlung und kann nicht gelöscht werden.")
+		return false
+	}
+	// Migration 077 kept the settlement of vehicles marked paid before payments were
+	// recorded. No payment row refers to them, so the stored state is the evidence.
+	var paid bool
+	if err := tx.QueryRow(r.Context(), `SELECT paid FROM vehicles WHERE id=$1`, id).Scan(&paid); err != nil {
+		serverError(w, r, "could not check vehicle settlement", err)
+		return false
+	}
+	if paid {
+		writeError(w, http.StatusConflict, "Fahrzeug ist als bezahlt erfasst. Erst die Bezahlung zurücknehmen, dann löschen.")
+		return false
+	}
+	var protected bool
+	if err := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM attachments a
+		JOIN vehicles v ON v.id=a.vehicle_id WHERE v.id=$1 AND `+protectedVehicleAttachment+`)`, id).Scan(&protected); err != nil {
+		serverError(w, r, "could not check vehicle attachments", err)
+		return false
+	}
+	if protected {
+		writeError(w, http.StatusConflict, "Die Zuordnung von Gefährt-Anhängen ist ungeklärt oder verweist auf eine andere Person. Bitte vor dem Löschen prüfen.")
+		return false
+	}
+	return true
+}
+
 // DeleteVehicle removes a vehicle.
 func (h *Handler) DeleteVehicle(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
@@ -778,23 +815,10 @@ func (h *Handler) DeleteVehicle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
-	var lockedID int64
 	if !lockFinancialSource(w, r, tx, "vehicle", id, 0) {
 		return
 	}
-	if err := tx.QueryRow(r.Context(), `SELECT id FROM vehicles WHERE id=$1 FOR UPDATE`, id).Scan(&lockedID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "vehicle not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "could not delete vehicle")
-		return
-	}
-	if inv, ierr := h.refFinanciallyLocked(r.Context(), tx, "vehicle", id); ierr != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete vehicle")
-		return
-	} else if inv {
-		writeError(w, http.StatusConflict, "Fahrzeug ist Teil einer ausgestellten Rechnung und kann nicht gelöscht werden (Storno statt Löschen).")
+	if !h.allowVehicleDeletion(w, r, tx, id) {
 		return
 	}
 	// A Gefährt is master data: keep enough to identify it after the row is gone.
@@ -1449,12 +1473,30 @@ func (h *Handler) DuplicateVehicle(w http.ResponseWriter, r *http.Request) {
 	h.writeVehicle(w, r.Context(), newID, http.StatusCreated)
 }
 
+// GetVehicle returns one vehicle with the same projection as the list.
+func (h *Handler) GetVehicle(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	h.writeVehicleResponse(w, r.Context(), id, http.StatusOK, hallStaff(r))
+}
+
 // writeVehicle re-reads a single vehicle with joins and writes it as JSON,
 // including its flat-rate coverage fields so single-vehicle responses agree
 // with the list endpoints (paid-slider visibility depends on them).
 func (h *Handler) writeVehicle(w http.ResponseWriter, ctx context.Context, id int64, status int) {
+	h.writeVehicleResponse(w, ctx, id, status, false)
+}
+
+func (h *Handler) writeVehicleResponse(w http.ResponseWriter, ctx context.Context, id int64, status int, hideMoney bool) {
 	row := h.Pool.QueryRow(ctx, vehicleSelect+` WHERE v.id = $1`, id)
 	v, cat, err := scanVehicleRow(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "vehicle not found")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not load vehicle")
 		return
@@ -1473,6 +1515,9 @@ func (h *Handler) writeVehicle(w http.ResponseWriter, ctx context.Context, id in
 	if err := h.setVehicleInvoiceStatus(ctx, vs); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not load vehicle")
 		return
+	}
+	if hideMoney {
+		redactVehicleMoney(&vs[0])
 	}
 	writeJSON(w, status, vs[0])
 }
