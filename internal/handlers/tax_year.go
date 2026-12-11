@@ -358,6 +358,7 @@ func (h *Handler) TaxYearCSV(w http.ResponseWriter, r *http.Request) {
 			strconv.FormatInt(p.PersonID, 10), strconv.FormatInt(p.PropertyID, 10)})
 	}
 	writeCSVDownload(w, r, "einnahmen-"+strconv.Itoa(year), header, rows, h.now())
+	h.auditExport(r, "csv", "CSV-Export einnahmen-"+strconv.Itoa(year)+" ("+strconv.Itoa(len(rows))+" Zeilen)")
 }
 
 // taxKindText names what a payment settled, e.g. "Einstellplatz-Miete" or

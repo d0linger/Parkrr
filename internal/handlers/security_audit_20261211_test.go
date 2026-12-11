@@ -375,12 +375,21 @@ func TestErasureCoversArchivedVehiclesAndSurvivesRestore(t *testing.T) {
 	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET license_plate='W-PROBE1' WHERE id=$1`, vid); err != nil {
 		t.Fatal(err)
 	}
-	n, err := h.ReapplyErasures(ctx)
+	replay, err := h.ReapplyErasures(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n < 1 {
+	if replay.Persons < 1 {
 		t.Fatal("no erasure re-applied")
+	}
+	// A new person never receives an erased person's id again: the sequence is
+	// past the ledger, even if the restore had rewound it.
+	var next int64
+	if err := h.Pool.QueryRow(ctx, `SELECT nextval(pg_get_serial_sequence('persons','id'))`).Scan(&next); err != nil {
+		t.Fatal(err)
+	}
+	if next <= pid {
+		t.Fatalf("persons sequence at %d, not past erased id %d", next, pid)
 	}
 	var anonymized bool
 	var first, email string
@@ -459,5 +468,175 @@ func TestManualReminderLocksPersonAndOmitsAddressFromAudit(t *testing.T) {
 	}
 	if fake.calls != 1 {
 		t.Fatalf("mail sent to an anonymised person (calls=%d)", fake.calls)
+	}
+}
+
+// A made-up user name "kd|<name>" fills its own bucket, not the bucket of the
+// real account's known browser.
+func TestKnownDeviceBucketCannotBeFilledByPrefixedName(t *testing.T) {
+	f := newAuthFixture(t)
+	f.ah.UserLimiter = auth.NewStickyLoginLimiter(2, time.Minute, time.Minute)
+	const name, password = "prefix-target-integration", "correct-horse-battery"
+	f.createUser(t, name, password)
+	login := func(user, pw, ip string, cookie *http.Cookie) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(loginRequest{Username: user, Password: pw})
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = ip + ":40000"
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		f.ah.Login(rec, req)
+		return rec
+	}
+	for i := 0; i < 4; i++ {
+		login("kd|"+name, "wrong-password", fmt.Sprintf("198.51.100.%d", 20+i), nil)
+	}
+	cookieRec := httptest.NewRecorder()
+	f.mgr.SetKnownDevice(cookieRec, httptest.NewRequest(http.MethodPost, "/api/auth/login", nil), name)
+	var kd *http.Cookie
+	for _, c := range cookieRec.Result().Cookies() {
+		if c.Name == auth.KnownDeviceCookie {
+			kd = c
+		}
+	}
+	if rec := login(name, password, "203.0.113.9", kd); rec.Code != http.StatusOK {
+		t.Fatalf("known browser locked out through the kd| name: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := accountThrottleKey("KD|Anna", false); got != "u|kd|anna" {
+		t.Fatalf("prefixed name not escaped: %q", got)
+	}
+	if accountThrottleKey("anna", false) != "anna" || accountThrottleKey("anna", true) != "kd|anna" {
+		t.Fatal("ordinary or known-device key changed")
+	}
+}
+
+// Deleting a person would cascade the accepted contract PDF away.
+func TestDeletePersonKeepsAcceptedContract(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	pid := createIntegrationPerson(t, h)
+	pids := strconv.FormatInt(pid, 10)
+	pdf := []byte("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF")
+	rec := uploadAttachment(t, h, "/api/persons/"+pids+"/attachments", pids, "vertrag-angenommen.pdf", pdf)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload: %d %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		ID int64 `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+	var tplID int64
+	version := int(time.Now().UnixNano()%1_000_000_000) + 1
+	if err := h.Pool.QueryRow(ctx,
+		`INSERT INTO contract_templates (version, title, body) VALUES ($1, 'Probe', 'Text') RETURNING id`, version).Scan(&tplID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = h.Pool.Exec(context.Background(), `DELETE FROM contract_acceptances WHERE template_id=$1`, tplID)
+		_, _ = h.Pool.Exec(context.Background(), `DELETE FROM contract_templates WHERE id=$1`, tplID)
+	})
+	if _, err := h.Pool.Exec(ctx,
+		`INSERT INTO contract_acceptances (person_id, template_id, via, attachment_id) VALUES ($1,$2,'portal',$3)`,
+		pid, tplID, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodDelete, "/api/persons/"+pids, nil)
+	req.SetPathValue("id", pids)
+	w := httptest.NewRecorder()
+	h.DeletePerson(w, req)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "anonymisieren") {
+		t.Fatalf("person with accepted contract deleted: %d %s", w.Code, w.Body.String())
+	}
+	var kept bool
+	if err := h.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM attachments WHERE id=$1)`, created.ID).Scan(&kept); err != nil || !kept {
+		t.Fatalf("contract PDF gone: %v %v", kept, err)
+	}
+}
+
+// End-date edits may add new periods but not reprice a settled one.
+func TestEndDateRepricesPaidPeriod(t *testing.T) {
+	d := func(s string) *time.Time {
+		v, err := time.Parse("2006-01-02", s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &v
+	}
+	paid := []string{"2026-08", "2026-09"}
+	cases := []struct {
+		name         string
+		oldEnd, newE *time.Time
+		want         bool
+	}{
+		{"lengthen paid partial period", d("2026-09-15"), d("2026-09-30"), true},
+		{"open a paid partial period", d("2026-09-15"), nil, true},
+		{"cut into a paid period", d("2026-09-30"), d("2026-09-20"), true},
+		{"drop a paid period", d("2026-09-30"), d("2026-08-31"), true},
+		{"extend past a fully paid period", d("2026-09-30"), d("2026-12-31"), false},
+		{"open-ended after a full paid period", d("2026-09-30"), nil, false},
+		{"unchanged", d("2026-09-15"), d("2026-09-15"), false},
+	}
+	for _, c := range cases {
+		if got := endDateRepricesPaidPeriod(c.oldEnd, c.newE, "monthly", paid); got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+	if endDateRepricesPaidPeriod(d("2026-09-15"), d("2026-09-30"), "monthly", nil) {
+		t.Error("no paid period, still refused")
+	}
+}
+
+// A vehicle archived after its owner's erasure loses its identifiers too.
+func TestVehicleArchivedAfterErasureIsScrubbed(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	pid := createIntegrationPerson(t, h)
+	pids := strconv.FormatInt(pid, 10)
+	vid := mkStoredVehicle(t, h, pid, 30, firstOfMonthMonthsAgo(6).Format("2006-01-02"))
+	if _, err := h.Pool.Exec(ctx,
+		`UPDATE vehicles SET label='Wohnwagen Spät', license_plate='W-LATE1', notes='Plane links' WHERE id=$1`, vid); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = h.Pool.Exec(context.Background(), `DELETE FROM parkrr_control.erasures WHERE person_id=$1`, pid)
+	})
+	if w := callJSON(h, h.AnonymizePerson, http.MethodPost, "/api/persons/"+pids+"/anonymize", pids, nil); w.Code != http.StatusOK {
+		t.Fatalf("anonymize: %d %s", w.Code, w.Body.String())
+	}
+	var plate string
+	if err := h.Pool.QueryRow(ctx, `SELECT license_plate FROM vehicles WHERE id=$1`, vid).Scan(&plate); err != nil {
+		t.Fatal(err)
+	}
+	if plate != "W-LATE1" {
+		t.Fatalf("active vehicle lost its plate: %q", plate)
+	}
+	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET archived=true WHERE id=$1`, vid); err != nil {
+		t.Fatal(err)
+	}
+	var label, notes string
+	if err := h.Pool.QueryRow(ctx, `SELECT label, license_plate, notes FROM vehicles WHERE id=$1`, vid).Scan(&label, &plate, &notes); err != nil {
+		t.Fatal(err)
+	}
+	if label != "Anonymisiert" || plate != "" || notes != "" {
+		t.Fatalf("vehicle archived after the erasure kept identifiers: %q %q %q", label, plate, notes)
+	}
+}
+
+// A feed request whose session was revoked meanwhile cannot recreate the feed.
+func TestCalendarFeedCreateNeedsLiveSession(t *testing.T) {
+	f := newAuthFixture(t)
+	uid := f.createUser(t, "feed-session-integration", "feed-password-2")
+	req := httptest.NewRequest(http.MethodPost, "/api/calendar/feed", nil)
+	req.AddCookie(&http.Cookie{Name: auth.SessionCookie, Value: "revoked-session-token"})
+	req = req.WithContext(auth.ContextWithUser(req.Context(), &models.User{ID: uid, Username: "feed-session-integration", Role: models.RoleEditor}))
+	w := httptest.NewRecorder()
+	f.h.CalendarFeedCreate(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("feed created for an ended session: %d %s", w.Code, w.Body.String())
+	}
+	if feedCount(t, f.h, uid) != 0 {
+		t.Fatal("feed row written for an ended session")
 	}
 }

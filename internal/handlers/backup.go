@@ -375,7 +375,12 @@ func (h *Handler) BackupDownloadFile(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, no-store")
-	h.audit(r, "export", "backup", 0, "Sicherung heruntergeladen: "+name)
+	// A HEAD or a conditional request (304) sends no archive: only a GET that
+	// serves the file is recorded. The entry is written before the transfer, so
+	// it names the request, not a completed download.
+	if r.Method == http.MethodGet && r.Header.Get("If-None-Match") == "" && r.Header.Get("If-Modified-Since") == "" {
+		h.auditExport(r, "backup", "Download der Sicherung angefordert: "+name)
+	}
 	http.ServeContent(w, r, name, info.ModTime(), f)
 }
 
@@ -718,7 +723,9 @@ func (h *Handler) BackupS3Download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer os.Remove(path)
-	h.audit(r, "export", "backup", 0, "Sicherung aus S3 heruntergeladen: "+name)
+	if r.Method == http.MethodGet && r.Header.Get("If-None-Match") == "" && r.Header.Get("If-Modified-Since") == "" {
+		h.auditExport(r, "backup", "Download der Sicherung aus S3 angefordert: "+name)
+	}
 	if err := streamBackupFile(w, r, name, path); err != nil {
 		slog.Error("backup: stream S3 archive failed", "err", err)
 	}

@@ -122,6 +122,9 @@ func hashToken(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// SessionTokenHash is the stored form (sessions.token) of a raw session cookie.
+func SessionTokenHash(raw string) string { return hashToken(raw) }
+
 // SetTrustedProxyCIDRs parses and stores the CIDRs whose members are allowed to
 // set forwarded headers. Only consulted when trustProxy is enabled. An invalid
 // CIDR is a configuration error and aborts startup (fail-closed).

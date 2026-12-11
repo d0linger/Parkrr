@@ -265,7 +265,11 @@ func (h *Handler) DeleteAttachment(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, pgx.ErrNoRows) {
 			var accepted bool
 			if qerr := h.Pool.QueryRow(r.Context(),
-				`SELECT EXISTS (SELECT 1 FROM contract_acceptances WHERE attachment_id=$1)`, id).Scan(&accepted); qerr == nil && accepted {
+				`SELECT EXISTS (SELECT 1 FROM contract_acceptances WHERE attachment_id=$1)`, id).Scan(&accepted); qerr != nil {
+				serverError(w, r, "could not check contract acceptance", qerr)
+				return
+			}
+			if accepted {
 				writeError(w, http.StatusConflict, "Dieses Dokument belegt eine Vertragsannahme und bleibt erhalten. Nur ein Admin kann es löschen.")
 				return
 			}

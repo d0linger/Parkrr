@@ -203,7 +203,7 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 
 	// Ab hier in EINER Transaktion auf conn: Person (FOR SHARE) und Rechnung (FOR NO
 	// KEY UPDATE) werden gesperrt und erst UNTER der Sperre noch einmal gelesen. Eine
-	// Anonymisierung, Adressänderung oder ein Storno, die nach dem ersten Lesen
+	// Anonymisierung, eine Änderung der Adresse oder ein Storno, die nach dem ersten Lesen
 	// committeten, sind damit gesehen; eine, die danach kommt, wartet, bis Versand und
 	// Eintrag stehen (dasselbe Muster wie holdRecipient in der Warteschlange). Die
 	// Transaktion hängt nicht am Context des Aufrufers: ist die Mail draußen, muss ihr

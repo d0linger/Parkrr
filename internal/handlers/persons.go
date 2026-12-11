@@ -284,6 +284,7 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 	errPayments := errors.New("recorded payments")
 	errLoans := errors.New("open access loans")
 	errProtectedAttachment := errors.New("protected vehicle attachment")
+	errAcceptedContract := errors.New("accepted contract evidence")
 	err := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
 		var lockedID int64
 		if e := tx.QueryRow(r.Context(), `SELECT id FROM persons WHERE id=$1 FOR UPDATE`, id).
@@ -318,6 +319,18 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 		if protected {
 			return errProtectedAttachment
 		}
+		// The stamped PDF of an accepted contract is the evidence of the acceptance
+		// (Art. 17(3)(e) GDPR). Deleting the person would cascade it away together
+		// with the acceptance; anonymisation keeps it. An admin who has decided to
+		// drop the evidence deletes the PDF first, then the person.
+		var accepted bool
+		if e := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM contract_acceptances
+			WHERE person_id=$1 AND attachment_id IS NOT NULL)`, id).Scan(&accepted); e != nil {
+			return e
+		}
+		if accepted {
+			return errAcceptedContract
+		}
 		if e := anonymizeUnlinkedTraces(r.Context(), tx, id); e != nil {
 			return e
 		}
@@ -336,6 +349,10 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, errLoans) {
 			writeError(w, http.StatusConflict, "Person hat noch Zugangsmittel: "+openLoans+". Erst zurücknehmen.")
+			return
+		}
+		if errors.Is(err, errAcceptedContract) {
+			writeError(w, http.StatusConflict, "Die Person hat einen Vertrag angenommen; das Vertrags-PDF ist der Nachweis und bleibt erhalten. Bitte anonymisieren statt löschen.")
 			return
 		}
 		if errors.Is(err, errProtectedAttachment) {
@@ -366,21 +383,21 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 // ledger (parkrr_control.erasures) and reports how many legacy signatures and
 // attachments need a manual review. pgx.ErrNoRows means "no such person or already
 // anonymized".
-func anonymizePersonTx(ctx context.Context, tx pgx.Tx, id int64) (wasAnon bool, signatures, attachments int, err error) {
+func anonymizePersonTx(ctx context.Context, tx pgx.Tx, id int64) (signatures, attachments int, err error) {
+	var updated int64
 	if e := tx.QueryRow(ctx,
-		`WITH prev AS (SELECT anonymized FROM persons WHERE id=$1)
-		 UPDATE persons
+		`UPDATE persons
 		    SET first_name = 'Anonymisiert', last_name = '#' || id,
 		        email = '', phone = '', address = '', notes = '',
 		        anonymized = TRUE, updated_at = now()
 		  WHERE id = $1 AND NOT anonymized
-		  RETURNING (SELECT anonymized FROM prev)`, id).
-		Scan(&wasAnon); e != nil {
-		return false, 0, 0, e
+		  RETURNING id`, id).
+		Scan(&updated); e != nil {
+		return 0, 0, e
 	}
 	if _, e := tx.Exec(ctx,
 		`UPDATE self_service_tokens SET revoked = TRUE WHERE person_id = $1 AND NOT revoked`, id); e != nil {
-		return false, 0, 0, e
+		return 0, 0, e
 	}
 	// Die Löschung muss JEDE Tabelle erreichen, in der Personenbezug liegt — sonst
 	// ist sie keine. Die vier folgenden sind mit dem Verbesserungsprogramm dazu-
@@ -388,10 +405,10 @@ func anonymizePersonTx(ctx context.Context, tx pgx.Tx, id int64) (wasAnon bool, 
 	// der Person, überleben also auch ein DELETE (siehe DeletePerson).
 	//
 	if e := anonymizeUnlinkedTraces(ctx, tx, id); e != nil {
-		return false, 0, 0, e
+		return 0, 0, e
 	}
 	if e := anonymizeArchivedVehicles(ctx, tx, id); e != nil {
-		return false, 0, 0, e
+		return 0, 0, e
 	}
 	// portal_requests: die payload trägt bei contact_update die GEWÜNSCHTE neue
 	// Adresse im Klartext — also genau die Daten, die hier verschwinden sollen. Die
@@ -399,7 +416,7 @@ func anonymizePersonTx(ctx context.Context, tx pgx.Tx, id int64) (wasAnon bool, 
 	if _, e := tx.Exec(ctx,
 		`UPDATE portal_requests SET payload = '{}'::jsonb
 		  WHERE person_id = $1 AND payload <> '{}'::jsonb`, id); e != nil {
-		return false, 0, 0, e
+		return 0, 0, e
 	}
 	// attachments: Verträge, Typenscheine, Gutachten — Dokumente ÜBER die Person.
 	// Anders als das Übergabeprotokoll sind sie kein Beleg über die Sache, sondern
@@ -415,14 +432,14 @@ func anonymizePersonTx(ctx context.Context, tx pgx.Tx, id int64) (wasAnon bool, 
 		`DELETE FROM attachments WHERE id IN (SELECT id FROM `+recordedAttachments+` a
 		  WHERE `+attachmentBelongsToPerson+`
 		    AND NOT EXISTS (SELECT 1 FROM contract_acceptances ca WHERE ca.attachment_id = a.id))`, id); e != nil {
-		return false, 0, 0, e
+		return 0, 0, e
 	}
 	// Übergabeprotokolle sind seit Migration 051 unveränderlich. SET LOCAL öffnet
 	// den ENGEN Schalter aus 056, der ausschließlich signer_name und signature
 	// freigibt — nicht parkrr.purge, der jede Unveränderlichkeit aushebeln würde.
 	// LOCAL heißt: nur in dieser Transaktion, sie endet mit ihr.
 	if _, e := tx.Exec(ctx, `SET LOCAL parkrr.anonymize = 'on'`); e != nil {
-		return false, 0, 0, e
+		return 0, 0, e
 	}
 	// Der Beleg BLEIBT ein Beleg: Richtung, Datum, Zustandsnotizen und der Bezug
 	// zum Gefährt sind der Nachweis über die Sache, nicht über die Person, und
@@ -433,7 +450,7 @@ func anonymizePersonTx(ctx context.Context, tx pgx.Tx, id int64) (wasAnon bool, 
 		    SET signer_name = 'Anonymisiert', signature = NULL
 		  WHERE person_id = $1 AND created_at > `+recordedOwnerSince+`
 		    AND (signer_name <> 'Anonymisiert' OR signature IS NOT NULL)`, id); e != nil {
-		return false, 0, 0, e
+		return 0, 0, e
 	}
 	// Legacy snapshots may identify the upgrade-day owner only. Count records
 	// associated with either the snapshot or the person's current vehicle for review.
@@ -444,12 +461,12 @@ func anonymizePersonTx(ctx context.Context, tx pgx.Tx, id int64) (wasAnon bool, 
 		(SELECT count(*) FROM attachments a JOIN vehicles v ON v.id=a.vehicle_id
 		  WHERE (a.owner_person_id=$1 OR v.person_id=$1) AND (a.created_at > `+recordedOwnerSince+`) IS NOT TRUE)`, id).
 		Scan(&signatures, &attachments); e != nil {
-		return false, 0, 0, e
+		return 0, 0, e
 	}
 	if e := recordErasure(ctx, tx, id); e != nil {
-		return false, 0, 0, e
+		return 0, 0, e
 	}
-	return wasAnon, signatures, attachments, nil
+	return signatures, attachments, nil
 }
 
 // recordErasure notes an anonymisation or deletion in the restore-proof ledger
@@ -461,13 +478,17 @@ func recordErasure(ctx context.Context, tx pgx.Tx, personID int64) error {
 }
 
 // anonymizeArchivedVehicles blanks the identifiers of the person's ARCHIVED
-// vehicles (label, licence plate, notes), removes their gallery photos and empties
-// the free-text notes of their history entries recorded while the person owned
-// them. Active vehicles keep label and plate: they still stand in the hall and the
-// staff must recognise them. Invoices keep their frozen texts (BAO §132), and
+// vehicles (label, license plate, notes), removes their gallery photos and empties
+// the free-text notes of history entries recorded while the person owned a vehicle
+// that is archived now, whoever owns it today. Active vehicles keep label and
+// plate: they still stand in the hall and the staff must recognize them. A vehicle
+// archived after the erasure is scrubbed by the trigger of migration 096. Invoices keep their frozen texts (BAO §132), and
 // handover protocols and their photos stay as the record about the vehicle.
 func anonymizeArchivedVehicles(ctx context.Context, tx pgx.Tx, personID int64) error {
-	const archived = `(SELECT id FROM vehicles WHERE person_id = $1 AND archived)`
+	// History notes and photos carry the owner recorded when they were written
+	// (migration 090): match on that, with the vehicle archived now. A note of a
+	// former owner of a vehicle that changed hands is erased with that owner.
+	const archived = `(SELECT id FROM vehicles WHERE archived)`
 	for _, q := range []string{
 		`UPDATE vehicles SET label = 'Anonymisiert', license_plate = '', notes = '', updated_at = now()
 		  WHERE person_id = $1 AND archived
@@ -525,7 +546,7 @@ func (h *Handler) AnonymizePerson(w http.ResponseWriter, r *http.Request) {
 	var retained retainedLegacy
 	txErr := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
 		var e error
-		if _, retained.Signatures, retained.Attachments, e = anonymizePersonTx(r.Context(), tx, id); e != nil {
+		if retained.Signatures, retained.Attachments, e = anonymizePersonTx(r.Context(), tx, id); e != nil {
 			return e
 		}
 		summary := "Personendaten anonymisiert (DSGVO Art. 17) — Belege bleiben aufbewahrungspflichtig erhalten"

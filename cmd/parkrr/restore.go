@@ -82,46 +82,50 @@ func runRestore(args []string) int {
 		return 1
 	}
 	defer pool.Close()
+	// The guard reference is what THIS release defines: bring the current
+	// database to its schema first. A database too broken to migrate cannot serve
+	// as the reference; restore into an empty database instead.
+	if err := database.Migrate(ctx, pool); err != nil {
+		fmt.Fprintln(os.Stderr, "restore refused: the current database could not be brought to this release's schema, "+
+			"which the restore needs as its reference (restore into an empty database instead):", err)
+		return 1
+	}
 	// Links revoked after the snapshot must stay revoked (see handlers.LiveLinks).
 	// The pruning runs inside the restore transaction: if anything later fails or
 	// the process dies, the committed restore already carries it, and a retry that
 	// finds the restore uncommitted captures the original state again.
 	live := handlers.CaptureLiveLinks(ctx, pool)
-	guards := database.CaptureGuards(ctx, pool)
-	if err := backup.RestoreFileThen(ctx, cfg.MaintenanceDatabaseURL, file, cfg.BackupKey, live.RestoreEpilogue()); err != nil {
+	guards, err := database.CaptureGuards(ctx, pool)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "restore refused: could not record the guard reference:", err)
+		return 1
+	}
+	// The reference and the mark that the replacement committed live in
+	// parkrr_control. If this process stops after the commit, the next start of
+	// the application finishes the repair before it serves (resumeCLIRestoreRepairs).
+	repairID := "cli-" + time.Now().UTC().Format("20060102T150405.000000000Z")
+	if err := database.BeginRestoreRepair(ctx, pool, repairID, guards); err != nil {
+		fmt.Fprintln(os.Stderr, "restore refused:", err)
+		return 1
+	}
+	if err := backup.RestoreFileThen(ctx, cfg.MaintenanceDatabaseURL, file, cfg.BackupKey,
+		live.RestoreEpilogue()+"\n"+database.RestoreCommitStatement(repairID)); err != nil {
 		fmt.Fprintln(os.Stderr, "restore failed:", err)
+		if ferr := database.FinishRestoreRepair(context.Background(), pool, repairID); ferr != nil {
+			fmt.Fprintln(os.Stderr, "note:", ferr)
+		}
 		return 1
 	}
 	// pg_restore recreated every table; drop connections holding cached plans.
 	pool.Reset()
-	if err := database.MigrateForRequests(ctx, pool, cfg.RequestDatabaseUser); err != nil {
-		fmt.Fprintln(os.Stderr, "restored, but schema migration failed:", err)
+	rep, _, err := database.LoadRestoreRepair(ctx, pool, repairID)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "restored, but the restore reference is unreadable:", err)
 		return 1
 	}
-	if err := database.ReassertGuards(ctx, pool, guards); err != nil {
-		fmt.Fprintln(os.Stderr, "restored, but the guard check failed:", err)
+	if err := finishCLIRestore(ctx, pool, cfg.RequestDatabaseUser, rep, live, os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "restored, but", err)
 		return 1
-	}
-	if _, err := pool.Exec(ctx, `DELETE FROM sessions`); err != nil {
-		fmt.Fprintln(os.Stderr, "restored, but could not purge sessions:", err)
-		return 1
-	}
-	post := handlers.New(pool)
-	if err := post.ReapplyLiveLinks(ctx, live); err != nil {
-		fmt.Fprintln(os.Stderr, "restored, but could not revoke outdated portal links:", err)
-		return 1
-	}
-	if n, err := post.ReapplyErasures(ctx); err != nil {
-		fmt.Fprintln(os.Stderr, "restored, but could not re-apply erasures:", err)
-		return 1
-	} else if n > 0 {
-		fmt.Printf("re-applied %d erasure(s) made after the backup.\n", n)
-	}
-	if n, err := post.HoldRestoredMail(ctx); err != nil {
-		fmt.Fprintln(os.Stderr, "restored, but could not hold restored mail:", err)
-		return 1
-	} else if n > 0 {
-		fmt.Printf("held %d restored queued mail(s) for review (mail queue: retry to send).\n", n)
 	}
 	fmt.Println("restore complete.")
 	return 0

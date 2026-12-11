@@ -156,6 +156,9 @@ func run() error {
 		return err
 	}
 	slog.Info("database migrations applied")
+	if err := resumeCLIRestoreRepairs(ctx, maintenance, cfg.RequestDatabaseUser); err != nil {
+		return err
+	}
 
 	if err := ensureAdmin(ctx, cfg); err != nil {
 		return err

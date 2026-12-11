@@ -211,6 +211,9 @@ func MigrateForRequests(ctx context.Context, owner *pgxpool.Pool, requestRole st
 			// The request role only appends to the ledger: wiping it would let a
 			// later restore bring erased people back.
 			"REVOKE UPDATE, DELETE, TRUNCATE, TRIGGER ON parkrr_control.erasures FROM ",
+			// The restore reference holds SQL the owner executes after a restore.
+			// Only the owner may touch it.
+			"REVOKE ALL ON parkrr_control.restore_repairs FROM ",
 			"REVOKE INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER ON public.schema_migrations FROM ",
 			"REVOKE UPDATE, DELETE, TRUNCATE, TRIGGER ON public.audit_log FROM ",
 			"REVOKE EXECUTE ON FUNCTION public.parkrr_prune_audit_batch(timestamptz, boolean) FROM ",
@@ -226,6 +229,15 @@ func MigrateForRequests(ctx context.Context, owner *pgxpool.Pool, requestRole st
 		}
 		if unsafe {
 			return errors.New("request role inherits audit maintenance privileges; remove the inherited grant")
+		}
+		// Effective privileges, inherited ones and PUBLIC included: a direct REVOKE
+		// does not remove a grant the role receives through a group.
+		if err := tx.QueryRow(ctx, `SELECT has_table_privilege($1, 'parkrr_control.erasures', 'UPDATE, DELETE, TRUNCATE, TRIGGER')
+			OR has_table_privilege($1, 'parkrr_control.restore_repairs', 'INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER')`, requestRole).Scan(&unsafe); err != nil {
+			return fmt.Errorf("check control privileges: %w", err)
+		}
+		if unsafe {
+			return errors.New("request role can change parkrr_control.erasures or parkrr_control.restore_repairs through an inherited grant; remove that grant")
 		}
 		return nil
 	})
@@ -387,7 +399,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) (retErr error) {
 		}
 	}
 
-	return nil
+	return ensureControlSchema(ctx, conn)
 }
 
 // preflightSettlementUniqueness stops legacy upgrades before migration 031 can

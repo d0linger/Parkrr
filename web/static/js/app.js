@@ -8612,10 +8612,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     function delUser(u, node) { deleteWithUndo('Benutzer löschen?', `„${u.username}“ wird gelöscht. Zugang, Sitzungen und Passkeys entfallen sofort; erstellte Rechnungen, Zahlungen und Protokolle bleiben erhalten, verlieren aber die Namenszuordnung.`, () => api.del('/users/' + u.id), () => render(), node); }
 
     // ================= AUDIT (admin) =================
-    const AUDIT_ACTIONS = { create: 'Erstellt', update: 'Geändert', delete: 'Gelöscht', login: 'Login', logout: 'Logout', revoke: 'Widerrufen', backup: 'Backup', backup_failed: 'Backup fehlgeschlagen', restore: 'Wiederherstellung', remind: 'Mahnung', import: 'Import', security: 'Sicherheit' };
+    const AUDIT_ACTIONS = { create: 'Erstellt', update: 'Geändert', delete: 'Gelöscht', login: 'Login', logout: 'Logout', revoke: 'Widerrufen', backup: 'Backup', backup_failed: 'Backup fehlgeschlagen', restore: 'Wiederherstellung', remind: 'Mahnung', import: 'Import', security: 'Sicherheit', export: 'Export' };
     // Muss die im Backend verwendeten entity-Werte abdecken, sonst lässt sich ein
     // Ereignis zwar protokollieren, aber im Filter nicht mehr auswählen.
-    const AUDIT_ENTITIES = { person: 'Person', vehicle: 'Gefährt', category: 'Tarif', service_type: 'Dienst', charge: 'Zusatzkosten', payment: 'Zahlung', invoice: 'Rechnung', billing: 'Rechnungs-Einstellungen', user: 'Benutzer', photo: 'Foto', passkey: 'Passkey', flatrate: 'Pauschale', recurring_charge: 'Wiederkehrende Kosten', spot: 'Stellplatz', hall: 'Halle', garage: 'Garage', handover: 'Übergabe', handover_template: 'Übergabevorlage', 'portal-link': 'Self-Service-Link', planner_icon: 'Planer-Symbol', wall_template: 'Wandvorlage', backup_settings: 'Backup-Einstellungen', system: 'System', audit_log: 'Audit-Log', service_task: 'Serviceaufgabe', service_task_log: 'Service erledigt', access_medium: 'Zugangsmittel', access_loan: 'Schlüsselausgabe', deposit: 'Kaution', bank_transaction: 'Kontobuchung', contract_template: 'Vertragsvorlage', contract_acceptance: 'Vertragsannahme', cpi: 'VPI' };
+    const AUDIT_ENTITIES = { person: 'Person', vehicle: 'Gefährt', category: 'Tarif', service_type: 'Dienst', charge: 'Zusatzkosten', payment: 'Zahlung', invoice: 'Rechnung', billing: 'Rechnungs-Einstellungen', user: 'Benutzer', photo: 'Foto', passkey: 'Passkey', flatrate: 'Pauschale', recurring_charge: 'Wiederkehrende Kosten', spot: 'Stellplatz', hall: 'Halle', garage: 'Garage', handover: 'Übergabe', handover_template: 'Übergabevorlage', 'portal-link': 'Self-Service-Link', planner_icon: 'Planer-Symbol', wall_template: 'Wandvorlage', backup_settings: 'Backup-Einstellungen', system: 'System', audit_log: 'Audit-Log', service_task: 'Serviceaufgabe', service_task_log: 'Service erledigt', access_medium: 'Zugangsmittel', access_loan: 'Schlüsselausgabe', deposit: 'Kaution', bank_transaction: 'Kontobuchung', contract_template: 'Vertragsvorlage', contract_acceptance: 'Vertragsannahme', cpi: 'VPI', csv: 'CSV-Export', backup: 'Sicherung' };
 
     function fmtAuditVal(x) {
         if (x === null || x === undefined || x === '') return '∅';
@@ -9032,7 +9032,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             title: 'Passwort ändern', submitLabel: 'Ändern',
             fields: [
                 { name: 'current_password', label: 'Aktuelles Passwort', type: 'password', required: true },
-                { name: 'new_password', label: 'Neues Passwort', type: 'password', required: true, minLength: 8, help: 'Mindestens 8 Zeichen.' },
+                { name: 'new_password', label: 'Neues Passwort', type: 'password', required: true, minLength: 8, help: 'Mindestens 8 Zeichen. Ein Kalender-Abo wird dabei widerrufen und muss neu erzeugt werden.' },
                 { name: 'confirm_password', label: 'Neues Passwort bestätigen', type: 'password', required: true },
             ],
             // Live-check that both new-password entries match; block submit on a
@@ -9053,6 +9053,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             save: async (data) => {
                 await api.post('/auth/change-password', { current_password: data.current_password, new_password: data.new_password });
                 toast('Passwort geändert', 'success');
+                // Der Wechsel widerruft das Kalender-Abo: die Karte neu laden, damit keine
+                // ungültige Adresse mehr zum Kopieren dasteht.
+                render();
             },
         });
     }

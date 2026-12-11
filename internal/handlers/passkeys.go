@@ -455,7 +455,7 @@ func (h *AuthHandler) PasskeyLoginFinish(w http.ResponseWriter, r *http.Request)
 	// die Drosselstrafe (kein Refund), um Schleifen/Hammering abzufangen (wie beim Passwort-Login).
 	if u.Disabled {
 		slog.Warn("passkey login rejected: account disabled", "user_id", uid)
-		h.UserLimiter.RecordFailure(strings.ToLower(u.Username))
+		h.UserLimiter.RecordFailure(accountThrottleKey(u.Username, false))
 		writeError(w, http.StatusUnauthorized, "passkey login failed")
 		return
 	}
@@ -465,7 +465,7 @@ func (h *AuthHandler) PasskeyLoginFinish(w http.ResponseWriter, r *http.Request)
 	if err := h.Auth.CreatePasskeySession(r.Context(), w, r, uid, credID); err != nil {
 		if errors.Is(err, auth.ErrCredentialChanged) {
 			slog.Warn("passkey login rejected: credential removed during login", "user_id", uid)
-			h.UserLimiter.RecordFailure(strings.ToLower(u.Username))
+			h.UserLimiter.RecordFailure(accountThrottleKey(u.Username, false))
 			writeError(w, http.StatusUnauthorized, "passkey login failed")
 			return
 		}
@@ -479,7 +479,8 @@ func (h *AuthHandler) PasskeyLoginFinish(w http.ResponseWriter, r *http.Request)
 	// limiters on success. Otherwise a user who was password-throttled would stay
 	// throttled even after a successful passkey login. The passkey path is
 	// usernameless, so key the reset by the resolved account name (as UserLimiter is).
-	h.UserLimiter.Reset(strings.ToLower(u.Username))
+	h.UserLimiter.Reset(accountThrottleKey(u.Username, false))
+	h.UserLimiter.Reset(accountThrottleKey(u.Username, true))
 	h.Auth.SetKnownDevice(w, r, u.Username)
 	slog.Info("login", "user", u.Username, "user_id", uid, "ip", h.Auth.ClientIP(r),
 		"role", u.Role, "method", "passkey")

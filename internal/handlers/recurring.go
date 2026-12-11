@@ -496,6 +496,13 @@ func (h *Handler) UpdateRecurringCharge(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	// An end-date edit alone passes the block above, but it can still reprice a
+	// settled period: lengthening a paid partial last period, or cutting into a
+	// paid one. Extensions that only add new, unpaid periods stay possible.
+	if endDateRepricesPaidPeriod(existing.EndDate, end, existing.Period, existing.PaidPeriods) {
+		writeError(w, http.StatusConflict, "Nebenkosten haben bezahlte Perioden – das Ende darf keine bezahlte Periode verändern (erst offen stellen)")
+		return
+	}
 	// Re-binding (person-level ↔ vehicle, or to a different vehicle) wipes the
 	// per-period settlement flags — for a person-level charge those flags are the
 	// ONLY record that its periods were paid. Refuse while any settlement exists so
@@ -903,4 +910,37 @@ func removeString(s []string, v string) []string {
 		}
 	}
 	return out
+}
+
+// endDateRepricesPaidPeriod reports whether moving a recurring charge's end date
+// from oldEnd to newEnd (inclusive; nil = open-ended) changes the cost of a period
+// already marked paid: the new end falls before the end of a paid period, or the
+// old end cut a paid period short and the new end lengthens it.
+func endDateRepricesPaidPeriod(oldEnd, newEnd *time.Time, period string, paid []string) bool {
+	if len(paid) == 0 || (period != "monthly" && period != "yearly") {
+		return false
+	}
+	if (oldEnd == nil) == (newEnd == nil) && (oldEnd == nil || sameTaxDay(*oldEnd, *newEnd)) {
+		return false
+	}
+	keys := periodKeySet(paid)
+	if newEnd != nil {
+		for k := range keys {
+			if end := periodKeyEnd(k); !end.IsZero() && newEnd.AddDate(0, 0, 1).Before(end) {
+				return true
+			}
+		}
+	}
+	if oldEnd != nil && (newEnd == nil || newEnd.After(*oldEnd)) {
+		key := oldEnd.Format("2006-01")
+		lastDay := time.Date(oldEnd.Year(), oldEnd.Month()+1, 0, 0, 0, 0, 0, time.UTC)
+		if period == "yearly" {
+			key = oldEnd.Format("2006")
+			lastDay = time.Date(oldEnd.Year(), 12, 31, 0, 0, 0, 0, time.UTC)
+		}
+		if keys[key] && !sameTaxDay(*oldEnd, lastDay) {
+			return true
+		}
+	}
+	return false
 }

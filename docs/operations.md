@@ -58,7 +58,10 @@ CREATE on public with `SELECT has_schema_privilege('public','CREATE')`.
 All four privilege booleans should be false. It must also own no table or
 function: `SELECT c.relname FROM pg_class c JOIN pg_namespace n ON
 n.oid=c.relnamespace WHERE n.nspname IN ('public','parkrr_control') AND
-pg_has_role(current_user, c.relowner, 'MEMBER')` returns no rows. The startup
+pg_has_role(current_user, c.relowner, 'MEMBER')` and `SELECT p.proname FROM
+pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname IN
+('public','parkrr_control') AND pg_has_role(current_user, p.proowner, 'MEMBER')`
+both return no rows. The startup
 check refuses an owning request role when `PARKRR_REQUIRE_RESTRICTED_DB_ROLE=true`,
 and logs a warning when separate roles are configured without that flag. Move traffic only after validation.
 Before users write to the new target, rollback means starting the retained old
@@ -376,10 +379,13 @@ photos live in the database, and the DB uses a **named volume**. The published
 port (`${PARKRR_HTTP_PORT:-8080}:8080`) is ≥ 1024, so no extra capability is
 required to bind it.
 
-For workstation development over HTTP, set both `PARKRR_HTTP_PORT=127.0.0.1:8099`
-and `PARKRR_SECURE_COOKIES=false` in the local Compose environment. Check
-`docker compose port app 8080` after startup. It should report
-`127.0.0.1:8099`. Use the hardened overlay below.
+For workstation development over HTTP, set `PARKRR_HTTP_BIND=127.0.0.1`,
+`PARKRR_HTTP_PORT=8099` and `PARKRR_SECURE_COOKIES=false` in the local Compose
+environment. Check `docker compose port app 8080` after startup. It should report
+`127.0.0.1:8099`. Use the hardened overlay below. An existing environment with the
+older combined form `PARKRR_HTTP_PORT=127.0.0.1:8099` keeps working as long as
+`PARKRR_HTTP_BIND` stays unset; set both variables only in the split form above
+(both together would render `127.0.0.1:127.0.0.1:8099`, which Compose rejects).
 For shared access, serve HTTPS through the trusted proxy and enable Secure cookies.
 
 **Rootless Docker (Ubuntu):**

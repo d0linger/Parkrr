@@ -111,10 +111,7 @@ type loginRequest struct {
 // but cannot lock the real user out of their own browser.
 func (h *AuthHandler) checkRateLimit(w http.ResponseWriter, r *http.Request, username string) (key, ip string, ok bool) {
 	ip = h.Auth.ThrottleIP(r)
-	uname := strings.ToLower(username)
-	if h.Auth.IsKnownDevice(r, uname) {
-		uname = "kd|" + uname
-	}
+	uname := accountThrottleKey(username, h.Auth.IsKnownDevice(r, username))
 	key = uname + "|" + ip
 	if allowed, wait := h.Limiter.Consume(key); !allowed {
 		w.Header().Set("Retry-After", formatSeconds(wait))
@@ -133,6 +130,22 @@ func (h *AuthHandler) checkRateLimit(w http.ResponseWriter, r *http.Request, use
 		return key, ip, false
 	}
 	return key, ip, true
+}
+
+// accountThrottleKey is the account-wide throttle key. A known device gets
+// "kd|"+name. An ordinary key never starts with "kd|": a submitted name that
+// itself starts with "kd|" or "u|" is escaped with "u|", so a login attempt for
+// the made-up name "kd|anna" cannot fill the bucket of anna's known browser. All
+// other names keep their plain lower-cased key.
+func accountThrottleKey(username string, knownDevice bool) string {
+	name := strings.ToLower(username)
+	if knownDevice {
+		return "kd|" + name
+	}
+	if strings.HasPrefix(name, "kd|") || strings.HasPrefix(name, "u|") {
+		return "u|" + name
+	}
+	return name
 }
 
 // userKeyOf recovers the per-username throttle key (lower-cased username) from the

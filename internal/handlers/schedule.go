@@ -295,10 +295,37 @@ func (h *Handler) CalendarFeedCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := base64.RawURLEncoding.EncodeToString(buf)
-	if _, err := h.Pool.Exec(r.Context(),
+	tx, err := h.Pool.Begin(r.Context())
+	if err != nil {
+		serverError(w, r, "could not save token", err)
+		return
+	}
+	defer func() { _ = tx.Rollback(r.Context()) }()
+	// The feed URL is a credential minted by this session. Lock the session row:
+	// a password change or reset that deletes the session either waits for this
+	// insert (and then deletes the new feed with the session) or has already
+	// committed (and this request is refused). Without the lock a request that
+	// authenticated just before the reset could recreate the feed after it.
+	if c, cerr := r.Cookie(auth.SessionCookie); cerr == nil && c.Value != "" {
+		var live bool
+		if err := tx.QueryRow(r.Context(), `SELECT true FROM sessions WHERE token=$1 AND user_id=$2 FOR SHARE`,
+			auth.SessionTokenHash(c.Value), u.ID).Scan(&live); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				writeError(w, http.StatusUnauthorized, "Die Sitzung ist beendet – bitte neu anmelden")
+				return
+			}
+			serverError(w, r, "could not save token", err)
+			return
+		}
+	}
+	if _, err := tx.Exec(r.Context(),
 		`INSERT INTO calendar_feeds (user_id, token_hash) VALUES ($1, $2)
 		 ON CONFLICT (user_id) DO UPDATE SET token_hash = EXCLUDED.token_hash, created_at = now()`,
 		u.ID, feedHash(token)); err != nil {
+		serverError(w, r, "could not save token", err)
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
 		serverError(w, r, "could not save token", err)
 		return
 	}

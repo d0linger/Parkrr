@@ -124,34 +124,66 @@ func (h *Handler) ReapplyLiveLinks(ctx context.Context, live LiveLinks) error {
 	return nil
 }
 
-// ReapplyErasures runs after a restore. Every person in the erasure ledger
-// (parkrr_control.erasures, not part of any backup) whom the restored data shows
-// as not anonymised is anonymised again, one transaction per person, with a system
-// audit entry. A person deleted after the snapshot comes back anonymised rather
-// than deleted: the restored invoices may reference them.
-func (h *Handler) ReapplyErasures(ctx context.Context) (int, error) {
+// ErasureReplay is what ReapplyErasures did: the persons anonymised again and the
+// legacy records among them whose owner needs a manual review (the same counts a
+// manual anonymisation reports).
+type ErasureReplay struct {
+	Persons           int
+	ReviewSignatures  int
+	ReviewAttachments int
+}
+
+// ReapplyErasures runs after a restore, on the maintenance (owner) pool. Every
+// person in the erasure ledger (parkrr_control.erasures, not part of any backup)
+// whom the restored data shows as not anonymised is anonymised again, one
+// transaction per person, with a system audit entry. A person deleted after the
+// snapshot comes back anonymised rather than deleted: the restored invoices may
+// reference them.
+//
+// The ledger keys on persons.id. A restore rewinds the persons sequence with the
+// data, so a new person could later receive an erased person's id and be erased
+// by a following restore. The sequence is therefore moved past the highest id in
+// the ledger first.
+func (h *Handler) ReapplyErasures(ctx context.Context) (ErasureReplay, error) {
+	var out ErasureReplay
+	if _, err := h.Pool.Exec(ctx, `
+		SELECT setval(s.seq, m.mx, true)
+		  FROM (SELECT pg_get_serial_sequence('public.persons', 'id')::regclass AS seq) s,
+		       (SELECT COALESCE(max(person_id), 0) AS mx FROM parkrr_control.erasures) m
+		 WHERE s.seq IS NOT NULL AND m.mx > COALESCE(pg_sequence_last_value(s.seq), 0)`); err != nil {
+		return out, fmt.Errorf("advance person ids past the erasure ledger: %w", err)
+	}
 	rows, err := h.Pool.Query(ctx,
 		`SELECT e.person_id FROM parkrr_control.erasures e
 		   JOIN persons p ON p.id = e.person_id
 		  WHERE NOT p.anonymized ORDER BY e.person_id`)
 	if err != nil {
-		return 0, fmt.Errorf("read erasure ledger: %w", err)
+		return out, fmt.Errorf("read erasure ledger: %w", err)
 	}
 	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
 	if err != nil {
-		return 0, fmt.Errorf("read erasure ledger: %w", err)
+		return out, fmt.Errorf("read erasure ledger: %w", err)
 	}
 	for _, id := range ids {
+		var signatures, attachments int
 		if err := pgx.BeginFunc(ctx, h.Pool, func(tx pgx.Tx) error {
-			_, _, _, e := anonymizePersonTx(ctx, tx, id)
+			var e error
+			signatures, attachments, e = anonymizePersonTx(ctx, tx, id)
 			return e
 		}); err != nil {
-			return 0, fmt.Errorf("re-apply erasure of person %d: %w", id, err)
+			return out, fmt.Errorf("re-apply erasure of person %d: %w", id, err)
 		}
-		h.AuditSystem(ctx, "anonymize", "person", id,
-			"Löschung nach Wiederherstellung erneut angewendet (DSGVO Art. 17)", nil)
+		summary := "Löschung nach Wiederherstellung erneut angewendet (DSGVO Art. 17)"
+		if signatures+attachments > 0 {
+			summary += fmt.Sprintf(". Historische Zuordnung prüfen: %d Unterschriften, %d Anhänge.", signatures, attachments)
+		}
+		h.AuditSystem(ctx, "anonymize", "person", id, summary,
+			auditSnapshot(map[string]any{"anonymized": true, "review_signatures": signatures, "review_attachments": attachments}))
+		out.Persons++
+		out.ReviewSignatures += signatures
+		out.ReviewAttachments += attachments
 	}
-	return len(ids), nil
+	return out, nil
 }
 
 // HoldRestoredMail stops mail that was still queued in the restored snapshot. It

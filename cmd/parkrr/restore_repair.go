@@ -1,0 +1,79 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/preining/parkrr/internal/database"
+	"github.com/preining/parkrr/internal/handlers"
+)
+
+// finishCLIRestore establishes every postcondition of a committed CLI restore and
+// then removes its repair row. pool is the maintenance (owner) pool.
+func finishCLIRestore(ctx context.Context, pool *pgxpool.Pool, requestUser string,
+	rep database.RestoreRepair, live handlers.LiveLinks, out io.Writer) error {
+	if err := database.MigrateForRequests(ctx, pool, requestUser); err != nil {
+		return fmt.Errorf("schema migration failed: %w", err)
+	}
+	if err := database.ReassertGuards(ctx, pool, rep.Guards); err != nil {
+		return fmt.Errorf("the guard check failed: %w", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM sessions`); err != nil {
+		return fmt.Errorf("could not purge sessions: %w", err)
+	}
+	post := handlers.New(pool)
+	if err := post.ReapplyLiveLinks(ctx, live); err != nil {
+		return fmt.Errorf("could not revoke outdated portal links: %w", err)
+	}
+	replay, err := post.ReapplyErasures(ctx)
+	if err != nil {
+		return fmt.Errorf("could not re-apply erasures: %w", err)
+	}
+	if replay.Persons > 0 {
+		_, _ = fmt.Fprintf(out, "re-applied %d erasure(s) made after the backup.\n", replay.Persons)
+	}
+	if replay.ReviewSignatures+replay.ReviewAttachments > 0 {
+		_, _ = fmt.Fprintf(out, "review the historical owner of %d signature(s) and %d attachment(s) of re-erased persons.\n",
+			replay.ReviewSignatures, replay.ReviewAttachments)
+	}
+	if rep.Committed {
+		n, err := post.HoldRestoredMail(ctx)
+		if err != nil {
+			return fmt.Errorf("could not hold restored mail: %w", err)
+		}
+		if n > 0 {
+			_, _ = fmt.Fprintf(out, "held %d restored queued mail(s) for review (mail queue: retry to send).\n", n)
+		}
+	}
+	return database.FinishRestoreRepair(ctx, pool, rep.ID)
+}
+
+// resumeCLIRestoreRepairs runs at startup, before the application serves. A CLI
+// restore that stopped after its replacement committed left a committed repair
+// row: its postconditions are established now (portal links fail closed: all
+// restored links are revoked). A row whose replacement never committed is
+// removed, and the live data stays as it is.
+func resumeCLIRestoreRepairs(ctx context.Context, pool *pgxpool.Pool, requestUser string) error {
+	pending, err := database.PendingRestoreRepairs(ctx, pool, "cli-")
+	if err != nil {
+		return err
+	}
+	for _, rep := range pending {
+		if !rep.Committed {
+			slog.Warn("a CLI restore did not replace the database; removing its marker", "restore", rep.ID)
+			if err := database.FinishRestoreRepair(ctx, pool, rep.ID); err != nil {
+				return err
+			}
+			continue
+		}
+		slog.Warn("finishing an interrupted CLI restore before serving", "restore", rep.ID)
+		if err := finishCLIRestore(ctx, pool, requestUser, rep, handlers.LiveLinks{}, io.Discard); err != nil {
+			return fmt.Errorf("interrupted CLI restore %s: %w", rep.ID, err)
+		}
+	}
+	return nil
+}

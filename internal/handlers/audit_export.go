@@ -155,6 +155,20 @@ func (h *Handler) ExportAudit(w http.ResponseWriter, r *http.Request) {
 	// nicht der Ausnahme-, sondern der Normalfall. Die Bremse wird gelockert, nicht
 	// gelöst (PRT-02): ein endlicher Wert passend zum Schreibfenster. Muster wie in
 	// database.go: vor der Rückgabe wieder setzen, sonst die Verbindung verwerfen.
+	// The audit entry is written by a defer registered BEFORE the export's own
+	// connection is released, so it runs after the release (defers run in reverse)
+	// and never waits for a second pool connection while holding the first. It
+	// records partial exports too: rows that reached the client are out.
+	sent, complete := int64(-1), false
+	defer func() {
+		switch {
+		case sent < 0:
+		case complete:
+			h.auditExport(r, "audit_log", "Audit-Log exportiert ("+strconv.FormatInt(sent, 10)+" Einträge)")
+		default:
+			h.auditExport(r, "audit_log", "Audit-Log-Export abgebrochen ("+strconv.FormatInt(sent, 10)+" Einträge gesendet)")
+		}
+	}()
 	conn, cerr := h.Pool.Acquire(ctx)
 	if cerr != nil {
 		serverError(w, r, "query failed", cerr)
@@ -189,6 +203,7 @@ func (h *Handler) ExportAudit(w http.ResponseWriter, r *http.Request) {
 	bw := bufio.NewWriterSize(w, auditExportBufSize)
 
 	count, chain, err := writeAuditExportRows(rows, bw)
+	sent = count
 	if err != nil {
 		// Header sind raus; ein sauberer Abbruch mitten im Strom ist nicht mehr
 		// möglich. Die Datei endet dann OHNE Manifest — genau daran erkennt ein
@@ -213,8 +228,5 @@ func (h *Handler) ExportAudit(w http.ResponseWriter, r *http.Request) {
 		slog.Warn("audit export aborted: final flush failed", "rows", count, "err", ferr)
 		return
 	}
-	// Finish the export's result set before the audit write takes a second, short
-	// pool connection.
-	rows.Close()
-	h.audit(r, "export", "audit_log", 0, "Audit-Log exportiert ("+strconv.FormatInt(count, 10)+" Einträge)")
+	complete = true
 }

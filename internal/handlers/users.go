@@ -221,7 +221,7 @@ func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 	// effective until the next restart, so refuse it with an explanation; locking
 	// the account (disabled) does survive a restart and stays allowed.
 	if h.isBootstrapAdmin(old.Username) &&
-		(role != models.RoleAdmin || !strings.EqualFold(req.Username, old.Username)) {
+		(role != models.RoleAdmin || !sameLoginName(req.Username, old.Username)) {
 		writeError(w, http.StatusConflict, bootstrapAdminMsg)
 		return
 	}
@@ -299,7 +299,15 @@ const bootstrapAdminMsg = "Dieses Konto ist das Start-Admin-Konto aus PARKRR_ADM
 
 // isBootstrapAdmin reports whether username is the environment admin account.
 func (h *Handler) isBootstrapAdmin(username string) bool {
-	return h.BootstrapAdminUsername != "" && strings.EqualFold(username, h.BootstrapAdminUsername)
+	return h.BootstrapAdminUsername != "" && sameLoginName(username, h.BootstrapAdminUsername)
+}
+
+// sameLoginName compares two user names the way the bootstrap lookup does
+// (lower(username) = lower($1)). strings.EqualFold is wider: it treats "ſ" as "s",
+// so a rename it accepts could make the next start miss the account and create a
+// second admin.
+func sameLoginName(a, b string) bool {
+	return strings.ToLower(a) == strings.ToLower(b) //nolint:staticcheck // SA6005: EqualFold is the wider rule this must not use
 }
 
 // DeleteUser removes a user (admin only); refuses to delete self or last admin.

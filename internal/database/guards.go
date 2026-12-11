@@ -22,27 +22,30 @@ import (
 // guardTrigger is one non-internal trigger in the public schema together with the
 // definition of its trigger function.
 type guardTrigger struct {
-	table      string // schema-qualified, quoted (regclass text)
-	name       string
-	triggerDef string
-	enabled    string // pg_trigger.tgenabled: O, D, R or A
-	funcDef    string
+	Table      string `json:"table"` // schema-qualified, quoted (regclass text)
+	Name       string `json:"name"`
+	TriggerDef string `json:"trigger_def"`
+	Enabled    string `json:"enabled"` // pg_trigger.tgenabled: O, D, R or A
+	FuncDef    string `json:"func_def"`
 }
 
-// GuardSnapshot is the set of guard triggers of the live database, plus what the
+// GuardSnapshot is the guard reference of the live database: its triggers in
+// public, the definitions of all of Parkrr's own functions in public (the trigger
+// functions and the helpers they call, such as parkrr_purge_allowed), and what the
 // live database already had of the objects verifyGuards looks for (disabled
 // triggers, SECURITY DEFINER functions, further schemas such as an operator's
-// reporting schema or a provider's). Only what the restore ADDS to that baseline is
-// refused. The zero value means "unknown" (an interrupted restore is being
-// recovered): ReassertGuards then only logs what it finds.
+// reporting schema or a provider's). Only what the restore ADDS to that baseline
+// is refused. The zero value means "no reference" (a restore started by an older
+// release is being recovered): ReassertGuards then only logs what it finds.
 type GuardSnapshot struct {
-	triggers []guardTrigger
-	baseline map[string]bool
-	captured bool
+	Triggers  []guardTrigger  `json:"triggers"`
+	Functions []string        `json:"functions"`
+	Baseline  map[string]bool `json:"baseline"`
+	Captured  bool            `json:"captured"`
 }
 
-// Empty reports whether nothing was captured.
-func (g GuardSnapshot) Empty() bool { return len(g.triggers) == 0 }
+// Empty reports whether no trigger was captured.
+func (g GuardSnapshot) Empty() bool { return len(g.Triggers) == 0 }
 
 type guardQuerier interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
@@ -61,39 +64,51 @@ SELECT c.oid::regclass::text, t.tgname, pg_get_triggerdef(t.oid), t.tgenabled::t
  WHERE NOT t.tgisinternal AND n.nspname = 'public'
  ORDER BY 1, 2`
 
-// CaptureGuards reads the guard triggers of the live database. A failure returns
-// the zero snapshot (verification without a reference) and is logged.
-func CaptureGuards(ctx context.Context, q guardQuerier) GuardSnapshot {
+// guardFunctionsSQL lists every plain function and procedure in public that no
+// extension owns: the release's own SQL, which a restore must not alter.
+const guardFunctionsSQL = `
+SELECT pg_get_functiondef(p.oid)
+  FROM pg_proc p
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+ WHERE n.nspname = 'public' AND p.prokind IN ('f', 'p')
+   AND NOT EXISTS (SELECT 1 FROM pg_depend d
+                    WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+ ORDER BY p.oid::regprocedure::text`
+
+// CaptureGuards reads the guard reference of the live database. The live database
+// must already carry the running release's schema (it is migrated first), so the
+// reference is what this release defines. A failure is returned: a restore must
+// not replace the database without a reference.
+func CaptureGuards(ctx context.Context, q guardQuerier) (GuardSnapshot, error) {
 	rows, err := q.Query(ctx, guardTriggersSQL)
 	if err != nil {
-		slog.Warn("restore: current guard triggers unreadable; only verifying afterwards", "err", err)
-		return GuardSnapshot{}
+		return GuardSnapshot{}, fmt.Errorf("read guard triggers: %w", err)
 	}
-	defer rows.Close()
-	var out []guardTrigger
-	for rows.Next() {
+	triggers, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (guardTrigger, error) {
 		var g guardTrigger
-		if err := rows.Scan(&g.table, &g.name, &g.triggerDef, &g.enabled, &g.funcDef); err != nil {
-			slog.Warn("restore: current guard triggers unreadable; only verifying afterwards", "err", err)
-			return GuardSnapshot{}
-		}
-		out = append(out, g)
+		err := row.Scan(&g.Table, &g.Name, &g.TriggerDef, &g.Enabled, &g.FuncDef)
+		return g, err
+	})
+	if err != nil {
+		return GuardSnapshot{}, fmt.Errorf("read guard triggers: %w", err)
 	}
-	if err := rows.Err(); err != nil {
-		slog.Warn("restore: current guard triggers unreadable; only verifying afterwards", "err", err)
-		return GuardSnapshot{}
+	rows, err = q.Query(ctx, guardFunctionsSQL)
+	if err != nil {
+		return GuardSnapshot{}, fmt.Errorf("read guard functions: %w", err)
 	}
-	rows.Close()
+	functions, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return GuardSnapshot{}, fmt.Errorf("read guard functions: %w", err)
+	}
 	present, err := guardFindings(ctx, q)
 	if err != nil {
-		slog.Warn("restore: current guard baseline unreadable; only verifying afterwards", "err", err)
-		return GuardSnapshot{triggers: out}
+		return GuardSnapshot{}, err
 	}
 	baseline := make(map[string]bool, len(present))
 	for _, p := range present {
 		baseline[p] = true
 	}
-	return GuardSnapshot{triggers: out, baseline: baseline, captured: true}
+	return GuardSnapshot{Triggers: triggers, Functions: functions, Baseline: baseline, Captured: true}, nil
 }
 
 // ReassertGuards runs after a restore and its migrations, as the database owner.
@@ -115,9 +130,9 @@ func ReassertGuards(ctx context.Context, pool *pgxpool.Pool, snap GuardSnapshot)
 }
 
 func reassertFromSnapshot(ctx context.Context, tx pgx.Tx, snap GuardSnapshot) error {
-	known := make(map[string]bool, len(snap.triggers))
-	for _, g := range snap.triggers {
-		known[g.table+"\x00"+g.name] = true
+	known := make(map[string]bool, len(snap.Triggers))
+	for _, g := range snap.Triggers {
+		known[g.Table+"\x00"+g.Name] = true
 	}
 	// Drop triggers the archive added.
 	rows, err := tx.Query(ctx, `
@@ -151,35 +166,45 @@ func reassertFromSnapshot(ctx context.Context, tx pgx.Tx, snap GuardSnapshot) er
 			return fmt.Errorf("drop foreign trigger %s on %s: %w", tt.name, tt.table, err)
 		}
 	}
-	// Re-create the trigger functions, then the triggers with their enable state.
+	// Re-create the release's functions (helpers first, then the trigger
+	// functions), then the triggers with their enable state.
 	seen := make(map[string]bool)
-	for _, g := range snap.triggers {
-		if g.funcDef == "" || seen[g.funcDef] {
+	for _, def := range snap.Functions {
+		if seen[def] {
 			continue
 		}
-		seen[g.funcDef] = true
-		if _, err := tx.Exec(ctx, g.funcDef); err != nil {
-			return fmt.Errorf("re-create guard function for %s: %w", g.name, err)
+		seen[def] = true
+		if _, err := tx.Exec(ctx, def); err != nil {
+			return fmt.Errorf("re-create guard function: %w", err)
 		}
 	}
-	for _, g := range snap.triggers {
-		var exists bool
-		if err := tx.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, g.table).Scan(&exists); err != nil {
-			return fmt.Errorf("check table %s: %w", g.table, err)
-		}
-		if !exists {
-			slog.Warn("restore: guarded table missing after restore", "table", g.table, "trigger", g.name)
+	for _, g := range snap.Triggers {
+		if g.FuncDef == "" || seen[g.FuncDef] {
 			continue
 		}
-		if _, err := tx.Exec(ctx, "DROP TRIGGER IF EXISTS "+pgx.Identifier{g.name}.Sanitize()+" ON "+g.table); err != nil {
-			return fmt.Errorf("drop trigger %s: %w", g.name, err)
+		seen[g.FuncDef] = true
+		if _, err := tx.Exec(ctx, g.FuncDef); err != nil {
+			return fmt.Errorf("re-create guard function for %s: %w", g.Name, err)
 		}
-		if _, err := tx.Exec(ctx, g.triggerDef); err != nil {
-			return fmt.Errorf("re-create trigger %s: %w", g.name, err)
+	}
+	for _, g := range snap.Triggers {
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, g.Table).Scan(&exists); err != nil {
+			return fmt.Errorf("check table %s: %w", g.Table, err)
 		}
-		if mode := enableClause(g.enabled); mode != "" {
-			if _, err := tx.Exec(ctx, "ALTER TABLE "+g.table+" "+mode+" TRIGGER "+pgx.Identifier{g.name}.Sanitize()); err != nil {
-				return fmt.Errorf("set trigger state %s: %w", g.name, err)
+		if !exists {
+			slog.Warn("restore: guarded table missing after restore", "table", g.Table, "trigger", g.Name)
+			continue
+		}
+		if _, err := tx.Exec(ctx, "DROP TRIGGER IF EXISTS "+pgx.Identifier{g.Name}.Sanitize()+" ON "+g.Table); err != nil {
+			return fmt.Errorf("drop trigger %s: %w", g.Name, err)
+		}
+		if _, err := tx.Exec(ctx, g.TriggerDef); err != nil {
+			return fmt.Errorf("re-create trigger %s: %w", g.Name, err)
+		}
+		if mode := enableClause(g.Enabled); mode != "" {
+			if _, err := tx.Exec(ctx, "ALTER TABLE "+g.Table+" "+mode+" TRIGGER "+pgx.Identifier{g.Name}.Sanitize()); err != nil {
+				return fmt.Errorf("set trigger state %s: %w", g.Name, err)
 			}
 		}
 	}
@@ -208,14 +233,14 @@ func verifyGuards(ctx context.Context, tx pgx.Tx, snap GuardSnapshot) error {
 	}
 	var problems []string
 	for _, f := range found {
-		if !snap.baseline[f] {
+		if !snap.Baseline[f] {
 			problems = append(problems, f)
 		}
 	}
 	if len(problems) == 0 {
 		return nil
 	}
-	if !snap.captured {
+	if !snap.Captured {
 		for _, p := range problems {
 			slog.Warn("restore: guard check without reference snapshot", "finding", p)
 		}

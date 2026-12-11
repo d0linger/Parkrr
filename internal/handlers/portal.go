@@ -191,13 +191,15 @@ func (h *Handler) CreatePortalLink(w http.ResponseWriter, r *http.Request) {
 	// `expires_at`, denn die Frist soll auch für widerrufene Zeilen gelten. Zweimal
 	// dieselbe Bedingung an zwei Orten ist genau die Konstellation, aus der der obige
 	// Fehler entstand — der Sweep ist der eine Besitzer.
-	// Ausstellen und Versenden in EINER Transaktion: die Person bleibt FOR SHARE
-	// gesperrt, bis die Mail draußen ist, und Adresse wie Name werden erst UNTER der
-	// Sperre gelesen. Eine Anonymisierung oder Adressänderung, die danach kommt,
-	// wartet; eine, die vorher committete, ist gesehen (Muster: holdRecipient). Die
-	// Transaktion hängt nicht am Context des Aufrufers — ist die Mail mit dem Link
-	// draußen, muss der Link auch gespeichert bleiben.
-	// Der Betriebsname wird VOR der Transaktion gelesen: währenddessen eine zweite
+	// Ausstellen, dann Versenden. Der Link wird ZUERST gespeichert (eigene
+	// Transaktion, Person FOR SHARE gesperrt und nicht anonymisiert): eine Mail mit
+	// einem Link, den es nicht gibt, kann so nicht entstehen. Der Versand läuft danach
+	// in einer zweiten Transaktion, die die Person erneut FOR SHARE sperrt und Adresse
+	// und Name erst UNTER dieser Sperre liest. Eine Anonymisierung, die dazwischen
+	// committete, ist gesehen (und hat den Link bereits widerrufen): dann geht keine
+	// Mail hinaus. Eine, die danach kommt, wartet, bis die Mail draußen ist (Muster:
+	// holdRecipient). Beide Transaktionen hängen nicht am Context des Aufrufers.
+	// Der Betriebsname wird VOR den Transaktionen gelesen: währenddessen eine zweite
 	// Poolverbindung zu holen, hielte bei ausgelastetem Pool beide fest.
 	operator := ""
 	if req.Send {
@@ -207,20 +209,14 @@ func (h *Handler) CreatePortalLink(w http.ResponseWriter, r *http.Request) {
 	}
 	txCtx, txCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
 	defer txCancel()
-	tx, err := h.Pool.Begin(txCtx)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not store token")
-		return
-	}
-	defer func() { _ = tx.Rollback(txCtx) }()
 	var tokenID int64
-	if err := tx.QueryRow(r.Context(),
-		`WITH p AS (SELECT id, email, first_name, last_name FROM persons
+	if err := h.Pool.QueryRow(txCtx,
+		`WITH p AS (SELECT id, email FROM persons
 		             WHERE id=$2 AND NOT anonymized FOR SHARE),
 		      ins AS (INSERT INTO self_service_tokens (token_hash, person_id, expires_at, created_by)
 		              SELECT $1, p.id, $3, $4 FROM p RETURNING id)
-		 SELECT ins.id, p.email, p.first_name, p.last_name FROM ins, p`,
-		hash, id, expires, createdBy).Scan(&tokenID, &email, &first, &last); err != nil {
+		 SELECT ins.id, p.email FROM ins, p`,
+		hash, id, expires, createdBy).Scan(&tokenID, &email); err != nil {
 		// Recheck under a row lock: anonymization may finish while the body is read.
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusConflict, "person is anonymized (DSGVO Art. 17)")
@@ -238,27 +234,7 @@ func (h *Handler) CreatePortalLink(w http.ResponseWriter, r *http.Request) {
 	// Only e-mail when an absolute base URL is configured — otherwise the link
 	// would be a useless relative "/#/portal/…" in the recipient's mail client.
 	if req.Send && h.Mail != nil && h.Mail.Enabled() && email != "" && base != "" {
-		ctx, cancel := context.WithTimeout(txCtx, 20*time.Second)
-		defer cancel()
-		// Betreff und Signatur nennen den BETRIEB, nicht das Produkt — der Kunde
-		// erkennt den Absender sonst nicht wieder und der Link wirkt wie Phishing.
-		subject := "Ihr Zugang zu Ihren Unterlagen"
-		if operator != "" {
-			subject = "Ihr Zugang – " + operator
-		}
-		if err := h.Mail.Send(mail.ForPerson(ctx, id), []string{email}, subject,
-			portalMailBody(trim(first+" "+last), operator, link, expires)); err == nil {
-			emailed = true
-		} else {
-			slog.Warn("portal link e-mail failed", "person", id, "err", err)
-		}
-	}
-	if err := tx.Commit(txCtx); err != nil {
-		if emailed {
-			slog.Error("portal link e-mailed but not stored", "person", id, "err", err)
-		}
-		writeError(w, http.StatusInternalServerError, "could not store token")
-		return
+		emailed, email = h.sendPortalLink(txCtx, id, tokenID, operator, link, expires)
 	}
 	// The token itself is never logged — only that a link was issued and until when.
 	// entity_id is the TOKEN id, matching RevokePortalLink, so an issued link and its
@@ -272,6 +248,53 @@ func (h *Handler) CreatePortalLink(w http.ResponseWriter, r *http.Request) {
 		"emailed":    emailed,
 		"has_email":  email != "",
 	})
+}
+
+// sendPortalLink mails a stored portal link. The person is locked FOR SHARE and
+// re-read under the lock; nothing is sent when they were anonymised in the
+// meantime or the link was revoked. The delivery log is buffered and written
+// after the transaction has returned its connection (with pool_max_conns=1 the
+// logging insert would otherwise wait for the connection this transaction holds).
+// It returns whether the mail went out and the address read under the lock.
+func (h *Handler) sendPortalLink(ctx context.Context, personID, tokenID int64, operator, link string, expires time.Time) (bool, string) {
+	deliveryCtx, flushMailLog := mail.BufferLog(ctx)
+	defer flushMailLog()
+	tx, err := h.Pool.Begin(ctx)
+	if err != nil {
+		slog.Warn("portal link e-mail failed", "person", personID, "err", err)
+		return false, ""
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var email, first, last string
+	if err := tx.QueryRow(ctx,
+		`SELECT p.email, p.first_name, p.last_name FROM persons p
+		  WHERE p.id=$1 AND NOT p.anonymized
+		    AND EXISTS (SELECT 1 FROM self_service_tokens t WHERE t.id=$2 AND NOT t.revoked)
+		  FOR SHARE OF p`, personID, tokenID).Scan(&email, &first, &last); err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			slog.Warn("portal link e-mail failed", "person", personID, "err", err)
+		}
+		return false, ""
+	}
+	email = trim(email)
+	if email == "" {
+		return false, ""
+	}
+	sendCtx, cancel := context.WithTimeout(deliveryCtx, 20*time.Second)
+	defer cancel()
+	// Betreff und Signatur nennen den BETRIEB, nicht das Produkt — der Kunde
+	// erkennt den Absender sonst nicht wieder und der Link wirkt wie Phishing.
+	subject := "Ihr Zugang zu Ihren Unterlagen"
+	if operator != "" {
+		subject = "Ihr Zugang – " + operator
+	}
+	if err := h.Mail.Send(mail.ForPerson(sendCtx, personID), []string{email}, subject,
+		portalMailBody(trim(first+" "+last), operator, link, expires)); err != nil {
+		slog.Warn("portal link e-mail failed", "person", personID, "err", err)
+		return false, email
+	}
+	_ = tx.Commit(ctx)
+	return true, email
 }
 
 func portalMailBody(name, operator, link string, expires time.Time) string {
