@@ -163,7 +163,10 @@ lock on it: the documented way back in if every admin was locked out.
 Because a restart always restores admin rights to `PARKRR_ADMIN_USERNAME` (and
 re-creates the account if it was renamed or deleted), the app refuses to demote,
 rename or delete that account. Don't hand it to someone who may later lose admin
-rights: lock it in the app (a lock survives restarts) or change the environment.
+rights: lock it in the app (a lock survives restarts). Changing
+`PARKRR_ADMIN_USERNAME` alone does not remove the old account's access: it stays
+an enabled admin with its sessions, only no longer protected. Demote, lock or
+delete it in the app right after the restart.
 After changing its password in the app, also update `PARKRR_ADMIN_PASSWORD`, so a
 later `PARKRR_ADMIN_PASSWORD_FORCE=true` doesn't bring back an old password.
 
