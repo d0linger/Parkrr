@@ -306,6 +306,13 @@ func (h *Handler) CalendarFeedCreate(w http.ResponseWriter, r *http.Request) {
 	// insert (and then deletes the new feed with the session) or has already
 	// committed (and this request is refused). Without the lock a request that
 	// authenticated just before the reset could recreate the feed after it.
+	//
+	// The user row is locked first, in the order the disable and reset paths use
+	// (user, then its sessions); the other order could deadlock with them.
+	if _, err := tx.Exec(r.Context(), `SELECT 1 FROM users WHERE id=$1 FOR SHARE`, u.ID); err != nil {
+		serverError(w, r, "could not save token", err)
+		return
+	}
 	if c, cerr := r.Cookie(auth.SessionCookie); cerr == nil && c.Value != "" {
 		var live bool
 		if err := tx.QueryRow(r.Context(), `SELECT true FROM sessions WHERE token=$1 AND user_id=$2 FOR SHARE`,

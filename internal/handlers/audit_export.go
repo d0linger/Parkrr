@@ -166,7 +166,7 @@ func (h *Handler) ExportAudit(w http.ResponseWriter, r *http.Request) {
 		case complete:
 			h.auditExport(r, "audit_log", "Audit-Log exportiert ("+strconv.FormatInt(sent, 10)+" Einträge)")
 		default:
-			h.auditExport(r, "audit_log", "Audit-Log-Export abgebrochen ("+strconv.FormatInt(sent, 10)+" Einträge gesendet)")
+			h.auditExport(r, "audit_log", "Audit-Log-Export abgebrochen ("+strconv.FormatInt(sent, 10)+" Einträge verarbeitet, Übertragung unvollständig)")
 		}
 	}()
 	conn, cerr := h.Pool.Acquire(ctx)

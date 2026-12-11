@@ -111,8 +111,18 @@ func runRestore(args []string) int {
 	if err := backup.RestoreFileThen(ctx, cfg.MaintenanceDatabaseURL, file, cfg.BackupKey,
 		live.RestoreEpilogue()+"\n"+database.RestoreCommitStatement(repairID)); err != nil {
 		fmt.Fprintln(os.Stderr, "restore failed:", err)
-		if ferr := database.FinishRestoreRepair(context.Background(), pool, repairID); ferr != nil {
-			fmt.Fprintln(os.Stderr, "note:", ferr)
+		// The error can arrive after PostgreSQL committed (psql exits after the
+		// COMMIT). The marker stays: if the replacement committed, the repair runs
+		// now; otherwise the next start of Parkrr removes the marker.
+		rep, ok, lerr := database.LoadRestoreRepair(context.WithoutCancel(ctx), pool, repairID)
+		if lerr != nil || !ok || !rep.Committed {
+			fmt.Fprintln(os.Stderr, "the database was not replaced; the next start of Parkrr clears the restore marker.")
+			return 1
+		}
+		fmt.Fprintln(os.Stderr, "the database was replaced nevertheless; finishing the repair.")
+		pool.Reset()
+		if err := finishCLIRestore(ctx, pool, cfg.RequestDatabaseUser, rep, live, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "restored, but", err, "- the next start of Parkrr repeats the repair.")
 		}
 		return 1
 	}

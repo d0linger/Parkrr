@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -638,5 +640,101 @@ func TestCalendarFeedCreateNeedsLiveSession(t *testing.T) {
 	}
 	if feedCount(t, f.h, uid) != 0 {
 		t.Fatal("feed row written for an ended session")
+	}
+}
+
+// A backup download is audited by what was served: a conditional GET that still
+// receives the archive is recorded, a HEAD or a 304 is not.
+func TestBackupDownloadAuditFollowsServedResponse(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	h.BackupDir = t.TempDir()
+	name := fmt.Sprintf("parkrr-audit-probe-%d.dump.enc", time.Now().UnixNano())
+	if err := os.WriteFile(filepath.Join(h.BackupDir, name), []byte("archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	modTime := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(filepath.Join(h.BackupDir, name), modTime, modTime); err != nil {
+		t.Fatal(err)
+	}
+	count := func() int {
+		var n int
+		if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action='export' AND entity='backup' AND summary LIKE '%'||$1`, name).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	get := func(method string, header map[string]string) int {
+		req := httptest.NewRequest(method, "/api/backup/files/"+name, nil)
+		req.SetPathValue("name", name)
+		for k, v := range header {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		h.BackupDownloadFile(w, req)
+		return w.Code
+	}
+	if code := get(http.MethodHead, nil); code != http.StatusOK || count() != 0 {
+		t.Fatalf("HEAD: %d, entries %d", code, count())
+	}
+	if code := get(http.MethodGet, map[string]string{"If-Modified-Since": modTime.Format(http.TimeFormat)}); code != http.StatusNotModified || count() != 0 {
+		t.Fatalf("304: %d, entries %d", code, count())
+	}
+	if code := get(http.MethodGet, map[string]string{"If-Modified-Since": "Thu, 01 Jan 1970 00:00:00 GMT"}); code != http.StatusOK || count() != 1 {
+		t.Fatalf("conditional GET that served the archive: %d, entries %d", code, count())
+	}
+}
+
+// The scrub trigger waits for an anonymisation that is still in flight instead
+// of reading the old value and leaving the plate on the archived vehicle.
+func TestArchiveWaitsForConcurrentAnonymization(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	pid := createIntegrationPerson(t, h)
+	vid := mkStoredVehicle(t, h, pid, 30, firstOfMonthMonthsAgo(6).Format("2006-01-02"))
+	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET license_plate='W-RACE1' WHERE id=$1`, vid); err != nil {
+		t.Fatal(err)
+	}
+	anon, err := h.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = anon.Rollback(ctx) }()
+	if _, err := anon.Exec(ctx, `UPDATE persons SET anonymized=true WHERE id=$1`, pid); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.Pool.Exec(ctx, `UPDATE vehicles SET archived=true WHERE id=$1`, vid)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("archive did not wait for the anonymisation (err %v)", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	if err := anon.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var plate string
+	if err := h.Pool.QueryRow(ctx, `SELECT license_plate FROM vehicles WHERE id=$1`, vid).Scan(&plate); err != nil {
+		t.Fatal(err)
+	}
+	if plate != "" {
+		t.Fatalf("archived vehicle kept its plate after a concurrent anonymisation: %q", plate)
+	}
+}
+
+// A failed delivery attempt does not turn a known address into "no e-mail".
+func TestPortalLinkKeepsKnownAddressOnDatabaseError(t *testing.T) {
+	h := testHandler(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	sent, email := h.sendPortalLink(ctx, 1, 1, "", "https://example.invalid/#/portal/x", time.Now(), "known@example.com")
+	if sent || email != "known@example.com" {
+		t.Fatalf("got sent=%v email=%q", sent, email)
 	}
 }

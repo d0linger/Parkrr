@@ -41,7 +41,8 @@ der Implementierung („neue Spalte in export.go").
 - Im Kundenportal gibt es je Person nur noch einen offenen Abholwunsch.
 - Die Halle kann eine Ruhezeit, die vor heute begann, nicht mehr ganz entfernen; das
   macht ein Bearbeiter.
-- CSV-, Protokoll- und Sicherungs-Downloads stehen jetzt im Änderungsprotokoll.
+- CSV-, Protokoll- und Sicherungs-Downloads stehen jetzt im Änderungsprotokoll
+  (eine Sicherung, sobald sie tatsächlich ausgeliefert wird).
 - Betrieb: Wenn gesetzt, muss `PARKRR_METRICS_TOKEN` mindestens 32 Bytes lang sein,
   sonst startet Parkrr nicht. Neu ist `PARKRR_HTTP_BIND=127.0.0.1`, das den Port nur lokal öffnet
   (für einen Reverse-Proxy auf demselben Host). Mit

@@ -12,6 +12,10 @@ import (
 	"github.com/preining/parkrr/internal/handlers"
 )
 
+// restoreRepairLockName names the advisory lock that serializes the startup
+// repair of an interrupted CLI restore across replicas.
+const restoreRepairLockName = "parkrr.cli-restore-repair"
+
 // finishCLIRestore establishes every postcondition of a committed CLI restore and
 // then removes its repair row. pool is the maintenance (owner) pool.
 func finishCLIRestore(ctx context.Context, pool *pgxpool.Pool, requestUser string,
@@ -57,8 +61,28 @@ func finishCLIRestore(ctx context.Context, pool *pgxpool.Pool, requestUser strin
 // row: its postconditions are established now (portal links fail closed: all
 // restored links are revoked). A row whose replacement never committed is
 // removed, and the live data stays as it is.
+//
+// Replicas start under a shared lease, so two of them can get here together. The
+// repair runs under one database-wide lock, and the markers are read again once
+// it is held: a replica that waited skips what the other one already finished
+// (a second pass would sign out new sessions and hold newly queued mail).
 func resumeCLIRestoreRepairs(ctx context.Context, pool *pgxpool.Pool, requestUser string) error {
 	pending, err := database.PendingRestoreRepairs(ctx, pool, "cli-")
+	if err != nil || len(pending) == 0 {
+		return err
+	}
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, restoreRepairLockName); err != nil {
+		return fmt.Errorf("restore repair lock: %w", err)
+	}
+	defer func() {
+		_, _ = conn.Exec(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, restoreRepairLockName)
+	}()
+	pending, err = database.PendingRestoreRepairs(ctx, pool, "cli-")
 	if err != nil {
 		return err
 	}

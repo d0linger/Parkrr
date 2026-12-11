@@ -234,13 +234,17 @@ func (h *Handler) CreatePortalLink(w http.ResponseWriter, r *http.Request) {
 	// Only e-mail when an absolute base URL is configured — otherwise the link
 	// would be a useless relative "/#/portal/…" in the recipient's mail client.
 	if req.Send && h.Mail != nil && h.Mail.Enabled() && email != "" && base != "" {
-		emailed, email = h.sendPortalLink(txCtx, id, tokenID, operator, link, expires)
+		emailed, email = h.sendPortalLink(txCtx, id, tokenID, operator, link, expires, email)
 	}
 	// The token itself is never logged — only that a link was issued and until when.
 	// entity_id is the TOKEN id, matching RevokePortalLink, so an issued link and its
 	// later revocation resolve to the same entity; it used to record the person id, which
 	// made the two impossible to correlate. person_id stays in the snapshot.
-	h.auditCreated(r, "portal-link", tokenID, "Self-Service-Link erstellt (gültig bis "+expires.Format("2006-01-02")+")",
+	// The link is stored even if the client has gone: its audit entry must not
+	// depend on the request context either (actor identity is kept).
+	auditCtx, auditCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+	defer auditCancel()
+	h.auditCreated(r.WithContext(auditCtx), "portal-link", tokenID, "Self-Service-Link erstellt (gültig bis "+expires.Format("2006-01-02")+")",
 		map[string]any{"person_id": id, "expires_at": expires.Format("2006-01-02"), "emailed": emailed})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"link":       link,
@@ -256,13 +260,17 @@ func (h *Handler) CreatePortalLink(w http.ResponseWriter, r *http.Request) {
 // after the transaction has returned its connection (with pool_max_conns=1 the
 // logging insert would otherwise wait for the connection this transaction holds).
 // It returns whether the mail went out and the address read under the lock.
-func (h *Handler) sendPortalLink(ctx context.Context, personID, tokenID int64, operator, link string, expires time.Time) (bool, string) {
+//
+// known is the address read when the link was stored. A database error keeps it
+// (the person has an address, the mail just failed); only a successful read
+// under the lock replaces it, empty when the person was anonymised meanwhile.
+func (h *Handler) sendPortalLink(ctx context.Context, personID, tokenID int64, operator, link string, expires time.Time, known string) (bool, string) {
 	deliveryCtx, flushMailLog := mail.BufferLog(ctx)
 	defer flushMailLog()
 	tx, err := h.Pool.Begin(ctx)
 	if err != nil {
 		slog.Warn("portal link e-mail failed", "person", personID, "err", err)
-		return false, ""
+		return false, known
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	var email, first, last string
@@ -273,6 +281,7 @@ func (h *Handler) sendPortalLink(ctx context.Context, personID, tokenID int64, o
 		  FOR SHARE OF p`, personID, tokenID).Scan(&email, &first, &last); err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			slog.Warn("portal link e-mail failed", "person", personID, "err", err)
+			return false, known
 		}
 		return false, ""
 	}

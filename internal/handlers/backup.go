@@ -375,13 +375,42 @@ func (h *Handler) BackupDownloadFile(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, no-store")
-	// A HEAD or a conditional request (304) sends no archive: only a GET that
-	// serves the file is recorded. The entry is written before the transfer, so
-	// it names the request, not a completed download.
-	if r.Method == http.MethodGet && r.Header.Get("If-None-Match") == "" && r.Header.Get("If-Modified-Since") == "" {
-		h.auditExport(r, "backup", "Download der Sicherung angefordert: "+name)
+	sw := &servedStatus{ResponseWriter: w}
+	http.ServeContent(sw, r, name, info.ModTime(), f)
+	h.auditServedBackup(r, sw, "Download der Sicherung angefordert: "+name)
+}
+
+// servedStatus records the status a handler sent, so a download is audited
+// by what was served, not by the request headers.
+type servedStatus struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *servedStatus) WriteHeader(code int) {
+	if s.status == 0 {
+		s.status = code
 	}
-	http.ServeContent(w, r, name, info.ModTime(), f)
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *servedStatus) Write(b []byte) (int, error) {
+	if s.status == 0 {
+		s.status = http.StatusOK
+	}
+	return s.ResponseWriter.Write(b)
+}
+
+func (s *servedStatus) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+// auditServedBackup records a backup download whose archive (or a range of it)
+// was sent. HEAD requests and 304 answers send no archive and are not recorded;
+// a conditional GET that still gets the file is. The entry names the request,
+// not a completed transfer.
+func (h *Handler) auditServedBackup(r *http.Request, sw *servedStatus, summary string) {
+	if r.Method == http.MethodGet && (sw.status == http.StatusOK || sw.status == http.StatusPartialContent) {
+		h.auditExport(r, "backup", summary)
+	}
 }
 
 // BackupValidate decrypts + inspects an uploaded backup (no DB change), so the
@@ -723,12 +752,11 @@ func (h *Handler) BackupS3Download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer os.Remove(path)
-	if r.Method == http.MethodGet && r.Header.Get("If-None-Match") == "" && r.Header.Get("If-Modified-Since") == "" {
-		h.auditExport(r, "backup", "Download der Sicherung aus S3 angefordert: "+name)
-	}
-	if err := streamBackupFile(w, r, name, path); err != nil {
+	sw := &servedStatus{ResponseWriter: w}
+	if err := streamBackupFile(sw, r, name, path); err != nil {
 		slog.Error("backup: stream S3 archive failed", "err", err)
 	}
+	h.auditServedBackup(r, sw, "Download der Sicherung aus S3 angefordert: "+name)
 }
 
 // BackupValidateS3 downloads and validates an S3 archive without modifying the

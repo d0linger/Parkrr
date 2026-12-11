@@ -313,7 +313,7 @@ without changes. TLS is terminated at the proxy.
 ```env
 PARKRR_TRUSTED_PROXY=true                       # trust X-Forwarded-For/-Proto (behind a proxy only!)
 PARKRR_TRUSTED_PROXY_CIDRS=172.18.0.5/32        # required when the above is true: the proxy's own address
-PARKRR_HTTP_BIND=127.0.0.1                      # proxy on the shared Docker network: no direct access
+PARKRR_HTTP_BIND=127.0.0.1                      # proxy on the shared Docker network: host port only on loopback
 PARKRR_SECURE_COOKIES=true                      # default; correct behind TLS/proxy (use false only for plain-HTTP dev)
 ```
 
@@ -326,11 +326,21 @@ allowlist is **required** whenever the trusted-proxy switch is on — the app
 IP). Set it to your proxy's own address, as narrow as possible. A whole Docker
 subnet also covers the Docker gateway, and a client that connects to the
 published port directly can appear with that address: it could then forge
-`X-Forwarded-For` and bypass every IP throttle. When the proxy reaches Parkrr
-over the shared Docker network (`parkrr-app:8080`), also set
-`PARKRR_HTTP_BIND=127.0.0.1` so the plain-HTTP port is not reachable from the
-network at all. Keep the default (all interfaces) only if the proxy forwards to
-the host IP or clients use the app directly. **Without** a proxy, keep
+`X-Forwarded-For` and bypass every IP throttle. Docker assigns container
+addresses dynamically, so give the proxy a fixed address on the shared network
+(Compose: `networks: { <network>: { ipv4_address: 172.18.0.5 } }` on the proxy
+service, with a subnet declared for that network). If the proxy's address ever
+changes, update `PARKRR_TRUSTED_PROXY_CIDRS` to match and restart Parkrr: until
+then forwarded client addresses are ignored (every user shares the proxy's
+throttle), and a container that receives the old address is trusted instead.
+When the proxy reaches Parkrr over the shared Docker network
+(`parkrr-app:8080`), also set `PARKRR_HTTP_BIND=127.0.0.1`: the published host
+port then listens on loopback only, so other machines cannot reach the
+plain-HTTP port. It does not isolate the app on the host itself: local
+processes can still use the loopback port, and every container on the shared
+Docker network can still connect to `parkrr-app:8080` directly. Keep that
+network to the proxy and Parkrr. Keep the default (all interfaces) only if the
+proxy forwards to the host IP or clients use the app directly. **Without** a proxy, keep
 `PARKRR_TRUSTED_PROXY=false`.
 
 **2. Nginx Proxy Manager — Proxy Host:**
