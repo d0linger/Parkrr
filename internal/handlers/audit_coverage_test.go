@@ -293,7 +293,12 @@ var auditIgnoredPerFunc = map[string]map[string]bool{
 	// Schlüssels kann Personenbezug tragen und gehört in dieselbe Klasse.
 	// Mail subjects and the link identifying their customer are erased together.
 	// Copying either old value into the audit record would preserve the association.
-	"AnonymizePerson": {"revoked": true, "payload": true, "recipients": true, "sent_to": true, "error": true, "note": true, "subject": true, "person_id": true},
+	// label, license_plate and notes (vehicles, archived only): an archived vehicle
+	// keeps its id for the retained bookings, but its identifiers go with the
+	// erasure. A diff would copy the plate into the append-only log (audit
+	// 2026-12-11, finding on erasure scope).
+	"AnonymizePerson": {"revoked": true, "payload": true, "recipients": true, "sent_to": true, "error": true, "note": true, "subject": true, "person_id": true,
+		"label": true, "license_plate": true, "notes": true},
 }
 
 // TestAuditDiffsCoverEveryWrittenColumn fails when a handler records field changes

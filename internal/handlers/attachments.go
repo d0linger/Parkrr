@@ -9,6 +9,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/preining/parkrr/internal/auth"
+	"github.com/preining/parkrr/internal/models"
 )
 
 // Datei-Anhänge je Person und Gefährt (Hundert 57). Erlaubt sind PDF und die
@@ -246,12 +249,26 @@ func (h *Handler) DeleteAttachment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
+	// The stamped PDF of a contract the customer accepted in the portal is the
+	// evidence of that acceptance: editors cannot delete it, only an admin can.
+	isAdmin := false
+	if u, ok := auth.UserFrom(r.Context()); ok && u != nil {
+		isAdmin = u.IsAdmin || u.Role == models.RoleAdmin
+	}
 	var delName string
 	var delPerson, delVehicle *int64
 	if err := h.Pool.QueryRow(r.Context(),
-		`DELETE FROM attachments WHERE id=$1 RETURNING filename, person_id, vehicle_id`, id).
+		`DELETE FROM attachments WHERE id=$1
+		   AND ($2 OR NOT EXISTS (SELECT 1 FROM contract_acceptances WHERE attachment_id=$1))
+		 RETURNING filename, person_id, vehicle_id`, id, isAdmin).
 		Scan(&delName, &delPerson, &delVehicle); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
+			var accepted bool
+			if qerr := h.Pool.QueryRow(r.Context(),
+				`SELECT EXISTS (SELECT 1 FROM contract_acceptances WHERE attachment_id=$1)`, id).Scan(&accepted); qerr == nil && accepted {
+				writeError(w, http.StatusConflict, "Dieses Dokument belegt eine Vertragsannahme und bleibt erhalten. Nur ein Admin kann es löschen.")
+				return
+			}
 			writeError(w, http.StatusNotFound, "attachment not found")
 			return
 		}

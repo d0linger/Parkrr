@@ -107,6 +107,7 @@ func executeBrowserRestore(
 	pool.Reset()
 	// The application is drained: no link can be issued or revoked until restart.
 	live := handlers.CaptureLiveLinks(ctx, pool)
+	guards := database.CaptureGuards(ctx, pool)
 	if err := restores.UpdatePhase(ctx, job.ID, restorectl.PhaseRestoring); err != nil {
 		return false, errors.Join(err, release())
 	}
@@ -124,7 +125,7 @@ func executeBrowserRestore(
 		return false, errors.Join(err, release())
 	}
 
-	if err := repairRestoredDatabase(ctx, pool, restores, job, live); err != nil {
+	if err := repairRestoredDatabase(ctx, pool, restores, job, live, guards); err != nil {
 		// Keep the job active. A restarted or surviving replica will claim recovery
 		// after the heartbeat expires; readiness must never return before repair.
 		return false, errors.Join(restoreErr, err, release())
@@ -182,7 +183,8 @@ func recoverInterruptedRestore(
 	}
 	// Which links were live before the interrupted restore is unknown here: the
 	// zero LiveLinks revokes every restored link (fail closed).
-	repairErr := repairRestoredDatabase(ctx, pool, restores, job, handlers.LiveLinks{})
+	// The guard reference is unknown as well: verification without a reference.
+	repairErr := repairRestoredDatabase(ctx, pool, restores, job, handlers.LiveLinks{}, database.GuardSnapshot{})
 	if repairErr != nil {
 		return errors.Join(repairErr, lease.Release())
 	}
@@ -200,12 +202,19 @@ func repairRestoredDatabase(
 	restores *restorectl.Controller,
 	job restorectl.Job,
 	live handlers.LiveLinks,
+	guards database.GuardSnapshot,
 ) error {
 	if err := restores.UpdatePhase(ctx, job.ID, restorectl.PhaseMigrating); err != nil {
 		return err
 	}
 	if err := database.Migrate(ctx, pool); err != nil {
 		return fmt.Errorf("migrate restored database: %w", err)
+	}
+	// The archive's SQL ran as the owner: put the guard triggers back exactly as
+	// the running release had them and refuse foreign SECURITY DEFINER functions
+	// or schemas before anything else touches the restored data.
+	if err := database.ReassertGuards(ctx, pool, guards); err != nil {
+		return fmt.Errorf("verify restored guards: %w", err)
 	}
 	if err := restores.UpdatePhase(ctx, job.ID, restorectl.PhasePurgingSessions); err != nil {
 		return err
@@ -219,6 +228,16 @@ func repairRestoredDatabase(
 	}
 	if err := post.BackfillPeriodPayments(ctx); err != nil {
 		return fmt.Errorf("backfill restored period payments: %w", err)
+	}
+	if n, err := post.ReapplyErasures(ctx); err != nil {
+		return err
+	} else if n > 0 {
+		slog.Info("restore: erasures re-applied", "persons", n)
+	}
+	if n, err := post.HoldRestoredMail(ctx); err != nil {
+		return err
+	} else if n > 0 {
+		slog.Warn("restore: restored queued mail held for review", "mails", n)
 	}
 	if err := restores.UpdatePhase(ctx, job.ID, restorectl.PhaseVerifying); err != nil {
 		return err

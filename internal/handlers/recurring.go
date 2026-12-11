@@ -482,6 +482,19 @@ func (h *Handler) UpdateRecurringCharge(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusConflict, "Nebenkosten sind fakturiert – Betrag/Zeitraum nicht änderbar (Storno über die Rechnung)")
 			return
 		}
+		// Paid periods without an invoice (slider settlement, allocations, a
+		// settling payment) lock the definition just as an invoice does: a new
+		// amount or period would silently reprice what the customer already paid
+		// (agreements refuse the same, errAgreementSettled).
+		locked, lerr := h.refFinanciallyLocked(r.Context(), tx, "recurring", id)
+		if lerr != nil {
+			writeError(w, http.StatusInternalServerError, "could not check payments")
+			return
+		}
+		if locked || existing.Paid || len(existing.PaidPeriods) > 0 || len(existing.PaidFixed) > 0 {
+			writeError(w, http.StatusConflict, "Nebenkosten haben bezahlte Perioden – Betrag/Zeitraum nicht änderbar (erst offen stellen)")
+			return
+		}
 	}
 	// Re-binding (person-level ↔ vehicle, or to a different vehicle) wipes the
 	// per-period settlement flags — for a person-level charge those flags are the

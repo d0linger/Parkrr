@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 )
 
@@ -210,5 +211,10 @@ func (h *Handler) ExportAudit(w http.ResponseWriter, r *http.Request) {
 	_ = bw.WriteByte('\n')
 	if ferr := bw.Flush(); ferr != nil {
 		slog.Warn("audit export aborted: final flush failed", "rows", count, "err", ferr)
+		return
 	}
+	// Finish the export's result set before the audit write takes a second, short
+	// pool connection.
+	rows.Close()
+	h.audit(r, "export", "audit_log", 0, "Audit-Log exportiert ("+strconv.FormatInt(count, 10)+" Einträge)")
 }

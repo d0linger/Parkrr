@@ -55,7 +55,12 @@ counts, a synthetic billing flow and backup/restore on the rehearsal copy.
 Check the request login with `SELECT current_user, rolsuper, rolcreatedb,
 rolcreaterole FROM pg_roles WHERE rolname=current_user`, and verify it lacks
 CREATE on public with `SELECT has_schema_privilege('public','CREATE')`.
-All four privilege booleans should be false. Move traffic only after validation.
+All four privilege booleans should be false. It must also own no table or
+function: `SELECT c.relname FROM pg_class c JOIN pg_namespace n ON
+n.oid=c.relnamespace WHERE n.nspname IN ('public','parkrr_control') AND
+pg_has_role(current_user, c.relowner, 'MEMBER')` returns no rows. The startup
+check refuses an owning request role when `PARKRR_REQUIRE_RESTRICTED_DB_ROLE=true`,
+and logs a warning when separate roles are configured without that flag. Move traffic only after validation.
 Before users write to the new target, rollback means starting the retained old
 deployment with its original volume and credentials. After new writes, keep
 the new data and reconcile those transactions before any reversal.
@@ -304,7 +309,8 @@ without changes. TLS is terminated at the proxy.
 
 ```env
 PARKRR_TRUSTED_PROXY=true                       # trust X-Forwarded-For/-Proto (behind a proxy only!)
-PARKRR_TRUSTED_PROXY_CIDRS=172.16.0.0/12        # required when the above is true: the proxy's IP range(s)
+PARKRR_TRUSTED_PROXY_CIDRS=172.18.0.5/32        # required when the above is true: the proxy's own address
+PARKRR_HTTP_BIND=127.0.0.1                      # proxy on the shared Docker network: no direct access
 PARKRR_SECURE_COOKIES=true                      # default; correct behind TLS/proxy (use false only for plain-HTTP dev)
 ```
 
@@ -314,8 +320,15 @@ via `X-Forwarded-Proto` (→ `Secure` cookies + HSTS). `X-Forwarded-*` headers a
 honoured **only** from a peer inside `PARKRR_TRUSTED_PROXY_CIDRS`, so this
 allowlist is **required** whenever the trusted-proxy switch is on — the app
 **refuses to start** without it (otherwise any direct client could spoof its own
-IP). Set it to your proxy's address range (e.g. the Docker bridge subnet). **Without**
-a proxy, keep `PARKRR_TRUSTED_PROXY=false`.
+IP). Set it to your proxy's own address, as narrow as possible. A whole Docker
+subnet also covers the Docker gateway, and a client that connects to the
+published port directly can appear with that address: it could then forge
+`X-Forwarded-For` and bypass every IP throttle. When the proxy reaches Parkrr
+over the shared Docker network (`parkrr-app:8080`), also set
+`PARKRR_HTTP_BIND=127.0.0.1` so the plain-HTTP port is not reachable from the
+network at all. Keep the default (all interfaces) only if the proxy forwards to
+the host IP or clients use the app directly. **Without** a proxy, keep
+`PARKRR_TRUSTED_PROXY=false`.
 
 **2. Nginx Proxy Manager — Proxy Host:**
 

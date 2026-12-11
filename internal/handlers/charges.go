@@ -65,6 +65,10 @@ func (h *Handler) CreateServiceType(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "name is too long")
 		return
 	}
+	if req.DefaultAmount < 0 || req.DefaultAmount > maxMoneyAmount {
+		writeError(w, http.StatusBadRequest, "Betrag muss zwischen 0 und dem Höchstbetrag liegen")
+		return
+	}
 	var id int64
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
@@ -114,6 +118,10 @@ func (h *Handler) UpdateServiceType(w http.ResponseWriter, r *http.Request) {
 	}
 	if !validNameLength(req.Name) {
 		writeError(w, http.StatusBadRequest, "name is too long")
+		return
+	}
+	if req.DefaultAmount < 0 || req.DefaultAmount > maxMoneyAmount {
+		writeError(w, http.StatusBadRequest, "Betrag muss zwischen 0 und dem Höchstbetrag liegen")
 		return
 	}
 	var prev serviceTypeRequest

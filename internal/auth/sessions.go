@@ -49,17 +49,55 @@ func (m *Manager) RevokeSession(ctx context.Context, userID int64, handle string
 	return ct.RowsAffected(), nil
 }
 
-// RevokeOtherSessions deletes all of the user's sessions except the current one.
+// revokeCalendarFeedSQL removes the user's calendar-feed capability. A feed URL is
+// a long-lived bearer credential that was minted by one of the user's sessions;
+// every path that revokes sessions because the credentials may be compromised must
+// revoke it too, or whoever once held a session keeps reading the schedule.
+const revokeCalendarFeedSQL = `DELETE FROM calendar_feeds WHERE user_id = $1`
+
+// RevokeOtherSessions deletes all of the user's sessions except the current one,
+// together with the user's calendar feed (the feed may have been created by one of
+// the sessions being signed out).
 func (m *Manager) RevokeOtherSessions(ctx context.Context, userID int64, keepToken string) error {
-	_, err := m.pool.Exec(ctx,
-		`DELETE FROM sessions WHERE user_id = $1 AND token <> $2`, userID, keepToken)
-	return err
+	tx, err := m.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM sessions WHERE user_id = $1 AND token <> $2`, userID, keepToken); err != nil {
+		return err
+	}
+	if err := RevokeCredentialBoundLinksTx(ctx, tx, userID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
-// RevokeAllSessions deletes every session for a user, signing them out on all
-// devices. Use after a password change or an admin-forced credential reset.
+// RevokeAllSessions deletes every session and the calendar feed of a user, signing
+// them out on all devices. Use after a password change or an admin-forced
+// credential reset.
 func (m *Manager) RevokeAllSessions(ctx context.Context, userID int64) error {
-	_, err := m.pool.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1`, userID)
+	tx, err := m.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1`, userID); err != nil {
+		return err
+	}
+	if err := RevokeCredentialBoundLinksTx(ctx, tx, userID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// RevokeCredentialBoundLinksTx revokes, inside the caller's transaction, every
+// long-lived capability that was minted by one of the user's sessions (today: the
+// calendar feed). Call it wherever sessions are deleted because the credentials
+// changed or may be compromised.
+func RevokeCredentialBoundLinksTx(ctx context.Context, tx pgx.Tx, userID int64) error {
+	_, err := tx.Exec(ctx, revokeCalendarFeedSQL, userID)
 	return err
 }
 
@@ -98,6 +136,9 @@ func (m *Manager) RotateSessionTx(ctx context.Context, tx pgx.Tx, r *http.Reques
 		ua = ua[:300]
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id=$1`, userID); err != nil {
+		return nil, err
+	}
+	if err := RevokeCredentialBoundLinksTx(ctx, tx, userID); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx,

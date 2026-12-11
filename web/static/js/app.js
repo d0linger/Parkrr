@@ -8817,7 +8817,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             const input = el('input', { class: 'cal-feed-url', type: 'text', readonly: true, value: url, 'aria-label': 'Abo-Adresse' });
             body.append(el('div', { class: 'cal-feed-row' }, input,
                 el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => copyToClipboard(url, 'Abo-Adresse kopiert') }, 'Kopieren')),
-            el('p', { class: 'card-meta' }, 'Diese Adresse wird nur jetzt angezeigt. Wer sie kennt, sieht die Termine; bei Verlust einfach neu erzeugen.'));
+            el('p', { class: 'card-meta' }, 'Diese Adresse wird nur jetzt angezeigt. Wer sie kennt, sieht die Termine; bei Verlust einfach neu erzeugen. Ein Passwortwechsel und „Andere Sitzungen abmelden“ widerrufen sie.'));
             input.addEventListener('focus', () => input.select());
         };
         const draw = (st) => {
@@ -9164,7 +9164,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         catch (e) { toast(e.message, 'error'); }
     }
     async function revokeOthers() {
-        if (!await confirmDialog('Andere Sitzungen abmelden?', 'Alle anderen Geräte werden abgemeldet.', 'Abmelden', { tone: 'neutral' })) return;
+        if (!await confirmDialog('Andere Sitzungen abmelden?', 'Alle anderen Geräte werden abgemeldet, und ein Kalender-Abo wird widerrufen.', 'Abmelden', { tone: 'neutral' })) return;
         try { await api.post('/auth/sessions/revoke-others'); toast('Andere Sitzungen abgemeldet', 'success'); render(); }
         catch (e) { toast(e.message, 'error'); }
     }

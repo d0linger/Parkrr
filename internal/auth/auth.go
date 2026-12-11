@@ -52,6 +52,7 @@ type Manager struct {
 	trustedProxyNets []*net.IPNet
 	aead             cipher.AEAD
 	csrfKey          []byte // HMAC key binding the CSRF token to the session
+	knownDeviceKey   []byte // HMAC key of the known-device cookie (knowndevice.go)
 	// require2FA requires enrollment and verified factor proof for the session.
 	// Enrollment-only sessions can set up a factor, then must authenticate again.
 	require2FA bool
@@ -90,6 +91,7 @@ func NewManager(pool *pgxpool.Pool, sc SessionConfig, secureCookies, trustProxy 
 		return nil, err
 	}
 	csrfSum := sha256.Sum256([]byte(secret + "\x00parkrr-csrf"))
+	kdSum := sha256.Sum256([]byte(secret + "\x00parkrr-known-device"))
 	return &Manager{
 		pool:           pool,
 		sessionMaxAge:  time.Duration(sc.MaxAge) * time.Second,
@@ -99,6 +101,7 @@ func NewManager(pool *pgxpool.Pool, sc SessionConfig, secureCookies, trustProxy 
 		trustProxy:     trustProxy,
 		aead:           aead,
 		csrfKey:        csrfSum[:],
+		knownDeviceKey: kdSum[:],
 	}, nil
 }
 

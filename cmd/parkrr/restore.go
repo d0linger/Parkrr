@@ -87,6 +87,7 @@ func runRestore(args []string) int {
 	// the process dies, the committed restore already carries it, and a retry that
 	// finds the restore uncommitted captures the original state again.
 	live := handlers.CaptureLiveLinks(ctx, pool)
+	guards := database.CaptureGuards(ctx, pool)
 	if err := backup.RestoreFileThen(ctx, cfg.MaintenanceDatabaseURL, file, cfg.BackupKey, live.RestoreEpilogue()); err != nil {
 		fmt.Fprintln(os.Stderr, "restore failed:", err)
 		return 1
@@ -97,13 +98,30 @@ func runRestore(args []string) int {
 		fmt.Fprintln(os.Stderr, "restored, but schema migration failed:", err)
 		return 1
 	}
+	if err := database.ReassertGuards(ctx, pool, guards); err != nil {
+		fmt.Fprintln(os.Stderr, "restored, but the guard check failed:", err)
+		return 1
+	}
 	if _, err := pool.Exec(ctx, `DELETE FROM sessions`); err != nil {
 		fmt.Fprintln(os.Stderr, "restored, but could not purge sessions:", err)
 		return 1
 	}
-	if err := handlers.New(pool).ReapplyLiveLinks(ctx, live); err != nil {
+	post := handlers.New(pool)
+	if err := post.ReapplyLiveLinks(ctx, live); err != nil {
 		fmt.Fprintln(os.Stderr, "restored, but could not revoke outdated portal links:", err)
 		return 1
+	}
+	if n, err := post.ReapplyErasures(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "restored, but could not re-apply erasures:", err)
+		return 1
+	} else if n > 0 {
+		fmt.Printf("re-applied %d erasure(s) made after the backup.\n", n)
+	}
+	if n, err := post.HoldRestoredMail(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "restored, but could not hold restored mail:", err)
+		return 1
+	} else if n > 0 {
+		fmt.Printf("held %d restored queued mail(s) for review (mail queue: retry to send).\n", n)
 	}
 	fmt.Println("restore complete.")
 	return 0

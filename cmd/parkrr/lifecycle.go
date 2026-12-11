@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/preining/parkrr/internal/auth"
 	"github.com/preining/parkrr/internal/restorectl"
 	"github.com/preining/parkrr/internal/server"
 )
@@ -23,10 +24,22 @@ type lifecycleHandler struct {
 	drained     chan struct{}
 	drainClosed bool
 	restores    *restorectl.Controller
+	// status serves /api/restore/status/ outside the application chain, wrapped
+	// with the access log and security headers (server.WrapStandalone).
+	status http.Handler
 }
 
-func newLifecycleHandler(restores *restorectl.Controller) *lifecycleHandler {
-	return &lifecycleHandler{restores: restores}
+func newLifecycleHandler(restores *restorectl.Controller, authMgr ...*auth.Manager) *lifecycleHandler {
+	h := &lifecycleHandler{restores: restores}
+	if restores != nil {
+		h.status = http.HandlerFunc(restores.ServeStatus)
+		if len(authMgr) > 0 && authMgr[0] != nil {
+			mgr := authMgr[0]
+			restores.ClientKey = mgr.ThrottleIP
+			h.status = server.WrapStandalone(mgr, h.status)
+		}
+	}
+	return h
 }
 
 func (h *lifecycleHandler) Activate(next http.Handler) {
@@ -63,7 +76,7 @@ func (h *lifecycleHandler) EnterMaintenance(ctx context.Context, _ string) error
 
 func (h *lifecycleHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/restore/status/") && h.restores != nil {
-		h.restores.ServeStatus(w, r)
+		h.status.ServeHTTP(w, r)
 		return
 	}
 

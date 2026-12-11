@@ -11,6 +11,37 @@ der Implementierung („neue Spalte in export.go").
 
 ## [Unreleased]
 
+### Sicherheitsprüfung · 11. Dezember 2026
+
+- Ein Passwortwechsel (eigener oder durch einen Admin), das Sperren eines Kontos,
+  das Zurücksetzen der Zwei-Faktor-Anmeldung und „Andere Sitzungen abmelden“
+  widerrufen jetzt auch das Kalender-Abo; es muss danach neu eingerichtet werden.
+- Wer einen Benutzernamen kennt, kann dessen Konto nicht mehr durch Fehlversuche
+  aussperren: ein Browser, in dem sich jemand schon angemeldet hat, behält seinen
+  eigenen Zähler. IPv6-Adressen zählen je /64-Netz.
+- Der Admin aus `PARKRR_ADMIN_USERNAME` lässt sich in der App nicht mehr herabstufen,
+  umbenennen oder löschen (das hielt ohnehin nur bis zum nächsten Start) – sperren
+  geht weiterhin.
+- Anonymisieren erfasst auch archivierte Gefährte (Bezeichnung, Kennzeichen,
+  Notizen, Fotos); Buchungen bleiben für die Aufbewahrungspflicht erhalten. Das
+  angenommene Vertrags-PDF bleibt als Nachweis bestehen, und nur ein Admin kann es
+  löschen.
+- Eine Wiederherstellung holt gelöschte oder anonymisierte Personen nicht mehr
+  zurück, stellt Schutzregeln (Rechnungen, Zahlungen, Protokoll) wieder her, die eine
+  manipulierte Sicherung verändert hätte, und schickt keine alten, noch wartenden
+  E-Mails mehr; diese stehen als „fehlgeschlagen“ zur Prüfung bereit.
+- Nebenkosten mit bezahlten Perioden lassen sich in Betrag und Zeitraum nicht mehr
+  ändern (erst die Periode wieder offen stellen).
+- Im Kundenportal gibt es je Person nur noch einen offenen Abholwunsch.
+- Die Halle kann eine Ruhezeit, die vor heute begann, nicht mehr ganz entfernen; das
+  macht ein Bearbeiter.
+- CSV-, Protokoll- und Sicherungs-Downloads stehen jetzt im Änderungsprotokoll.
+- Betrieb: `PARKRR_METRICS_TOKEN` muss mindestens 32 Zeichen lang sein, sonst startet
+  Parkrr nicht. Neu ist `PARKRR_HTTP_BIND=127.0.0.1`, das den Port nur lokal öffnet
+  (für einen Reverse-Proxy auf demselben Host). Mit
+  `PARKRR_REQUIRE_RESTRICTED_DB_ROLE=true` startet Parkrr nicht, wenn die
+  Anfragerolle Tabellen oder Funktionen besitzt.
+
 ### Hallenblick · Dezember 2026
 
 - Die Übersicht ist auf breiten Bildschirmen zweispaltig: „Heute“ neben der

@@ -116,13 +116,22 @@ func TestPortalPickupRequestValidationAndCap(t *testing.T) {
 		t.Errorf("Vergangenheit: %d, erwartet 400", rec.Code)
 	}
 	future := time.Now().AddDate(0, 0, 7).Format("2006-01-02")
-	for i := 0; i < maxOpenPortalRequests; i++ {
-		if rec := portalRequestReq(t, h, token, map[string]any{"kind": "pickup", "date": future, "note": "Wunsch " + strconv.Itoa(i)}); rec.Code != http.StatusCreated {
+	if rec := portalRequestReq(t, h, token, map[string]any{"kind": "pickup", "date": future, "note": "Wunsch 0"}); rec.Code != http.StatusCreated {
+		t.Fatalf("erster Abholwunsch: %d %s", rec.Code, rec.Body.String())
+	}
+	// Ein zweiter OFFENER Abholwunsch derselben Person prallt ab: sonst könnte ein
+	// Kunde mehrere Abholzeitpunkte belegen, die dann niemand sonst bekommt.
+	if rec := portalRequestReq(t, h, token, map[string]any{"kind": "pickup", "date": future, "note": "Wunsch 1"}); rec.Code != http.StatusConflict {
+		t.Fatalf("zweiter offener Abholwunsch: %d %s, erwartet 409", rec.Code, rec.Body.String())
+	}
+	// Den Deckel füllen andere Wunscharten.
+	for i := 1; i < maxOpenPortalRequests; i++ {
+		if rec := portalRequestReq(t, h, token, map[string]any{"kind": "contact_update", "phone": "0664 100 00" + strconv.Itoa(i)}); rec.Code != http.StatusCreated {
 			t.Fatalf("Wunsch %d: %d %s", i, rec.Code, rec.Body.String())
 		}
 	}
 	// Der sechste offene Wunsch prallt ab.
-	if rec := portalRequestReq(t, h, token, map[string]any{"kind": "pickup", "date": future}); rec.Code != http.StatusTooManyRequests {
+	if rec := portalRequestReq(t, h, token, map[string]any{"kind": "contact_update", "phone": "0664 100 0099"}); rec.Code != http.StatusTooManyRequests {
 		t.Errorf("über dem Deckel: %d, erwartet 429", rec.Code)
 	}
 	// Unbekannte Art ebenso.

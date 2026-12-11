@@ -123,3 +123,49 @@ func (h *Handler) ReapplyLiveLinks(ctx context.Context, live LiveLinks) error {
 	}
 	return nil
 }
+
+// ReapplyErasures runs after a restore. Every person in the erasure ledger
+// (parkrr_control.erasures, not part of any backup) whom the restored data shows
+// as not anonymised is anonymised again, one transaction per person, with a system
+// audit entry. A person deleted after the snapshot comes back anonymised rather
+// than deleted: the restored invoices may reference them.
+func (h *Handler) ReapplyErasures(ctx context.Context) (int, error) {
+	rows, err := h.Pool.Query(ctx,
+		`SELECT e.person_id FROM parkrr_control.erasures e
+		   JOIN persons p ON p.id = e.person_id
+		  WHERE NOT p.anonymized ORDER BY e.person_id`)
+	if err != nil {
+		return 0, fmt.Errorf("read erasure ledger: %w", err)
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return 0, fmt.Errorf("read erasure ledger: %w", err)
+	}
+	for _, id := range ids {
+		if err := pgx.BeginFunc(ctx, h.Pool, func(tx pgx.Tx) error {
+			_, _, _, e := anonymizePersonTx(ctx, tx, id)
+			return e
+		}); err != nil {
+			return 0, fmt.Errorf("re-apply erasure of person %d: %w", id, err)
+		}
+		h.AuditSystem(ctx, "anonymize", "person", id,
+			"Löschung nach Wiederherstellung erneut angewendet (DSGVO Art. 17)", nil)
+	}
+	return len(ids), nil
+}
+
+// HoldRestoredMail stops mail that was still queued in the restored snapshot. It
+// may already have been delivered after the backup was taken, so it is marked
+// failed with a note instead of being sent a second time; the mail queue's
+// "retry" sends it deliberately.
+func (h *Handler) HoldRestoredMail(ctx context.Context) (int64, error) {
+	ct, err := h.Pool.Exec(ctx,
+		`UPDATE mail_outbox
+		    SET status = 'failed',
+		        last_error = 'Aus einer Sicherung wiederhergestellt, Zustellung unklar. Bitte prüfen und bei Bedarf erneut senden.'
+		  WHERE status IN ('queued', 'sending')`)
+	if err != nil {
+		return 0, fmt.Errorf("hold restored mail: %w", err)
+	}
+	return ct.RowsAffected(), nil
+}

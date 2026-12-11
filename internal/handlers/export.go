@@ -328,6 +328,9 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeCSVDownload(w, r, name, header, rows, h.now())
+	// Bulk exports of personal and payment data belong in the trail (who took
+	// which list when), like the Art. 15 export and backup creation.
+	h.audit(r, "export", "csv", 0, "CSV-Export "+name+" ("+strconv.Itoa(len(rows))+" Zeilen)")
 }
 
 // writeCSVDownload sends header and rows as a ;-separated, BOM-prefixed CSV

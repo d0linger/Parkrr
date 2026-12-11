@@ -321,6 +321,9 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 		if e := anonymizeUnlinkedTraces(r.Context(), tx, id); e != nil {
 			return e
 		}
+		if e := recordErasure(r.Context(), tx, id); e != nil {
+			return e
+		}
 		if _, e := tx.Exec(r.Context(), `DELETE FROM persons WHERE id=$1`, id); e != nil {
 			return e
 		}
@@ -356,6 +359,135 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
+// anonymizePersonTx is the erasure of one person (DSGVO Art. 17) inside the
+// caller's transaction: the person row, portal links, unlinked traces, the
+// identifiers of the person's archived vehicles, portal payloads, owned
+// attachments and handover signatures. It records the erasure in the restore-proof
+// ledger (parkrr_control.erasures) and reports how many legacy signatures and
+// attachments need a manual review. pgx.ErrNoRows means "no such person or already
+// anonymized".
+func anonymizePersonTx(ctx context.Context, tx pgx.Tx, id int64) (wasAnon bool, signatures, attachments int, err error) {
+	if e := tx.QueryRow(ctx,
+		`WITH prev AS (SELECT anonymized FROM persons WHERE id=$1)
+		 UPDATE persons
+		    SET first_name = 'Anonymisiert', last_name = '#' || id,
+		        email = '', phone = '', address = '', notes = '',
+		        anonymized = TRUE, updated_at = now()
+		  WHERE id = $1 AND NOT anonymized
+		  RETURNING (SELECT anonymized FROM prev)`, id).
+		Scan(&wasAnon); e != nil {
+		return false, 0, 0, e
+	}
+	if _, e := tx.Exec(ctx,
+		`UPDATE self_service_tokens SET revoked = TRUE WHERE person_id = $1 AND NOT revoked`, id); e != nil {
+		return false, 0, 0, e
+	}
+	// Die Löschung muss JEDE Tabelle erreichen, in der Personenbezug liegt — sonst
+	// ist sie keine. Die vier folgenden sind mit dem Verbesserungsprogramm dazu-
+	// gekommen und wurden dabei übersehen; drei davon hängen NICHT am Fremdschlüssel
+	// der Person, überleben also auch ein DELETE (siehe DeletePerson).
+	//
+	if e := anonymizeUnlinkedTraces(ctx, tx, id); e != nil {
+		return false, 0, 0, e
+	}
+	if e := anonymizeArchivedVehicles(ctx, tx, id); e != nil {
+		return false, 0, 0, e
+	}
+	// portal_requests: die payload trägt bei contact_update die GEWÜNSCHTE neue
+	// Adresse im Klartext — also genau die Daten, die hier verschwinden sollen. Die
+	// Zeile selbst bleibt als Vorgang stehen, ihr Inhalt nicht.
+	if _, e := tx.Exec(ctx,
+		`UPDATE portal_requests SET payload = '{}'::jsonb
+		  WHERE person_id = $1 AND payload <> '{}'::jsonb`, id); e != nil {
+		return false, 0, 0, e
+	}
+	// attachments: Verträge, Typenscheine, Gutachten — Dokumente ÜBER die Person.
+	// Anders als das Übergabeprotokoll sind sie kein Beleg über die Sache, sondern
+	// eine Sammlung personenbezogener Unterlagen; sie werden entfernt, nicht geleert.
+	// Getroffen wird nach dem beim Hochladen festgeschriebenen Halter
+	// (owner_person_id, PRT-01), nicht nach dem heutigen des Gefährts: sonst
+	// blieben die Unterlagen eines Vorbesitzers stehen, und die des neuen Halters
+	// verschwänden mit der Löschung eines anderen.
+	// Ausgenommen ist das gestempelte PDF einer angenommenen Vertragsfassung: es ist
+	// der Nachweis der Annahme und bleibt zur Geltendmachung oder Abwehr von
+	// Rechtsansprüchen erhalten (Art. 17 Abs. 3 lit. e DSGVO).
+	if _, e := tx.Exec(ctx,
+		`DELETE FROM attachments WHERE id IN (SELECT id FROM `+recordedAttachments+` a
+		  WHERE `+attachmentBelongsToPerson+`
+		    AND NOT EXISTS (SELECT 1 FROM contract_acceptances ca WHERE ca.attachment_id = a.id))`, id); e != nil {
+		return false, 0, 0, e
+	}
+	// Übergabeprotokolle sind seit Migration 051 unveränderlich. SET LOCAL öffnet
+	// den ENGEN Schalter aus 056, der ausschließlich signer_name und signature
+	// freigibt — nicht parkrr.purge, der jede Unveränderlichkeit aushebeln würde.
+	// LOCAL heißt: nur in dieser Transaktion, sie endet mit ihr.
+	if _, e := tx.Exec(ctx, `SET LOCAL parkrr.anonymize = 'on'`); e != nil {
+		return false, 0, 0, e
+	}
+	// Der Beleg BLEIBT ein Beleg: Richtung, Datum, Zustandsnotizen und der Bezug
+	// zum Gefährt sind der Nachweis über die Sache, nicht über die Person, und
+	// gehören zur Aufbewahrung. Entfernt wird, wer unterschrieben hat — nach dem
+	// beim Anlegen festgeschriebenen Halter (PRT-01), nicht nach dem heutigen.
+	if _, e := tx.Exec(ctx,
+		`UPDATE handover_protocols
+		    SET signer_name = 'Anonymisiert', signature = NULL
+		  WHERE person_id = $1 AND created_at > `+recordedOwnerSince+`
+		    AND (signer_name <> 'Anonymisiert' OR signature IS NOT NULL)`, id); e != nil {
+		return false, 0, 0, e
+	}
+	// Legacy snapshots may identify the upgrade-day owner only. Count records
+	// associated with either the snapshot or the person's current vehicle for review.
+	if e := tx.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM handover_protocols hp JOIN vehicles v ON v.id=hp.vehicle_id
+		  WHERE (hp.person_id=$1 OR v.person_id=$1) AND (hp.created_at > `+recordedOwnerSince+`) IS NOT TRUE
+		    AND (hp.signer_name NOT IN ('','Anonymisiert') OR hp.signature IS NOT NULL)),
+		(SELECT count(*) FROM attachments a JOIN vehicles v ON v.id=a.vehicle_id
+		  WHERE (a.owner_person_id=$1 OR v.person_id=$1) AND (a.created_at > `+recordedOwnerSince+`) IS NOT TRUE)`, id).
+		Scan(&signatures, &attachments); e != nil {
+		return false, 0, 0, e
+	}
+	if e := recordErasure(ctx, tx, id); e != nil {
+		return false, 0, 0, e
+	}
+	return wasAnon, signatures, attachments, nil
+}
+
+// recordErasure notes an anonymisation or deletion in the restore-proof ledger
+// (migration 095), so a restore of an older backup re-applies it.
+func recordErasure(ctx context.Context, tx pgx.Tx, personID int64) error {
+	_, err := tx.Exec(ctx,
+		`INSERT INTO parkrr_control.erasures (person_id) VALUES ($1) ON CONFLICT (person_id) DO NOTHING`, personID)
+	return err
+}
+
+// anonymizeArchivedVehicles blanks the identifiers of the person's ARCHIVED
+// vehicles (label, licence plate, notes), removes their gallery photos and empties
+// the free-text notes of their history entries recorded while the person owned
+// them. Active vehicles keep label and plate: they still stand in the hall and the
+// staff must recognise them. Invoices keep their frozen texts (BAO §132), and
+// handover protocols and their photos stay as the record about the vehicle.
+func anonymizeArchivedVehicles(ctx context.Context, tx pgx.Tx, personID int64) error {
+	const archived = `(SELECT id FROM vehicles WHERE person_id = $1 AND archived)`
+	for _, q := range []string{
+		`UPDATE vehicles SET label = 'Anonymisiert', license_plate = '', notes = '', updated_at = now()
+		  WHERE person_id = $1 AND archived
+		    AND (label <> 'Anonymisiert' OR license_plate <> '' OR notes <> '')`,
+		`DELETE FROM vehicle_photos WHERE handover_id IS NULL AND owner_person_id = $1
+		    AND vehicle_id IN ` + archived,
+		`UPDATE vehicle_status_history SET note = '' WHERE note <> '' AND owner_person_id = $1
+		    AND vehicle_id IN ` + archived,
+		`UPDATE vehicle_pauses SET note = '' WHERE note <> '' AND owner_person_id = $1
+		    AND vehicle_id IN ` + archived,
+		`UPDATE service_task_log SET note = '' WHERE note <> '' AND owner_person_id = $1
+		    AND vehicle_id IN ` + archived,
+	} {
+		if _, err := tx.Exec(ctx, q, personID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // AnonymizePerson löscht die personenbezogenen Daten im lebenden Stammsatz
 // (DSGVO Art. 17), lässt die Zeile und alles daran Hängende aber bestehen.
 //
@@ -386,83 +518,14 @@ func (h *Handler) AnonymizePerson(w http.ResponseWriter, r *http.Request) {
 	// gezeichnete Bild im Übergabeprotokoll sind der personenbezogenste Datenpunkt der
 	// Anwendung, und sie blieben bisher stehen (Hundert 39). Was NICHT mit gelöscht
 	// wird und warum, steht unten am UPDATE.
-	var wasAnon bool
 	type retainedLegacy struct {
 		Signatures  int `json:"signatures"`
 		Attachments int `json:"attachments"`
 	}
 	var retained retainedLegacy
 	txErr := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
-		if e := tx.QueryRow(r.Context(),
-			`WITH prev AS (SELECT anonymized FROM persons WHERE id=$1)
-			 UPDATE persons
-			    SET first_name = 'Anonymisiert', last_name = '#' || id,
-			        email = '', phone = '', address = '', notes = '',
-			        anonymized = TRUE, updated_at = now()
-			  WHERE id = $1 AND NOT anonymized
-			  RETURNING (SELECT anonymized FROM prev)`, id).
-			Scan(&wasAnon); e != nil {
-			return e
-		}
-		if _, e := tx.Exec(r.Context(),
-			`UPDATE self_service_tokens SET revoked = TRUE WHERE person_id = $1 AND NOT revoked`, id); e != nil {
-			return e
-		}
-		// Die Löschung muss JEDE Tabelle erreichen, in der Personenbezug liegt — sonst
-		// ist sie keine. Die vier folgenden sind mit dem Verbesserungsprogramm dazu-
-		// gekommen und wurden dabei übersehen; drei davon hängen NICHT am Fremdschlüssel
-		// der Person, überleben also auch ein DELETE (siehe DeletePerson).
-		//
-		if e := anonymizeUnlinkedTraces(r.Context(), tx, id); e != nil {
-			return e
-		}
-		// portal_requests: die payload trägt bei contact_update die GEWÜNSCHTE neue
-		// Adresse im Klartext — also genau die Daten, die hier verschwinden sollen. Die
-		// Zeile selbst bleibt als Vorgang stehen, ihr Inhalt nicht.
-		if _, e := tx.Exec(r.Context(),
-			`UPDATE portal_requests SET payload = '{}'::jsonb
-			  WHERE person_id = $1 AND payload <> '{}'::jsonb`, id); e != nil {
-			return e
-		}
-		// attachments: Verträge, Typenscheine, Gutachten — Dokumente ÜBER die Person.
-		// Anders als das Übergabeprotokoll sind sie kein Beleg über die Sache, sondern
-		// eine Sammlung personenbezogener Unterlagen; sie werden entfernt, nicht geleert.
-		// Getroffen wird nach dem beim Hochladen festgeschriebenen Halter
-		// (owner_person_id, PRT-01), nicht nach dem heutigen des Gefährts: sonst
-		// blieben die Unterlagen eines Vorbesitzers stehen, und die des neuen Halters
-		// verschwänden mit der Löschung eines anderen.
-		if _, e := tx.Exec(r.Context(),
-			`DELETE FROM attachments WHERE id IN (SELECT id FROM `+recordedAttachments+` a
-			  WHERE `+attachmentBelongsToPerson+`)`, id); e != nil {
-			return e
-		}
-		// Übergabeprotokolle sind seit Migration 051 unveränderlich. SET LOCAL öffnet
-		// den ENGEN Schalter aus 056, der ausschließlich signer_name und signature
-		// freigibt — nicht parkrr.purge, der jede Unveränderlichkeit aushebeln würde.
-		// LOCAL heißt: nur in dieser Transaktion, sie endet mit ihr.
-		if _, e := tx.Exec(r.Context(), `SET LOCAL parkrr.anonymize = 'on'`); e != nil {
-			return e
-		}
-		// Der Beleg BLEIBT ein Beleg: Richtung, Datum, Zustandsnotizen und der Bezug
-		// zum Gefährt sind der Nachweis über die Sache, nicht über die Person, und
-		// gehören zur Aufbewahrung. Entfernt wird, wer unterschrieben hat — nach dem
-		// beim Anlegen festgeschriebenen Halter (PRT-01), nicht nach dem heutigen.
-		if _, e := tx.Exec(r.Context(),
-			`UPDATE handover_protocols
-			    SET signer_name = 'Anonymisiert', signature = NULL
-			  WHERE person_id = $1 AND created_at > `+recordedOwnerSince+`
-			    AND (signer_name <> 'Anonymisiert' OR signature IS NOT NULL)`, id); e != nil {
-			return e
-		}
-		// Legacy snapshots may identify the upgrade-day owner only. Count records
-		// associated with either the snapshot or the person's current vehicle for review.
-		if e := tx.QueryRow(r.Context(), `SELECT
-			(SELECT count(*) FROM handover_protocols hp JOIN vehicles v ON v.id=hp.vehicle_id
-			  WHERE (hp.person_id=$1 OR v.person_id=$1) AND (hp.created_at > `+recordedOwnerSince+`) IS NOT TRUE
-			    AND (hp.signer_name NOT IN ('','Anonymisiert') OR hp.signature IS NOT NULL)),
-			(SELECT count(*) FROM attachments a JOIN vehicles v ON v.id=a.vehicle_id
-			  WHERE (a.owner_person_id=$1 OR v.person_id=$1) AND (a.created_at > `+recordedOwnerSince+`) IS NOT TRUE)`, id).
-			Scan(&retained.Signatures, &retained.Attachments); e != nil {
+		var e error
+		if _, retained.Signatures, retained.Attachments, e = anonymizePersonTx(r.Context(), tx, id); e != nil {
 			return e
 		}
 		summary := "Personendaten anonymisiert (DSGVO Art. 17) — Belege bleiben aufbewahrungspflichtig erhalten"

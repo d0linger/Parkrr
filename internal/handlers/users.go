@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -215,6 +216,16 @@ func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The environment admin (PARKRR_ADMIN_USERNAME) is re-promoted on every start
+	// and re-created if renamed away. A demotion or rename here would only look
+	// effective until the next restart, so refuse it with an explanation; locking
+	// the account (disabled) does survive a restart and stays allowed.
+	if h.isBootstrapAdmin(old.Username) &&
+		(role != models.RoleAdmin || !strings.EqualFold(req.Username, old.Username)) {
+		writeError(w, http.StatusConflict, bootstrapAdminMsg)
+		return
+	}
+
 	isAdmin := role == models.RoleAdmin
 	disabled := old.Disabled
 	if req.Disabled != nil {
@@ -238,6 +249,10 @@ func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "could not update user")
 			return
 		}
+		if err := auth.RevokeCredentialBoundLinksTx(r.Context(), tx, id); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not update user")
+			return
+		}
 	} else {
 		if _, err := tx.Exec(r.Context(),
 			`UPDATE users SET username=$1, email=$2, role=$3, is_admin=$4, disabled=$5, updated_at=now()
@@ -252,6 +267,10 @@ func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 	// je verloren geht.
 	if disabled && !old.Disabled {
 		if _, err := tx.Exec(r.Context(), `DELETE FROM sessions WHERE user_id=$1`, id); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not update user")
+			return
+		}
+		if err := auth.RevokeCredentialBoundLinksTx(r.Context(), tx, id); err != nil {
 			writeError(w, http.StatusInternalServerError, "could not update user")
 			return
 		}
@@ -272,6 +291,15 @@ func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	h.auditChange(r, "update", "user", id, "updated user "+req.Username+" ("+role+")", changes)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// bootstrapAdminMsg explains why the environment admin cannot be demoted, renamed
+// or deleted in the app.
+const bootstrapAdminMsg = "Dieses Konto ist das Start-Admin-Konto aus PARKRR_ADMIN_USERNAME und wird bei jedem Neustart wieder Administrator (bzw. neu angelegt). Zum Entziehen des Zugangs das Konto sperren oder die Umgebungsvariable ändern."
+
+// isBootstrapAdmin reports whether username is the environment admin account.
+func (h *Handler) isBootstrapAdmin(username string) bool {
+	return h.BootstrapAdminUsername != "" && strings.EqualFold(username, h.BootstrapAdminUsername)
 }
 
 // DeleteUser removes a user (admin only); refuses to delete self or last admin.
@@ -298,6 +326,14 @@ func (h *Handler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 	if aerr != nil {
 		writeError(w, http.StatusInternalServerError, "could not delete user")
 		return
+	}
+	if h.BootstrapAdminUsername != "" {
+		var name string
+		if err := tx.QueryRow(r.Context(), `SELECT username FROM users WHERE id=$1`, id).Scan(&name); err == nil &&
+			h.isBootstrapAdmin(name) {
+			writeError(w, http.StatusConflict, bootstrapAdminMsg)
+			return
+		}
 	}
 	if targetIsAdmin && count <= 1 {
 		writeError(w, http.StatusConflict, "cannot delete the last remaining admin")
@@ -394,6 +430,10 @@ func (h *Handler) ResetUserTOTP(w http.ResponseWriter, r *http.Request) {
 	// Revoke active sessions: an administrative 2FA reset indicates account
 	// recovery or factor revocation, so all active sessions must be terminated.
 	if _, err := tx.Exec(r.Context(), `DELETE FROM sessions WHERE user_id=$1`, id); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not reset two-factor")
+		return
+	}
+	if err := auth.RevokeCredentialBoundLinksTx(r.Context(), tx, id); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not reset two-factor")
 		return
 	}
