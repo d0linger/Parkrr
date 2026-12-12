@@ -569,18 +569,27 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 }
 
 // buildChain assembles the middleware stack around the router (outermost first:
-// access log -> metrics -> rate limit -> security headers -> body limit ->
-// routes). Extracted from New so the wiring — including the request-body limit —
+// access log -> metrics -> security headers -> rate limit -> body limit ->
+// routes). Security headers sit outside the rate limiter so a 429 carries them
+// too. Extracted from New so the wiring — including the request-body limit —
 // is testable without a live database pool.
 func buildChain(authMgr *auth.Manager, mux *http.ServeMux, rateLimitPerMin int, stop <-chan struct{}) http.Handler {
 	// recoverPanics wraps the router directly (innermost) so a handler panic is
 	// turned into a normal 500 return — which the outer metrics/log middleware
 	// then record — instead of an unlogged, unmeasured dropped connection.
-	chain := securityHeaders(authMgr, limitRequestBody(recoverPanics(mux)))
+	chain := limitRequestBody(recoverPanics(mux))
 	chain = rateLimit(authMgr, rateLimitPerMin, stop, chain)
+	chain = securityHeaders(authMgr, chain)
 	chain = metricsMiddleware(mux, chain)
 	chain = requestLogger(authMgr, chain)
 	return chain
+}
+
+// WrapStandalone gives a handler that is served outside the application chain
+// (the public restore-status route, answered while the application is quiesced)
+// the same access log and security headers as every other response.
+func WrapStandalone(authMgr *auth.Manager, h http.Handler) http.Handler {
+	return requestLogger(authMgr, securityHeaders(authMgr, h))
 }
 
 // recoverPanics converts a handler panic into a logged 500 (with stack + request
@@ -595,7 +604,7 @@ func recoverPanics(next http.Handler) http.Handler {
 		defer func() {
 			if rec := recover(); rec != nil {
 				slog.Error("panic recovered in handler", "err", rec,
-					"method", r.Method, "path", r.URL.Path, "stack", string(debug.Stack()))
+					"method", r.Method, "path", logPath(r.URL.Path), "stack", string(debug.Stack()))
 				if !rw.started {
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusInternalServerError)

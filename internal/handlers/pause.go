@@ -422,6 +422,12 @@ func (h *Handler) ReturnFromPause(w http.ResponseWriter, r *http.Request) {
 		}
 		if on.Equal(p.From) {
 			// Am selben Tag zurück: es gab keinen Ruhetag, die Ruhezeit entfällt.
+			// Das LÖSCHT die Ruhezeit und ändert damit rückwirkend die Abrechnung. Der
+			// Hallendienst darf das nur für eine Ruhezeit, die heute begonnen hat
+			// (gerade angelegt, gleich wieder da); eine ältere entfernt ein Bearbeiter.
+			if hallStaff(r) && p.From.Before(startOfDayUTC(h.now())) {
+				return errPauseRule{http.StatusForbidden, "Eine ältere Ruhezeit ganz zu entfernen ist Sache eines Bearbeiters – bitte einen Rückkehrtag nach dem Beginn wählen oder das Büro fragen"}
+			}
 			removed = true
 			if _, err := tx.Exec(r.Context(), `DELETE FROM vehicle_pauses WHERE id = $1`, id); err != nil {
 				return err

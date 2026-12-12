@@ -46,6 +46,10 @@ type Handler struct {
 	// den Start, wenn dabei kein WebAuthn eingerichtet ist — sonst käme niemand
 	// mehr hinein.
 	PasskeyOnly bool
+	// BootstrapAdminUsername is PARKRR_ADMIN_USERNAME. That account is re-promoted
+	// (or re-created) on every start, so the user handlers refuse to demote,
+	// rename or delete it instead of accepting a change a restart would undo.
+	BootstrapAdminUsername string
 	// OutboxKick weckt den Versandlauf der Mail-Warteschlange (Ausbau 36) sofort,
 	// statt bis zum nächsten Takt zu warten. Nil: kein Lauf angeschlossen (Tests).
 	OutboxKick chan struct{}

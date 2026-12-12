@@ -107,12 +107,29 @@ func executeBrowserRestore(
 	pool.Reset()
 	// The application is drained: no link can be issued or revoked until restart.
 	live := handlers.CaptureLiveLinks(ctx, pool)
+	// The guard reference is stored in parkrr_control before the replacement, so a
+	// replica that recovers this job after a crash checks against the same
+	// reference; without one the restore does not start.
+	guards, err := database.CaptureGuards(ctx, pool)
+	if err == nil {
+		err = database.BeginRestoreRepair(ctx, pool, job.ID, guards)
+	}
+	if err != nil {
+		slog.Error("browser restore refused before replacing the database", "job", job.ID, "err", err)
+		auditRestoreOutcome(ctx, pool, job,
+			"browser database restore refused: the guard reference could not be recorded")
+		finishErr := restores.Finish(ctx, job.ID, restorectl.PhaseFailed,
+			"Die Wiederherstellung wurde nicht gestartet: der Schutz der Datenbank ließ sich nicht festhalten. Der bisherige Datenstand bleibt erhalten.")
+		return true, errors.Join(err, finishErr, release())
+	}
 	if err := restores.UpdatePhase(ctx, job.ID, restorectl.PhaseRestoring); err != nil {
 		return false, errors.Join(err, release())
 	}
 	restoreCtx, cancelRestore := context.WithTimeout(ctx, browserRestoreExecutionTimeout)
-	// Pruned inside the restore transaction, so it commits or rolls back with it.
-	restoreErr = backup.RestoreFileThen(restoreCtx, dbURL, path, key, live.RestoreEpilogue())
+	// Pruned inside the restore transaction, so it commits or rolls back with it;
+	// the same holds for the mark that the replacement committed.
+	restoreErr = backup.RestoreFileThen(restoreCtx, dbURL, path, key,
+		live.RestoreEpilogue()+"\n"+database.RestoreCommitStatement(job.ID))
 	cancelRestore()
 	pool.Reset()
 	if restoreErr != nil {
@@ -173,6 +190,9 @@ func recoverInterruptedRestore(
 		if migrationCount == 0 {
 			return errors.Join(errors.New("verify database after pre-restore interruption: no migrations"), lease.Release())
 		}
+		if err := database.FinishRestoreRepair(ctx, pool, job.ID); err != nil {
+			return errors.Join(err, lease.Release())
+		}
 		restores.RemoveRecoveredArchive(job)
 		auditRestoreOutcome(ctx, pool, job,
 			"browser database restore interrupted before database replacement")
@@ -181,7 +201,8 @@ func recoverInterruptedRestore(
 		return errors.Join(finishErr, lease.Release())
 	}
 	// Which links were live before the interrupted restore is unknown here: the
-	// zero LiveLinks revokes every restored link (fail closed).
+	// zero LiveLinks revokes every restored link (fail closed). The guard reference
+	// and whether the replacement committed come from parkrr_control.
 	repairErr := repairRestoredDatabase(ctx, pool, restores, job, handlers.LiveLinks{})
 	if repairErr != nil {
 		return errors.Join(repairErr, lease.Release())
@@ -207,6 +228,24 @@ func repairRestoredDatabase(
 	if err := database.Migrate(ctx, pool); err != nil {
 		return fmt.Errorf("migrate restored database: %w", err)
 	}
+	rep, recorded, err := database.LoadRestoreRepair(ctx, pool, job.ID)
+	if err != nil {
+		return err
+	}
+	if !recorded {
+		// A job started by an older release: no reference, and whether the
+		// replacement committed is unknown. Verify without a reference and hold
+		// queued mail (fail closed), as that release did.
+		rep = database.RestoreRepair{ID: job.ID, Committed: true}
+	}
+	// The archive's SQL ran as the owner: put the guard triggers and the release's
+	// functions back exactly as the running release had them and refuse foreign
+	// SECURITY DEFINER functions or schemas before anything else touches the
+	// restored data. A refusal keeps the job active; a recovering replica checks
+	// against the same stored reference, so it cannot turn into acceptance.
+	if err := database.ReassertGuards(ctx, pool, rep.Guards); err != nil {
+		return fmt.Errorf("verify restored guards: %w", err)
+	}
 	if err := restores.UpdatePhase(ctx, job.ID, restorectl.PhasePurgingSessions); err != nil {
 		return err
 	}
@@ -219,6 +258,21 @@ func repairRestoredDatabase(
 	}
 	if err := post.BackfillPeriodPayments(ctx); err != nil {
 		return fmt.Errorf("backfill restored period payments: %w", err)
+	}
+	if replay, err := post.ReapplyErasures(ctx); err != nil {
+		return err
+	} else if replay.Persons > 0 {
+		slog.Info("restore: erasures re-applied", "persons", replay.Persons,
+			"review_signatures", replay.ReviewSignatures, "review_attachments", replay.ReviewAttachments)
+	}
+	// Only mail that came out of the archive is held. After a rolled-back restore
+	// the outbox is the live one and keeps being delivered.
+	if rep.Committed {
+		if n, err := post.HoldRestoredMail(ctx); err != nil {
+			return err
+		} else if n > 0 {
+			slog.Warn("restore: restored queued mail held for review", "mails", n)
+		}
 	}
 	if err := restores.UpdatePhase(ctx, job.ID, restorectl.PhaseVerifying); err != nil {
 		return err
@@ -237,7 +291,7 @@ func repairRestoredDatabase(
 	if migrationCount == 0 {
 		return errors.New("verify restored migrations: no applied migrations")
 	}
-	return nil
+	return database.FinishRestoreRepair(ctx, pool, job.ID)
 }
 
 func auditRestoreOutcome(

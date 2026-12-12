@@ -295,3 +295,19 @@ func TestBrowserRestoreOptIn(t *testing.T) {
 		t.Error("PARKRR_BROWSER_RESTORE=true should enable browser restore")
 	}
 }
+
+func TestMetricsTokenNeedsThirtyTwoBytes(t *testing.T) {
+	setRequired(t)
+	t.Setenv("PARKRR_METRICS_TOKEN", strings.Repeat("m", 31))
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "PARKRR_METRICS_TOKEN") {
+		t.Fatalf("31-byte metrics token accepted: %v", err)
+	}
+	t.Setenv("PARKRR_METRICS_TOKEN", "change-me-"+strings.Repeat("m", 32))
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "placeholder") {
+		t.Fatalf("placeholder metrics token accepted: %v", err)
+	}
+	t.Setenv("PARKRR_METRICS_TOKEN", strings.Repeat("m", 32))
+	if _, err := Load(); err != nil {
+		t.Fatalf("32-byte metrics token refused: %v", err)
+	}
+}

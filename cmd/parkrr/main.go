@@ -114,9 +114,18 @@ func run() error {
 		return err
 	}
 	defer pool.Close()
-	if cfg.RequireRestrictedDBRole {
+	switch {
+	case cfg.RequireRestrictedDBRole:
 		if err := database.CheckRequestRole(ctx, pool); err != nil {
 			return err
+		}
+	case cfg.MaintenanceDatabaseURL == cfg.DatabaseURL:
+		// Not an error (single-role installs keep working), but the immutability
+		// triggers are only as strong as the role that could drop them.
+		slog.Warn("database: requests run as the schema owner; the immutability triggers can be disabled by that role — set PARKRR_DB_OWNER_USER/PASSWORD and PARKRR_REQUIRE_RESTRICTED_DB_ROLE=true (docs/operations.md)")
+	default:
+		if err := database.CheckRequestRole(ctx, pool); err != nil {
+			slog.Warn("database: request role is not restricted; set PARKRR_REQUIRE_RESTRICTED_DB_ROLE=true once fixed", "err", err)
 		}
 	}
 	maintenance := pool
@@ -147,6 +156,9 @@ func run() error {
 		return err
 	}
 	slog.Info("database migrations applied")
+	if err := resumeCLIRestoreRepairs(ctx, maintenance, cfg.RequestDatabaseUser); err != nil {
+		return err
+	}
 
 	if err := ensureAdmin(ctx, cfg); err != nil {
 		return err
@@ -218,7 +230,7 @@ func run() error {
 		slog.Warn("browser restore enabled; recent administrator authentication and checksum confirmation are required")
 	}
 
-	lifecycle := newLifecycleHandler(restores)
+	lifecycle := newLifecycleHandler(restores, authMgr)
 	pending, err := restores.Active(ctx)
 	if err != nil {
 		return err

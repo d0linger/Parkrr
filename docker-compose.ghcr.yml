@@ -138,7 +138,12 @@ services:
       retries: 3
       start_period: 20s
     ports:
-      - "${PARKRR_HTTP_PORT:-8080}:8080"
+      # PARKRR_HTTP_BIND limits the published port to one host address, e.g.
+      # 127.0.0.1 when the reverse proxy reaches the app over the shared Docker
+      # network: direct clients then cannot bypass the proxy (plain HTTP, no HSTS)
+      # or arrive from the Docker gateway inside PARKRR_TRUSTED_PROXY_CIDRS.
+      # Unset = all interfaces (direct LAN access).
+      - "${PARKRR_HTTP_BIND:+${PARKRR_HTTP_BIND}:}${PARKRR_HTTP_PORT:-8080}:8080"
     # Scheduled encrypted backups land here, in a named volume next to the DB's.
     volumes:
       - parkrr-backups:/backups

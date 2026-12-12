@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/csv"
 	"net/http"
 	"sort"
@@ -328,6 +329,18 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeCSVDownload(w, r, name, header, rows, h.now())
+	// Bulk exports of personal and payment data belong in the trail (who took
+	// which list when), like the Art. 15 export and backup creation.
+	h.auditExport(r, "csv", "CSV-Export "+name+" ("+strconv.Itoa(len(rows))+" Zeilen)")
+}
+
+// auditExport records that data left the server. The client may already have
+// disconnected (the data is out anyway), so the entry does not inherit the
+// request's cancellation; it gets its own short deadline instead.
+func (h *Handler) auditExport(r *http.Request, entity, summary string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+	defer cancel()
+	h.audit(r.WithContext(ctx), "export", entity, 0, summary)
 }
 
 // writeCSVDownload sends header and rows as a ;-separated, BOM-prefixed CSV

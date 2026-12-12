@@ -160,6 +160,16 @@ password changed in the app alone. `PARKRR_ADMIN_PASSWORD_FORCE=true` re-applies
 the environment password, signs out every session of that account and lifts a
 lock on it: the documented way back in if every admin was locked out.
 
+Because a restart always restores admin rights to `PARKRR_ADMIN_USERNAME` (and
+re-creates the account if it was renamed or deleted), the app refuses to demote,
+rename or delete that account. Don't hand it to someone who may later lose admin
+rights: lock it in the app (a lock survives restarts). Changing
+`PARKRR_ADMIN_USERNAME` alone does not remove the old account's access: it stays
+an enabled admin with its sessions, only no longer protected. Demote, lock or
+delete it in the app right after the restart.
+After changing its password in the app, also update `PARKRR_ADMIN_PASSWORD`, so a
+later `PARKRR_ADMIN_PASSWORD_FORCE=true` doesn't bring back an old password.
+
 <details>
 <summary><b>Core settings</b></summary>
 
@@ -167,6 +177,7 @@ lock on it: the documented way back in if every admin was locked out.
 | --- | --- | --- |
 | `PARKRR_LISTEN_ADDR` | HTTP listen address | `:8080` |
 | `PARKRR_HTTP_PORT` | published host port (compose) | `8080` |
+| `PARKRR_HTTP_BIND` | host address the port is published on (compose), e.g. `127.0.0.1` behind a reverse proxy on the shared Docker network; empty = all interfaces | – |
 | `PARKRR_DATABASE_URL` | full Postgres URL (overrides the discrete values) | – |
 | `PARKRR_DB_HOST` / `PARKRR_DB_PORT` | DB host / port | `db` / `5432` |
 | `PARKRR_DB_USER` / `PARKRR_DB_NAME` | DB user / database name | `parkrr` |
@@ -191,7 +202,7 @@ lock on it: the documented way back in if every admin was locked out.
 | `PARKRR_RATE_LIMIT_PER_MIN` | general per-IP request budget/minute (`0` = off) | `600` |
 | `PARKRR_AUDIT_RETENTION_DAYS` | long window: prune audit entries older than N days (`0` = disables **this** window only). Records of account (`invoice`, `payment`, `billing`, `flatrate`, `recurring_charge`) are never pruned at any age | `2555` (7 y, BAO §132) |
 | `PARKRR_AUDIT_RETENTION_SHORT_DAYS` | short window for auth/ops noise only (`login`, `logout`, `backup`, `remind`, `import`); `0` disables the short tier | `365` |
-| `PARKRR_METRICS_TOKEN` | Bearer token for `/metrics`. Empty = `/metrics` is disabled — unless `PARKRR_METRICS_REQUIRE_AUTH=false`, then it is open to everyone who can reach the app | – |
+| `PARKRR_METRICS_TOKEN` | Bearer token for `/metrics`, at least 32 bytes (startup refuses a shorter one). Empty = `/metrics` is disabled — unless `PARKRR_METRICS_REQUIRE_AUTH=false`, then it is open to everyone who can reach the app | – |
 | `PARKRR_METRICS_REQUIRE_AUTH` | with no token set, disable `/metrics` instead of serving it openly. Set `false` only when the app port is reachable by Prometheus alone (no published port, proxy or tunnel) | `true` |
 | `PARKRR_CHECK_BREACHED_PASSWORDS` | check new passwords against the HIBP range API (fail-open) | `true` |
 | `PARKRR_CHECK_BREACHED_BOOTSTRAP_PASSWORDS` | explicit opt-in for HIBP when creating or force-resetting the ENV admin password; also requires the preceding switch; sends a five-character SHA-1 prefix; ordinary restarts do no lookup | `false` |

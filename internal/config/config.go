@@ -302,11 +302,17 @@ func Load() (*Config, error) {
 	if cfg.BackupKey != "" && len(cfg.BackupKey) < 32 {
 		return nil, fmt.Errorf("PARKRR_BACKUP_KEY must be at least 32 bytes long when set (supply a random value, e.g. `openssl rand -base64 48`)")
 	}
+	// The metrics token guards a public route (/metrics on the app port) with a
+	// bearer comparison only, so it needs the same floor as the other secrets.
+	if cfg.MetricsToken != "" && len(cfg.MetricsToken) < 32 {
+		return nil, fmt.Errorf("PARKRR_METRICS_TOKEN must be at least 32 bytes long when set (supply a random value, e.g. `openssl rand -base64 48`)")
+	}
 	// The examples are public values, not usable deployment credentials.
 	for _, secret := range []struct{ name, value string }{
 		{"PARKRR_ADMIN_PASSWORD", cfg.AdminPassword},
 		{"PARKRR_SESSION_SECRET", cfg.SessionSecret},
 		{"PARKRR_BACKUP_KEY", cfg.BackupKey},
+		{"PARKRR_METRICS_TOKEN", cfg.MetricsToken},
 	} {
 		if isPlaceholderSecret(secret.value) {
 			return nil, fmt.Errorf("%s contains a public placeholder; replace it with your own value", secret.name)

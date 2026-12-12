@@ -146,17 +146,31 @@ func Connect(ctx context.Context, url string) (*pgxpool.Pool, error) {
 
 // CheckRequestRole catches legacy cluster credentials before they reach a handler.
 func CheckRequestRole(ctx context.Context, pool *pgxpool.Pool) error {
+	return checkRequestRole(ctx, pool)
+}
+
+func checkRequestRole(ctx context.Context, q interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}) error {
 	var privileged bool
-	err := pool.QueryRow(ctx, `SELECT r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication
+	err := q.QueryRow(ctx, `SELECT r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication
 		OR r.rolbypassrls OR pg_has_role(r.oid, d.datdba, 'MEMBER')
 		OR has_schema_privilege(r.oid, 'public', 'CREATE')
+		-- An owner of a single table or function can disable its triggers, TRUNCATE
+		-- it or replace the guard function, whatever the schema privileges say.
+		OR EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		            WHERE n.nspname IN ('public', 'parkrr_control')
+		              AND pg_has_role(r.oid, c.relowner, 'MEMBER'))
+		OR EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+		            WHERE n.nspname IN ('public', 'parkrr_control')
+		              AND pg_has_role(r.oid, p.proowner, 'MEMBER'))
 		FROM pg_roles r JOIN pg_database d ON d.datname = current_database()
 		WHERE r.rolname = current_user`).Scan(&privileged)
 	if err != nil {
 		return fmt.Errorf("check request database role: %w", err)
 	}
 	if privileged {
-		return errors.New("request database role has administrative or schema ownership privileges; complete the database role upgrade in docs/operations.md")
+		return errors.New("request database role has administrative, schema or table ownership privileges; complete the database role upgrade in docs/operations.md")
 	}
 	return nil
 }
@@ -182,7 +196,24 @@ func MigrateForRequests(ctx context.Context, owner *pgxpool.Pool, requestRole st
 			return nil
 		}
 		role := pgx.Identifier{requestRole}.Sanitize()
+		// The erasure ledger (migration 095) is written by every anonymisation and
+		// deletion. Grant it explicitly: an external database provisioned without
+		// default privileges would otherwise make each erasure fail.
 		for _, sql := range []string{
+			"GRANT USAGE ON SCHEMA parkrr_control TO ",
+			"GRANT SELECT, INSERT ON parkrr_control.erasures TO ",
+		} {
+			if _, err := tx.Exec(ctx, sql+role); err != nil {
+				return fmt.Errorf("grant erasure ledger: %w", err)
+			}
+		}
+		for _, sql := range []string{
+			// The request role only appends to the ledger: wiping it would let a
+			// later restore bring erased people back.
+			"REVOKE UPDATE, DELETE, TRUNCATE, TRIGGER ON parkrr_control.erasures FROM ",
+			// The restore reference holds SQL the owner executes after a restore.
+			// Only the owner may touch it.
+			"REVOKE ALL ON parkrr_control.restore_repairs FROM ",
 			"REVOKE INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER ON public.schema_migrations FROM ",
 			"REVOKE UPDATE, DELETE, TRUNCATE, TRIGGER ON public.audit_log FROM ",
 			"REVOKE EXECUTE ON FUNCTION public.parkrr_prune_audit_batch(timestamptz, boolean) FROM ",
@@ -198,6 +229,15 @@ func MigrateForRequests(ctx context.Context, owner *pgxpool.Pool, requestRole st
 		}
 		if unsafe {
 			return errors.New("request role inherits audit maintenance privileges; remove the inherited grant")
+		}
+		// Effective privileges, inherited ones and PUBLIC included: a direct REVOKE
+		// does not remove a grant the role receives through a group.
+		if err := tx.QueryRow(ctx, `SELECT has_table_privilege($1, 'parkrr_control.erasures', 'UPDATE, DELETE, TRUNCATE, TRIGGER')
+			OR has_table_privilege($1, 'parkrr_control.restore_repairs', 'INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER')`, requestRole).Scan(&unsafe); err != nil {
+			return fmt.Errorf("check control privileges: %w", err)
+		}
+		if unsafe {
+			return errors.New("request role can change parkrr_control.erasures or parkrr_control.restore_repairs through an inherited grant; remove that grant")
 		}
 		return nil
 	})
@@ -359,7 +399,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) (retErr error) {
 		}
 	}
 
-	return nil
+	return ensureControlSchema(ctx, conn)
 }
 
 // preflightSettlementUniqueness stops legacy upgrades before migration 031 can

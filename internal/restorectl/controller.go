@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,6 +105,69 @@ type Controller struct {
 	statusTokens float64
 	statusLast   time.Time
 	statusSlots  chan struct{}
+	// statusClients gives every client (throttle key, see ClientKey) its own
+	// small bucket in front of the global one, so one client polling hard cannot
+	// starve the administrator's progress page.
+	statusClients map[string]*statusBucket
+	// ClientKey maps a request to its client throttle key (trusted-proxy aware,
+	// IPv6 cut to /64). Nil falls back to the direct peer address.
+	ClientKey func(*http.Request) string
+}
+
+type statusBucket struct {
+	tokens float64
+	last   time.Time
+}
+
+const (
+	statusClientRate  = 2.0 // tokens per second and client
+	statusClientBurst = 6.0
+	maxStatusClients  = 4096
+)
+
+// allowStatusClient takes one token from the client's own bucket.
+func (c *Controller) allowStatusClient(key string, now time.Time) bool {
+	c.statusMu.Lock()
+	defer c.statusMu.Unlock()
+	if c.statusClients == nil {
+		c.statusClients = make(map[string]*statusBucket)
+	}
+	b := c.statusClients[key]
+	if b == nil {
+		if len(c.statusClients) >= maxStatusClients {
+			// Drop buckets that have refilled completely: they carry no state.
+			for k, ob := range c.statusClients {
+				if now.Sub(ob.last).Seconds()*statusClientRate+ob.tokens >= statusClientBurst {
+					delete(c.statusClients, k)
+				}
+			}
+			if len(c.statusClients) >= maxStatusClients {
+				return false
+			}
+		}
+		b = &statusBucket{tokens: statusClientBurst, last: now}
+		c.statusClients[key] = b
+	}
+	b.tokens += now.Sub(b.last).Seconds() * statusClientRate
+	if b.tokens > statusClientBurst {
+		b.tokens = statusClientBurst
+	}
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+func (c *Controller) statusClientKey(r *http.Request) string {
+	if c.ClientKey != nil {
+		return c.ClientKey(r)
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
 }
 
 func New(ctx context.Context, pool *pgxpool.Pool, enabled bool) (*Controller, error) {

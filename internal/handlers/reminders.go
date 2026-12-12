@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/preining/parkrr/internal/mail"
@@ -202,6 +201,48 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 		level = 3
 	}
 
+	// Ab hier in EINER Transaktion auf conn: Person (FOR SHARE) und Rechnung (FOR NO
+	// KEY UPDATE) werden gesperrt und erst UNTER der Sperre noch einmal gelesen. Eine
+	// Anonymisierung, eine Änderung der Adresse oder ein Storno, die nach dem ersten Lesen
+	// committeten, sind damit gesehen; eine, die danach kommt, wartet, bis Versand und
+	// Eintrag stehen (dasselbe Muster wie holdRecipient in der Warteschlange). Die
+	// Transaktion hängt nicht am Context des Aufrufers: ist die Mail draußen, muss ihr
+	// Eintrag bleiben, auch wenn der Browser inzwischen geschlossen wurde.
+	recCtx, recCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
+	defer recCancel()
+	tx, err := conn.Begin(recCtx)
+	if err != nil {
+		serverError(w, r, "query failed", err)
+		return
+	}
+	defer func() { _ = tx.Rollback(recCtx) }()
+	var anonymized bool
+	if err := tx.QueryRow(r.Context(),
+		`SELECT email, first_name, last_name, anonymized FROM persons WHERE id=$1 FOR SHARE`, iv.PersonID,
+	).Scan(&email, &first, &last, &anonymized); err != nil {
+		serverError(w, r, "query failed", err)
+		return
+	}
+	if anonymized {
+		writeError(w, http.StatusConflict, "Person ist anonymisiert – keine Mahnung möglich")
+		return
+	}
+	email = trim(email)
+	if email == "" {
+		writeError(w, http.StatusBadRequest, "Kein E-Mail-Kontakt für diese Person hinterlegt")
+		return
+	}
+	var canceled bool
+	if err := tx.QueryRow(r.Context(),
+		`SELECT canceled FROM invoices WHERE id=$1 FOR NO KEY UPDATE`, iv.ID).Scan(&canceled); err != nil {
+		serverError(w, r, "query failed", err)
+		return
+	}
+	if canceled {
+		writeError(w, http.StatusConflict, "Rechnung ist storniert")
+		return
+	}
+
 	subject := reminderSubject(level, iv.Number)
 	body := h.reminderBody(iv, trim(first+" "+last), level)
 
@@ -215,38 +256,27 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 	// ERST nach erfolgreichem Versand festhalten: eine gescheiterte Mail darf die
 	// Stufe nicht hochzählen — sonst bekäme der Kunde als ERSTE Post die 1. Mahnung.
 	//
-	// Ab hier NICHT mehr am Context des Aufrufers: die Mail ist draußen, und ein
-	// Browser, der während der bis zu 20 Sekunden dauernden Zustellung geschlossen
-	// wird, hätte den Eintrag sonst verschluckt. Die nächste Mahnung zählte dann wieder
-	// von derselben Stufe — der Kunde bekäme die Zahlungserinnerung zweimal, genau der
-	// Fall, gegen den die Sperre oben steht. Auch der Protokolleintrag hängt nicht mehr
-	// am Aufrufer: eine versandte Mahnung ohne Spur wäre das Schlechteste von beidem.
-	recCtx, recCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
-	defer recCancel()
-	// Beide Schreibvorgänge in EINER Transaktion — und ihr Scheitern ist ein Fehler,
-	// kein Protokolleintrag.
+	// Beide Schreibvorgänge in derselben Transaktion — und ihr Scheitern ist ein
+	// Fehler, kein Protokolleintrag: ging der Eintrag verloren, während die Antwort
+	// {"sent":true} lautete, schickte der nächste Aufruf DIESELBE Stufe ein zweites
+	// Mal. Über conn, NICHT über h.Pool (h.audit holte sich eine zweite Verbindung,
+	// während diese belegt ist — bei ausgelastetem Pool stünde die Anwendung).
 	//
-	// Die Sperre oben hütet nur das Fenster zwischen Zählen und Schreiben. Ging der
-	// Eintrag danach verloren und wurde das bloß geloggt, während die Antwort
-	// {"sent":true,"level":1} lautete, dann las der nächste Aufruf wieder prior=0 und
-	// schickte DIESELBE Stufe ein zweites Mal: der Kunde bekam die Zahlungserinnerung
-	// doppelt und sprang danach auf die letzte Mahnung, ohne je eine 1. Mahnung
-	// gesehen zu haben. Genau der Ausgang, gegen den die Sperre angetreten ist — nur
-	// über den fehlgeschlagenen Schreibvorgang statt über das Wettrennen erreicht.
-	//
-	// Über conn, NICHT über h.Pool: h.audit holte sich eine ZWEITE Verbindung, während
-	// diese hier noch belegt ist. Bei ausgelastetem Pool (MaxConns) warten dann alle
-	// laufenden Mahnungen auf einen Platz, den nur sie selbst freigeben könnten — die
-	// Anwendung stünde, bis die Anfragen ablaufen.
-	recErr := pgx.BeginFunc(recCtx, conn, func(tx pgx.Tx) error {
+	// Die Adresse steht im Mahn-Eintrag (sent_to, den die Anonymisierung leert), aber
+	// NICHT im Audit-Text: das Audit-Log ist unveränderlich und würde sie über eine
+	// spätere Löschung hinaus festhalten.
+	recErr := func() error {
 		if _, err := tx.Exec(recCtx,
 			`INSERT INTO invoice_reminders (invoice_id, level, sent_to) VALUES ($1,$2,$3)`,
 			iv.ID, level, email); err != nil {
 			return err
 		}
-		return h.auditChangeTx(recCtx, tx, r, "remind", "invoice", iv.ID,
-			fmt.Sprintf("%s an %s für Rechnung %s", reminderLevelName(level), email, iv.Number), nil)
-	})
+		if err := h.auditChangeTx(recCtx, tx, r, "remind", "invoice", iv.ID,
+			fmt.Sprintf("%s für Rechnung %s versendet", reminderLevelName(level), iv.Number), nil); err != nil {
+			return err
+		}
+		return tx.Commit(recCtx)
+	}()
 	if recErr != nil {
 		// Die Mail IST draußen — das lässt sich nicht zurücknehmen. Deshalb sagt die
 		// Absage genau das und warnt vor dem zweiten Klick, statt "Senden

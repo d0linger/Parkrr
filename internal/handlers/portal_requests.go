@@ -210,7 +210,7 @@ func (h *Handler) PortalCreateRequest(w http.ResponseWriter, r *http.Request) {
 	// Zahlungsabgleich (payments.go) und bei den Planer-Icons.
 	raw, _ := json.Marshal(payload)
 	var reqID int64
-	var capped, slotTaken, revoked bool
+	var capped, slotTaken, revoked, pickupPending bool
 	txErr := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
 		// Über advisoryKey, nicht über `hashtext($1)::bigint`: hashtext liefert einen
 		// vorzeichenbehafteten int4 und schnitte den Schlüsselraum von 2^64 auf 2^32
@@ -235,6 +235,20 @@ func (h *Handler) PortalCreateRequest(w http.ResponseWriter, r *http.Request) {
 		if open >= maxOpenPortalRequests {
 			capped = true
 			return nil
+		}
+		// Ein offener Abholwunsch je Person: sonst könnte ein Kunde mit fünf Wünschen
+		// fünf Zeitpunkte belegen, die dann niemand sonst mehr buchen kann.
+		if req.Kind == "pickup" {
+			var pickupOpen bool
+			if e := tx.QueryRow(r.Context(),
+				`SELECT EXISTS (SELECT 1 FROM portal_requests WHERE person_id=$1 AND kind='pickup' AND status='offen')`,
+				pid).Scan(&pickupOpen); e != nil {
+				return e
+			}
+			if pickupOpen {
+				pickupPending = true
+				return nil
+			}
 		}
 		// Der letzte freie Platz eines Zeitpunkts darf nur EINMAL vergeben werden: die
 		// Sperre je Zeitpunkt serialisiert gleichzeitige Einreichungen verschiedener
@@ -271,6 +285,10 @@ func (h *Handler) PortalCreateRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	if slotTaken {
 		writeError(w, http.StatusConflict, "Dieser Zeitpunkt ist inzwischen vergeben – bitte einen anderen wählen")
+		return
+	}
+	if pickupPending {
+		writeError(w, http.StatusConflict, "Es gibt schon einen offenen Abholwunsch – bitte warten Sie auf die Bestätigung oder ändern Sie ihn über den Betrieb")
 		return
 	}
 	// Der Wunsch ist eine Handlung von außen und gehört ins Protokoll — als

@@ -103,15 +103,21 @@ type loginRequest struct {
 // Usernames are lower-cased so casing variants can't bypass the lockout. The
 // per-IP spray throttle is applied only on the public login path (ipThrottled),
 // not on post-auth endpoints that also use this helper.
+//
+// ip is the throttle bucket (IPv6 cut to its /64, auth.ThrottleKey), not the
+// literal address. A browser that carries a valid known-device cookie for this
+// account (auth.KnownDeviceCookie) uses its own account-wide bucket ("kd|"
+// prefix): an outsider who knows the username can keep the shared bucket locked,
+// but cannot lock the real user out of their own browser.
 func (h *AuthHandler) checkRateLimit(w http.ResponseWriter, r *http.Request, username string) (key, ip string, ok bool) {
-	ip = h.Auth.ClientIP(r)
-	uname := strings.ToLower(username)
+	ip = h.Auth.ThrottleIP(r)
+	uname := accountThrottleKey(username, h.Auth.IsKnownDevice(r, username))
 	key = uname + "|" + ip
 	if allowed, wait := h.Limiter.Consume(key); !allowed {
 		w.Header().Set("Retry-After", formatSeconds(wait))
 		// Don't log the request-supplied username (clear-text-logging / PII): a
 		// throttle event is identified by IP + path; the account isn't needed here.
-		slog.Warn("throttle active", "ip", ip, "path", r.URL.Path)
+		slog.Warn("throttle active", "ip", h.Auth.ClientIP(r), "path", r.URL.Path)
 		writeError(w, http.StatusTooManyRequests, "Zu viele Versuche – bitte in "+formatMinutes(wait)+" erneut versuchen")
 		return key, ip, false
 	}
@@ -119,11 +125,27 @@ func (h *AuthHandler) checkRateLimit(w http.ResponseWriter, r *http.Request, use
 	if allowed, wait := h.UserLimiter.Consume(uname); !allowed {
 		h.Limiter.Refund(key)
 		w.Header().Set("Retry-After", formatSeconds(wait))
-		slog.Warn("throttle active (user)", "ip", ip, "path", r.URL.Path)
+		slog.Warn("throttle active (user)", "ip", h.Auth.ClientIP(r), "path", r.URL.Path)
 		writeError(w, http.StatusTooManyRequests, "Zu viele Versuche – bitte in "+formatMinutes(wait)+" erneut versuchen")
 		return key, ip, false
 	}
 	return key, ip, true
+}
+
+// accountThrottleKey is the account-wide throttle key. A known device gets
+// "kd|"+name. An ordinary key never starts with "kd|": a submitted name that
+// itself starts with "kd|" or "u|" is escaped with "u|", so a login attempt for
+// the made-up name "kd|anna" cannot fill the bucket of anna's known browser. All
+// other names keep their plain lower-cased key.
+func accountThrottleKey(username string, knownDevice bool) string {
+	name := strings.ToLower(username)
+	if knownDevice {
+		return "kd|" + name
+	}
+	if strings.HasPrefix(name, "kd|") || strings.HasPrefix(name, "u|") {
+		return "u|" + name
+	}
+	return name
 }
 
 // userKeyOf recovers the per-username throttle key (lower-cased username) from the
@@ -135,10 +157,9 @@ func userKeyOf(key, ip string) string { return strings.TrimSuffix(key, "|"+ip) }
 // spraying one password across many usernames trips a lockout even though no
 // single username+IP key reaches its own threshold.
 func (h *AuthHandler) ipThrottled(w http.ResponseWriter, r *http.Request) bool {
-	ip := h.Auth.ClientIP(r)
-	if allowed, wait := h.IPLimiter.Consume(ip); !allowed {
+	if allowed, wait := h.IPLimiter.Consume(h.Auth.ThrottleIP(r)); !allowed {
 		w.Header().Set("Retry-After", formatSeconds(wait))
-		slog.Warn("throttle active (ip)", "ip", ip, "path", r.URL.Path)
+		slog.Warn("throttle active (ip)", "ip", h.Auth.ClientIP(r), "path", r.URL.Path)
 		writeError(w, http.StatusTooManyRequests, "Zu viele Versuche – bitte in "+formatMinutes(wait)+" erneut versuchen")
 		return true
 	}
@@ -249,7 +270,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	}
 	key, ip, ok := h.checkRateLimit(w, r, req.Username)
 	if !ok {
-		h.IPLimiter.Refund(h.Auth.ClientIP(r))
+		h.IPLimiter.Refund(h.Auth.ThrottleIP(r))
 		return
 	}
 
@@ -375,6 +396,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not create session")
 		return
 	}
+	h.Auth.SetKnownDevice(w, r, u.Username)
 	slog.Info("login", "user", u.Username, "user_id", u.ID, "ip", h.Auth.ClientIP(r),
 		"role", u.Role, "twofactor", u.TOTPEnabled)
 	h.auditAs(r, u.ID, u.Username, "login", "user", u.ID, u.Username+" signed in")

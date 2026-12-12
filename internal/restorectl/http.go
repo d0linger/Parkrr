@@ -25,7 +25,8 @@ func (c *Controller) ServeStatus(w http.ResponseWriter, r *http.Request) {
 		writeStatusError(w, http.StatusNotFound, "not found")
 		return
 	}
-	if !c.acquireStatusSlot(time.Now()) {
+	now := time.Now()
+	if !c.allowStatusClient(c.statusClientKey(r), now) || !c.acquireStatusSlot(now) {
 		w.Header().Set("Retry-After", "1")
 		writeStatusError(w, http.StatusTooManyRequests, "status busy")
 		return

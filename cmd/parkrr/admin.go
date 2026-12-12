@@ -106,8 +106,10 @@ func bootstrapAdmin(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config)
 					 WHERE id=$3`, cfg.AdminEmail, hash, existingID); e != nil {
 					return e
 				}
-				_, e := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id=$1`, existingID)
-				return e
+				if _, e := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id=$1`, existingID); e != nil {
+					return e
+				}
+				return auth.RevokeCredentialBoundLinksTx(ctx, tx, existingID)
 			}); err != nil {
 				return err
 			}

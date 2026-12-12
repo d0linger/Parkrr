@@ -50,6 +50,10 @@ func logPath(p string) string {
 	if strings.HasPrefix(p, "/ical/") {
 		return "/ical/[redacted]"
 	}
+	// The restore job id is the only key to its public status page.
+	if strings.HasPrefix(p, "/api/restore/status/") {
+		return "/api/restore/status/[redacted]"
+	}
 	return p
 }
 
@@ -167,27 +171,10 @@ func aggregateKey(ip string) string {
 	return aggKeyPrefix + pfx.String()
 }
 
-// rateLimitKey bildet die Client-Adresse auf ihren Bucket ab. IPv4 (auch als
-// ::ffff:a.b.c.d) bleibt die volle Adresse; IPv6 wird auf das /64 gekürzt, weil
-// ein einzelner Anschluss üblicherweise ein ganzes /64 bekommt und daraus beliebig
-// viele Quelladressen wählen kann — pro Adresse ein eigener, voller Bucket hob die
-// Grenze für jeden IPv6-Client auf (PRT-04). Nicht parsbare Werte bleiben
-// unverändert.
-func rateLimitKey(ip string) string {
-	addr, err := netip.ParseAddr(ip)
-	if err != nil {
-		return ip
-	}
-	addr = addr.WithZone("").Unmap()
-	if addr.Is4() {
-		return addr.String()
-	}
-	pfx, err := addr.Prefix(64)
-	if err != nil {
-		return ip
-	}
-	return pfx.String()
-}
+// rateLimitKey bildet die Client-Adresse auf ihren Bucket ab (IPv4 voll, IPv6 auf
+// das /64 gekürzt, PRT-04). Die Logik liegt in auth.ThrottleKey, damit die
+// Login-, Step-up- und Passkey-Drosseln dieselben Buckets bilden.
+func rateLimitKey(ip string) string { return auth.ThrottleKey(ip) }
 
 // allow takes one token from the client's bucket and reports whether the
 // request may proceed.

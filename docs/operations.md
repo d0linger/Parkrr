@@ -55,7 +55,15 @@ counts, a synthetic billing flow and backup/restore on the rehearsal copy.
 Check the request login with `SELECT current_user, rolsuper, rolcreatedb,
 rolcreaterole FROM pg_roles WHERE rolname=current_user`, and verify it lacks
 CREATE on public with `SELECT has_schema_privilege('public','CREATE')`.
-All four privilege booleans should be false. Move traffic only after validation.
+All four privilege booleans should be false. It must also own no table or
+function: `SELECT c.relname FROM pg_class c JOIN pg_namespace n ON
+n.oid=c.relnamespace WHERE n.nspname IN ('public','parkrr_control') AND
+pg_has_role(current_user, c.relowner, 'MEMBER')` and `SELECT p.proname FROM
+pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname IN
+('public','parkrr_control') AND pg_has_role(current_user, p.proowner, 'MEMBER')`
+both return no rows. The startup
+check refuses an owning request role when `PARKRR_REQUIRE_RESTRICTED_DB_ROLE=true`,
+and logs a warning when separate roles are configured without that flag. Move traffic only after validation.
 Before users write to the new target, rollback means starting the retained old
 deployment with its original volume and credentials. After new writes, keep
 the new data and reconcile those transactions before any reversal.
@@ -304,7 +312,8 @@ without changes. TLS is terminated at the proxy.
 
 ```env
 PARKRR_TRUSTED_PROXY=true                       # trust X-Forwarded-For/-Proto (behind a proxy only!)
-PARKRR_TRUSTED_PROXY_CIDRS=172.16.0.0/12        # required when the above is true: the proxy's IP range(s)
+PARKRR_TRUSTED_PROXY_CIDRS=172.18.0.5/32        # required when the above is true: the proxy's own address
+PARKRR_HTTP_BIND=127.0.0.1                      # proxy on the shared Docker network: host port only on loopback
 PARKRR_SECURE_COOKIES=true                      # default; correct behind TLS/proxy (use false only for plain-HTTP dev)
 ```
 
@@ -314,8 +323,25 @@ via `X-Forwarded-Proto` (→ `Secure` cookies + HSTS). `X-Forwarded-*` headers a
 honoured **only** from a peer inside `PARKRR_TRUSTED_PROXY_CIDRS`, so this
 allowlist is **required** whenever the trusted-proxy switch is on — the app
 **refuses to start** without it (otherwise any direct client could spoof its own
-IP). Set it to your proxy's address range (e.g. the Docker bridge subnet). **Without**
-a proxy, keep `PARKRR_TRUSTED_PROXY=false`.
+IP). Set it to your proxy's own address, as narrow as possible. A whole Docker
+subnet also covers the Docker gateway, and a client that connects to the
+published port directly can appear with that address: it could then forge
+`X-Forwarded-For` and bypass every IP throttle. Docker assigns container
+addresses dynamically, so give the proxy a fixed address on the shared network
+(Compose: `networks: { <network>: { ipv4_address: 172.18.0.5 } }` on the proxy
+service, with a subnet declared for that network). If the proxy's address ever
+changes, update `PARKRR_TRUSTED_PROXY_CIDRS` to match and restart Parkrr: until
+then forwarded client addresses are ignored (every user shares the proxy's
+throttle), and a container that receives the old address is trusted instead.
+When the proxy reaches Parkrr over the shared Docker network
+(`parkrr-app:8080`), also set `PARKRR_HTTP_BIND=127.0.0.1`: the published host
+port then listens on loopback only, so other machines cannot reach the
+plain-HTTP port. It does not isolate the app on the host itself: local
+processes can still use the loopback port, and every container on the shared
+Docker network can still connect to `parkrr-app:8080` directly. Keep that
+network to the proxy and Parkrr. Keep the default (all interfaces) only if the
+proxy forwards to the host IP or clients use the app directly. **Without** a proxy, keep
+`PARKRR_TRUSTED_PROXY=false`.
 
 **2. Nginx Proxy Manager — Proxy Host:**
 
@@ -363,10 +389,13 @@ photos live in the database, and the DB uses a **named volume**. The published
 port (`${PARKRR_HTTP_PORT:-8080}:8080`) is ≥ 1024, so no extra capability is
 required to bind it.
 
-For workstation development over HTTP, set both `PARKRR_HTTP_PORT=127.0.0.1:8099`
-and `PARKRR_SECURE_COOKIES=false` in the local Compose environment. Check
-`docker compose port app 8080` after startup. It should report
-`127.0.0.1:8099`. Use the hardened overlay below.
+For workstation development over HTTP, set `PARKRR_HTTP_BIND=127.0.0.1`,
+`PARKRR_HTTP_PORT=8099` and `PARKRR_SECURE_COOKIES=false` in the local Compose
+environment. Check `docker compose port app 8080` after startup. It should report
+`127.0.0.1:8099`. Use the hardened overlay below. An existing environment with the
+older combined form `PARKRR_HTTP_PORT=127.0.0.1:8099` keeps working as long as
+`PARKRR_HTTP_BIND` stays unset; set both variables only in the split form above
+(both together would render `127.0.0.1:127.0.0.1:8099`, which Compose rejects).
 For shared access, serve HTTPS through the trusted proxy and enable Secure cookies.
 
 **Rootless Docker (Ubuntu):**

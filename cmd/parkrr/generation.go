@@ -72,6 +72,7 @@ func startAppGeneration(
 	if cfg.PasskeyOnly {
 		apiHandler.PasskeyOnly = true
 	}
+	apiHandler.BootstrapAdminUsername = cfg.AdminUsername
 
 	sysAudit := apiHandler.AuditSystem
 	backup.SetAuditor(sysAudit)
