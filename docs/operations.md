@@ -179,6 +179,23 @@ backup.
    GRANT USAGE ON SCHEMA public TO parkrr_app;
    ```
 
+   Settings made with `ALTER DATABASE parkrr SET` or `ALTER ROLE … IN DATABASE
+   parkrr SET` belong to the database, not to the dump. Parkrr sets none, but list
+   them in case someone added one, such as a custom `search_path`:
+
+   ```sql
+   -- database postgres
+   SELECT d.datname, CASE s.setrole WHEN 0 THEN '(all roles)' ELSE s.setrole::regrole::text END,
+          s.setconfig
+     FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase
+    WHERE d.datname LIKE 'parkrr%' ORDER BY 1, 2;
+   ```
+
+   Apply each `parkrr` row to `parkrr_split` with `ALTER DATABASE parkrr_split SET …`
+   or `ALTER ROLE … IN DATABASE parkrr_split SET …`. Settings for the login
+   `parkrr` usually belong to `parkrr_app` from now on. Run the query again: apart
+   from the database name and that role change, the rows must match.
+
 5. **Restore as the owner**, so that every object belongs to `parkrr_owner` and the
    default privileges apply:
    `docker exec -u postgres parkrr-db pg_restore -U parkrr_owner -d parkrr_split --no-owner --no-acl --exit-on-error --single-transaction /var/lib/postgresql/split-src.dump`.
@@ -232,9 +249,23 @@ backup.
    If either check fails, stop here: drop `parkrr_split`, delete `split-src.dump`
    and start the app again. Nothing has changed in `parkrr` yet.
 
-7. **Swap the names** from database `postgres`:
-   `ALTER DATABASE parkrr RENAME TO parkrr_presplit;` then
-   `ALTER DATABASE parkrr_split RENAME TO parkrr;`.
+7. **Swap the names.** Close every other session on either database first,
+   including the verification sessions from step 6. Then rename both in one
+   transaction from database `postgres`, so that a failure leaves both names
+   unchanged:
+
+   ```sql
+   -- database postgres
+   BEGIN;
+   ALTER DATABASE parkrr RENAME TO parkrr_presplit;
+   ALTER DATABASE parkrr_split RENAME TO parkrr;
+   COMMIT;
+   ```
+
+   If PostgreSQL reports that a database is being accessed by other users, the
+   whole transaction rolls back. Find the session with
+   `SELECT pid, datname, usename, application_name FROM pg_stat_activity WHERE
+   datname IN ('parkrr', 'parkrr_split')`, close it and run the block again.
 
 8. **Point the app at the new logins.** The app must receive `parkrr_app` as
    `PARKRR_DB_USER` with its password, `parkrr_owner` as `PARKRR_DB_OWNER_USER` with
