@@ -50,8 +50,8 @@ Compose file and credentials, and restore the logical dump on the new target as
 dump with cluster roles or ownership commands needs the separate major-version
 procedure below. Do not replay old cluster grants into the newly split database.
 Initialize extensions required by your installation before restore if necessary.
-If the installation stays on the same host and PostgreSQL major version,
-[splitting the roles in place](#splitting-database-roles-in-place) needs no new
+If the installation stays on the same host and PostgreSQL major version and runs
+PostgreSQL 17 or later, [splitting the roles in place](#splitting-database-roles-in-place) needs no new
 volume or container.
 
 Start the app against the staged target. Confirm readiness, customer and invoice
@@ -118,7 +118,9 @@ procedure moves such a dedicated installation to separate roles without a new
 volume, container or host. It copies the database into a new database owned by
 `parkrr_owner` in the same cluster, verifies the copy and swaps the names. The old
 database stays as a rollback. Parkrr is offline for one dump and restore, about a
-minute for a small database.
+minute for a small database. The procedure needs PostgreSQL 17 or later. Move
+older clusters with the fresh-target route above or the
+[major-version upgrade](#updating-an-existing-database) below.
 
 The examples use `parkrr` for the existing bootstrap superuser, `parkrr_app` for the
 new request login and `parkrr-db` for the database container. The request login
@@ -154,11 +156,11 @@ backup first.
 4. **Create the new database** with the source's encoding and locale. Read them
    with `SELECT datname, pg_encoding_to_char(encoding), datlocprovider, datcollate,
    datctype, datlocale, daticurules FROM pg_database WHERE datname LIKE 'parkrr%'`.
-   On PostgreSQL 16, select `daticulocale` instead of `datlocale`. The example
+   The example
    below is for the libc provider (`datlocprovider` = `c`), the PostgreSQL image's
    default. For ICU (`i`), replace `LOCALE_PROVIDER libc` with `LOCALE_PROVIDER icu
    ICU_LOCALE '<datlocale>'` and, if set, add `ICU_RULES '<daticurules>'`. For the
-   builtin provider (`b`, PostgreSQL 17 and later), replace it with
+   builtin provider (`b`), replace it with
    `LOCALE_PROVIDER builtin BUILTIN_LOCALE '<datlocale>'`. Run
    the query again after the `CREATE DATABASE`: apart from the name, the
    `parkrr_split` row must match the `parkrr` row. Then set the request login's
@@ -268,11 +270,24 @@ backup first.
 `parkrr_presplit` back to `parkrr`, restore the previous environment and recreate
 the app container with it. Data written after the switch is lost. Roles belong
 to the whole cluster: if you already changed the superuser password as described
-below, the restored environment needs the new password in `PARKRR_DB_PASSWORD`.
-As soon as the new setup has proven itself and a regular Parkrr backup has
-succeeded, drop `parkrr_presplit` and delete
-`split-src.dump`. Both hold personal data and secrets outside Parkrr's encrypted
-backups.
+below, put the new password into the restored environment, in
+`PARKRR_DB_PASSWORD` or in `PARKRR_DATABASE_URL` if that is set.
+
+Erasures made after the switch are lost too, and the restored database still
+holds those customers' data. Parkrr re-applies erasures only after a restore of
+its own backups, not after this rollback. Before anyone else uses the app, list
+them in `parkrr_failed` with
+`SELECT person_id, erased_at FROM parkrr_control.erasures WHERE erased_at >= '<time of the switch>'`.
+In `parkrr_failed` these customers are already anonymised, so look each
+`person_id` up in the restored `parkrr` database's `persons` table and erase that
+customer again in the app. Customers created after the switch do not exist there.
+
+**Cleanup.** After the switch, once the new setup has proven itself and a
+regular Parkrr backup has succeeded, drop `parkrr_presplit` and delete
+`split-src.dump`. After a rollback, drop `parkrr_failed` and delete
+`split-src.dump` once the repeated erasures are done and a regular backup has
+succeeded. These copies hold personal data and secrets outside Parkrr's
+encrypted backups.
 
 **Change the superuser password.** In these older installations the superuser's
 password was the app's own `PARKRR_DB_PASSWORD`, sat in the app container's
