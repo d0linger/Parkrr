@@ -703,15 +703,36 @@ func TestArchiveWaitsForConcurrentAnonymization(t *testing.T) {
 	if _, err := anon.Exec(ctx, `UPDATE persons SET anonymized=true WHERE id=$1`, pid); err != nil {
 		t.Fatal(err)
 	}
+	archiver, err := h.Pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archiver.Release()
+	var archiverPID int32
+	if err := archiver.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&archiverPID); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := h.Pool.Exec(ctx, `UPDATE vehicles SET archived=true WHERE id=$1`, vid)
+		_, err := archiver.Exec(ctx, `UPDATE vehicles SET archived=true WHERE id=$1`, vid)
 		done <- err
 	}()
-	select {
-	case err := <-done:
-		t.Fatalf("archive did not wait for the anonymisation (err %v)", err)
-	case <-time.After(500 * time.Millisecond):
+	// The archive must be seen blocked on a lock while the anonymisation is
+	// uncommitted; finishing first, or never blocking, fails the test.
+	blocked := false
+	for deadline := time.Now().Add(10 * time.Second); !blocked && time.Now().Before(deadline); {
+		select {
+		case err := <-done:
+			t.Fatalf("archive did not wait for the anonymisation (err %v)", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		if err := h.Pool.QueryRow(ctx,
+			`SELECT COALESCE(wait_event_type = 'Lock', false) FROM pg_stat_activity WHERE pid=$1`, archiverPID).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !blocked {
+		t.Fatal("archive never waited on the anonymisation's lock")
 	}
 	if err := anon.Commit(ctx); err != nil {
 		t.Fatal(err)

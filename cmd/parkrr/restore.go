@@ -115,7 +115,12 @@ func runRestore(args []string) int {
 		// COMMIT). The marker stays: if the replacement committed, the repair runs
 		// now; otherwise the next start of Parkrr removes the marker.
 		rep, ok, lerr := database.LoadRestoreRepair(context.WithoutCancel(ctx), pool, repairID)
-		if lerr != nil || !ok || !rep.Committed {
+		if lerr != nil {
+			fmt.Fprintln(os.Stderr, "could not read the restore marker:", lerr)
+			fmt.Fprintln(os.Stderr, "whether the database was replaced is unknown; the next start of Parkrr checks the marker and repairs or clears it.")
+			return 1
+		}
+		if !ok || !rep.Committed {
 			fmt.Fprintln(os.Stderr, "the database was not replaced; the next start of Parkrr clears the restore marker.")
 			return 1
 		}

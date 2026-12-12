@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/preining/parkrr/internal/database"
 )
@@ -70,5 +73,35 @@ func TestResumeCLIRestoreRepairs(t *testing.T) {
 	}
 	if status(live) != "failed" {
 		t.Fatal("restored queued mail not held after an interrupted CLI restore")
+	}
+}
+
+// The repair lock does not hold one of the pool's connections: a one-connection
+// pool still completes the repair instead of waiting on itself.
+func TestResumeCLIRestoreRepairsWithSingleConnectionPool(t *testing.T) {
+	bootstrapTestPool(t) // migrates; skips without a test database
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	url := os.Getenv("PARKRR_TEST_DATABASE_URL")
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxConns = 1
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	id := fmt.Sprintf("cli-single-%d", time.Now().UnixNano())
+	t.Cleanup(func() { _ = database.FinishRestoreRepair(context.Background(), pool, id) })
+	if err := database.BeginRestoreRepair(ctx, pool, id, database.GuardSnapshot{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := resumeCLIRestoreRepairs(ctx, pool, ""); err != nil {
+		t.Fatalf("resume with a one-connection pool: %v", err)
+	}
+	if _, ok, _ := database.LoadRestoreRepair(ctx, pool, id); ok {
+		t.Fatal("uncommitted marker left behind")
 	}
 }

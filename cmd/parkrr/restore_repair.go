@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/preining/parkrr/internal/database"
@@ -71,11 +72,14 @@ func resumeCLIRestoreRepairs(ctx context.Context, pool *pgxpool.Pool, requestUse
 	if err != nil || len(pending) == 0 {
 		return err
 	}
-	conn, err := pool.Acquire(ctx)
+	// The lock lives on its own connection, outside the pool: the repair below
+	// needs the pool's connections, and a small pool would otherwise wait on
+	// itself.
+	conn, err := pgx.ConnectConfig(ctx, pool.Config().ConnConfig)
 	if err != nil {
-		return err
+		return fmt.Errorf("restore repair lock: %w", err)
 	}
-	defer conn.Release()
+	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
 	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, restoreRepairLockName); err != nil {
 		return fmt.Errorf("restore repair lock: %w", err)
 	}
