@@ -179,22 +179,27 @@ backup.
    GRANT USAGE ON SCHEMA public TO parkrr_app;
    ```
 
-   Settings made with `ALTER DATABASE parkrr SET` or `ALTER ROLE … IN DATABASE
-   parkrr SET` belong to the database, not to the dump. Parkrr sets none, but list
-   them in case someone added one, such as a custom `search_path`:
+   Settings made with `ALTER DATABASE parkrr SET`, `ALTER ROLE … IN DATABASE
+   parkrr SET` or `ALTER ROLE parkrr SET` are not part of the dump. Parkrr sets
+   none, but list them in case someone added one, such as a custom `search_path`:
 
    ```sql
    -- database postgres
-   SELECT d.datname, CASE s.setrole WHEN 0 THEN '(all roles)' ELSE s.setrole::regrole::text END,
+   SELECT coalesce(d.datname, '(all databases)'),
+          CASE s.setrole WHEN 0 THEN '(all roles)' ELSE s.setrole::regrole::text END,
           s.setconfig
-     FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase
-    WHERE d.datname LIKE 'parkrr%' ORDER BY 1, 2;
+     FROM pg_db_role_setting s LEFT JOIN pg_database d ON d.oid = s.setdatabase
+    WHERE d.datname LIKE 'parkrr%'
+       OR (s.setdatabase = 0 AND s.setrole IN ('parkrr'::regrole, 'parkrr_app'::regrole))
+    ORDER BY 1, 2;
    ```
 
    Apply each `parkrr` row to `parkrr_split` with `ALTER DATABASE parkrr_split SET …`
    or `ALTER ROLE … IN DATABASE parkrr_split SET …`. Settings for the login
-   `parkrr` usually belong to `parkrr_app` from now on. Run the query again: apart
-   from the database name and that role change, the rows must match.
+   `parkrr`, for one database or all, usually belong to `parkrr_app` from now on:
+   apply them with `ALTER ROLE parkrr_app SET …` or
+   `ALTER ROLE parkrr_app IN DATABASE parkrr_split SET …`. Run the query again and
+   check that every setting you need has its counterpart.
 
 5. **Restore as the owner**, so that every object belongs to `parkrr_owner` and the
    default privileges apply:
@@ -252,10 +257,12 @@ backup.
 7. **Swap the names.** Close every other session on either database first,
    including the verification sessions from step 6. Then rename both in one
    transaction from database `postgres`, so that a failure leaves both names
-   unchanged:
+   unchanged. The `\set` line keeps a `.psqlrc` with `ON_ERROR_ROLLBACK` from
+   committing the first rename when the second fails:
 
    ```sql
    -- database postgres
+   \set ON_ERROR_ROLLBACK off
    BEGIN;
    ALTER DATABASE parkrr RENAME TO parkrr_presplit;
    ALTER DATABASE parkrr_split RENAME TO parkrr;
