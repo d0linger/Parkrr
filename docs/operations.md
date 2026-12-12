@@ -231,8 +231,7 @@ backup.
 
 7. **Swap the names** from database `postgres`:
    `ALTER DATABASE parkrr RENAME TO parkrr_presplit;` then
-   `ALTER DATABASE parkrr_split RENAME TO parkrr;`. Note the output of
-   `SELECT now()`, which includes the time zone offset. A rollback needs it.
+   `ALTER DATABASE parkrr_split RENAME TO parkrr;`.
 
 8. **Point the app at the new logins.** The app must receive `parkrr_app` as
    `PARKRR_DB_USER` with its password, `parkrr_owner` as `PARKRR_DB_OWNER_USER` with
@@ -269,50 +268,27 @@ backup.
    [Database roles and upgrades](#database-roles-and-upgrades) as `parkrr_app`, then
    create a backup in the Backup tab: backups run as the request login.
 
-**Rollback.** Stop the app, rename `parkrr` to `parkrr_failed` and
-`parkrr_presplit` back to `parkrr`, restore the previous environment and recreate
-the app container with it. Data written after the switch is lost. Roles belong
-to the whole cluster: if you already changed the superuser password as described
-below, put the new password into the restored environment, in
-`PARKRR_DB_PASSWORD` or in `PARKRR_DATABASE_URL` if that is set.
+**Rollback.** If the app does not start or misbehaves with the new logins, put
+the previous environment back and recreate the app container with it. The app
+then connects as the superuser again, to the new database with all data written
+since the switch. The superuser bypasses every permission, so nothing has to be
+undone. If you already changed the superuser password as described below, put
+the new password into that environment, in `PARKRR_DB_PASSWORD` or in
+`PARKRR_DATABASE_URL` if that is set.
 
-Erasures made after the switch are lost too, and the restored database still
-holds those customers' data. Parkrr re-applies erasures only after a restore of
-its own backups, not after this rollback. Before you start the app, carry them
-over. List them in `parkrr_failed`, with the time noted in step 7:
+Swap the databases back only if the copy itself is faulty, and only while
+nobody but you has used the app since step 8. Stop the app, rename `parkrr` to
+`parkrr_failed` and `parkrr_presplit` back to `parkrr`, and recreate the app
+container with the previous environment. Once staff or customers have worked in
+the new database, a swap back would lose their changes and bring back erased
+customers, revoked sessions and portal links. Restore the latest good Parkrr
+backup into the new database instead. Parkrr's restore re-applies erasures and
+revokes sessions and outdated portal links.
 
-```sql
--- database parkrr_failed
-SELECT person_id FROM parkrr_control.erasures
- WHERE erased_at >= '<time from step 7>' ORDER BY 1;
-```
-
-Add each `person_id` to the restored database's ledger and move its person ids
-past them. Otherwise a new customer could receive the id of an erased one:
-
-```sql
--- database parkrr
-INSERT INTO parkrr_control.erasures (person_id) VALUES (<id>), (<id>)
-  ON CONFLICT (person_id) DO NOTHING;
-SELECT setval(s.seq, m.mx)
-  FROM (SELECT pg_get_serial_sequence('public.persons', 'id')::regclass AS seq) s,
-       (SELECT max(person_id) AS mx FROM parkrr_control.erasures) m
- WHERE m.mx > COALESCE(pg_sequence_last_value(s.seq), 0);
-SELECT e.person_id FROM parkrr_control.erasures e
-  JOIN persons p ON p.id = e.person_id WHERE NOT p.anonymized ORDER BY 1;
-```
-
-The last query lists the customers whose data came back. Start the app and
-erase each of them again. The ledger entries of customers created after the
-switch keep a later restore of a post-switch backup from bringing their data
-back.
-
-**Cleanup.** After the switch, once the new setup has proven itself and a
-regular Parkrr backup has succeeded, drop `parkrr_presplit` and delete
-`split-src.dump`. After a rollback, drop `parkrr_failed` and delete
-`split-src.dump` once the repeated erasures are done and a regular backup has
-succeeded. These copies hold personal data and secrets outside Parkrr's
-encrypted backups.
+**Cleanup.** Once the new setup has proven itself and a regular Parkrr backup
+has succeeded, drop `parkrr_presplit`, or `parkrr_failed` after a swap back,
+and delete `split-src.dump`. These copies hold personal data and secrets outside
+Parkrr's encrypted backups.
 
 **Change the superuser password.** In these older installations the superuser's
 password was the app's own `PARKRR_DB_PASSWORD`, sat in the app container's
