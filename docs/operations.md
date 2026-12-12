@@ -126,8 +126,10 @@ The examples use `parkrr` for the existing bootstrap superuser, `parkrr_app` for
 new request login and `parkrr-db` for the database container. The request login
 needs a new name, because the old one stays the superuser. Run the SQL as the
 superuser with `docker exec -it -u postgres parkrr-db psql -U parkrr -d <database>`.
-Connections over the container's local socket need no password. Take a current
-backup first.
+Connections over the container's local socket need no password. Update Parkrr
+to the current release first and let it start once: it creates the control
+tables and functions the later steps revoke rights on. Then take a current
+backup.
 
 1. **Create the logins** while Parkrr keeps running. Give each a new random
    password that differs from the superuser's. `\password` keeps the passwords out of
@@ -229,7 +231,8 @@ backup first.
 
 7. **Swap the names** from database `postgres`:
    `ALTER DATABASE parkrr RENAME TO parkrr_presplit;` then
-   `ALTER DATABASE parkrr_split RENAME TO parkrr;`.
+   `ALTER DATABASE parkrr_split RENAME TO parkrr;`. Note the output of
+   `SELECT now()`, which includes the time zone offset. A rollback needs it.
 
 8. **Point the app at the new logins.** The app must receive `parkrr_app` as
    `PARKRR_DB_USER` with its password, `parkrr_owner` as `PARKRR_DB_OWNER_USER` with
@@ -275,12 +278,34 @@ below, put the new password into the restored environment, in
 
 Erasures made after the switch are lost too, and the restored database still
 holds those customers' data. Parkrr re-applies erasures only after a restore of
-its own backups, not after this rollback. Before anyone else uses the app, list
-them in `parkrr_failed` with
-`SELECT person_id, erased_at FROM parkrr_control.erasures WHERE erased_at >= '<time of the switch>'`.
-In `parkrr_failed` these customers are already anonymised, so look each
-`person_id` up in the restored `parkrr` database's `persons` table and erase that
-customer again in the app. Customers created after the switch do not exist there.
+its own backups, not after this rollback. Before you start the app, carry them
+over. List them in `parkrr_failed`, with the time noted in step 7:
+
+```sql
+-- database parkrr_failed
+SELECT person_id FROM parkrr_control.erasures
+ WHERE erased_at >= '<time from step 7>' ORDER BY 1;
+```
+
+Add each `person_id` to the restored database's ledger and move its person ids
+past them. Otherwise a new customer could receive the id of an erased one:
+
+```sql
+-- database parkrr
+INSERT INTO parkrr_control.erasures (person_id) VALUES (<id>), (<id>)
+  ON CONFLICT (person_id) DO NOTHING;
+SELECT setval(s.seq, m.mx)
+  FROM (SELECT pg_get_serial_sequence('public.persons', 'id')::regclass AS seq) s,
+       (SELECT max(person_id) AS mx FROM parkrr_control.erasures) m
+ WHERE m.mx > COALESCE(pg_sequence_last_value(s.seq), 0);
+SELECT e.person_id FROM parkrr_control.erasures e
+  JOIN persons p ON p.id = e.person_id WHERE NOT p.anonymized ORDER BY 1;
+```
+
+The last query lists the customers whose data came back. Start the app and
+erase each of them again. The ledger entries of customers created after the
+switch keep a later restore of a post-switch backup from bringing their data
+back.
 
 **Cleanup.** After the switch, once the new setup has proven itself and a
 regular Parkrr backup has succeeded, drop `parkrr_presplit` and delete
