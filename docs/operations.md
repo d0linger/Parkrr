@@ -7,6 +7,7 @@ hardened deployments, and prebuilt images. The German
 and restoring backups, updates, the behaviour switches, the customer portal,
 retention and troubleshooting.
 
+- [Splitting database roles in place](#splitting-database-roles-in-place)
 - [Updating an existing database (PostgreSQL 16 → 18)](#updating-an-existing-database)
 - [Tax module](#tax-module)
 - [Passkeys](#passkeys-webauthn)
@@ -49,6 +50,9 @@ Compose file and credentials, and restore the logical dump on the new target as
 dump with cluster roles or ownership commands needs the separate major-version
 procedure below. Do not replay old cluster grants into the newly split database.
 Initialize extensions required by your installation before restore if necessary.
+If the installation stays on the same host and PostgreSQL major version,
+[splitting the roles in place](#splitting-database-roles-in-place) needs no new
+volume or container.
 
 Start the app against the staged target. Confirm readiness, customer and invoice
 counts, a synthetic billing flow and backup/restore on the rehearsal copy.
@@ -105,6 +109,144 @@ with `docker compose build --pull --no-cache app db`. On the Compose host run
 with Docker and jq available. This compares both running digests and revisions,
 then checks health and database readiness. Schedule a PostgreSQL major upgrade
 separately. Changing a container image does not migrate a PostgreSQL data directory.
+
+## Splitting database roles in place
+
+Older installations created the database with `POSTGRES_USER` set to
+`PARKRR_DB_USER`, so requests run as the cluster's bootstrap superuser. This
+procedure moves such a dedicated installation to separate roles without a new
+volume, container or host. It copies the database into a new database owned by
+`parkrr_owner` in the same cluster, verifies the copy and swaps the names. The old
+database stays as a rollback. Parkrr is offline for one dump and restore, about a
+minute for a small database.
+
+The examples use `parkrr` for the existing bootstrap superuser, `parkrr_app` for the
+new request login and `parkrr-db` for the database container. The request login
+needs a new name, because the old one stays the superuser. Run the SQL as the
+superuser with `docker exec -it -u postgres parkrr-db psql -U parkrr -d <database>`.
+Connections over the container's local socket need no password. Take a current
+backup first.
+
+1. **Create the logins** while Parkrr keeps running. Give each a new random
+   password that differs from the superuser's. `\password` keeps the passwords out of
+   command lines and shell history:
+
+   ```sql
+   -- database postgres
+   CREATE ROLE parkrr_app LOGIN;
+   CREATE ROLE parkrr_owner LOGIN;
+   \password parkrr_app
+   \password parkrr_owner
+   ```
+
+2. **Stop the app**, for example with `docker stop parkrr-app`. Then
+   `SELECT count(*) FROM pg_stat_activity WHERE datname = 'parkrr'` must return 0.
+
+3. **Dump the database** with
+   `docker exec -u postgres parkrr-db pg_dump -U parkrr -d parkrr -Fc -f /var/lib/postgresql/split-src.dump`.
+   Unlike Parkrr's own backups, this dump includes the `parkrr_control` schema with the
+   erasure ledger.
+
+4. **Create the new database** with the source's encoding and locale. Read them
+   with `SELECT pg_encoding_to_char(encoding), datlocprovider, datcollate, datctype
+   FROM pg_database WHERE datname = 'parkrr'` and adjust the values below if they
+   differ. Then set the request login's default privileges in it:
+
+   ```sql
+   -- database postgres
+   CREATE DATABASE parkrr_split OWNER parkrr_owner TEMPLATE template0
+     ENCODING 'UTF8' LOCALE_PROVIDER libc LC_COLLATE 'en_US.utf8' LC_CTYPE 'en_US.utf8';
+   -- database parkrr_split
+   ALTER DEFAULT PRIVILEGES FOR ROLE parkrr_owner GRANT USAGE ON SCHEMAS TO parkrr_app;
+   ALTER DEFAULT PRIVILEGES FOR ROLE parkrr_owner GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO parkrr_app;
+   ALTER DEFAULT PRIVILEGES FOR ROLE parkrr_owner GRANT USAGE, SELECT ON SEQUENCES TO parkrr_app;
+   GRANT USAGE ON SCHEMA public TO parkrr_app;
+   ```
+
+5. **Restore as the owner**, so that every object belongs to `parkrr_owner` and the
+   default privileges apply:
+   `docker exec -u postgres parkrr-db pg_restore -U parkrr_owner -d parkrr_split --no-owner --no-acl --exit-on-error --single-transaction /var/lib/postgresql/split-src.dump`.
+   Parkrr repeats the following revocations at every start. Apply them now so the
+   request login never holds these rights:
+
+   ```sql
+   -- database parkrr_split
+   REVOKE ALL ON parkrr_control.restore_repairs FROM parkrr_app;
+   REVOKE UPDATE, DELETE, TRUNCATE, TRIGGER ON parkrr_control.erasures FROM parkrr_app;
+   REVOKE INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER ON public.schema_migrations FROM parkrr_app;
+   REVOKE UPDATE, DELETE, TRUNCATE, TRIGGER ON public.audit_log FROM parkrr_app;
+   REVOKE EXECUTE ON FUNCTION public.parkrr_prune_audit_batch(timestamptz, boolean) FROM PUBLIC;
+   ```
+
+6. **Verify the copy.** Run this in both `parkrr` and `parkrr_split`, for example with
+   `psql -At -f`, and compare the outputs. They must be identical: one line per table
+   with its row count and a content checksum, then the sequence positions.
+
+   ```sql
+   SELECT format('SELECT %L || ''|'' || count(*) || ''|'' || coalesce(md5(string_agg(md5(t::text), '''' ORDER BY md5(t::text))), ''-'') FROM %I.%I t',
+                 n.nspname || '.' || c.relname, n.nspname, c.relname)
+     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind = 'r' AND n.nspname IN ('public', 'parkrr_control') ORDER BY 1
+   \gexec
+   SELECT sequencename || '|' || coalesce(last_value::text, 'null')
+     FROM pg_sequences WHERE schemaname IN ('public', 'parkrr_control') ORDER BY 1;
+   ```
+
+   In `parkrr_split`, every table, function, type and the `parkrr_control` schema
+   must belong to `parkrr_owner`, so this query must return 0. The member functions
+   of trusted extensions such as `pg_trgm` and `unaccent` are the one exception and
+   are left out. PostgreSQL creates them as the bootstrap superuser even when the
+   owner installs the extension, and a fresh installation looks the same.
+
+   ```sql
+   SELECT count(*) FROM (
+     SELECT relowner AS o FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname IN ('public', 'parkrr_control')
+     UNION ALL SELECT proowner FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname IN ('public', 'parkrr_control') AND NOT EXISTS (SELECT 1 FROM pg_depend d
+            WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+     UNION ALL SELECT typowner FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+      WHERE n.nspname IN ('public', 'parkrr_control') AND NOT EXISTS (SELECT 1 FROM pg_depend d
+            WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e')
+     UNION ALL SELECT nspowner FROM pg_namespace WHERE nspname = 'parkrr_control'
+     UNION ALL SELECT extowner FROM pg_extension WHERE extname <> 'plpgsql'
+   ) x WHERE o <> 'parkrr_owner'::regrole;
+   ```
+
+7. **Swap the names** from database `postgres`:
+   `ALTER DATABASE parkrr RENAME TO parkrr_presplit;` then
+   `ALTER DATABASE parkrr_split RENAME TO parkrr;`.
+
+8. **Point the app at the new logins.** Set `PARKRR_DB_USER=parkrr_app` and its
+   password, `PARKRR_DB_OWNER_USER=parkrr_owner` and its password, and
+   `PARKRR_REQUIRE_RESTRICTED_DB_ROLE=true`. Leave the database service on the
+   bootstrap login: an existing volume ignores `POSTGRES_USER`, and its healthcheck
+   still connects as that login. If both services read the same variables, give the
+   app its own. Only the database service then receives the superuser password:
+
+   ```yaml
+   app:
+     environment:
+       PARKRR_DB_USER: ${PARKRR_DB_REQUEST_USER}
+       PARKRR_DB_PASSWORD: ${PARKRR_DB_REQUEST_PASSWORD}
+       PARKRR_DB_OWNER_USER: ${PARKRR_DB_OWNER_USER}
+       PARKRR_DB_OWNER_PASSWORD: ${PARKRR_DB_OWNER_PASSWORD}
+       PARKRR_REQUIRE_RESTRICTED_DB_ROLE: "true"
+   ```
+
+   Start the app. It refuses to start if the request login owns objects or has
+   administrative rights. Run the two ownership queries from
+   [Database roles and upgrades](#database-roles-and-upgrades) as `parkrr_app`, then
+   create a backup in the Backup tab: backups run as the request login.
+
+**Rollback.** Stop the app, rename `parkrr` to `parkrr_failed` and
+`parkrr_presplit` back to `parkrr`, and restore the previous environment. Data
+written after the switch is lost. Once the new setup has run for a while, drop
+`parkrr_presplit` and delete `split-src.dump`: both contain personal data, and
+Parkrr's backups cover neither. The app no longer receives the superuser password.
+If it was exposed before, change it with `\password parkrr`. An existing volume
+ignores `POSTGRES_PASSWORD`, so update the stored value only to keep your records
+consistent.
 
 ## Updating an existing database
 
