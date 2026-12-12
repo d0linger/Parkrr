@@ -143,20 +143,23 @@ backup first.
    `SELECT count(*) FROM pg_stat_activity WHERE datname = 'parkrr'` must return 0.
 
 3. **Dump the database** with
-   `docker exec -u postgres parkrr-db sh -c 'umask 077 && pg_dump -U parkrr -d parkrr -Fc -f /var/lib/postgresql/split-src.dump'`.
+   `docker exec -u postgres parkrr-db sh -c 'rm -f /var/lib/postgresql/split-src.dump && umask 077 && pg_dump -U parkrr -d parkrr -Fc -f /var/lib/postgresql/split-src.dump'`.
    Unlike Parkrr's own backups, this dump includes the `parkrr_control` schema with the
    erasure ledger. It is not encrypted and holds every customer record, password
    hash and two-factor secret. `umask 077` makes it readable only by the database
    user. Without it, the file is world-readable, and on a bind mount any account on
-   the host could read it.
+   the host could read it. The `rm -f` removes a leftover dump first, because
+   `pg_dump` would keep an existing file's permissions.
 
 4. **Create the new database** with the source's encoding and locale. Read them
    with `SELECT datname, pg_encoding_to_char(encoding), datlocprovider, datcollate,
    datctype, datlocale, daticurules FROM pg_database WHERE datname LIKE 'parkrr%'`.
-   The example below is for the libc provider (`datlocprovider` = `c`), the
-   PostgreSQL image's default. For ICU (`i`), add `LOCALE_PROVIDER icu ICU_LOCALE
-   '<datlocale>'` and, if set, `ICU_RULES '<daticurules>'`. For the builtin
-   provider (`b`), add `LOCALE_PROVIDER builtin BUILTIN_LOCALE '<datlocale>'`. Run
+   On PostgreSQL 16, select `daticulocale` instead of `datlocale`. The example
+   below is for the libc provider (`datlocprovider` = `c`), the PostgreSQL image's
+   default. For ICU (`i`), replace `LOCALE_PROVIDER libc` with `LOCALE_PROVIDER icu
+   ICU_LOCALE '<datlocale>'` and, if set, add `ICU_RULES '<daticurules>'`. For the
+   builtin provider (`b`, PostgreSQL 17 and later), replace it with
+   `LOCALE_PROVIDER builtin BUILTIN_LOCALE '<datlocale>'`. Run
    the query again after the `CREATE DATABASE`: apart from the name, the
    `parkrr_split` row must match the `parkrr` row. Then set the request login's
    default privileges in the new database:
@@ -263,8 +266,11 @@ backup first.
 
 **Rollback.** Stop the app, rename `parkrr` to `parkrr_failed` and
 `parkrr_presplit` back to `parkrr`, restore the previous environment and recreate
-the app container with it. Data written after the switch is lost. As soon as the new setup has proven itself and
-a regular Parkrr backup has succeeded, drop `parkrr_presplit` and delete
+the app container with it. Data written after the switch is lost. Roles belong
+to the whole cluster: if you already changed the superuser password as described
+below, the restored environment needs the new password in `PARKRR_DB_PASSWORD`.
+As soon as the new setup has proven itself and a regular Parkrr backup has
+succeeded, drop `parkrr_presplit` and delete
 `split-src.dump`. Both hold personal data and secrets outside Parkrr's encrypted
 backups.
 
