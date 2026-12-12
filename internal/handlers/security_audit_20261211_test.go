@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/preining/parkrr/internal/auth"
 	"github.com/preining/parkrr/internal/models"
 )
@@ -718,16 +720,25 @@ func TestArchiveWaitsForConcurrentAnonymization(t *testing.T) {
 		done <- err
 	}()
 	// The archive must be seen blocked on a lock while the anonymisation is
-	// uncommitted; finishing first, or never blocking, fails the test.
+	// uncommitted; finishing first, or never blocking, fails the test. The watch
+	// runs on its own connection (anon and archiver may hold the whole pool) and
+	// under a deadline.
+	watchCtx, watchCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer watchCancel()
+	watch, err := pgx.ConnectConfig(watchCtx, h.Pool.Config().ConnConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = watch.Close(context.Background()) }()
 	blocked := false
-	for deadline := time.Now().Add(10 * time.Second); !blocked && time.Now().Before(deadline); {
+	for !blocked && watchCtx.Err() == nil {
 		select {
 		case err := <-done:
 			t.Fatalf("archive did not wait for the anonymisation (err %v)", err)
 		case <-time.After(50 * time.Millisecond):
 		}
-		if err := h.Pool.QueryRow(ctx,
-			`SELECT COALESCE(wait_event_type = 'Lock', false) FROM pg_stat_activity WHERE pid=$1`, archiverPID).Scan(&blocked); err != nil {
+		if err := watch.QueryRow(watchCtx,
+			`SELECT COALESCE(wait_event_type = 'Lock', false) FROM pg_stat_activity WHERE pid=$1`, archiverPID).Scan(&blocked); err != nil && watchCtx.Err() == nil {
 			t.Fatal(err)
 		}
 	}
