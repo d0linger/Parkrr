@@ -143,14 +143,23 @@ backup first.
    `SELECT count(*) FROM pg_stat_activity WHERE datname = 'parkrr'` must return 0.
 
 3. **Dump the database** with
-   `docker exec -u postgres parkrr-db pg_dump -U parkrr -d parkrr -Fc -f /var/lib/postgresql/split-src.dump`.
+   `docker exec -u postgres parkrr-db sh -c 'umask 077 && pg_dump -U parkrr -d parkrr -Fc -f /var/lib/postgresql/split-src.dump'`.
    Unlike Parkrr's own backups, this dump includes the `parkrr_control` schema with the
-   erasure ledger.
+   erasure ledger. It is not encrypted and holds every customer record, password
+   hash and two-factor secret. `umask 077` makes it readable only by the database
+   user. Without it, the file is world-readable, and on a bind mount any account on
+   the host could read it.
 
 4. **Create the new database** with the source's encoding and locale. Read them
-   with `SELECT pg_encoding_to_char(encoding), datlocprovider, datcollate, datctype
-   FROM pg_database WHERE datname = 'parkrr'` and adjust the values below if they
-   differ. Then set the request login's default privileges in it:
+   with `SELECT datname, pg_encoding_to_char(encoding), datlocprovider, datcollate,
+   datctype, datlocale, daticurules FROM pg_database WHERE datname LIKE 'parkrr%'`.
+   The example below is for the libc provider (`datlocprovider` = `c`), the
+   PostgreSQL image's default. For ICU (`i`), add `LOCALE_PROVIDER icu ICU_LOCALE
+   '<datlocale>'` and, if set, `ICU_RULES '<daticurules>'`. For the builtin
+   provider (`b`), add `LOCALE_PROVIDER builtin BUILTIN_LOCALE '<datlocale>'`. Run
+   the query again after the `CREATE DATABASE`: apart from the name, the
+   `parkrr_split` row must match the `parkrr` row. Then set the request login's
+   default privileges in the new database:
 
    ```sql
    -- database postgres
@@ -217,36 +226,55 @@ backup first.
    `ALTER DATABASE parkrr RENAME TO parkrr_presplit;` then
    `ALTER DATABASE parkrr_split RENAME TO parkrr;`.
 
-8. **Point the app at the new logins.** Set `PARKRR_DB_USER=parkrr_app` and its
-   password, `PARKRR_DB_OWNER_USER=parkrr_owner` and its password, and
-   `PARKRR_REQUIRE_RESTRICTED_DB_ROLE=true`. Leave the database service on the
-   bootstrap login: an existing volume ignores `POSTGRES_USER`, and its healthcheck
-   still connects as that login. If both services read the same variables, give the
-   app its own. Only the database service then receives the superuser password:
+8. **Point the app at the new logins.** The app must receive `parkrr_app` as
+   `PARKRR_DB_USER` with its password, `parkrr_owner` as `PARKRR_DB_OWNER_USER` with
+   its password, and `PARKRR_REQUIRE_RESTRICTED_DB_ROLE=true`. Leave the database
+   service on the bootstrap login: an existing volume ignores `POSTGRES_USER`, and
+   its healthcheck still connects as that login. In the usual older Compose files
+   both services read `PARKRR_DB_USER` and `PARKRR_DB_PASSWORD`, so give the app its
+   own variables. Then only the database service receives the superuser password.
+   With the mapping below, set `PARKRR_DB_REQUEST_USER=parkrr_app`,
+   `PARKRR_DB_REQUEST_PASSWORD`, `PARKRR_DB_OWNER_USER=parkrr_owner` and
+   `PARKRR_DB_OWNER_PASSWORD` in the environment file, and keep `PARKRR_DB_USER`
+   and `PARKRR_DB_PASSWORD` for the database service:
 
    ```yaml
    app:
      environment:
-       PARKRR_DB_USER: ${PARKRR_DB_REQUEST_USER}
-       PARKRR_DB_PASSWORD: ${PARKRR_DB_REQUEST_PASSWORD}
-       PARKRR_DB_OWNER_USER: ${PARKRR_DB_OWNER_USER}
-       PARKRR_DB_OWNER_PASSWORD: ${PARKRR_DB_OWNER_PASSWORD}
+       PARKRR_DB_USER: ${PARKRR_DB_REQUEST_USER:?set the request login}
+       PARKRR_DB_PASSWORD: ${PARKRR_DB_REQUEST_PASSWORD:?set the request login password}
+       PARKRR_DB_OWNER_USER: ${PARKRR_DB_OWNER_USER:?set the owner login}
+       PARKRR_DB_OWNER_PASSWORD: ${PARKRR_DB_OWNER_PASSWORD:?set the owner login password}
        PARKRR_REQUIRE_RESTRICTED_DB_ROLE: "true"
    ```
 
-   Start the app. It refuses to start if the request login owns objects or has
-   administrative rights. Run the two ownership queries from
+   `PARKRR_DATABASE_URL` overrides `PARKRR_DB_USER` and `PARKRR_DB_PASSWORD`. If
+   your installation sets it, put the request login and its password in that URL
+   instead, or unset it and use the variables above. Otherwise the app keeps
+   connecting as the superuser and the strict check stops it.
+
+   Recreate the app container so it picks up the new environment, for example with
+   `docker compose up -d app` or Portainer's *Update the stack*. `docker start`
+   would bring back the stopped container with its old environment. The app
+   refuses to start if the request login owns objects or has administrative
+   rights. Run the two ownership queries from
    [Database roles and upgrades](#database-roles-and-upgrades) as `parkrr_app`, then
    create a backup in the Backup tab: backups run as the request login.
 
 **Rollback.** Stop the app, rename `parkrr` to `parkrr_failed` and
-`parkrr_presplit` back to `parkrr`, and restore the previous environment. Data
-written after the switch is lost. Once the new setup has run for a while, drop
-`parkrr_presplit` and delete `split-src.dump`: both contain personal data, and
-Parkrr's backups cover neither. The app no longer receives the superuser password.
-If it was exposed before, change it with `\password parkrr`. An existing volume
-ignores `POSTGRES_PASSWORD`, so update the stored value only to keep your records
-consistent.
+`parkrr_presplit` back to `parkrr`, restore the previous environment and recreate
+the app container with it. Data written after the switch is lost. As soon as the new setup has proven itself and
+a regular Parkrr backup has succeeded, drop `parkrr_presplit` and delete
+`split-src.dump`. Both hold personal data and secrets outside Parkrr's encrypted
+backups.
+
+**Change the superuser password.** In these older installations the superuser's
+password was the app's own `PARKRR_DB_PASSWORD`, sat in the app container's
+environment and may still be the default `parkrr`. Until it changes, anyone who
+compromises the app can still log in as superuser over the network and undo the
+split. After the switch, set a new random password with `\password parkrr` and
+store it only where the database service reads it. An existing volume ignores
+`POSTGRES_PASSWORD`, so the stored value only keeps your records consistent.
 
 ## Updating an existing database
 
