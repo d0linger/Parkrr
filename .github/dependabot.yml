@@ -150,12 +150,14 @@ updates:
           - "minor"
           - "patch"
 
-  # Digest-pinned images in the Compose deployments, including the optional
-  # Prometheus + Grafana stack in deploy/monitoring.
+  # Digest-pinned images of the optional Prometheus + Grafana stack. The root
+  # Compose files are left out: they name only locally built images
+  # (parkrr-postgres, parkrr) and GHCR tags taken from variables, which
+  # Dependabot cannot resolve (it looks parkrr-postgres up on Docker Hub and
+  # fails). The database base image is covered by the docker entry above,
+  # through Dockerfile.postgres.
   - package-ecosystem: "docker-compose"
-    directories:
-      - "/"
-      - "/deploy/monitoring"
+    directory: "/deploy/monitoring"
     schedule:
       interval: "weekly"
       day: "monday"
