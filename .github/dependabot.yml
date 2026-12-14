@@ -150,9 +150,12 @@ updates:
           - "minor"
           - "patch"
 
-  # Digest-pinned database images in the Compose deployments.
+  # Digest-pinned images in the Compose deployments, including the optional
+  # Prometheus + Grafana stack in deploy/monitoring.
   - package-ecosystem: "docker-compose"
-    directory: "/"
+    directories:
+      - "/"
+      - "/deploy/monitoring"
     schedule:
       interval: "weekly"
       day: "monday"
