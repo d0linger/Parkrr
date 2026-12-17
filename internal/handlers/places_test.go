@@ -72,6 +72,13 @@ func TestHallPlaceLabels(t *testing.T) {
 	if c := get(hall, "?platz=Z9").Code; c != http.StatusNotFound {
 		t.Fatalf("unknown place: %d, want 404", c)
 	}
+	// A name too long for a sign is left out; the other signs still print.
+	long := testHall(t, h, garage, "Lang", `{"excl":[
+		{"kind":"stell","name":"`+strings.Repeat("x", maxPlaceNameRunes+1)+`","x":0,"y":0,"w":6,"h":3},
+		{"kind":"stell","name":"C1","x":8,"y":0,"w":6,"h":3}]}`)
+	if w := get(long, ""); w.Code != http.StatusOK || strings.Count(w.Body.String(), `class="label"`) != 1 {
+		t.Fatalf("over-long name: %d, %d cards, want 200 and 1", w.Code, strings.Count(w.Body.String(), `class="label"`))
+	}
 	empty := testHall(t, h, garage, "Leer", `{}`)
 	if c := get(empty, "").Code; c != http.StatusNotFound {
 		t.Fatalf("hall without places: %d, want 404", c)

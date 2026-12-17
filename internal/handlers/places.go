@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -131,6 +132,13 @@ func fmtMetres(v float64) string {
 	return strings.Replace(strconv.FormatFloat(math.Round(v*10)/10, 'f', 1, 64), ".", ",", 1)
 }
 
+// Limits of one sheet of place signs. Each card costs a QR image, and every
+// signed-in role may ask for the sheet.
+const (
+	maxPlaceNameRunes = 40
+	maxPlaceLabels    = 500
+)
+
 // HallPlaceLabels serves printable signs for the numbered places of a hall, one
 // per place or only the one named by ?platz=: GET /api/halls/{id}/place-labels.
 // The QR opens the hall with that place highlighted. Same tight CSP as the
@@ -158,10 +166,18 @@ func (h *Handler) HallPlaceLabels(w http.ResponseWriter, r *http.Request) {
 		if only != "" && p.Name != only {
 			continue
 		}
+		// The geometry belongs to the frontend and is not length-checked on save:
+		// a name too long for a sign, or one the QR cannot hold, costs its own
+		// card, not the sheet; the sheet itself stays bounded.
+		if utf8.RuneCountInString(p.Name) > maxPlaceNameRunes {
+			continue
+		}
+		if n >= maxPlaceLabels {
+			break
+		}
 		qrURI, err := qrDataURI(h.placeLink(r, id, p.Name), 260)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "could not render QR")
-			return
+			continue
 		}
 		long, short := math.Max(p.W, p.H), math.Min(p.W, p.H)
 		cards.WriteString(labelCard("Platz "+html.EscapeString(p.Name), "", html.EscapeString(hallName),
