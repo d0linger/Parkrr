@@ -10,6 +10,7 @@ const source = fs.readFileSync(path.join(__dirname, '../../web/static/js/api.js'
 function harness({ online = true, failure } = {}) {
     const calls = [];
     const handled = [];
+    const reach = [];
     let sequence = 0;
     const response = { ok: true, status: 200 };
     const createAPI = vm.runInNewContext(source.replace('export function createAPI', 'function createAPI') + '\ncreateAPI;', {
@@ -28,8 +29,11 @@ function harness({ online = true, failure } = {}) {
             return { preview: true, persisted: false };
         },
         offlineMessage: 'Synthetischer Offline-Hinweis',
+        unreachableMessage: 'Synthetischer Server-Hinweis',
+        onUnreachable: () => reach.push('down'),
+        onReached: () => reach.push('up'),
     });
-    return { api, calls, handled, response };
+    return { api, calls, handled, response, reach };
 }
 
 test('raw JSON preview preserves duplicate keys, whitespace and Unicode without serialization', async () => {
@@ -69,10 +73,31 @@ test('offline raw JSON preview fails before fetching and does not enter the resp
 
 test('raw JSON preview propagates network failures for retry without a false success', async () => {
     const failure = new Error('synthetic network failure');
-    const { api, calls, handled } = harness({ failure });
-    await assert.rejects(api.postJSONText('/reports/tax-import/preview', '{}'), error => error === failure);
+    const { api, calls, handled, reach } = harness({ failure });
+    // The browser's own text ("Failed to fetch") is replaced by a sentence; the
+    // original stays reachable as the cause, and the app learns the server is down.
+    await assert.rejects(api.postJSONText('/reports/tax-import/preview', '{}'),
+        error => error.message === 'Synthetischer Server-Hinweis' && error.network === true && error.cause === failure);
     assert.equal(calls.length, 1);
     assert.equal(handled.length, 0);
+    assert.deepEqual(reach, ['down']);
+});
+
+test('every answered request reports the server as reachable, uploads included', async () => {
+    const { api, reach } = harness();
+    await api.get('/persons');
+    await api.upload('/bank-import', {});
+    assert.deepEqual(reach, ['up', 'up']);
+});
+
+test('uploads are refused while the browser is offline and fail like requests when unreachable', async () => {
+    const offline = harness({ online: false });
+    await assert.rejects(offline.api.upload('/bank-import', {}), /Synthetischer Offline-Hinweis/);
+    assert.equal(offline.calls.length, 0);
+    const failure = new Error('synthetic network failure');
+    const down = harness({ failure });
+    await assert.rejects(down.api.upload('/bank-import', {}), error => error.network === true && error.cause === failure);
+    assert.deepEqual(down.reach, ['down']);
 });
 
 test('DELETE forwards an optional step-up body with CSRF and same-origin credentials', async () => {

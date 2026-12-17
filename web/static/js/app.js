@@ -234,7 +234,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         reach.timer = 0;
         if (!reach.down) return;
         try {
-            const res = await fetch('/healthz', { cache: 'no-store', credentials: 'omit' });
+            // Mit Frist: ein Abruf, der hängt (Empfang ohne Route), darf die Nachfrage nicht anhalten.
+            const res = await fetch('/healthz', { cache: 'no-store', credentials: 'omit', signal: AbortSignal.timeout(8000) });
             if (res.ok) { setServerDown(false); return; }
         } catch { /* weiter nicht erreichbar */ }
         if (reach.down) scheduleReachProbe(Math.min(reach.delay * 1.5, 30000));
@@ -470,6 +471,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             const done = (v) => {
                 ok.removeEventListener('click', onOk);
                 cancel.removeEventListener('click', onCancel);
+                dlg.removeEventListener('close', onClosed);
                 if (settled) return;
                 settled = true;
                 resolve(v); // resolve before close so the close-event's done(false) is a no-op
@@ -481,7 +483,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             // cancel and detach the listeners so they never accumulate on the shared
             // #confirm buttons (otherwise a re-opened confirm could fire a previously
             // backdrop-cancelled action).
-            dlg.addEventListener('close', () => done(false), { once: true });
+            // Das close-Ereignis kommt einen Takt NACH dem Schließen. Öffnet in diesem Takt
+            // schon die nächste Rückfrage, träfe das Ereignis der vorigen sie mit und
+            // schlösse sie sofort wieder. Ein Ereignis bei offenem Dialog ist also nicht
+            // das eigene und wird übergangen.
+            function onClosed() { if (!dlg.open) done(false); }
+            dlg.addEventListener('close', onClosed);
             dlg.showModal();
         });
     }
@@ -619,12 +626,20 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             // die verloren ginge. Die Datums-Schnellwahl meldet sich deshalb ausdrücklich.
             const markDirty = (e) => { if (!e || e.isTrusted) dirty = true; };
             const markDrawn = (e) => { if (e.target && e.target.tagName === 'CANVAS') dirty = true; };
-            const discardAndClose = async () => {
-                if (asking) return;
+            // Eine Rückfrage zur Zeit. Ist die vorige schon zu, ihre Antwort aber noch
+            // unterwegs (das close-Ereignis kommt einen Takt später), wartet die neue
+            // darauf: sonst schlösse die Nachricht der alten die neue gleich wieder.
+            let askP = null;
+            const discardAndClose = () => {
+                if (settled || !dlg.open) return askP;
+                if (asking) return $('#confirm').open ? askP : askP.then(discardAndClose);
                 asking = true;
-                const ok = await confirmDialog('Eingaben verwerfen?', 'Die Änderungen in diesem Formular sind noch nicht gespeichert.', 'Verwerfen');
-                asking = false;
-                if (ok && !settled && !pending) { cleanup(); settle(null); dlg.close(); }
+                askP = (async () => {
+                    const ok = await confirmDialog('Eingaben verwerfen?', 'Die Änderungen in diesem Formular sind noch nicht gespeichert.', 'Verwerfen');
+                    asking = false;
+                    if (ok && !settled && !pending) { cleanup(); settle(null); dlg.close(); }
+                })();
+                return askP;
             };
             const mayClose = () => {
                 if (pending) return false;
@@ -761,6 +776,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                 $('#modal-cancel').removeEventListener('click', onCancel);
                 $('#modal-close').removeEventListener('click', onClose);
                 dlg.removeEventListener('cancel', onEscape);
+                dlg.removeEventListener('keydown', onKey);
                 body.removeEventListener('input', markDirty);
                 body.removeEventListener('change', markDirty);
                 body.removeEventListener('pointerdown', markDrawn);
@@ -770,10 +786,34 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             // click). Otherwise a re-opened form accumulates stale submit listeners on
             // the shared #modal-form, and a single OK fires the save once per prior
             // open — e.g. two accidental backdrop-dismisses then OK = three saves.
-            dlg.addEventListener('close', () => { cleanup(); settle(null); }, { once: true });
+            dlg.addEventListener('close', onDlgClose);
             const onCancel = () => { if (pending) return; cleanup(); settle(null); dlg.close(); };
             const onClose = () => { if (mayClose()) onCancel(); };
-            const onEscape = (e) => { if (!mayClose()) e.preventDefault(); };
+            // Escape wird schon am Tastendruck abgefangen: das cancel-Ereignis lässt sich
+            // nur begrenzt aufhalten (der Browser erlaubt es je Dialog nicht beliebig oft,
+            // und für die Zurück-Geste am Telefon gar nicht verlässlich). Schließt der
+            // Browser trotzdem, obwohl noch Eingaben offen sind, steht `reopen`: das
+            // close-Ereignis öffnet das Formular samt Inhalt wieder und fragt dann.
+            let reopen = false;
+            const onKey = (e) => { if (e.key === 'Escape' && !e.defaultPrevented && !mayClose()) e.preventDefault(); };
+            const onEscape = (e) => {
+                if (mayClose()) return;
+                e.preventDefault();
+                if (!e.cancelable) reopen = true;
+            };
+            function onDlgClose() {
+                if (reopen && !settled) {
+                    reopen = false;
+                    const ask = $('#confirm');
+                    if (ask.open) ask.close(); // lag unter dem wieder geöffneten Formular
+                    dlg.showModal();
+                    discardAndClose();
+                    return;
+                }
+                if (dlg.open) return; // verspätetes Ereignis eines früheren Dialogs
+                dlg.removeEventListener('close', onDlgClose);
+                cleanup(); settle(null);
+            }
             const onInvalid = (e) => {
                 revealFormField(e.target);
                 const err = body.querySelector('#err_' + e.target.name);
@@ -781,6 +821,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                 e.target.setAttribute('aria-invalid', 'true');
             };
             dlg.addEventListener('cancel', onEscape);
+            dlg.addEventListener('keydown', onKey);
             // Toggle the modal's busy state while an async save is in flight.
             const setPending = (on) => {
                 pending = on;
@@ -2645,11 +2686,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                         ? 'Die Stammdaten sind anonymisiert. Löschen ist nur möglich, solange keine Rechnungen bestehen.'
                         : 'Löschen entfernt die Person samt Gefährten. Bestehen Rechnungen, bleibt nur Anonymisieren: Stammdaten werden geleert, Belege bleiben erhalten.'),
                     el('div', { class: 'person-danger-actions' },
-                        existing.anonymized ? null : el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: async () => {
-                            if (await anonymizePerson(existing)) dlg.close();
+                        existing.anonymized ? null : el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: async (e) => {
+                            const btn = e.currentTarget; // steht dieses Formular danach noch?
+                            if (await anonymizePerson(existing) && btn.isConnected) dlg.close();
                         } }, icon('userx', 15), ' Anonymisieren (DSGVO)'),
-                        el('button', { class: 'btn btn-danger btn-sm', type: 'button', onclick: async () => {
-                            if (await delPerson(existing, null, { leave: true })) dlg.close();
+                        el('button', { class: 'btn btn-danger btn-sm', type: 'button', onclick: async (e) => {
+                            const btn = e.currentTarget;
+                            if (await delPerson(existing, null, { leave: true }) && btn.isConnected) dlg.close();
                         } }, icon('trash', 15), ' Person löschen'))));
             },
             save: async (data) => {

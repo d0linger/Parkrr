@@ -111,6 +111,29 @@ test('Formular: ungespeicherte Eingaben überleben Escape und den Tipp daneben',
   await expect(dlg).toBeVisible();
   await expect(dlg.locator('#f_amount')).toHaveValue('45');
 
+  // Escape hält auch beim zweiten und dritten Mal (der Browser lässt das
+  // cancel-Ereignis nicht beliebig oft aufhalten).
+  for (let i = 0; i < 2; i++) {
+    await dlg.locator('#f_quantity').pressSequentially('2');
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#confirm-title')).toHaveText('Eingaben verwerfen?');
+    await expect(confirm).toBeVisible();
+    await page.keyboard.press('Escape'); // schließt nur die Rückfrage
+    await expect(confirm).toBeHidden();
+    await expect(dlg).toBeVisible();
+  }
+  // Nach der Rückfrage lässt sich weiterschreiben.
+  await expect(dlg.locator('#f_quantity')).toHaveValue('221'); // Cursor steht vorn
+
+  // Schließt der Browser trotz Einspruch (Zurück-Geste: cancel nicht aufhaltbar),
+  // kommt das Formular mit Inhalt zurück und fragt.
+  await dlg.evaluate(node => { node.dispatchEvent(new Event('cancel', { cancelable: false })); node.close(); });
+  await expect(page.locator('#confirm-title')).toHaveText('Eingaben verwerfen?');
+  await expect(confirm).toBeVisible();
+  await page.locator('#confirm-cancel').click();
+  await expect(dlg).toBeVisible();
+  await expect(dlg.locator('#f_amount')).toHaveValue('45');
+
   // Tipp neben den Dialog (Backdrop).
   await dlg.click({ position: { x: 2, y: 2 }, force: true });
   await expect(page.locator('#confirm-title')).toHaveText('Eingaben verwerfen?');
