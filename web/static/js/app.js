@@ -1,5 +1,5 @@
 import { createAPI } from './api.js';
-import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './route-modules.js';
+import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallView, loadHallEditor } from './route-modules.js';
 
 /* Parkrr SPA – vanilla JS, no external dependencies. */
 (() => {
@@ -9920,7 +9920,43 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     }
 
     // ---- the planner ----
-    routes.hall = async (page, id) => {
+    // Hallenansicht (neu) oder bisheriger Planer. Die Wahl gilt je Browser und bleibt,
+    // bis sie jemand ändert; ?ansicht=neu|alt in der Adresse setzt sie.
+    const hallUi = () => { try { return localStorage.getItem('parkrr-hall-ui') === 'neu' ? 'neu' : 'alt'; } catch (e) { return 'alt'; } };
+    const setHallUi = (v) => { try { localStorage.setItem('parkrr-hall-ui', v); } catch (e) { /* storage blocked */ } };
+    // Draufsicht-Symbol eines Gefährts: eigenes Icon, gewähltes Symbol oder der Typ.
+    const hallVehIcon = (s) => {
+        const sym = s.symbol || s.planner_symbol || '';
+        if (sym.indexOf('custom:') === 0) return '/api/planner-icons/' + sym.slice(7);
+        const slug = CATICON[CATICON[sym] ? sym : catKey(s.type)];
+        return slug ? CATICON_BASE + slug + '.png' : null;
+    };
+    const hallApp = () => ({
+        el, api, toast, toastAction, confirmDialog, formModal, navigate, canManage, canHall, catFoot, fmtDate, today,
+        vehIcon: hallVehIcon, handoverForm, pauseSheet,
+        setCleanup: (fn) => { const prev = routeLayoutCleanup; routeLayoutCleanup = () => { if (prev) prev(); fn(); }; },
+        openClassic: (hallId) => { setHallUi('alt'); navigate('hall/' + hallId); },
+        openView: (hallId) => { setHallUi('neu'); navigate('hall/' + hallId); },
+        openEditor: (hallId) => navigate('hall/' + hallId + '?grundriss=1'),
+    });
+    async function hallViewRoute(page, id, query) {
+        const [{ mountHallView }, data] = await Promise.all([loadRouteModule(loadHallView), api.get('/halls/' + id + '/plan')]);
+        try { localStorage.setItem('parkrr-last-hall', String(id)); } catch (e) { /* storage blocked */ }
+        const [unplaced, halls] = await Promise.all([api.get('/vehicles/unassigned'), api.get('/garages/' + data.hall.garage_id + '/halls')]);
+        const start = { vehicle: query && query.get('fz') ? Number(query.get('fz')) : null, spot: pendingSpotFocus, arm: pendingArmVehicle, place: query ? query.get('platz') : null };
+        pendingSpotFocus = null; pendingArmVehicle = null;
+        mountHallView(page, { hallId: id, data, unplaced, halls, start, app: hallApp() });
+    }
+    async function hallEditorRoute(page, id) {
+        const [{ mountHallEditor }, data] = await Promise.all([loadRouteModule(loadHallEditor), api.get('/halls/' + id + '/plan')]);
+        const halls = await api.get('/garages/' + data.hall.garage_id + '/halls');
+        mountHallEditor(page, { hallId: id, data, halls, user: state.user, app: hallApp() });
+    }
+    routes.hall = async (page, id, query) => {
+        const want = query ? query.get('ansicht') : null;
+        if (want === 'neu' || want === 'alt') setHallUi(want);
+        if (query && query.get('grundriss') === '1' && canManage()) return hallEditorRoute(page, id);
+        if (hallUi() === 'neu') return hallViewRoute(page, id, query || new URLSearchParams());
         const [data] = await Promise.all([api.get('/halls/' + id + '/plan'), loadRouteModule(loadGeometry)]);
         // Zuletzt geoeffnete Halle: Vorbelegung, wenn "Im Plan platzieren" fragen muss.
         try { localStorage.setItem('parkrr-last-hall', String(id)); } catch (e) { /* storage blocked */ }
@@ -9931,7 +9967,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         const P = {
             hallId: id, garageId: data.hall.garage_id, hallName: data.hall.name, garageName: data.garage_name, halls,
             floor, Wm, Hm, tor: num(geo.tor, 3), load: num(geo.load, 5), shape: geo.shape || 'rect',
-            excl: (Array.isArray(geo.excl) ? geo.excl : []).map((e, i) => ({ id: 'x' + i, kind: e.kind || 'wall', x: num(e.x, 0), y: num(e.y, 0), w: num(e.w, 1), h: num(e.h, 1), rot: num(e.rot, 0), label: e.label || (EXCL[e.kind] ? EXCL[e.kind].label : 'Fläche'), mat: e.mat || (EXCL[e.kind] ? EXCL[e.kind].mat : undefined) })),
+            excl: (Array.isArray(geo.excl) ? geo.excl : []).map((e, i) => ({ id: 'x' + i, kind: e.kind || 'wall', x: num(e.x, 0), y: num(e.y, 0), w: num(e.w, 1), h: num(e.h, 1), rot: num(e.rot, 0), label: e.label || (EXCL[e.kind] ? EXCL[e.kind].label : 'Fläche'), mat: e.mat || (EXCL[e.kind] ? EXCL[e.kind].mat : undefined), zid: typeof e.zid === 'string' ? e.zid : undefined, name: typeof e.name === 'string' ? e.name : undefined })),
             // Optional Bauplan underlay: a downscaled image (data-URL) placed in metre space.
             plan: (geo.plan && (geo.plan.href || (geo.plan.dxf && Array.isArray(geo.plan.dxf.pl) && geo.plan.dxf.pl.length))) ? { href: geo.plan.href, dxf: (geo.plan.dxf && Array.isArray(geo.plan.dxf.pl) && geo.plan.dxf.pl.length) ? geo.plan.dxf : undefined, x: num(geo.plan.x, 0), y: num(geo.plan.y, 0), w: num(geo.plan.w, Wm), h: num(geo.plan.h, Hm), opacity: num(geo.plan.opacity, 0.55), hidden: !!geo.plan.hidden } : null,
             // Wall node-graph (primary building structure — drawn interactively).
@@ -9944,7 +9980,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                 x: num(g.x, 1), y: num(g.y, 1), w: num(g.w, s.length_m || catFoot(s.vehicle_type)[0]), h: num(g.h, s.width_m || catFoot(s.vehicle_type)[1]), rot: num(g.rot, 0), status: g.status || 'busy', noBuf: !!g.noBuf, _dirty: false }; }),
             palette, plannerIcons,
             storedPark: (typeof geo.park === 'number' && Number.isFinite(geo.park)) ? geo.park : null, // Ausbauplan O1
-            mode: 'manage', snap: true, gridStep: 0.5, autoSnap: true, calib: false, autoArea: true, ortho: false, zoom: 1, base: null, buffer: false, bufferM: 1, allowBlocking: false, roomSel: null, wallRef: (geo.wallRef === 'inner' || geo.wallRef === 'outer') ? geo.wallRef : 'axis', sel: null,
+            mode: 'manage', snap: true, gridStep: 0.5, autoSnap: true, calib: false, autoArea: true, ortho: false, zoom: 1, base: null, buffer: !!asObj(geo.settings).buffer, bufferM: num(asObj(geo.settings).bufferM, 1) || 1, allowBlocking: false,
+            // Stand und Felder der neuen Hallenansicht: unverändert zurückschreiben.
+            rev: num(data.hall.rev, 0), geoSettings: geo.settings, geoV: geo.v, roomSel: null, wallRef: (geo.wallRef === 'inner' || geo.wallRef === 'outer') ? geo.wallRef : 'axis', sel: null,
             tool: null, chain: null, preview: null, structSel: null, // wall draw/edit state
             openStart: null, snapHint: null, drawKind: 'wall_ext', openKind: 'door', wallThick: null, // opening draw + last-used types + wall-thickness override (m)
             render: (function () { try { return localStorage.getItem('gp.render') || 'symbol'; } catch (e) { return 'symbol'; } })(),
@@ -10013,6 +10051,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             el('button', { class: 'back-btn', 'aria-label': 'Zurück', onclick: () => navigate(P.garageId ? 'garage/' + P.garageId : 'garages') }, '‹'),
             el('div', { class: 'gp-brand' }, el('h2', {}, P.hallName), el('span', { class: 'muted' }, P.garageName)),
             modeSwitch, el('span', { class: 'gp-spacer' }),
+            el('button', { type: 'button', class: 'btn btn-sm gp-newview', title: 'Zur neuen Hallenansicht wechseln', onclick: () => { setHallUi('neu'); navigate('hall/' + P.hallId); } }, 'Neue Ansicht'),
             el('div', { class: 'gp-occ' }, el('span', { class: 'eyebrow' }, 'Belegung'), occN, el('span', { class: 'gp-bar' }, occBar)),
             maxBtn);
         rebuildSwitch();
@@ -11697,7 +11736,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         function currentWalls() {
             return { nodes: P.walls.nodes.map((n) => ({ x: round2(n.x), y: round2(n.y) })), edges: P.walls.edges.map((e) => ({ a: e.a, b: e.b, kind: e.kind, thick: round2(e.thick), ops: (e.ops && e.ops.length) ? e.ops.map((o) => ({ c: round2(o.c), w: round2(o.w), kind: o.kind, side: o.side, hinge: o.hinge, frame: o.frame })) : undefined })) };
         }
-        function currentGeometry() { return { floor: P.floor, Wm: P.Wm, Hm: P.Hm, tor: P.tor, load: P.load, shape: P.shape, park: round2(areaStats().net), excl: P.excl.map((e) => ({ kind: e.kind, x: round2(e.x), y: round2(e.y), w: round2(e.w), h: round2(e.h), rot: Math.round(e.rot || 0), label: e.label, mat: e.mat || undefined })), walls: (P.walls.edges.length ? currentWalls() : undefined), wallRef: P.wallRef !== 'axis' ? P.wallRef : undefined, plan: P.plan ? { href: P.plan.href, dxf: P.plan.dxf, x: round2(P.plan.x), y: round2(P.plan.y), w: round2(P.plan.w), h: round2(P.plan.h), opacity: round2(P.plan.opacity), hidden: P.plan.hidden || undefined } : undefined }; }
+        function currentGeometry() { return { floor: P.floor, Wm: P.Wm, Hm: P.Hm, tor: P.tor, load: P.load, shape: P.shape, park: round2(areaStats().net), excl: P.excl.map((e) => ({ kind: e.kind, x: round2(e.x), y: round2(e.y), w: round2(e.w), h: round2(e.h), rot: Math.round(e.rot || 0), label: e.label, mat: e.mat || undefined, zid: e.zid, name: e.name })), settings: P.geoSettings, v: P.geoV, walls: (P.walls.edges.length ? currentWalls() : undefined), wallRef: P.wallRef !== 'axis' ? P.wallRef : undefined, plan: P.plan ? { href: P.plan.href, dxf: P.plan.dxf, x: round2(P.plan.x), y: round2(P.plan.y), w: round2(P.plan.w), h: round2(P.plan.h), opacity: round2(P.plan.opacity), hidden: P.plan.hidden || undefined } : undefined }; }
         // Höchstens EIN Speichern gleichzeitig: überlappende PUTs konnten auf langsamer
         // Leitung in falscher Reihenfolge ankommen. Ein Aufruf währenddessen merkt sich
         // nur einen Nachlauf, der nach dem laufenden startet.
@@ -11730,7 +11769,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                 // Den Grundriss schreiben nur Bearbeiter; der Hallendienst (Ausbau 35) platziert
                 // nur Gefährte. Bisher scheiterte sein Speichern hier mit 403, bevor ein Platz
                 // geschrieben war.
-                if (canManage()) { const geometry = currentGeometry(); await api.put('/halls/' + P.hallId, { name: P.hallName, geometry }); P.storedPark = geometry.park; wrote = true; }
+                if (canManage()) { const geometry = currentGeometry(); const saved = await api.put('/halls/' + P.hallId, { name: P.hallName, geometry, rev: P.rev }); if (saved && typeof saved.rev === 'number') P.rev = saved.rev; P.storedPark = geometry.park; wrote = true; }
                 // Free placement: an invalid spot (outside / gate / lane / collision) is kept
                 // locally and stays _dirty, but is NOT persisted until it is valid again.
                 let heldInvalid = 0;
@@ -11756,6 +11795,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                 // silent auto-save path and DON'T reschedule an endless failing loop.
                 if (err.status === 400) { toast('Grundriss zu groß zum Speichern — Bauplan verkleinern/entfernen', 'error'); return false; }
                 if (err.status === 401 || err.status === 403) { haltSave(err); return false; }
+                // 409: jemand anderes hat den Grundriss inzwischen gespeichert. Nicht darüber
+                // schreiben und nicht wiederholen; der Stand muss neu geladen werden.
+                if (err.status === 409) { saveHalted = true; toast('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert. Seite neu laden, um den aktuellen Stand zu sehen; deine letzte Änderung am Grundriss ist nicht gespeichert.', 'error'); return false; }
                 if (!silent) toast(err.message || 'Speichern fehlgeschlagen', 'error');
                 // Server-/Netzfehler: exponentiell länger warten (0,8 s … 60 s).
                 saveFails = Math.min(saveFails + 1, 7);

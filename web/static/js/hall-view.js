@@ -1,0 +1,599 @@
+// Hallenansicht: where does which Gefährt stand, and the everyday actions on it
+// (einstellen, umsetzen, aus dem Plan nehmen, Übergabe, Kurz weg).
+//
+// The layout itself is never changed here; that is the editor (hall-editor.js).
+// Every action is one request and is followed by a reload of the plan, so the
+// screen always shows what the server holds.
+
+import {
+    parseHall, layoutBounds, checkPlacement, wallBodies, places, placeOf, fitInZone, suggest, occupancy,
+    inPower, hasPowerZones, heightOK, weightOK, centre, pointInBlock, quad, Camera, bindPointer, createRenderer, svgEl, r2, fmtM, STATUS, layoutOut,
+} from './plan-core.js';
+
+// What survives a rebuild of the route (the app re-renders after its own dialogs).
+const memo = new Map();
+// A placement on its way into another hall: set here, consumed by the next mount.
+let incoming = null;
+
+const NARROW = 900;
+const isNarrow = () => window.innerWidth < NARROW;
+const DAY = 86400000;
+
+export function mountHallView(page, ctx) {
+    const { app, hallId } = ctx;
+    const { el, api, toast } = app;
+    const canAct = app.canHall(), canEdit = app.canManage();
+    const mem = memo.get(hallId) || {};
+    let m = null, unplaced = [], halls = ctx.halls || [];
+    let sel = mem.sel || null, mode = null, q = '', tab = mem.tab || 'plan', overlay = mem.overlay || 'belegung';
+    let conflicts = new Map(), placeHi = null, stale = null, alive = true, firstFit = true;
+
+    // ---------- skeleton ----------
+    page.innerHTML = '';
+    const root = el('div', { class: 'hv', 'data-pane': mem.pane || 'list' });
+    const title = el('h2', { class: 'hv-name' });
+    const eyebrow = el('span', { class: 'hv-eyebrow' });
+    const counts = el('p', { class: 'hv-counts', role: 'status' });
+    const headActions = el('div', { class: 'hv-head-actions' });
+    const hallPick = el('select', { class: 'hv-hallpick', 'aria-label': 'Halle wechseln' });
+    hallPick.addEventListener('change', () => app.navigate('hall/' + hallPick.value));
+    const head = el('header', { class: 'hv-head' },
+        el('button', { class: 'btn btn-ghost btn-sm hv-back', type: 'button', onclick: () => app.navigate(m ? 'garage/' + m.garageId : 'garages') }, '‹ Garage'),
+        el('div', { class: 'hv-titles' }, eyebrow, title), hallPick, counts, headActions);
+    const paneSwitch = el('div', { class: 'hv-panes', role: 'group', 'aria-label': 'Ansicht' });
+    const search = el('input', { type: 'search', class: 'hv-search', placeholder: 'Gefährt, Kennzeichen, Person, Platz', 'aria-label': 'In der Halle suchen', autocomplete: 'off', enterkeyhint: 'search' });
+    const tabs = el('div', { class: 'hv-tabs', role: 'tablist' });
+    const list = el('div', { class: 'hv-list' });
+    const side = el('aside', { class: 'hv-side', 'aria-label': 'Gefährte dieser Halle' }, search, tabs, list);
+    const svg = svgEl('svg', { class: 'hv-svg', role: 'img', 'aria-label': 'Hallenplan' });
+    const banner = el('div', { class: 'hv-banner', role: 'status', 'aria-live': 'polite' });
+    banner.hidden = true;
+    const offline = el('div', { class: 'hv-offline', role: 'alert' });
+    offline.hidden = true;
+    const overlaySeg = el('div', { class: 'hv-overlay', role: 'group', 'aria-label': 'Einfärbung' });
+    const zoomLabel = el('span', { class: 'hv-zoom-pct', 'aria-live': 'off' }, '100 %');
+    const zoomBox = el('div', { class: 'hv-zoom', role: 'group', 'aria-label': 'Zoom' },
+        el('button', { type: 'button', class: 'hv-ibtn', 'aria-label': 'Verkleinern', onclick: () => cam.zoomAt(cam.vw / 2, cam.vh / 2, 1 / 1.3) }, '−'),
+        zoomLabel,
+        el('button', { type: 'button', class: 'hv-ibtn', 'aria-label': 'Vergrößern', onclick: () => cam.zoomAt(cam.vw / 2, cam.vh / 2, 1.3) }, '+'),
+        el('button', { type: 'button', class: 'hv-ibtn hv-fit', 'aria-label': 'Ganze Halle zeigen', title: 'Ganze Halle zeigen', onclick: () => fit() }, '⤢'));
+    const legend = el('div', { class: 'hv-legend' });
+    const stage = el('div', { class: 'hv-stage' }, svg, el('div', { class: 'hv-tools' }, overlaySeg, zoomBox), legend, banner, offline);
+    const detail = el('aside', { class: 'hv-detail', 'aria-label': 'Auswahl' });
+    detail.hidden = true;
+    root.append(head, paneSwitch, el('div', { class: 'hv-body' }, side, stage, detail));
+    page.append(root);
+
+    // ---------- plan surface ----------
+    const cam = new Camera();
+    const R = createRenderer(svg, cam, {
+        vehIcon: (s) => app.vehIcon(s),
+        labelMode: () => 'name',
+        warn: (s) => conflicts.has(s.id),
+    });
+    cam.onChange(() => { zoomLabel.textContent = cam.percent + ' %'; mem.cam = { k: cam.k, tx: cam.tx, ty: cam.ty, fitK: cam.fitK }; });
+    const pad = () => (isNarrow() ? { t: mode ? 104 : 56, r: 16, b: detail.hidden ? 56 : Math.min(window.innerHeight * 0.5, detail.offsetHeight + 16), l: 16 } : { t: 56, r: 24, b: 48, l: 24 });
+    const fit = () => { if (m) cam.fit(layoutBounds(m), pad()); };
+    const spotBox = (b) => { const qd = quad(b), xs = qd.map((p) => p[0]), ys = qd.map((p) => p[1]); const x0 = Math.min(...xs), y0 = Math.min(...ys), x1 = Math.max(...xs), y1 = Math.max(...ys); return { x0, y0, x1, y1, w: x1 - x0, h: y1 - y0 }; };
+    const ro = new ResizeObserver(() => {
+        const r = svg.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) return;
+        const wasFit = firstFit || Math.abs(cam.percent - 100) < 1;
+        cam.setViewport(r.width, r.height);
+        if (firstFit && mem.cam) { Object.assign(cam, mem.cam); cam.emit(); firstFit = false; } else if (wasFit) { fit(); firstFit = false; } else R.sync();
+        const focus = mode ? mode.cand : (sel && vehOf(sel));
+        if (focus) cam.reveal(spotBox(focus), pad());
+    });
+    ro.observe(svg);
+
+    const pointer = bindPointer(svg, cam, {
+        tap(ev, w) {
+            if (mode) {
+                const sg = ev.target.closest && ev.target.closest('[data-sugg]');
+                if (sg) { setCand(mode.sugg[Number(sg.dataset.sugg)]); return; }
+                if (ev.target.closest && ev.target.closest('[data-ghost]')) return;
+                setCand(snapCand({ ...mode.cand, x: w.x - mode.cand.w / 2, y: w.y - mode.cand.h / 2 }));
+                return;
+            }
+            const hit = R.hit(ev.target);
+            if (hit.spot) select(hit.spot.id);
+            else if (hit.zone && hit.zone.kind === 'stell' && hit.zone.name) showPlace(hit.zone.name);
+            else { placeHi = null; select(null); }
+        },
+        dragStart(ev, w) {
+            if (!canAct) return null;
+            const onGhost = mode && ev.target.closest && ev.target.closest('[data-ghost]');
+            if (!mode) {
+                const hit = R.hit(ev.target);
+                if (!hit.spot || hit.spot.id !== sel) return null;
+                startMove(hit.spot, true);
+            } else if (!onGhost) return null;
+            const off = { x: w.x - mode.cand.x, y: w.y - mode.cand.y };
+            return {
+                move(e2, w2) { setCand(snapCand({ ...mode.cand, x: w2.x - off.x, y: w2.y - off.y }), true); },
+                end() { renderMode(); },
+                cancel() { renderMode(); },
+            };
+        },
+    });
+
+    // ---------- data ----------
+    const put = (parent, ...kids) => parent.append(...kids.filter((k) => k != null && k !== false));
+    const vehOf = (id) => (m ? m.spots.find((s) => s.id === id) : null);
+    const dueDays = (d) => (d ? Math.round((new Date(d + 'T00:00:00') - new Date(app.today() + 'T00:00:00')) / DAY) : null);
+    const isDue = (s) => { const d = dueDays(s.endDate); return d != null && d <= 14 && s.vehStatus !== 'collected'; };
+
+    function apply(data, free) {
+        m = parseHall(data, { catFoot: app.catFoot });
+        unplaced = free || [];
+        const walls = wallBodies(m);
+        conflicts = new Map();
+        for (const s of m.spots) { const c = checkPlacement(m, s, s.id, walls); if (!c.ok) conflicts.set(s.id, c.text); }
+        if (sel && !vehOf(sel)) sel = null;
+        stale = null;
+        R.draw(m);
+        paint();
+    }
+    async function refresh({ quiet = false } = {}) {
+        try {
+            const [data, free] = await Promise.all([api.get('/halls/' + hallId + '/plan'), api.get('/vehicles/unassigned')]);
+            if (!alive) return false;
+            apply(data, free);
+            return true;
+        } catch (err) {
+            if (!alive) return false;
+            if (err && err.status === 401) return false;
+            stale = stale || new Date();
+            paintOffline();
+            if (!quiet) toast(err.message || 'Plan konnte nicht geladen werden', 'error');
+            return false;
+        }
+    }
+    function paintOffline() {
+        offline.hidden = !stale;
+        if (!stale) return;
+        offline.replaceChildren(
+            el('span', {}, 'Keine Verbindung. Der Plan zeigt den Stand von ' + stale.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) + ' Uhr.'),
+            el('button', { type: 'button', class: 'btn btn-sm', onclick: () => refresh() }, 'Erneut laden'));
+    }
+    // One write, then the truth from the server. `fn` returns a promise.
+    async function act(fn, okText) {
+        try { const res = await fn(); if (okText) toast(okText, 'success'); await refresh({ quiet: true }); return res === undefined ? true : res; }
+        catch (err) {
+            if (err && err.status === 409) { toast((err.message || 'Inzwischen geändert') + ' – Plan neu geladen', 'error'); await refresh({ quiet: true }); }
+            else toast(err.message || 'Das hat nicht geklappt', 'error');
+            return false;
+        }
+    }
+
+    // ---------- painting ----------
+    function paint() {
+        if (!m) return;
+        eyebrow.textContent = m.garageName || 'Garage';
+        title.textContent = m.name;
+        const occ = occupancy(m), pl = places(m);
+        const parts = [m.spots.length + (m.spots.length === 1 ? ' Gefährt' : ' Gefährte')];
+        if (pl.total) parts.push((pl.total - pl.occupied) + ' von ' + pl.total + ' Plätzen frei');
+        else if (occ.pct != null) parts.push(occ.pct + ' % der Fläche belegt');
+        if (conflicts.size) parts.push(conflicts.size + (conflicts.size === 1 ? ' Konflikt' : ' Konflikte'));
+        counts.textContent = parts.join(' · ');
+        hallPick.hidden = halls.length < 2;
+        hallPick.replaceChildren(...halls.map((h) => { const o = el('option', { value: String(h.id) }, h.name); if (h.id === hallId) o.selected = true; return o; }));
+        paintHead(); paintPanes(); paintOverlay(); paintTabs(); paintList(); paintDetail(); paintPlanState(); paintOffline();
+    }
+    function paintHead() {
+        headActions.replaceChildren();
+        if (canEdit && m.draft) headActions.append(el('span', { class: 'hv-chip hv-chip-warn', title: 'Ein Grundriss-Entwurf ist noch nicht übernommen' }, 'Entwurf: ' + (m.draft.by_name || 'offen')));
+        if (canEdit) headActions.append(el('button', { type: 'button', class: 'btn btn-sm hv-edit', onclick: () => app.openEditor(hallId) }, 'Grundriss bearbeiten'));
+        if (canEdit) headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: hallSettings }, 'Abstand'));
+        headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-classic', title: 'Zur bisherigen Planer-Ansicht wechseln', onclick: () => app.openClassic(hallId) }, 'Bisherige Ansicht'));
+    }
+    function paintPanes() {
+        const pane = root.dataset.pane;
+        paneSwitch.replaceChildren(...[['list', 'Liste'], ['plan', 'Plan']].map(([k, lab]) =>
+            el('button', { type: 'button', class: 'hv-pane-btn' + (pane === k ? ' on' : ''), 'aria-pressed': String(pane === k), onclick: () => setPane(k) }, lab)));
+    }
+    function setPane(k) { root.dataset.pane = k; mem.pane = k; paintPanes(); if (k === 'plan') requestAnimationFrame(() => { const r = svg.getBoundingClientRect(); cam.setViewport(r.width, r.height); if (sel && vehOf(sel)) cam.reveal(spotBox(vehOf(sel)), pad()); else if (firstFit || Math.abs(cam.percent - 100) < 1) fit(); else R.sync(); }); }
+    function paintOverlay() {
+        const due = m.spots.filter(isDue).length, miss = m.spots.filter((s) => s.needsPower && hasPowerZones(m) && !inPower(m, s)).length;
+        const opts = [['belegung', 'Belegung', 0], ['strom', 'Strom', miss], ['abholung', 'Abholung', due]];
+        overlaySeg.replaceChildren(...opts.map(([k, lab, n]) => el('button', { type: 'button', class: 'hv-seg-btn' + (overlay === k ? ' on' : ''), 'aria-pressed': String(overlay === k), onclick: () => { overlay = k; mem.overlay = k; paintOverlay(); paintPlanState(); paintList(); } },
+            lab, n ? el('span', { class: 'hv-seg-n' }, String(n)) : null)));
+        const L = {
+            belegung: [['st-busy', 'Belegt'], ['st-resv', 'Reserviert'], ['st-move', 'Ein/Aus'], ['is-away', 'Kurz weg']],
+            strom: [['ov-ok', 'braucht Strom, steht richtig'], ['ov-miss', 'braucht Strom, steht ohne'], ['ov-off', 'kein Strom nötig']],
+            abholung: [['ov-due', 'Mietende in 14 Tagen oder überfällig'], ['ov-off', 'später oder offen']],
+        }[overlay];
+        legend.replaceChildren(...L.map(([cls, lab]) => el('span', { class: 'hv-leg' }, el('i', { class: 'hv-leg-sw ' + cls }), lab)));
+    }
+    function hits() {
+        const t = q.trim().toLowerCase();
+        if (!t) return null;
+        const set = new Set();
+        for (const s of m.spots) {
+            const pz = placeOf(m, s);
+            if ([s.label, s.plate, s.personName, s.type, pz ? pz.name : ''].some((x) => x && x.toLowerCase().includes(t))) set.add(s.id);
+        }
+        return set;
+    }
+    function paintPlanState() {
+        const h = hits();
+        const hi = placeHi ? new Set(places(m).list.filter((p) => p.name === placeHi).flatMap((p) => p.spots.map((s) => s.id))) : h;
+        R.setState({ sel, hi: mode ? null : (placeHi ? null : hi), overlay, dueIds: new Set(m.spots.filter(isDue).map((s) => s.vehId)) });
+        svg.querySelectorAll('.pl-zone.is-hit').forEach((n) => n.classList.remove('is-hit'));
+        if (placeHi) { const z = m.zones.find((x) => x.name === placeHi && x.kind === 'stell'); if (z) { const n = svg.querySelector('[data-zone="' + z.id + '"]'); if (n) n.classList.add('is-hit'); } }
+        renderMode();
+    }
+    function paintTabs() {
+        const pl = places(m);
+        const T = [['plan', 'Im Plan', m.spots.length], ['frei', 'Nicht platziert', unplaced.length]];
+        if (pl.total) T.push(['plaetze', 'Plätze', pl.total - pl.occupied + ' frei']);
+        if (!T.some((x) => x[0] === tab)) tab = 'plan';
+        tabs.replaceChildren(...T.map(([k, lab, n]) => el('button', { type: 'button', role: 'tab', class: 'hv-tab' + (tab === k ? ' on' : ''), 'aria-selected': String(tab === k), onclick: () => { tab = k; mem.tab = k; paintTabs(); paintList(); } },
+            lab, el('span', { class: 'hv-tab-n' }, String(n)))));
+    }
+    const vehThumb = (v) => { const src = app.vehIcon(v); const i = el('span', { class: 'hv-thumb', 'aria-hidden': 'true' }); if (src) { const img = el('img', { src, alt: '', loading: 'lazy' }); img.addEventListener('error', () => img.remove()); i.append(img); } return i; };
+    function paintList() {
+        const t = q.trim().toLowerCase();
+        list.replaceChildren();
+        const empty = (text) => list.append(el('p', { class: 'hv-empty' }, text));
+        if (tab === 'plan') {
+            const h = hits();
+            let rows = m.spots.filter((s) => !h || h.has(s.id));
+            if (overlay === 'abholung') rows = rows.slice().sort((a, b) => (a.endDate || '9999').localeCompare(b.endDate || '9999'));
+            else rows = rows.slice().sort((a, b) => a.label.localeCompare(b.label, 'de', { numeric: true }));
+            if (!rows.length) { empty(t ? 'Kein Gefährt in dieser Halle passt zu „' + q.trim() + '“.' : 'In dieser Halle steht noch kein Gefährt.'); }
+            for (const s of rows) {
+                const pz = placeOf(m, s), d = dueDays(s.endDate);
+                const badges = [];
+                if (pz) badges.push(el('span', { class: 'hv-chip hv-chip-place' }, pz.name));
+                if (s.away) badges.push(el('span', { class: 'hv-chip' }, 'Kurz weg'));
+                if (conflicts.has(s.id)) badges.push(el('span', { class: 'hv-chip hv-chip-bad' }, 'Konflikt'));
+                if (overlay === 'strom' && s.needsPower) badges.push(el('span', { class: 'hv-chip ' + (inPower(m, s) || !hasPowerZones(m) ? 'hv-chip-ok' : 'hv-chip-bad') }, 'Strom'));
+                if (overlay === 'abholung' && s.endDate) badges.push(el('span', { class: 'hv-chip ' + (d != null && d <= 14 ? 'hv-chip-warn' : '') }, d != null && d < 0 ? 'überfällig' : app.fmtDate(s.endDate)));
+                list.append(el('button', { type: 'button', class: 'hv-row' + (s.id === sel ? ' on' : ''), 'data-spot': String(s.id), onclick: () => select(s.id, true) },
+                    vehThumb(s), el('span', { class: 'hv-row-main' }, el('strong', {}, s.label), el('span', { class: 'hv-row-sub' }, [s.personName, s.plate && s.plate !== s.label ? s.plate : ''].filter(Boolean).join(' · ') || s.type || ' ')),
+                    el('span', { class: 'hv-row-badges' }, ...badges)));
+            }
+        } else if (tab === 'frei') {
+            const rows = unplaced.filter((v) => !t || [v.label, v.person_name, v.type].some((x) => x && x.toLowerCase().includes(t)));
+            if (!rows.length) empty(t ? 'Kein nicht platziertes Gefährt passt zu „' + q.trim() + '“.' : 'Alle Gefährte haben einen Stellplatz.');
+            for (const v of rows) {
+                const dim = v.length_m && v.width_m ? fmtM(v.length_m) + ' × ' + fmtM(v.width_m) + ' m' : 'Maße offen';
+                const row = el(canAct ? 'button' : 'div', { class: 'hv-row', 'data-veh': String(v.id) },
+                    vehThumb({ type: v.type, symbol: v.planner_symbol }), el('span', { class: 'hv-row-main' }, el('strong', {}, v.label), el('span', { class: 'hv-row-sub' }, [v.person_name, dim].filter(Boolean).join(' · '))),
+                    el('span', { class: 'hv-row-badges' }, v.needs_power ? el('span', { class: 'hv-chip' }, 'Strom') : null, canAct ? el('span', { class: 'hv-row-go' }, 'Einstellen') : null));
+                if (canAct) { row.type = 'button'; row.addEventListener('click', () => startPlace(v)); }
+                list.append(row);
+            }
+        } else {
+            const pl = places(m);
+            const rows = pl.list.filter((p) => !t || p.name.toLowerCase().includes(t) || p.spots.some((s) => s.label.toLowerCase().includes(t)));
+            if (!rows.length) empty('Kein Platz passt zu „' + q.trim() + '“.');
+            for (const p of rows) {
+                const s = p.spots[0];
+                list.append(el('button', { type: 'button', class: 'hv-row hv-row-place' + (placeHi === p.name ? ' on' : ''), onclick: () => (s ? select(s.id, true) : showPlace(p.name, true)) },
+                    el('span', { class: 'hv-placeno' }, p.name),
+                    el('span', { class: 'hv-row-main' }, el('strong', {}, s ? s.label : 'frei'), el('span', { class: 'hv-row-sub' }, s ? (s.personName || ' ') : fmtM(Math.max(p.zone.w, p.zone.h)) + ' × ' + fmtM(Math.min(p.zone.w, p.zone.h)) + ' m')),
+                    el('span', { class: 'hv-row-badges' }, el('span', { class: 'hv-chip ' + (s ? '' : 'hv-chip-ok') }, s ? 'belegt' : 'frei'))));
+            }
+            if (pl.without.length) list.append(el('p', { class: 'hv-note' }, pl.without.length + (pl.without.length === 1 ? ' Gefährt steht' : ' Gefährte stehen') + ' außerhalb der nummerierten Plätze.'));
+        }
+    }
+
+    // ---------- selection and detail ----------
+    function select(id, fromList = false) {
+        if (mode) return;
+        sel = id; mem.sel = id; placeHi = null;
+        paintDetail(); paintPlanState();
+        list.querySelectorAll('.hv-row.on').forEach((n) => n.classList.remove('on'));
+        const row = id && list.querySelector('[data-spot="' + id + '"]');
+        if (row) { row.classList.add('on'); if (!fromList) row.scrollIntoView({ block: 'nearest' }); }
+        const s = id && vehOf(id);
+        if (s && fromList && isNarrow()) setPane('plan');
+        else if (s) requestAnimationFrame(() => cam.reveal(spotBox(s), pad()));
+    }
+    function showPlace(name, fromList = false) {
+        if (mode) return;
+        const z = m.zones.find((x) => x.kind === 'stell' && x.name === name);
+        if (!z) return false;
+        sel = null; mem.sel = null; placeHi = name;
+        paintDetail(); paintPlanState(); paintList();
+        if (fromList && isNarrow()) setPane('plan');
+        requestAnimationFrame(() => cam.reveal(spotBox(z), pad()));
+        return true;
+    }
+    const btn = (label, fn, cls = '') => el('button', { type: 'button', class: 'btn btn-sm ' + cls, onclick: fn }, label);
+    const fact = (k, v, cls = '') => el('div', { class: 'hv-fact ' + cls }, el('dt', {}, k), el('dd', {}, v));
+    function paintDetail() {
+        detail.replaceChildren();
+        if (mode) { detail.hidden = false; paintModePanel(); }
+        else if (placeHi) paintPlaceDetail();
+        else paintVehDetail();
+        root.classList.toggle('has-detail', !detail.hidden);
+    }
+    function paintVehDetail() {
+        const s = sel && vehOf(sel);
+        detail.hidden = !s;
+        if (!s) return;
+        const pz = placeOf(m, s), d = dueDays(s.endDate);
+        const warns = [];
+        if (conflicts.has(s.id)) warns.push('Steht ungültig: ' + conflicts.get(s.id) + '.');
+        if (!heightOK(m, s)) warns.push('Höher als das Tor (' + fmtM(s.H) + ' m, Tor ' + fmtM(m.tor) + ' m).');
+        if (!weightOK(m, s)) warns.push('Schwerer als die Bodenlast (' + fmtM(s.t) + ' t, erlaubt ' + fmtM(m.load) + ' t).');
+        if (s.needsPower && hasPowerZones(m) && !inPower(m, s)) warns.push('Braucht Strom, steht aber außerhalb des Strombereichs.');
+        const dims = s.L && s.W ? fmtM(s.L) + ' × ' + fmtM(s.W) + (s.H ? ' × ' + fmtM(s.H) : '') + ' m' : 'offen';
+        put(detail,
+            el('div', { class: 'hv-d-head' },
+                vehThumb(s),
+                el('div', { class: 'hv-d-title' }, el('h3', {}, s.label), el('p', {}, [s.type, s.plate && s.plate !== s.label ? s.plate : ''].filter(Boolean).join(' · ') || ' ')),
+                el('button', { type: 'button', class: 'hv-ibtn hv-d-close', 'aria-label': 'Auswahl schließen', onclick: () => select(null) }, '×')),
+            warns.length ? el('ul', { class: 'hv-warns' }, ...warns.map((w) => el('li', {}, w))) : null,
+            el('dl', { class: 'hv-facts' },
+                fact('Platz', pz ? pz.name : (places(m).total ? 'ohne Platznummer' : 'frei gestellt')),
+                fact('Person', s.personName ? el('a', { href: '#/persons/' + s.personId }, s.personName) : '–'),
+                fact('Maße', dims),
+                s.t ? fact('Gewicht', fmtM(s.t) + ' t') : null,
+                fact('Zeitraum', s.endDate ? (s.startDate ? app.fmtDate(s.startDate) + ' bis ' : 'bis ') + app.fmtDate(s.endDate) : (s.startDate ? 'seit ' + app.fmtDate(s.startDate) : 'offen'), d != null && d <= 14 ? 'is-due' : ''),
+                s.away ? fact('Zurzeit', 'kurz weg – der Platz ist gehalten') : null,
+                s.needsPower ? fact('Strom', 'wird gebraucht') : null));
+        const acts = el('div', { class: 'hv-acts' });
+        if (canAct) {
+            acts.append(btn('Umsetzen', () => startMove(s), 'btn-primary hv-act-move'));
+            if (s.vehId) acts.append(btn('Übergabe', () => handover(s)));
+            if (s.vehId) acts.append(s.pauseId ? btn('Wieder da', () => comeBack(s)) : btn('Kurz weg', () => app.pauseSheet({ id: s.vehId, label: s.label, license_plate: s.plate })));
+            if (s.vehId) acts.append(btn('Maße', () => dimForm(s)));
+        }
+        if (s.vehId) acts.append(el('a', { class: 'btn btn-sm', href: '/api/vehicles/' + s.vehId + '/label', target: '_blank', rel: 'noopener' }, 'Etikett'));
+        if (s.vehId) acts.append(btn('Gefährt öffnen', () => app.navigate('vehicles/' + s.vehId)));
+        detail.append(acts);
+        if (canAct) {
+            const seg = el('div', { class: 'hv-statseg', role: 'group', 'aria-label': 'Status des Stellplatzes' });
+            Object.entries(STATUS).forEach(([k, lab]) => seg.append(el('button', { type: 'button', class: 'hv-seg-btn' + (s.status === k ? ' on' : ''), 'aria-pressed': String(s.status === k), onclick: () => (s.status === k ? null : saveSpot(s, { status: k })) }, lab)));
+            detail.append(el('div', { class: 'hv-d-sec' }, el('span', { class: 'hv-d-lab' }, 'Stellplatz'), seg));
+            if (m.settings.buffer) detail.append(el('label', { class: 'hv-check' }, (() => { const c = el('input', { type: 'checkbox' }); c.checked = !!s.noBuf; c.addEventListener('change', () => saveSpot(s, { noBuf: c.checked })); return c; })(), ' ohne Abstand zu den Nachbarn'));
+            const more = el('div', { class: 'hv-acts hv-acts-quiet' });
+            if (halls.length > 1) more.append(btn('In andere Halle', () => toOtherHall(s), 'btn-ghost'));
+            more.append(btn('Aus dem Plan nehmen', () => removeSpot(s), 'btn-ghost hv-act-remove'));
+            detail.append(more);
+        }
+    }
+    function paintPlaceDetail() {
+        const p = places(m).list.find((x) => x.name === placeHi);
+        detail.hidden = !p;
+        if (!p) return;
+        const z = p.zone, free = !p.spots.length;
+        detail.append(
+            el('div', { class: 'hv-d-head' }, el('span', { class: 'hv-placeno hv-placeno-lg' }, p.name),
+                el('div', { class: 'hv-d-title' }, el('h3', {}, 'Platz ' + p.name), el('p', {}, free ? 'frei' : 'belegt: ' + p.spots.map((s) => s.label).join(', '))),
+                el('button', { type: 'button', class: 'hv-ibtn hv-d-close', 'aria-label': 'Auswahl schließen', onclick: () => { placeHi = null; paintDetail(); paintPlanState(); paintList(); } }, '×')),
+            el('dl', { class: 'hv-facts' }, fact('Größe', fmtM(Math.max(z.w, z.h)) + ' × ' + fmtM(Math.min(z.w, z.h)) + ' m'),
+                fact('Strom', m.zones.some((x) => x.kind === 'power' && pointInBlock(centre(z).x, centre(z).y, x)) ? 'ja' : 'nein')));
+        const acts = el('div', { class: 'hv-acts' });
+        if (free && canAct && unplaced.length) acts.append(btn('Gefährt hier einstellen', () => pickForPlace(p), 'btn-primary'));
+        if (!free) acts.append(btn('Gefährt zeigen', () => select(p.spots[0].id)));
+        acts.append(el('a', { class: 'btn btn-sm', href: '/api/halls/' + hallId + '/place-labels?platz=' + encodeURIComponent(p.name), target: '_blank', rel: 'noopener' }, 'Platzschild'));
+        detail.append(acts);
+    }
+    async function pickForPlace(p) {
+        const fitting = unplaced.filter((v) => { const f = app.catFoot(v.type); return fitInZone(p.zone, v.length_m || f[0], v.width_m || f[1]).fits; });
+        const pool = fitting.length ? fitting : unplaced;
+        let chosen = null;
+        await app.formModal({
+            title: 'Platz ' + p.name + ' belegen', submitLabel: 'Weiter',
+            fields: [{ name: 'veh', label: fitting.length ? 'Gefährt (passt auf den Platz)' : 'Gefährt (keines passt genau)', type: 'select', value: String(pool[0].id), options: pool.map((v) => ({ value: String(v.id), label: v.label + (v.person_name ? ' · ' + v.person_name : '') })) }],
+            save: async (d) => { chosen = unplaced.find((v) => String(v.id) === d.veh); },
+        });
+        if (chosen) startPlace(chosen, p);
+    }
+
+    // ---------- modes: einstellen, umsetzen, aus anderer Halle ----------
+    const footOf = (v) => { const f = app.catFoot(v.type); return { w: v.length_m || f[0], h: v.width_m || f[1] }; };
+    function snapCand(c) {
+        const out = { ...c, x: Math.round(c.x * 10) / 10, y: Math.round(c.y * 10) / 10 };
+        // A named place pulls the vehicle in when it fits: that is what the number is for.
+        const cc = centre(out), z = m.zones.find((x) => x.kind === 'stell' && x.name && pointInBlock(cc.x, cc.y, x));
+        if (z) { const f = fitInZone(z, out.w, out.h); if (f.fits && places(m).list.find((p) => p.zone === z).spots.every((s) => s.id === mode.selfId)) return { ...out, x: f.x, y: f.y, rot: f.rot }; }
+        return out;
+    }
+    function enter(next) {
+        mode = next;
+        mode.sugg = suggest(m, mode.cand.w, mode.cand.h, { limit: 4, needsPower: mode.needsPower, selfId: mode.selfId });
+        if (!mode.keep && mode.sugg.length) mode.cand = { ...mode.cand, ...pick(mode.sugg[0]) };
+        root.classList.add('in-mode');
+        if (isNarrow()) setPane('plan');
+        paintDetail(); paintPlanState();
+        requestAnimationFrame(() => { if (mode) cam.reveal(spotBox(mode.cand), pad()); });
+    }
+    const pick = (sg) => ({ x: sg.x, y: sg.y, rot: sg.rot });
+    function leave() { mode = null; root.classList.remove('in-mode'); banner.hidden = true; pointer.cancelDrag(); paintDetail(); paintPlanState(); }
+    function startPlace(v, place = null) {
+        const f = footOf(v), c0 = cam.toWorld(cam.vw / 2, cam.vh / 2);
+        let cand = { x: r2(c0.x - f.w / 2), y: r2(c0.y - f.h / 2), w: f.w, h: f.h, rot: 0 };
+        let keep = false;
+        if (place) { const z = fitInZone(place.zone, f.w, f.h); cand = { ...cand, x: z.x, y: z.y, rot: z.rot }; keep = true; }
+        sel = null; placeHi = null;
+        enter({ type: 'place', title: v.label + ' einstellen', veh: v, cand, keep, selfId: null, needsPower: !!v.needs_power, okLabel: 'Hier einstellen' });
+    }
+    function startMove(s, dragging = false) {
+        enter({ type: 'move', title: s.label + ' umsetzen', spot: s, cand: { x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot, noBuf: s.noBuf }, keep: true, selfId: s.id, needsPower: s.needsPower, okLabel: 'Hier abstellen', dragging });
+    }
+    function setCand(c, light = false) {
+        if (!mode) return;
+        mode.cand = { ...mode.cand, x: c.x, y: c.y, rot: c.rot == null ? mode.cand.rot : c.rot };
+        mode.touched = true;
+        renderMode();
+        if (!light) { paintModePanel(); cam.reveal(spotBox(mode.cand), pad()); }
+    }
+    function modeCheck() {
+        const c = checkPlacement(m, mode.cand, mode.selfId);
+        if (!c.ok) return c;
+        const pz = m.zones.find((z) => z.kind === 'stell' && z.name && pointInBlock(centre(mode.cand).x, centre(mode.cand).y, z));
+        return { ok: true, place: pz ? pz.name : null, power: inPower(m, mode.cand) };
+    }
+    function renderMode() {
+        R.overlay.replaceChildren();
+        if (!mode) return;
+        mode.sugg.forEach((sg, i) => {
+            const c = centre({ ...mode.cand, x: sg.x, y: sg.y });
+            const g = svgEl('g', { class: 'pl-sugg', 'data-sugg': i, transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (sg.rot || 0) + ')' },
+                svgEl('rect', { x: -mode.cand.w / 2, y: -mode.cand.h / 2, width: mode.cand.w, height: mode.cand.h, rx: 0.2 }));
+            const t = svgEl('text', { x: c.x, y: c.y + 0.28, class: 'pl-sugg-n', 'text-anchor': 'middle', 'font-size': 0.8, 'data-sugg': i });
+            t.textContent = String(i + 1);
+            R.overlay.append(g, t);
+        });
+        const chk = modeCheck(), c = centre(mode.cand);
+        R.overlay.append(svgEl('g', { class: 'pl-ghost ' + (chk.ok ? 'ok' : 'bad'), 'data-ghost': 1, transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (mode.cand.rot || 0) + ')' },
+            svgEl('rect', { x: -mode.cand.w / 2, y: -mode.cand.h / 2, width: mode.cand.w, height: mode.cand.h, rx: 0.2 }),
+            svgEl('path', { d: 'M' + (-mode.cand.w / 2 + 0.15) + ' 0l0.35 -0.3v0.6z', class: 'pl-ghost-front' })));
+        banner.hidden = false;
+        banner.className = 'hv-banner ' + (chk.ok ? 'ok' : 'bad');
+        banner.textContent = chk.ok ? (chk.place ? 'Platz ' + chk.place + ' ist frei.' : 'Hier ist frei.') : 'Hier geht es nicht: ' + chk.text + '.';
+        const ok = detail.querySelector('.hv-mode-ok');
+        if (ok) ok.disabled = !chk.ok;
+        const why = detail.querySelector('.hv-mode-why');
+        if (why) { why.textContent = chk.ok ? (chk.place ? 'Platz ' + chk.place : 'Freie Fläche') + (mode.needsPower && hasPowerZones(m) ? (chk.power ? ' · mit Strom' : ' · ohne Strom') : '') : 'Nicht möglich: ' + chk.text; why.className = 'hv-mode-why ' + (chk.ok ? 'ok' : 'bad'); }
+    }
+    function paintModePanel() {
+        detail.replaceChildren();
+        detail.hidden = false;
+        const sugg = el('div', { class: 'hv-sugg' });
+        if (mode.sugg.length) mode.sugg.forEach((sg, i) => sugg.append(el('button', { type: 'button', class: 'hv-sugg-btn', 'aria-label': 'Vorschlag ' + (i + 1) + (sg.place ? ', Platz ' + sg.place : '') + (sg.power ? ', mit Strom' : ''), onclick: () => setCand(pick(sg)) },
+            el('span', { class: 'hv-sugg-no' }, String(i + 1)), el('span', { class: 'hv-sugg-txt' }, sg.place ? 'Platz ' + sg.place : 'Freie Fläche'), sg.power ? el('span', { class: 'hv-chip hv-chip-ok' }, 'Strom') : null)));
+        else sugg.append(el('p', { class: 'hv-note' }, 'Kein freier Vorschlag für diese Größe. Stelle auf dem Plan antippen.'));
+        detail.append(
+            el('div', { class: 'hv-d-head' }, el('div', { class: 'hv-d-title' }, el('h3', {}, mode.title), el('p', {}, fmtM(mode.cand.w) + ' × ' + fmtM(mode.cand.h) + ' m' + (mode.from ? ' · aus ' + mode.from : '')))),
+            el('p', { class: 'hv-mode-why' }),
+            el('span', { class: 'hv-d-lab' }, 'Vorschläge'), sugg,
+            el('p', { class: 'hv-note hv-mode-hint' }, 'Oder die Stelle auf dem Plan antippen und das Gefährt dorthin ziehen.'),
+            el('div', { class: 'hv-acts' },
+                btn(mode.okLabel, confirmMode, 'btn-primary hv-mode-ok'),
+                btn('Drehen', () => setCand({ ...mode.cand, rot: ((mode.cand.rot || 0) + 90) % 360 }), 'hv-mode-rot'),
+                btn('Abbrechen', cancelMode, 'btn-ghost hv-mode-cancel')));
+        renderMode();
+    }
+    function cancelMode() { if (mode && mode.type === 'incoming') incoming = null; leave(); }
+    async function confirmMode() {
+        if (!mode || !modeCheck().ok) return;
+        const md = mode, c = md.cand;
+        const geom = { x: r2(c.x), y: r2(c.y), w: r2(c.w), h: r2(c.h), rot: Math.round(c.rot || 0) };
+        if (md.type === 'place') {
+            leave();
+            const res = await act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: md.veh.id, geometry: { ...geom, status: 'busy' } }), md.veh.label + ' steht im Plan');
+            if (res && res.id) { tab = 'plan'; paintTabs(); paintList(); select(res.id); }
+        } else if (md.type === 'move') {
+            const s = md.spot, before = { x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot, status: s.status, noBuf: s.noBuf || undefined };
+            leave();
+            const ok = await act(() => api.post('/spots/' + s.id + '/move', { geometry: { ...geom, status: s.status, noBuf: s.noBuf || undefined } }));
+            if (ok) app.toastAction(s.label + ' umgesetzt', 'Rückgängig', () => act(() => api.post('/spots/' + s.id + '/move', { geometry: before })));
+        } else {
+            const s = md.spot;
+            leave(); incoming = null;
+            const res = await act(() => api.post('/spots/' + md.spotId + '/move', { hall_id: hallId, geometry: { ...geom, status: s.status, noBuf: s.noBuf || undefined } }), s.label + ' steht jetzt in ' + m.name);
+            if (res && res.id) select(res.id);
+        }
+    }
+
+    // ---------- actions ----------
+    const spotGeom = (s, patch = {}) => { const g = { x: r2(s.x), y: r2(s.y), w: r2(s.w), h: r2(s.h), rot: Math.round(s.rot || 0), status: s.status, noBuf: s.noBuf || undefined, ...patch }; if (!g.noBuf) delete g.noBuf; return g; };
+    const saveSpot = (s, patch) => act(() => api.put('/spots/' + s.id, { label: s.spotLabel || s.label, geometry: spotGeom(s, patch) }));
+    async function removeSpot(s) {
+        const geom = spotGeom(s);
+        const ok = await act(() => api.del('/spots/' + s.id));
+        if (!ok) return;
+        if (s.vehId) app.toastAction(s.label + ' aus dem Plan genommen', 'Rückgängig', () => act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: s.vehId, geometry: geom })), 7000);
+        else toast('Stellplatz entfernt', 'success');
+    }
+    async function handover(s) { await app.handoverForm(s.vehId, { person_id: s.personId }, { rerender: false }); refresh({ quiet: true }); }
+    const comeBack = (s) => act(() => api.post('/vehicle-pauses/' + s.pauseId + '/return', {}), s.label + ' ist wieder da');
+    async function dimForm(s) {
+        const vf = [['length_m', 'Länge (m)', s.L], ['width_m', 'Breite (m)', s.W], ['height_m', 'Höhe (m)', s.H], ['weight_t', 'Gewicht (t)', s.t]];
+        await app.formModal({
+            title: 'Maße · ' + s.label, submitLabel: 'Speichern',
+            fields: vf.map(([name, label, v]) => ({ name, label, type: 'number', step: '0.01', min: 0, value: v != null ? v : '' })),
+            save: async (f) => {
+                const body = {}; vf.forEach(([n]) => { body[n] = f[n] === '' || f[n] == null ? null : Number(f[n]); });
+                await api.put('/vehicles/' + s.vehId + '/dimensions', body);
+                // The footprint follows length and width, about the same centre.
+                if (body.length_m && body.width_m) {
+                    const c = centre(s);
+                    await api.put('/spots/' + s.id, { label: s.spotLabel || s.label, geometry: spotGeom(s, { x: r2(c.x - body.length_m / 2), y: r2(c.y - body.width_m / 2), w: body.length_m, h: body.width_m }) });
+                }
+            },
+        });
+        refresh({ quiet: true });
+    }
+    async function toOtherHall(s) {
+        const others = halls.filter((h) => h.id !== hallId);
+        let target = null;
+        await app.formModal({
+            title: s.label + ' in eine andere Halle', submitLabel: 'Halle öffnen',
+            fields: [{ name: 'hall', label: 'Zielhalle', type: 'select', value: String(others[0].id), options: others.map((h) => ({ value: String(h.id), label: h.name })), help: 'Dort wählst du die Stelle. Bis dahin bleibt das Gefährt hier stehen.' }],
+            save: async (d) => { target = Number(d.hall); },
+        });
+        if (!target) return;
+        incoming = { spotId: s.id, from: m.name, target, s: { ...s } };
+        app.navigate('hall/' + target + '?ansicht=neu');
+    }
+    async function hallSettings() {
+        const st = m.settings;
+        await app.formModal({
+            title: 'Abstand zwischen Gefährten', submitLabel: 'Speichern',
+            fields: [
+                { name: 'buffer', label: 'Mindestabstand prüfen', type: 'checkbox', value: st.buffer, help: 'Gilt beim Einstellen und Umsetzen in dieser Halle, für alle Benutzer.' },
+                { name: 'bufferM', label: 'Abstand (m)', type: 'number', step: '0.1', min: 0, max: 5, value: st.bufferM },
+            ],
+            save: async (d) => {
+                const next = { ...m, settings: { ...st, buffer: !!d.buffer, bufferM: Math.max(0, Math.min(5, Number(d.bufferM) || 0)) } };
+                await api.put('/halls/' + hallId, { name: m.name, geometry: layoutOut(next), sort_order: (halls.find((h) => h.id === hallId) || {}).sort_order || 0, rev: m.rev });
+            },
+        });
+        refresh({ quiet: true });
+    }
+
+    // ---------- wiring ----------
+    search.addEventListener('input', () => { q = search.value; if (tab === 'plan' || tab === 'plaetze') paintPlanState(); paintList(); });
+    search.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter') return;
+        const first = list.querySelector('.hv-row');
+        if (first) first.click();
+    });
+    const onKey = (e) => {
+        if (!root.isConnected) return;
+        const typing = /^(INPUT|TEXTAREA|SELECT)$/.test((e.target && e.target.tagName) || '') || document.querySelector('dialog[open]');
+        if (e.key === 'Escape' && !document.querySelector('dialog[open]')) { if (mode) cancelMode(); else if (sel || placeHi) { placeHi = null; select(null); paintList(); } else if (e.target === search) { search.value = ''; q = ''; paint(); } return; }
+        if (typing) return;
+        if (e.key === '/') { e.preventDefault(); if (isNarrow()) setPane('list'); search.focus(); }
+        else if (e.key === '+' || e.key === '=') cam.zoomAt(cam.vw / 2, cam.vh / 2, 1.3);
+        else if (e.key === '-') cam.zoomAt(cam.vw / 2, cam.vh / 2, 1 / 1.3);
+        else if (e.key === '0') fit();
+        else if (mode && (e.key === 'r' || e.key === 'R')) setCand({ ...mode.cand, rot: ((mode.cand.rot || 0) + 90) % 360 });
+        else if (mode && e.key === 'Enter') confirmMode();
+        else if (mode && e.key.startsWith('Arrow')) { e.preventDefault(); const st = e.shiftKey ? 0.5 : 0.1, d = { ArrowLeft: [-st, 0], ArrowRight: [st, 0], ArrowUp: [0, -st], ArrowDown: [0, st] }[e.key]; setCand({ ...mode.cand, x: r2(mode.cand.x + d[0]), y: r2(mode.cand.y + d[1]) }); }
+    };
+    document.addEventListener('keydown', onKey);
+    const onVisible = () => { if (document.visibilityState === 'visible' && !mode && !document.querySelector('dialog[open]')) refresh({ quiet: true }); };
+    document.addEventListener('visibilitychange', onVisible);
+    const onOnline = () => refresh({ quiet: true });
+    window.addEventListener('online', onOnline);
+    app.setCleanup(() => { alive = false; ro.disconnect(); document.removeEventListener('keydown', onKey); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('online', onOnline); memo.set(hallId, { ...mem, sel, tab, overlay, pane: root.dataset.pane }); });
+    memo.set(hallId, mem);
+
+    // ---------- start ----------
+    apply(ctx.data, ctx.unplaced);
+    const start = ctx.start || {};
+    if (incoming && incoming.target === hallId && canAct) {
+        const s = incoming.s;
+        enter({ type: 'incoming', title: s.label + ' hierher umsetzen', spot: s, spotId: incoming.spotId, from: incoming.from, cand: { x: 1, y: 1, w: s.w, h: s.h, rot: 0, noBuf: s.noBuf }, keep: false, selfId: null, needsPower: s.needsPower, okLabel: 'Hier abstellen' });
+    } else {
+        incoming = null;
+        const byVeh = start.vehicle != null ? m.spots.find((s) => s.vehId === start.vehicle) : null;
+        const bySpot = start.spot != null ? vehOf(start.spot) : null;
+        const arm = start.arm != null ? unplaced.find((v) => v.id === start.arm) : (start.vehicle != null && !byVeh ? unplaced.find((v) => v.id === start.vehicle) : null);
+        if (byVeh || bySpot) { sel = null; requestAnimationFrame(() => select((byVeh || bySpot).id, true)); }
+        else if (arm && canAct) requestAnimationFrame(() => startPlace(arm));
+        else if (start.place && showPlace(start.place, true)) { /* shown */ }
+        else if (sel) requestAnimationFrame(() => select(sel));
+    }
+    return { refresh };
+}

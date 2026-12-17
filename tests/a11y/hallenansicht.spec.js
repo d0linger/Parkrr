@@ -1,0 +1,187 @@
+// Hallenansicht (Dezember 2026): die neue Ansicht einer Halle. Synthetische Antworten,
+// kein Backend. Geprüft wird, was der Benutzer sieht und was an den Server geht.
+const { test, expect } = require('@playwright/test');
+const AxeBuilder = require('@axe-core/playwright').default;
+const { mockUI, origin } = require('./helpers/ui-fixture');
+
+test.use({ serviceWorkers: 'block' });
+test.beforeEach(async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-12-10T12:00:00Z'));
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+});
+
+// 20 × 12 m, oben links ein Strombereich, in der Mitte eine Fahrstraße, zwei Plätze A1/A2.
+const geometry = () => ({
+  Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 3, load: 5,
+  excl: [
+    { kind: 'power', x: 0, y: 0, w: 8, h: 4, rot: 0, label: 'Strom' },
+    { kind: 'lane', x: 0, y: 5, w: 20, h: 2, rot: 0, label: 'Fahrstraße' },
+    { kind: 'stell', x: 1, y: 8, w: 7, h: 3, rot: 0, label: 'Stellplatz', zid: 'za1', name: 'A1' },
+    { kind: 'stell', x: 9, y: 8, w: 7, h: 3, rot: 0, label: 'Stellplatz', zid: 'za2', name: 'A2' },
+  ],
+});
+const spot = (id, vid, label, x, y, extra = {}) => ({ id, hall_id: 1, label: label + ' #' + vid, geometry: { x, y, w: 6, h: 2.2, rot: 0, status: 'busy' },
+  vehicle_id: vid, vehicle_label: label, vehicle_type: 'Wohnwagen', person_id: vid, person_name: 'Demo Person ' + vid, length_m: 6, width_m: 2.2, height_m: 2.6,
+  needs_power: false, vehicle_status: 'stored', start_date: '2026-10-01', ...extra });
+function world() {
+  const w = {
+    hall: { id: 1, garage_id: 1, name: 'Halle Nord', geometry: geometry(), sort_order: 0, rev: 3 },
+    spots: [spot(11, 1, 'Demo Hobby', 1, 1), spot(12, 2, 'Demo Knaus', 1.5, 8.4, { needs_power: true, end_date: '2026-12-15', license_plate: 'L-DEMO 2' })],
+    unplaced: [{ id: 3, label: 'Demo Käfer', type: 'PKW', person_id: 3, person_name: 'Demo Person 3', length_m: 4.2, width_m: 1.7, needs_power: false, end_date: null }],
+    writes: [], nextSpot: 20, failPlan: false,
+  };
+  const json = (route, status, body) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+  w.overrides = {
+    '/garages/1/halls': [{ id: 1, garage_id: 1, name: 'Halle Nord', sort_order: 0, rev: 3 }, { id: 2, garage_id: 1, name: 'Halle Süd', sort_order: 1, rev: 0 }],
+    '/halls/1/plan': (route) => (w.failPlan ? route.abort() : json(route, 200, { hall: w.hall, garage_name: 'Demo-Garage', spots: w.spots })),
+    '/vehicles/unassigned': (route) => json(route, 200, w.unplaced),
+    '/planner-icons': [],
+    '/spots/11/move': (route) => { const b = route.request().postDataJSON(); w.writes.push(['move', 11, b]); w.spots[0].geometry = b.geometry; return json(route, 200, { id: 11, hall_id: 1 }); },
+    '/halls/1/placements': (route) => {
+      const b = route.request().postDataJSON(); w.writes.push(['place', b]);
+      const v = w.unplaced.find((x) => x.id === b.vehicle_id); w.unplaced = w.unplaced.filter((x) => x !== v);
+      const id = w.nextSpot++; w.spots.push(spot(id, v.id, v.label, 0, 0, { geometry: b.geometry, vehicle_type: v.type, length_m: v.length_m, width_m: v.width_m }));
+      return json(route, 201, { id, label: v.label + ' #' + v.id, hall_id: 1 });
+    },
+    '/spots/11': (route) => { w.writes.push([route.request().method(), 11]); if (route.request().method() === 'DELETE') { const s = w.spots.find((x) => x.id === 11); w.spots = w.spots.filter((x) => x !== s); w.unplaced.push({ id: 1, label: 'Demo Hobby', type: 'Wohnwagen', person_name: 'Demo Person 1', length_m: 6, width_m: 2.2 }); } return json(route, 200, { status: 'ok' }); },
+  };
+  return w;
+}
+async function open(page, w, { role = 'admin', width = 1440, height = 900, route = 'hall/1?ansicht=neu' } = {}) {
+  await page.setViewportSize({ width, height });
+  const requests = await mockUI(page, { role, overrides: w.overrides });
+  await page.goto(origin + '/#/' + route);
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+  return requests;
+}
+const writesOf = (requests) => requests.filter((r) => r.method !== 'GET').map((r) => r.method + ' ' + r.path);
+
+test('the previous planner stays the default; the switch is remembered per browser', async ({ page }) => {
+  const w = world();
+  await open(page, w, { route: 'hall/1' });
+  await expect(page.locator('.gp')).toBeVisible();
+  await expect(page.locator('.hv')).toHaveCount(0);
+  await page.locator('.gp-newview').click();
+  await expect(page.locator('.hv')).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem('parkrr-hall-ui'))).toBe('neu');
+  await page.locator('.hv-classic').click();
+  await expect(page.locator('.gp')).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem('parkrr-hall-ui'))).toBe('alt');
+});
+
+test('view: counts, list, search highlight, place numbers and detail without any write', async ({ page }) => {
+  const w = world();
+  const requests = await open(page, w);
+  await expect(page.locator('.hv-name')).toHaveText('Halle Nord');
+  await expect(page.locator('.hv-counts')).toHaveText('2 Gefährte · 1 von 2 Plätzen frei');
+  await expect(page.locator('.hv-list .hv-row')).toHaveCount(2);
+  await expect(page.locator('.pl-veh')).toHaveCount(2);
+  await expect(page.locator('.pl-lab-place')).toHaveText(['A1', 'A2']);
+  await page.locator('.hv-search').fill('l-demo');
+  await expect(page.locator('.hv-list .hv-row')).toHaveCount(1);
+  await expect(page.locator('.pl-veh.is-hit')).toHaveCount(1);
+  await expect(page.locator('.pl-veh.is-dim')).toHaveCount(1);
+  await page.locator('.hv-search').press('Enter');
+  const detail = page.locator('.hv-detail');
+  await expect(detail.locator('h3')).toHaveText('Demo Knaus');
+  await expect(detail).toContainText('A1');
+  await expect(detail).toContainText('Braucht Strom, steht aber außerhalb des Strombereichs.');
+  await expect(detail.locator('.hv-fact.is-due dd')).toHaveText('1.10.2026 bis 15.12.2026');
+  // Einfärbungen: Strom zeigt den Fehlstand, Abholung das nahe Mietende.
+  await page.locator('.hv-search').fill('');
+  await page.locator('.hv-overlay .hv-seg-btn', { hasText: 'Strom' }).click();
+  await expect(page.locator('.pl-veh.ov-miss')).toHaveCount(1);
+  await page.locator('.hv-overlay .hv-seg-btn', { hasText: 'Abholung' }).click();
+  await expect(page.locator('.pl-veh.ov-due')).toHaveCount(1);
+  // Reiter Plätze
+  await page.locator('.hv-tab', { hasText: 'Plätze' }).click();
+  await expect(page.locator('.hv-row-place')).toHaveCount(2);
+  await expect(page.locator('.hv-row-place').nth(1)).toContainText('frei');
+  expect(writesOf(requests)).toEqual([]);
+  const axe = (await new AxeBuilder({ page }).include('.hv').withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze()).violations.filter((v) => ['serious', 'critical'].includes(v.impact)).map((v) => v.id);
+  expect(axe).toEqual([]);
+});
+
+test('move: a suggestion is one tap, an invalid position cannot be confirmed, undo restores', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-act-move').click();
+  await expect(page.locator('.hv-detail h3')).toHaveText('Demo Hobby umsetzen');
+  // Der erste Vorschlag ist der freie Platz A2.
+  await expect(page.locator('.hv-sugg-btn').first()).toContainText('Platz A2');
+  // Gedreht steht es in der Fahrstraße: nicht bestätigbar, der Grund steht da.
+  await page.locator('.hv-sugg-btn').first().click();
+  await page.locator('.hv-mode-rot').click();
+  await expect(page.locator('.hv-mode-ok')).toBeDisabled();
+  await expect(page.locator('.hv-mode-why')).toContainText('Nicht möglich');
+  await page.locator('.hv-mode-rot').click();
+  await page.locator('.hv-mode-rot').click();
+  await page.locator('.hv-mode-rot').click();
+  await page.locator('.hv-sugg-btn').first().click();
+  await expect(page.locator('.hv-mode-why')).toHaveText('Platz A2');
+  await page.locator('.hv-mode-ok').click();
+  await expect.poll(() => w.writes.length).toBe(1);
+  expect(w.writes[0]).toEqual(['move', 11, { geometry: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0, status: 'busy' } }]);
+  await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
+  await expect.poll(() => w.writes.length).toBe(2);
+  expect(w.writes[1][2].geometry).toMatchObject({ x: 1, y: 1 });
+});
+
+test('place: an unplaced vehicle goes onto the plan with one request', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+  await page.locator('.hv-row', { hasText: 'Demo Käfer' }).click();
+  await expect(page.locator('.hv-detail h3')).toHaveText('Demo Käfer einstellen');
+  await page.locator('.hv-mode-ok').click();
+  await expect.poll(() => w.writes.length).toBe(1);
+  expect(w.writes[0][0]).toBe('place');
+  expect(w.writes[0][1]).toMatchObject({ vehicle_id: 3, geometry: { w: 4.2, h: 1.7, status: 'busy' } });
+  await expect(page.locator('.pl-veh')).toHaveCount(3);
+  await expect(page.locator('.hv-detail h3')).toHaveText('Demo Käfer');
+});
+
+test('remove: one tap with undo, which places the vehicle where it stood', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-act-remove').click();
+  await expect(page.locator('.pl-veh')).toHaveCount(1);
+  await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
+  await expect.poll(() => w.writes.some((x) => x[0] === 'place')).toBe(true);
+  expect(w.writes.find((x) => x[0] === 'place')[1]).toMatchObject({ vehicle_id: 1, geometry: { x: 1, y: 1, w: 6, h: 2.2 } });
+});
+
+test('a reader sees the plan but no action that writes', async ({ page }) => {
+  const w = world();
+  await open(page, w, { role: 'viewer' });
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await expect(page.locator('.hv-detail h3')).toHaveText('Demo Hobby');
+  await expect(page.locator('.hv-act-move, .hv-act-remove, .hv-edit, .hv-statseg')).toHaveCount(0);
+  await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+  await expect(page.locator('.hv-row-go')).toHaveCount(0);
+});
+
+test('phone: list first, a tap opens the plan with the sheet; the plan request failing keeps the last state', async ({ page }) => {
+  const w = world();
+  await open(page, w, { width: 390, height: 844 });
+  await expect(page.locator('.hv-side')).toBeVisible();
+  await expect(page.locator('.hv-stage')).toBeHidden();
+  await page.locator('.hv-row', { hasText: 'Demo Knaus' }).click();
+  await expect(page.locator('.hv-stage')).toBeVisible();
+  const sheet = await page.locator('.hv-detail').boundingBox();
+  expect(sheet.y + sheet.height).toBeLessThanOrEqual(844);
+  expect(sheet.height).toBeLessThanOrEqual(844 * 0.5);
+  // Das gewählte Gefährt liegt über dem Blatt, nicht darunter.
+  const veh = await page.locator('.pl-veh.is-sel').boundingBox();
+  expect(veh.y + veh.height).toBeLessThanOrEqual(sheet.y);
+  for (const b of await page.locator('.hv-detail .btn').all()) expect((await b.boundingBox()).height).toBeGreaterThanOrEqual(44);
+  w.failPlan = true;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.locator('.hv-offline')).toContainText('Keine Verbindung');
+  await expect(page.locator('.pl-veh')).toHaveCount(2);
+  w.failPlan = false;
+  await page.locator('.hv-offline button').click();
+  await expect(page.locator('.hv-offline')).toBeHidden();
+});

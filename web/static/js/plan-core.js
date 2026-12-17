@@ -130,14 +130,14 @@ export function parseLayout(geometry) {
     const floor = Array.isArray(geo.floor) && geo.floor.length >= 3
         ? geo.floor.map((p) => [num(p[0], 0), num(p[1], 0)])
         : [[0, 0], [Wm, 0], [Wm, Hm], [0, Hm]];
-    const set = obj(geo.settings);
+    const set = obj(geo.settings), seen = new Set();
     return {
         raw: geo, Wm, Hm, floor,
         tor: num(geo.tor, 3), load: num(geo.load, 5),
         wallRef: geo.wallRef === 'inner' || geo.wallRef === 'outer' ? geo.wallRef : 'axis',
         walls: parseWalls(geo.walls),
         zones: (Array.isArray(geo.excl) ? geo.excl : []).filter((e) => e && typeof e === 'object').map((e) => ({
-            id: typeof e.zid === 'string' && e.zid ? e.zid : newId(),
+            id: typeof e.zid === 'string' && e.zid && !seen.has(e.zid) ? (seen.add(e.zid), e.zid) : newId(),
             kind: ZONES[e.kind] ? e.kind : 'wall',
             x: num(e.x, 0), y: num(e.y, 0), w: Math.max(0.05, num(e.w, 1)), h: Math.max(0.05, num(e.h, 1)), rot: num(e.rot, 0),
             name: typeof e.name === 'string' ? e.name.trim().slice(0, 40) : '',
@@ -542,14 +542,15 @@ export function createRenderer(svg, cam, opts = {}) {
         if (s.id === state.sel) cls.push('is-sel');
         if (state.hi && state.hi.has(s.id)) cls.push('is-hit');
         if (state.hi && !state.hi.has(s.id)) cls.push('is-dim');
-        if (!heightOK(model, s) || !weightOK(model, s)) cls.push('is-warn');
+        if (!heightOK(model, s) || !weightOK(model, s) || (opts.warn && opts.warn(s))) cls.push('is-warn');
         if (state.overlay === 'strom') cls.push(s.needsPower ? (inPower(model, s) || !hasPowerZones(model) ? 'ov-ok' : 'ov-miss') : 'ov-off');
         if (state.overlay === 'abholung') cls.push(state.dueIds && state.dueIds.has(s.vehId) ? 'ov-due' : 'ov-off');
         const g = svgEl('g', { class: cls.join(' '), 'data-spot': s.id, transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (s.rot || 0) + ')' });
         g.append(svgEl('rect', { x: -s.w / 2, y: -s.h / 2, width: s.w, height: s.h, rx: Math.min(0.25, s.h / 4), class: 'pl-veh-body' }));
         const icon = opts.vehIcon ? opts.vehIcon(s) : null;
         if (icon) {
-            const img = svgEl('image', { href: icon, x: -s.w / 2 + 0.08, y: -s.h / 2 + 0.08, width: Math.max(0.1, s.w - 0.16), height: Math.max(0.1, s.h - 0.16), preserveAspectRatio: 'xMidYMid meet', class: 'pl-veh-icon' });
+            // The symbols are drawn upright (front at the top); a footprint lies along x.
+            const img = svgEl('image', { href: icon, x: -s.h / 2 + 0.06, y: -s.w / 2 + 0.06, width: Math.max(0.1, s.h - 0.12), height: Math.max(0.1, s.w - 0.12), transform: 'rotate(-90)', preserveAspectRatio: 'xMidYMid meet', class: 'pl-veh-icon' });
             img.addEventListener('error', () => img.remove());
             g.append(img);
         }
@@ -568,6 +569,10 @@ export function createRenderer(svg, cam, opts = {}) {
                 const q = quad(z), tl = q.reduce((a, p) => (p[0] + p[1] < a[0] + a[1] ? p : a));
                 const t = add(tl[0] + (c.x - tl[0]) * 0.22, tl[1] + (c.y - tl[1]) * 0.3, z.name, 'pl-lab-place', { w: Math.min(z.w, z.h), min: 16 });
                 t.dataset.zone = z.id;
+            } else if (z.kind === 'power') {
+                // Strom is an area vehicles stand in: its name goes to the top edge, out of their way.
+                const q = quad(z), top = q.reduce((a, p) => (p[1] < a[1] ? p : a));
+                add(c.x, top[1], (z.name || 'Strom').toUpperCase(), 'pl-lab-zone pl-lz-power', { w: Math.max(z.w, z.h), min: 70, off: { x: 0, y: 10 } });
             } else if (z.kind !== 'column' && z.kind !== 'wall' && z.kind !== 'stell') add(c.x, c.y, (z.name || zoneDef(z.kind).label).toUpperCase(), 'pl-lab-zone pl-lz-' + z.kind, { w: Math.max(z.w, z.h), min: 70 });
         }
         const mode = opts.labelMode ? opts.labelMode() : 'name';
