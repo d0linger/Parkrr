@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -47,6 +48,12 @@ func vehicleOwnerChanged(ctx context.Context, tx pgx.Tx, id int64, expect *int64
 	return owner != *expect, nil
 }
 
+// deleteCheckTimeout bounds a whole preview, transaction included. A preview
+// holds the row locks of a deletion; it must not hold them longer than the
+// operator is willing to wait for the answer (the browser gives up after the
+// same time and aborts the request).
+const deleteCheckTimeout = 4 * time.Second
+
 // errDeleteCheckDone rolls the preview transaction back after a deletion that
 // would have succeeded.
 var errDeleteCheckDone = errors.New("delete check: roll back")
@@ -70,12 +77,16 @@ func (h *Handler) VehicleDeleteCheck(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), deleteCheckTimeout)
+	defer cancel()
+	r = r.WithContext(ctx)
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
 		serverError(w, r, "could not check vehicle deletion", err)
 		return
 	}
-	defer func() { _ = tx.Rollback(r.Context()) }()
+	// Roll back even when the deadline has already passed.
+	defer func() { _ = tx.Rollback(context.WithoutCancel(r.Context())) }()
 	if !lockFinancialSource(w, r, tx, "vehicle", id, 0) {
 		return
 	}
@@ -116,6 +127,9 @@ func (h *Handler) PersonDeleteCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	out := deleteCheck{Vehicles: []deleteCheckVehicle{}}
 	var openLoans string
+	ctx, cancel := context.WithTimeout(r.Context(), deleteCheckTimeout)
+	defer cancel()
+	r = r.WithContext(ctx)
 	err := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
 		// deletePersonTx fills the list under its own locks, so it describes the
 		// state the trial deletion ran against.

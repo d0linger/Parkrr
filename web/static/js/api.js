@@ -19,6 +19,8 @@ export function createAPI({ getCookie, handle, nextSequence, offlineMessage, unr
         try {
             response = await fetch(url, options);
         } catch (cause) {
+            // An abort is the caller's own deadline, not news about the server.
+            if (cause && cause.name === 'AbortError') throw cause;
             throw unreachable(cause);
         }
         if (onReached) onReached();
@@ -33,7 +35,7 @@ export function createAPI({ getCookie, handle, nextSequence, offlineMessage, unr
                 try {
                     return await read.call(response);
                 } catch (cause) {
-                    if (cause && cause.name === 'SyntaxError') throw cause;
+                    if (cause && (cause.name === 'SyntaxError' || cause.name === 'AbortError')) throw cause;
                     throw unreachable(cause);
                 }
             };
@@ -41,7 +43,7 @@ export function createAPI({ getCookie, handle, nextSequence, offlineMessage, unr
         return response;
     };
     const api = {
-        async request(method, path, body, headers = {}, rawJSON = false) {
+        async request(method, path, body, headers = {}, rawJSON = false, signal = undefined) {
             if (method !== 'GET' && offline()) throw new Error(offlineMessage);
             const options = {
                 method,
@@ -53,6 +55,7 @@ export function createAPI({ getCookie, handle, nextSequence, offlineMessage, unr
                 options.body = rawJSON ? body : JSON.stringify(body);
             }
             if (method !== 'GET') options.headers['X-CSRF-Token'] = getCookie('parkrr_csrf');
+            if (signal) options.signal = signal;
             const sequence = nextSequence();
             return handle(await send('/api' + path, options), path, sequence);
         },

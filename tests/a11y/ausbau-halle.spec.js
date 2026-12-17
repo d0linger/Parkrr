@@ -117,7 +117,7 @@ test('Schlüsselbuch: frei ausgeben, ausgegebene zurücknehmen; Heute-Liste meld
   expect(calls[0][1]).toMatchObject({ person_id: 2, issued_on: '2026-10-16' });
   await page.getByRole('button', { name: 'Handsender 7 zurücknehmen' }).click();
   await page.locator('#modal-submit').click();
-  await expect.poll(() => calls[1]).toEqual(['return', { returned_on: '2026-10-16' }]);
+  await expect.poll(() => calls[1]).toEqual(['return', { returned_on: '2026-10-16', loan_id: 9 }]); // genau die gezeigte Ausgabe
 
   await open(page, 'dashboard');
   await expect(page.locator('a[href="#/service"]').first()).toBeVisible();

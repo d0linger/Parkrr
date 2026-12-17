@@ -142,3 +142,12 @@ test('a connection that breaks while the body is read counts as unreachable, bad
     await assert.rejects(garbled.response.json(), error => error === syntax);
     assert.deepEqual(garbled.reach, ['up']);
 });
+
+test('an aborted request is the caller\'s deadline, not an unreachable server', async () => {
+    const abort = Object.assign(new Error('synthetic abort'), { name: 'AbortError' });
+    const { api, calls, reach } = harness({ failure: abort });
+    const signal = { aborted: false };
+    await assert.rejects(api.request('POST', '/vehicles/1/delete-check', {}, {}, false, signal), error => error === abort);
+    assert.equal(calls[0].options.signal, signal);
+    assert.deepEqual(reach, []);
+});

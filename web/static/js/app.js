@@ -554,12 +554,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     async function deleteCheck(path, expect = {}) {
         if (deleteCheckBusy) return 'busy';
         deleteCheckBusy = true;
-        let timer;
+        // Die Frist bricht die Anfrage ab, statt nur nicht länger zu warten: der Server
+        // beendet damit auch die Transaktion und gibt ihre Sperren frei. (Er setzt sich
+        // dieselbe Frist selbst, falls der Abbruch ihn nicht erreicht.)
+        const abort = new AbortController();
+        const timer = setTimeout(() => abort.abort(), 4000);
         try {
-            const res = await Promise.race([
-                api.post(path + '/delete-check', expect),
-                new Promise((resolve) => { timer = setTimeout(resolve, 4000, null); }),
-            ]);
+            const res = await api.request('POST', path + '/delete-check', expect, {}, false, abort.signal);
             return res && typeof res.deletable === 'boolean' ? res : null;
         } catch { return null; } finally { clearTimeout(timer); deleteCheckBusy = false; }
     }
@@ -4876,7 +4877,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             fields: [{ name: 'returned_on', label: 'Zurück am', type: 'date', value: today(), quickDate: true }],
         });
         if (!d) return;
-        try { await api.post('/access-media/' + m.id + '/return', { returned_on: d.returned_on || null }); toast('Zurückgenommen', 'success'); render(); }
+        // loan_id: zurückgenommen wird die Ausgabe, die diese Zeile zeigte, nicht eine
+        // spätere desselben Mittels.
+        try { await api.post('/access-media/' + m.id + '/return', { returned_on: d.returned_on || null, ...(m.loan_id ? { loan_id: m.loan_id } : {}) }); toast('Zurückgenommen', 'success'); render(); }
         catch (err) { toast(err.message, 'error'); }
     }
     async function accessMediumHistory(m) {
@@ -7055,6 +7058,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         // Karte und Planer kennen die Person nur aus einer Liste, die schon älter sein
         // kann. Das Protokoll wird unter der HEUTIGEN Person des Gefährts abgelegt, also
         // zählt sie: frisch geholt, und beim Speichern prüft der Server sie noch einmal.
+        const seq = renderSeq; // die Ansicht, aus der das Protokoll geöffnet wurde
         const fresh = await api.get('/vehicles/' + vehicleId).catch(() => null);
         const ownerId = (fresh && fresh.person_id) || (vehicle && vehicle.person_id) || null;
         // Zeigt die Ansicht noch eine andere Person als der Server, wird nicht still
@@ -7063,9 +7067,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         if (fresh && fresh.person_id && vehicle && vehicle.person_id && fresh.person_id !== vehicle.person_id) {
             await confirmDialog('Gefährt gehört inzwischen einer anderen Person',
                 'Die Ansicht ist nicht mehr aktuell' + (fresh.person_name ? ': das Gefährt ist jetzt „' + fresh.person_name + '“ zugeordnet' : '')
-                + '. Sie wird neu geladen; das Übergabeprotokoll danach bitte erneut öffnen.',
+                + '. Bitte die Ansicht neu laden und das Übergabeprotokoll danach erneut öffnen.',
                 'Verstanden', { tone: 'neutral', single: true });
-            render();
+            // Neu aufgebaut wird nur die Ansicht, aus der geöffnet wurde, und nur, wenn sie
+            // noch offen ist. Der Planer (rerender: false) bleibt stehen: ein Neuaufbau
+            // verwürfe dort ungespeicherte Arbeit und stellte einen zweiten Planer neben
+            // noch laufende Speichervorgänge des ersten.
+            if (rerender && seq === renderSeq) render();
             return;
         }
         const [templates, previous, loans, deposits] = await Promise.all([
@@ -7242,13 +7250,18 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                         await uploadWithProgress('/handovers/' + ho.id + '/photos', fd);
                     } catch (e) { failed++; }
                 }
-                let keyFailed = 0;
+                let keyFailed = 0, keyStale = 0;
                 for (const cb of returnBoxes.filter((c) => c.checked)) {
-                    try { await api.post('/access-media/' + cb.dataset.mid + '/return', cb.dataset.loan ? { loan_id: Number(cb.dataset.loan) } : {}); } catch (e) { keyFailed++; }
+                    try { await api.post('/access-media/' + cb.dataset.mid + '/return', cb.dataset.loan ? { loan_id: Number(cb.dataset.loan) } : {}); }
+                    // 409: genau diese Ausgabe ist nicht mehr offen (inzwischen zurückgenommen
+                    // oder neu ausgegeben). Da ist nichts nachzuholen, schon gar nicht an der
+                    // Ausgabe, die jetzt im Schlüsselbuch steht.
+                    catch (e) { if (e && e.status === 409) keyStale++; else keyFailed++; }
                 }
                 if (failed) toast(failed + (failed === 1 ? ' Foto' : ' Fotos') + ' nicht hochgeladen – an der Protokollzeile innerhalb von 24 Stunden nachreichen', 'warn');
                 else toast('Protokoll gespeichert' + (queue.length ? ' · ' + queue.length + (queue.length === 1 ? ' Foto' : ' Fotos') : ''), 'success');
                 if (keyFailed) toast('Zugangsmittel nicht zurückgenommen – im Schlüsselbuch nachholen', 'warn');
+                if (keyStale) toast('Ein Zugangsmittel war nicht mehr an diese Person ausgegeben und wurde nicht zurückgenommen. Im Schlüsselbuch steht der aktuelle Stand.', 'warn');
                 if (rerender) render();
             },
         });
