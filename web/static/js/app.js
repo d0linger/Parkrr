@@ -461,9 +461,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     // tauschte sie Text und Knöpfe aus, und ein Tipp auf ihren Knopf beantwortete
     // beide. Die zweite wartet deshalb, bis die erste beantwortet ist.
     let confirmTail = null;
+    // valid (in den Optionen): wird unmittelbar vor dem Öffnen gefragt. Musste die
+    // Rückfrage warten und gilt inzwischen nicht mehr (die Ansicht, zu der sie gehört,
+    // wurde ersetzt), erscheint sie nicht und gilt als abgelehnt.
     function confirmDialog(...args) {
-        const open = () => confirmNow(...args);
-        const mine = confirmTail ? confirmTail.then(open) : open();
+        const valid = args[3] && args[3].valid;
+        const open = () => (valid && !valid() ? false : confirmNow(...args));
+        const mine = confirmTail ? confirmTail.then(open) : Promise.resolve(open());
         confirmTail = mine;
         mine.then(() => { if (confirmTail === mine) confirmTail = null; });
         return mine;
@@ -576,10 +580,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             return res && typeof res.deletable === 'boolean' ? res : null;
         } finally { clearTimeout(timer); deleteCheckBusy = false; }
     }
-    const deleteBlocked = (title, who, reason) =>
-        confirmDialog(title, who + '\n\n' + reason, 'Verstanden', { tone: 'neutral', single: true });
-    async function deleteWithUndo(title, message, doDelete, onDone, node, { confirm = 'Löschen' } = {}) {
-        if (!await confirmDialog(title, message, confirm)) return;
+    const deleteBlocked = (title, who, reason, valid) =>
+        confirmDialog(title, who + '\n\n' + reason, 'Verstanden', { tone: 'neutral', single: true, valid });
+    async function deleteWithUndo(title, message, doDelete, onDone, node, { confirm = 'Löschen', valid = null } = {}) {
+        if (!await confirmDialog(title, message, confirm, { valid })) return;
         let cancelled = false;
         // "Person löschen?" -> "Person wird gelöscht …": der Hinweis sagt, WAS gerade geht.
         const what = /^(.+) (löschen|stornieren)\?$/.exec(title);
@@ -2764,9 +2768,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         // Die Vorschau braucht einen Moment. Wer inzwischen woanders war (auch wenn er
         // wieder hier ist: die Ansicht ist dann eine neue), bekommt keine Rückfrage mehr
         // zu der Ansicht, die er verlassen hat.
-        if (seq !== renderSeq) return false;
+        // Dieselbe Frage noch einmal, wenn die Rückfrage hinter einer anderen warten musste.
+        const sameView = () => seq === renderSeq;
+        if (!sameView()) return false;
         if (check && !check.deletable) {
-            await deleteBlocked('Person kann nicht gelöscht werden', `„${personName(p)}“`, check.reason || 'Der Server lehnt das Löschen ab.');
+            await deleteBlocked('Person kann nicht gelöscht werden', `„${personName(p)}“`, check.reason || 'Der Server lehnt das Löschen ab.', sameView);
             return false;
         }
         // Die Rückfrage nennt, WAS mitgeht: jedes Gefährt mit Bezeichnung und Kennzeichen.
@@ -2788,7 +2794,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             // weitergegangen ist, behält seine neue Ansicht samt Arbeit. Hier zählt die
             // Route, nicht die Ansicht von vorhin: wurde sie inzwischen neu aufgebaut, zeigte
             // sie den Eintrag sonst weiter, obwohl er gelöscht ist.
-            () => { if (location.hash !== here) return; if (leave && deleted) navigate('persons'); else render(); }, node);
+            () => { if (location.hash !== here) return; if (leave && deleted) navigate('persons'); else render(); }, node, { valid: sameView });
     }
 
     // DSGVO Art. 17, wenn Löschen nicht geht: sobald Rechnungen an einer Person
@@ -6702,13 +6708,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         const seq = renderSeq;
         const check = await deleteCheck('/vehicles/' + v.id, expect || {});
         if (check === 'busy') return;
-        if (seq !== renderSeq) return; // Ansicht verlassen oder neu aufgebaut: keine Rückfrage mehr
+        const sameView = () => seq === renderSeq; // auch noch, wenn die Rückfrage warten musste
+        if (!sameView()) return; // Ansicht verlassen oder neu aufgebaut: keine Rückfrage mehr
         if (check && !check.deletable) {
-            await deleteBlocked('Gefährt kann nicht gelöscht werden', who, check.reason || 'Der Server lehnt das Löschen ab.');
+            await deleteBlocked('Gefährt kann nicht gelöscht werden', who, check.reason || 'Der Server lehnt das Löschen ab.', sameView);
             return;
         }
         deleteWithUndo('Gefährt löschen?', who + ' wird gelöscht.',
-            () => api.del('/vehicles/' + v.id, expect), () => { if (location.hash === here) render(); }, node);
+            () => api.del('/vehicles/' + v.id, expect), () => { if (location.hash === here) render(); }, node, { valid: sameView });
     }
 
     // ---------- VEHICLE DETAIL ----------
