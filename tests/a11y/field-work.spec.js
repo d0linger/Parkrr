@@ -249,6 +249,16 @@ test('Übergabeprotokoll öffnet direkt von der Gefährtkarte', async ({ page })
   await expect(page.locator('#confirm-title')).toHaveText('Eingaben verwerfen?');
   await page.locator('#confirm-ok').click();
   await expect(dlg).toBeHidden();
+
+  // Ein Knopf, der nur eine Zeile anlegt, meldet kein Feld-Ereignis; auch er zählt.
+  await page.getByRole('button', { name: 'Übergabeprotokoll für ' + title, exact: true }).click();
+  await expect(page.locator('#modal-title')).toHaveText('Übergabeprotokoll');
+  await dlg.getByRole('button', { name: '+ Schaden' }).click();
+  await dlg.getByRole('button', { name: 'Schaden 1 entfernen' }).click();
+  await dlg.getByRole('button', { name: 'Schließen' }).click();
+  await expect(page.locator('#confirm-title')).toHaveText('Eingaben verwerfen?');
+  await page.locator('#confirm-ok').click();
+  await expect(dlg).toBeHidden();
 });
 
 test('Übergabeprotokoll speichert für die Person, für die es geöffnet wurde', async ({ page }) => {

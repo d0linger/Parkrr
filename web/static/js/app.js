@@ -649,6 +649,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                 setTimeout(() => { gesture = false; }, 0);
             };
             const markDirty = (e) => { if (!e || e.isTrusted || gesture) dirty = true; };
+            // Knöpfe im Formular ändern oft, was gespeichert würde, ohne dass ein Feld ein
+            // Ereignis meldet (Zeile entfernen, Gefährt hinzufügen, Schaden anlegen). Jeder
+            // echte Tipp auf einen Knopf im Formular zählt deshalb als Eingabe. Das ist
+            // bewusst zu weit gefasst: eine Rückfrage zu viel sieht man, eine verlorene
+            // Eingabe nicht.
+            const markPressed = (e) => { if (e.isTrusted && e.target.closest && e.target.closest('button')) dirty = true; };
             const markDrawn = (e) => { if (e.target && e.target.tagName === 'CANVAS') dirty = true; };
             // Eine Rückfrage zur Zeit. Ist die vorige schon zu, ihre Antwort aber noch
             // unterwegs (das close-Ereignis kommt einen Takt später), wartet die neue
@@ -804,6 +810,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                 body.removeEventListener('input', markDirty, true);
                 body.removeEventListener('change', markDirty, true);
                 body.removeEventListener('pointerdown', markDrawn);
+                body.removeEventListener('click', markPressed, true);
                 for (const type of ['click', 'keydown']) dlg.removeEventListener(type, onGesture, true);
                 if (dlg._canClose === mayClose) dlg._canClose = null; // nicht den Riegel eines Nachfolgers lösen
             };
@@ -924,6 +931,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             body.addEventListener('input', markDirty, true);
             body.addEventListener('change', markDirty, true);
             body.addEventListener('pointerdown', markDrawn);
+            body.addEventListener('click', markPressed, true);
             for (const type of ['click', 'keydown']) dlg.addEventListener(type, onGesture, true);
             // Accessibility: move focus into the dialog's first field.
             const firstField = Array.from(body.querySelectorAll('input, select, textarea, button'))

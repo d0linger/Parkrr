@@ -204,6 +204,27 @@ func TestDeleteVerifiesTheConfirmedScope(t *testing.T) {
 	if count(`SELECT count(*) FROM persons WHERE id=$1`, pid) != 1 {
 		t.Fatal("a person confirmed with another vehicle list must stay")
 	}
+	// A person without vehicles: the preview says so with an empty list, not with a
+	// missing field, so that the browser can ask for exactly "none".
+	var lone int64
+	if err := h.Pool.QueryRow(ctx, `INSERT INTO persons (first_name, last_name) VALUES ('Ohne', 'Gefährt') RETURNING id`).Scan(&lone); err != nil {
+		t.Fatalf("person: %v", err)
+	}
+	rec = callJSONRaw(h, h.PersonDeleteCheck, http.MethodPost, "/delete-check", strconv.FormatInt(lone, 10), `{}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"vehicles":[]`) {
+		t.Errorf("preview for a person without vehicles must carry an empty list: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET person_id=$1 WHERE id=$2`, lone, vid); err != nil {
+		t.Fatalf("move vehicle: %v", err)
+	}
+	rec = callJSONRaw(h, h.DeletePerson, http.MethodDelete, "/api/persons/x", strconv.FormatInt(lone, 10), `{"expect_vehicle_ids":[]}`)
+	if rec.Code != http.StatusConflict {
+		t.Errorf("a vehicle that arrived after an empty preview must stop the deletion: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET person_id=$1 WHERE id=$2`, pid, vid); err != nil {
+		t.Fatalf("move vehicle back: %v", err)
+	}
+
 	// The list the preview returns is the list the DELETE accepts.
 	got := runDeleteCheck(t, h.PersonDeleteCheck, pid)
 	if len(got.Vehicles) != 1 || got.Vehicles[0].ID != vid {

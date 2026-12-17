@@ -14,8 +14,12 @@ import (
 type deleteCheck struct {
 	Deletable bool   `json:"deletable"`
 	Reason    string `json:"reason,omitempty"`
-	// Vehicles lists what a person's deletion takes along (cascade).
-	Vehicles []deleteCheckVehicle `json:"vehicles,omitempty"`
+	// Vehicles lists what a person's deletion takes along (cascade). The person
+	// preview always sends a list, an empty one included: the browser returns it as
+	// expect_vehicle_ids, and "none" must be checked like any other set. A missing
+	// field would let a vehicle added in between go along unseen. The vehicle
+	// preview has no list and sends null.
+	Vehicles []deleteCheckVehicle `json:"vehicles"`
 }
 
 // deleteCheckVehicle carries the id so that the browser can send the confirmed
@@ -121,6 +125,9 @@ func (h *Handler) PersonDeleteCheck(w http.ResponseWriter, r *http.Request) {
 		}
 		return errDeleteCheckDone
 	})
+	if out.Vehicles == nil {
+		out.Vehicles = []deleteCheckVehicle{} // refused before the list was read
+	}
 	switch {
 	case errors.Is(err, errDeleteCheckDone):
 		out.Deletable = true
