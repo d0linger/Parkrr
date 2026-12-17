@@ -45,14 +45,15 @@ func (h *Handler) VehicleLabel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var label, plate, person, spot, hall string
+	var hallGeom, spotGeom []byte
 	err := h.Pool.QueryRow(r.Context(),
 		`SELECT v.label, v.license_plate, trim(p.first_name || ' ' || p.last_name),
-		        COALESCE(s.label, ''), COALESCE(hh.name, '')
+		        COALESCE(s.label, ''), COALESCE(hh.name, ''), hh.geometry, s.geometry
 		   FROM vehicles v
 		   JOIN persons p ON p.id = v.person_id
 		   LEFT JOIN spots s ON s.id = v.spot_id
 		   LEFT JOIN halls hh ON hh.id = s.hall_id
-		  WHERE v.id = $1`, id).Scan(&label, &plate, &person, &spot, &hall)
+		  WHERE v.id = $1`, id).Scan(&label, &plate, &person, &spot, &hall, &hallGeom, &spotGeom)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "vehicle not found")
@@ -60,6 +61,11 @@ func (h *Handler) VehicleLabel(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
+	}
+	// In a hall with numbered places the label names the place, not the spot's
+	// internal label.
+	if name := placeNameFor(hallGeom, spotGeom); name != "" {
+		spot = name
 	}
 
 	qrURI, err := qrDataURI(h.vehicleLink(r, id), 260)
@@ -125,7 +131,8 @@ func (h *Handler) HallLabels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var hallName string
-	if err := h.Pool.QueryRow(r.Context(), `SELECT name FROM halls WHERE id=$1`, id).Scan(&hallName); err != nil {
+	var hallGeom []byte
+	if err := h.Pool.QueryRow(r.Context(), `SELECT name, geometry FROM halls WHERE id=$1`, id).Scan(&hallName, &hallGeom); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "hall not found")
 			return
@@ -134,7 +141,7 @@ func (h *Handler) HallLabels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows, err := h.Pool.Query(r.Context(),
-		`SELECT v.id, v.label, v.license_plate, trim(p.first_name || ' ' || p.last_name), s.label
+		`SELECT v.id, v.label, v.license_plate, trim(p.first_name || ' ' || p.last_name), s.label, s.geometry
 		   FROM vehicles v
 		   JOIN persons p ON p.id = v.person_id
 		   JOIN spots s ON s.id = v.spot_id
@@ -150,9 +157,13 @@ func (h *Handler) HallLabels(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var vid int64
 		var label, plate, person, spot string
-		if err := rows.Scan(&vid, &label, &plate, &person, &spot); err != nil {
+		var spotGeom []byte
+		if err := rows.Scan(&vid, &label, &plate, &person, &spot, &spotGeom); err != nil {
 			serverError(w, r, "scan failed", err)
 			return
+		}
+		if name := placeNameFor(hallGeom, spotGeom); name != "" {
+			spot = name
 		}
 		qrURI, err := qrDataURI(h.vehicleLink(r, vid), 260)
 		if err != nil {

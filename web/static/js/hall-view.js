@@ -184,7 +184,7 @@ export function mountHallView(page, ctx) {
     function paintHead() {
         headActions.replaceChildren();
         if (canEdit && m.draft) headActions.append(el('span', { class: 'hv-chip hv-chip-warn', title: 'Ein Grundriss-Entwurf ist noch nicht übernommen' }, 'Entwurf: ' + (m.draft.by_name || 'offen')));
-        if (canEdit) headActions.append(el('button', { type: 'button', class: 'btn btn-sm hv-edit', onclick: () => app.openEditor(hallId) }, 'Grundriss bearbeiten'));
+        if (canEdit) headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-edit', onclick: () => app.openEditor(hallId) }, 'Grundriss bearbeiten'));
         if (canEdit) headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: hallSettings }, 'Abstand'));
         headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-classic', title: 'Zur bisherigen Planer-Ansicht wechseln', onclick: () => app.openClassic(hallId) }, 'Bisherige Ansicht'));
     }
@@ -334,7 +334,7 @@ export function mountHallView(page, ctx) {
                 fact('Person', s.personName ? el('a', { href: '#/persons/' + s.personId }, s.personName) : '–'),
                 fact('Maße', dims),
                 s.t ? fact('Gewicht', fmtM(s.t) + ' t') : null,
-                fact('Zeitraum', s.endDate ? (s.startDate ? app.fmtDate(s.startDate) + ' bis ' : 'bis ') + app.fmtDate(s.endDate) : (s.startDate ? 'seit ' + app.fmtDate(s.startDate) : 'offen'), d != null && d <= 14 ? 'is-due' : ''),
+                fact('Zeitraum', s.endDate ? (s.startDate ? app.fmtDate(s.startDate) + ' bis ' : 'bis ') + app.fmtDate(s.endDate) : (s.startDate ? (s.startDate > app.today() ? 'ab ' : 'seit ') + app.fmtDate(s.startDate) : 'offen'), d != null && d <= 14 ? 'is-due' : ''),
                 s.away ? fact('Zurzeit', 'kurz weg – der Platz ist gehalten') : null,
                 s.needsPower ? fact('Strom', 'wird gebraucht') : null));
         const acts = el('div', { class: 'hv-acts' });

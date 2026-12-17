@@ -422,7 +422,9 @@ export function bindPointer(svg, cam, hooks = {}) {
         if (!start) return;
         const cancelled = e.type === 'pointercancel';
         if (drag) { if (cancelled && drag.cancel) drag.cancel(); else drag.end(e, world(e)); }
-        else if (!moved && !cancelled && hooks.tap) hooks.tap(e, start.w);
+        // The press, not the release: with the pointer captured the release always
+        // targets the <svg>, and the press is what the user aimed at.
+        else if (!moved && !cancelled && hooks.tap) hooks.tap(start.e, start.w);
         svg.classList.remove('is-panning');
         drag = null; start = null; panning = false;
     };

@@ -1,0 +1,177 @@
+package handlers
+
+import (
+	"encoding/json"
+	"errors"
+	"html"
+	"math"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// A numbered place is a Stellplatz zone of the hall layout that carries a name
+// (geometry.excl[] with kind "stell" and "name"). Places are optional per hall:
+// a vehicle stands on the place its centre lies in, or on none.
+
+type hallPlace struct {
+	Name          string
+	X, Y, W, H, R float64
+}
+
+// hallPlaces reads the named places out of a hall geometry. Anything it does not
+// understand is skipped: the geometry belongs to the frontend.
+func hallPlaces(geometry []byte) []hallPlace {
+	var g struct {
+		Excl []struct {
+			Kind string  `json:"kind"`
+			Name string  `json:"name"`
+			X    float64 `json:"x"`
+			Y    float64 `json:"y"`
+			W    float64 `json:"w"`
+			H    float64 `json:"h"`
+			Rot  float64 `json:"rot"`
+		} `json:"excl"`
+	}
+	if json.Unmarshal(geometry, &g) != nil {
+		return nil
+	}
+	var out []hallPlace
+	for _, e := range g.Excl {
+		name := strings.TrimSpace(e.Name)
+		if e.Kind != "stell" || name == "" || e.W <= 0 || e.H <= 0 {
+			continue
+		}
+		out = append(out, hallPlace{Name: name, X: e.X, Y: e.Y, W: e.W, H: e.H, R: e.Rot})
+	}
+	sort.SliceStable(out, func(i, j int) bool { return naturalLess(out[i].Name, out[j].Name) })
+	return out
+}
+
+// contains reports whether the point lies in the place (a rectangle turned about its centre).
+func (p hallPlace) contains(x, y float64) bool {
+	cx, cy := p.X+p.W/2, p.Y+p.H/2
+	r := -p.R * math.Pi / 180
+	dx, dy := x-cx, y-cy
+	lx := dx*math.Cos(r) - dy*math.Sin(r)
+	ly := dx*math.Sin(r) + dy*math.Cos(r)
+	return math.Abs(lx) <= p.W/2+1e-9 && math.Abs(ly) <= p.H/2+1e-9
+}
+
+// placeNameFor is the name of the place a spot stands on, or "" when the hall has
+// no places or the spot stands outside all of them.
+func placeNameFor(hallGeometry, spotGeometry []byte) string {
+	places := hallPlaces(hallGeometry)
+	if len(places) == 0 {
+		return ""
+	}
+	var s struct {
+		X, Y, W, H *float64
+	}
+	if json.Unmarshal(spotGeometry, &s) != nil || s.X == nil || s.Y == nil || s.W == nil || s.H == nil {
+		return ""
+	}
+	cx, cy := *s.X+*s.W/2, *s.Y+*s.H/2
+	for _, p := range places {
+		if p.contains(cx, cy) {
+			return p.Name
+		}
+	}
+	return ""
+}
+
+// naturalLess orders "A2" before "A10": runs of digits compare as numbers.
+func naturalLess(a, b string) bool {
+	ra, rb := []rune(strings.ToLower(a)), []rune(strings.ToLower(b))
+	i, j := 0, 0
+	for i < len(ra) && j < len(rb) {
+		if unicode.IsDigit(ra[i]) && unicode.IsDigit(rb[j]) {
+			si, sj := i, j
+			for i < len(ra) && unicode.IsDigit(ra[i]) {
+				i++
+			}
+			for j < len(rb) && unicode.IsDigit(rb[j]) {
+				j++
+			}
+			na, _ := strconv.ParseUint(string(ra[si:i]), 10, 64)
+			nb, _ := strconv.ParseUint(string(rb[sj:j]), 10, 64)
+			if na != nb {
+				return na < nb
+			}
+			continue
+		}
+		if ra[i] != rb[j] {
+			return ra[i] < rb[j]
+		}
+		i++
+		j++
+	}
+	return len(ra)-i < len(rb)-j
+}
+
+// placeLink is the address a place sign's QR opens: the hall with that place shown.
+func (h *Handler) placeLink(r *http.Request, hallID int64, name string) string {
+	base := strings.TrimRight(h.PublicBaseURL, "/")
+	if base == "" {
+		scheme := "http"
+		if h.Auth != nil && h.Auth.RequestIsHTTPS(r) {
+			scheme = "https"
+		}
+		base = scheme + "://" + r.Host
+	}
+	return base + "/#/hall/" + strconv.FormatInt(hallID, 10) + "?ansicht=neu&platz=" + url.QueryEscape(name)
+}
+
+func fmtMetres(v float64) string {
+	return strings.Replace(strconv.FormatFloat(math.Round(v*10)/10, 'f', 1, 64), ".", ",", 1)
+}
+
+// HallPlaceLabels serves printable signs for the numbered places of a hall, one
+// per place or only the one named by ?platz=: GET /api/halls/{id}/place-labels.
+// The QR opens the hall with that place highlighted. Same tight CSP as the
+// vehicle labels, every field HTML-escaped.
+func (h *Handler) HallPlaceLabels(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	var hallName string
+	var geom []byte
+	if err := h.Pool.QueryRow(r.Context(), `SELECT name, geometry FROM halls WHERE id=$1`, id).Scan(&hallName, &geom); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "hall not found")
+			return
+		}
+		serverError(w, r, "query failed", err)
+		return
+	}
+	only := strings.TrimSpace(r.URL.Query().Get("platz"))
+	var cards strings.Builder
+	n := 0
+	for _, p := range hallPlaces(geom) {
+		if only != "" && p.Name != only {
+			continue
+		}
+		qrURI, err := qrDataURI(h.placeLink(r, id, p.Name), 260)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not render QR")
+			return
+		}
+		long, short := math.Max(p.W, p.H), math.Min(p.W, p.H)
+		cards.WriteString(labelCard("Platz "+html.EscapeString(p.Name), "", html.EscapeString(hallName),
+			fmtMetres(long)+" × "+fmtMetres(short)+" m", qrURI))
+		n++
+	}
+	if n == 0 {
+		writeError(w, http.StatusNotFound, "no such place")
+		return
+	}
+	setLabelHeaders(w)
+	_, _ = w.Write([]byte(renderLabelSheet(html.EscapeString(hallName), n, cards.String()))) // #nosec G705 -- inputs HTML-escaped above
+}

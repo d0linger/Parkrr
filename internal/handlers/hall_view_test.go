@@ -181,8 +181,8 @@ func TestHallDraftLifecycle(t *testing.T) {
 	call := func(hf http.HandlerFunc, method, body string) *httptest.ResponseRecorder {
 		return callJSONRaw(h, hf, method, "/api/halls/x/draft", id, body)
 	}
-	if c := call(h.GetHallDraft, http.MethodGet, "").Code; c != http.StatusNotFound {
-		t.Fatalf("no draft yet: %d", c)
+	if w := call(h.GetHallDraft, http.MethodGet, ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"geometry":null`) {
+		t.Fatalf("no draft yet: %d %s", w.Code, w.Body.String())
 	}
 	if c := call(h.SaveHallDraft, http.MethodPut, `{"geometry":{"Wm":20},"base_rev":0}`).Code; c != http.StatusOK {
 		t.Fatalf("save draft: %d", c)
@@ -239,8 +239,8 @@ func TestHallDraftLifecycle(t *testing.T) {
 	if c := call(h.DiscardHallDraft, http.MethodDelete, "").Code; c != http.StatusOK {
 		t.Fatalf("discard: %d", c)
 	}
-	if c := call(h.GetHallDraft, http.MethodGet, "").Code; c != http.StatusNotFound {
-		t.Fatalf("draft after discard: %d", c)
+	if w := call(h.GetHallDraft, http.MethodGet, ""); !strings.Contains(w.Body.String(), `"geometry":null`) {
+		t.Fatalf("draft after discard: %s", w.Body.String())
 	}
 	// Der Plan nennt den Halter eines Entwurfs und die Revision.
 	_ = call(h.SaveHallDraft, http.MethodPut, `{"geometry":{"Wm":41},"base_rev":2}`)

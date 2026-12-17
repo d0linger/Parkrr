@@ -228,7 +228,7 @@ type hallDraftInfo struct {
 }
 
 // GetHallDraft returns the draft geometry of a hall: GET /api/halls/{id}/draft.
-// 404 when there is none.
+// Without a draft the geometry is null.
 func (h *Handler) GetHallDraft(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
@@ -253,7 +253,8 @@ func (h *Handler) GetHallDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if geom == nil {
-		writeError(w, http.StatusNotFound, "no draft")
+		// No draft is the normal case, not an error: the editor asks on every open.
+		writeJSON(w, http.StatusOK, map[string]any{"geometry": nil, "rev": rev})
 		return
 	}
 	if by != nil {
@@ -320,12 +321,12 @@ func (h *Handler) SaveHallDraft(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "another user holds the draft of this hall", "by_name": holderName})
 		return
 	}
-	// base_rev is set when the draft starts (or is taken over) and then kept: it
-	// names the live layout the draft was derived from.
+	// base_rev names the live layout the editor had loaded when it wrote this. An
+	// editor that stays open keeps sending the revision it started from; one that
+	// was reopened after the live layout changed asked its user first.
 	if _, err := tx.Exec(ctx,
-		`UPDATE halls SET draft_geometry=$1, draft_by=$2, draft_by_name=$3, draft_at=now(),
-		        draft_base_rev = CASE WHEN draft_geometry IS NULL OR $5 THEN $4 ELSE draft_base_rev END
-		  WHERE id=$6`, geom, actorID, actorName, req.BaseRev, foreign, id); err != nil {
+		`UPDATE halls SET draft_geometry=$1, draft_by=$2, draft_by_name=$3, draft_at=now(), draft_base_rev=$4
+		  WHERE id=$5`, geom, actorID, actorName, req.BaseRev, id); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not save draft")
 		return
 	}
