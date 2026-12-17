@@ -221,3 +221,63 @@ test('scanner: without a detector the view says so and points to the camera app'
   await page.locator('.hv-scan-btn').click();
   await expect(page.locator('.toast')).toContainText('Kamera-App des Telefons');
 });
+
+// Bildschirmpunkt eines Planpunkts in Metern.
+const at = (page, x, y) => page.evaluate(([x, y]) => {
+  const g = document.querySelector('.hv-svg .pl-world').getAttribute('transform').match(/matrix\(([^)]+)\)/)[1].split(' ').map(Number);
+  const r = document.querySelector('.hv-svg').getBoundingClientRect();
+  return [r.left + x * g[0] + g[4], r.top + y * g[3] + g[5]];
+}, [x, y]);
+async function dragPx(page, p, q) {
+  await page.mouse.move(p[0], p[1]); await page.mouse.down();
+  await page.mouse.move((p[0] + q[0]) / 2, (p[1] + q[1]) / 2, { steps: 4 }); await page.mouse.move(q[0], q[1], { steps: 4 });
+  await page.mouse.up();
+}
+
+test('rotation handle: dragging it turns the vehicle in 15° steps and the angle is saved', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await expect(page.locator('.pl-rot-dot')).toHaveCount(1);
+  const dot = await page.locator('.pl-rot-dot').boundingBox();
+  const c = await at(page, 4, 2.1);
+  // Der Griff steht über der Mitte; 15° nach rechts ist die Richtung (sin 15°, −cos 15°).
+  await dragPx(page, [dot.x + dot.width / 2, dot.y + dot.height / 2], [c[0] + 120 * 0.2588, c[1] - 120 * 0.9659]);
+  await expect(page.locator('.hv-detail h3')).toHaveText('Demo Hobby umsetzen');
+  await expect(page.locator('.hv-mode-why')).toHaveText('Freie Fläche · 15°');
+  await page.locator('.hv-mode-ok').click();
+  await expect.poll(() => w.writes.length).toBe(1);
+  expect(w.writes[0]).toEqual(['move', 11, { geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 15, status: 'busy' } }]);
+});
+
+test('snap: dropped near a corner the vehicle lands flush on both edges', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  // Losgelassen 30 cm vor der rechten und 20 cm vor der oberen Kante.
+  await dragPx(page, await at(page, 4, 2.1), await at(page, 16.7, 1.3));
+  await expect(page.locator('.pl-ghost')).toHaveAttribute('transform', 'translate(17 1.1) rotate(0)');
+  await expect(page.locator('.hv-banner')).toHaveText('Hier ist frei.');
+  await page.locator('.hv-mode-ok').click();
+  await expect.poll(() => w.writes.length).toBe(1);
+  expect(w.writes[0][2].geometry).toMatchObject({ x: 14, y: 0, rot: 0 });
+});
+
+test('place all: free numbered places first, the rest packed, nothing lands in the lane', async ({ page }) => {
+  const w = world();
+  w.unplaced.push({ id: 4, label: 'Demo MG', type: 'PKW', person_id: 4, person_name: 'Demo Person 4', length_m: 4, width_m: 1.6, needs_power: false, end_date: null });
+  await open(page, w);
+  await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+  await page.locator('.hv-all').click();
+  const dlg = page.locator('dialog[open]').first();
+  await expect(dlg).toContainText('Alle 2 Gefährte passen in die Halle. Jedes behält einen Weg zur Fahrstraße.');
+  await dlg.getByRole('button', { name: 'Einstellen' }).click();
+  await expect.poll(() => w.writes.length).toBe(2);
+  expect(w.writes.map((x) => x[0])).toEqual(['place', 'place']);
+  // Der freie Platz A2 (9–16 × 8–11) nimmt das erste Gefährt mittig auf.
+  expect(w.writes[0][1]).toMatchObject({ vehicle_id: 3, geometry: { x: 10.4, y: 8.65, w: 4.2, h: 1.7, rot: 0 } });
+  const g = w.writes[1][1].geometry, hy = g.rot % 180 ? g.w / 2 : g.h / 2, cy = g.y + g.h / 2;
+  expect(cy + hy <= 5.001 || cy - hy >= 6.999).toBe(true);
+  await expect(page.locator('.pl-veh')).toHaveCount(4);
+  await expect(page.locator('.toast')).toContainText('2 Gefährte eingestellt');
+});

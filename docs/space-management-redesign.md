@@ -753,3 +753,12 @@ Phases 0 to 4 and a reduced phase 6 are implemented on branch `feat/hallenansich
 - **Minimum distance**: now stored per hall (`geometry.settings`). The previous planner reads it as its starting value; its own switch still changes only the open session.
 - **Not exercised with real data**: everything was tested on a demo database and with synthetic fixtures, not on the production halls.
 - **Roles**: the Hallendienst role may place, move and remove (same as before); only admin and editor reach the editor. Checked by the role matrix test for the routes, not by a browser session as Hallendienst.
+
+### 10.5 Changes after the first review (2026-12-17)
+
+- **Rotation**: a handle on the selected vehicle and on the ghost turns it in 15° steps (free with Alt), so diagonal positions are possible again.
+- **Snapping**: the footprint catches floor corners, wall faces, areas and neighbours (with the minimum distance when it is on); a catch that would make the position invalid is not taken.
+- **Screen size**: the hall view and the editor use the full window width; only a zoom the user chose is remembered, otherwise the plan fills the stage.
+- **Way out**: suggestions use the scoring and the exit-path check of the previous planner (`PG.suggestPlacements`, `PG.hasExitPath`) and never park in a vehicle that can leave today. A manual position without a way out, or one that parks someone in, is allowed but shown as a warning.
+- **Alle automatisch einstellen**: places all unplaced vehicles with the previous planner's packer (`PG.packRects`), free numbered places first; vehicles already placed are not moved. Re-arranging placed vehicles stays in the previous planner.
+- **Statistics**: free, occupied and excluded area, hall size and gate height at the bottom of the plan.

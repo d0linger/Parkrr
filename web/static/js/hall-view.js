@@ -8,7 +8,10 @@
 import {
     parseHall, layoutBounds, checkPlacement, wallBodies, places, placeOf, fitInZone, suggest, occupancy,
     inPower, hasPowerZones, heightOK, weightOK, centre, pointInBlock, quad, Camera, bindPointer, createRenderer, svgEl, r2, fmtM, STATUS, layoutOut,
+    exitContext, canExit, routeBlocks, magnet,
 } from './plan-core.js';
+// Sets window.PG: packing, way-out check and scored suggestions, shared with the previous planner.
+import './geometry.js';
 
 // What survives a rebuild of the route (the app re-renders after its own dialogs).
 const memo = new Map();
@@ -26,7 +29,7 @@ export function mountHallView(page, ctx) {
     const mem = memo.get(hallId) || {};
     let m = null, unplaced = [], halls = ctx.halls || [];
     let sel = mem.sel || null, mode = null, q = '', tab = mem.tab || 'plan', overlay = mem.overlay || 'belegung';
-    let conflicts = new Map(), placeHi = null, stale = null, alive = true, firstFit = true;
+    let conflicts = new Map(), placeHi = null, stale = null, alive = true, firstFit = true, wallsC = null, busyAll = false;
 
     // ---------- skeleton ----------
     page.innerHTML = '';
@@ -58,7 +61,8 @@ export function mountHallView(page, ctx) {
         el('button', { type: 'button', class: 'hv-ibtn', 'aria-label': 'Vergrößern', onclick: () => cam.zoomAt(cam.vw / 2, cam.vh / 2, 1.3) }, '+'),
         el('button', { type: 'button', class: 'hv-ibtn hv-fit', 'aria-label': 'Ganze Halle zeigen', title: 'Ganze Halle zeigen', onclick: () => fit() }, '⤢'));
     const legend = el('div', { class: 'hv-legend' });
-    const stage = el('div', { class: 'hv-stage' }, svg, el('div', { class: 'hv-tools' }, overlaySeg, zoomBox), legend, banner, offline);
+    const stats = el('div', { class: 'hv-stats', 'aria-label': 'Flächen dieser Halle' });
+    const stage = el('div', { class: 'hv-stage' }, svg, el('div', { class: 'hv-tools' }, overlaySeg, zoomBox), el('div', { class: 'hv-foot' }, legend, stats), banner, offline);
     const detail = el('aside', { class: 'hv-detail', 'aria-label': 'Auswahl' });
     detail.hidden = true;
     root.append(head, paneSwitch, el('div', { class: 'hv-body' }, side, stage, detail));
@@ -71,8 +75,9 @@ export function mountHallView(page, ctx) {
         labelMode: () => 'name',
         warn: (s) => conflicts.has(s.id),
     });
-    cam.onChange(() => { zoomLabel.textContent = cam.percent + ' %'; mem.cam = { k: cam.k, tx: cam.tx, ty: cam.ty, fitK: cam.fitK }; });
-    const pad = () => (isNarrow() ? { t: mode ? 104 : 56, r: 16, b: detail.hidden ? 56 : Math.min(window.innerHeight * 0.5, detail.offsetHeight + 16), l: 16 } : { t: 56, r: 24, b: 48, l: 24 });
+    // Only a zoom the user chose is remembered; otherwise the plan fills the stage again.
+    cam.onChange(() => { zoomLabel.textContent = cam.percent + ' %'; mem.cam = { k: cam.k, tx: cam.tx, ty: cam.ty, zoomed: Math.abs(cam.percent - 100) >= 1 }; if (m) renderMode(); });
+    const pad = () => (isNarrow() ? { t: mode ? 104 : 56, r: 16, b: detail.hidden ? 56 : Math.min(window.innerHeight * 0.5, detail.offsetHeight + 16), l: 16 } : { t: 60, r: 28, b: 60, l: 28 });
     const fit = () => { if (m) cam.fit(layoutBounds(m), pad()); };
     const spotBox = (b) => { const qd = quad(b), xs = qd.map((p) => p[0]), ys = qd.map((p) => p[1]); const x0 = Math.min(...xs), y0 = Math.min(...ys), x1 = Math.max(...xs), y1 = Math.max(...ys); return { x0, y0, x1, y1, w: x1 - x0, h: y1 - y0 }; };
     const ro = new ResizeObserver(() => {
@@ -80,7 +85,9 @@ export function mountHallView(page, ctx) {
         if (r.width < 2 || r.height < 2) return;
         const wasFit = firstFit || Math.abs(cam.percent - 100) < 1;
         cam.setViewport(r.width, r.height);
-        if (firstFit && mem.cam) { Object.assign(cam, mem.cam); cam.emit(); firstFit = false; } else if (wasFit) { fit(); firstFit = false; } else R.sync();
+        if (firstFit && mem.cam && mem.cam.zoomed && m) { cam.k = mem.cam.k; cam.tx = mem.cam.tx; cam.ty = mem.cam.ty; cam.fitScale(layoutBounds(m), pad()); cam.emit(); firstFit = false; }
+        else if (wasFit) { fit(); firstFit = false; }
+        else { if (m) cam.fitScale(layoutBounds(m), pad()); cam.emit(); }
         const focus = mode ? mode.cand : (sel && vehOf(sel));
         if (focus) cam.reveal(spotBox(focus), pad());
     });
@@ -91,10 +98,11 @@ export function mountHallView(page, ctx) {
             if (mode) {
                 const sg = ev.target.closest && ev.target.closest('[data-sugg]');
                 if (sg) { setCand(mode.sugg[Number(sg.dataset.sugg)]); return; }
-                if (ev.target.closest && ev.target.closest('[data-ghost]')) return;
+                if (ev.target.closest && ev.target.closest('[data-ghost],[data-rot]')) return;
                 setCand(snapCand({ ...mode.cand, x: w.x - mode.cand.w / 2, y: w.y - mode.cand.h / 2 }));
                 return;
             }
+            if (ev.target.closest && ev.target.closest('[data-rot]')) return;
             const hit = R.hit(ev.target);
             if (hit.spot) select(hit.spot.id);
             else if (hit.zone && hit.zone.kind === 'stell' && hit.zone.name) showPlace(hit.zone.name);
@@ -102,6 +110,20 @@ export function mountHallView(page, ctx) {
         },
         dragStart(ev, w) {
             if (!canAct) return null;
+            if (ev.target.closest && ev.target.closest('[data-rot]')) {
+                // The handle turns the vehicle about its centre: 15° steps, free with Alt.
+                if (!mode) { const s = vehOf(sel); if (!s) return null; startMove(s, true); }
+                const c = centre(mode.cand);
+                const done = () => { if (mode) { mode.light = false; mode.chk = null; renderMode(); } };
+                return {
+                    move(e2, w2) {
+                        let a = Math.atan2(w2.y - c.y, w2.x - c.x) * 180 / Math.PI + 90;
+                        if (!e2.altKey) a = Math.round(a / 15) * 15;
+                        setCand({ ...mode.cand, rot: ((Math.round(a) % 360) + 360) % 360 }, true);
+                    },
+                    end: done, cancel: done,
+                };
+            }
             const onGhost = mode && ev.target.closest && ev.target.closest('[data-ghost]');
             if (!mode) {
                 const hit = R.hit(ev.target);
@@ -111,8 +133,8 @@ export function mountHallView(page, ctx) {
             const off = { x: w.x - mode.cand.x, y: w.y - mode.cand.y };
             return {
                 move(e2, w2) { setCand(snapCand({ ...mode.cand, x: w2.x - off.x, y: w2.y - off.y }), true); },
-                end() { renderMode(); },
-                cancel() { renderMode(); },
+                end() { if (mode) { mode.light = false; mode.chk = null; renderMode(); } },
+                cancel() { if (mode) { mode.light = false; mode.chk = null; renderMode(); } },
             };
         },
     });
@@ -127,6 +149,8 @@ export function mountHallView(page, ctx) {
         m = parseHall(data, { catFoot: app.catFoot });
         unplaced = free || [];
         const walls = wallBodies(m);
+        wallsC = walls;
+        if (mode) { mode.chk = null; mode.free = null; mode.cx = exitContext(window.PG, m, walls); }
         conflicts = new Map();
         for (const s of m.spots) { const c = checkPlacement(m, s, s.id, walls); if (!c.ok) conflicts.set(s.id, c.text); }
         if (sel && !vehOf(sel)) sel = null;
@@ -177,6 +201,14 @@ export function mountHallView(page, ctx) {
         else if (occ.pct != null) parts.push(occ.pct + ' % der Fläche belegt');
         if (conflicts.size) parts.push(conflicts.size + (conflicts.size === 1 ? ' Konflikt' : ' Konflikte'));
         counts.textContent = parts.join(' · ');
+        const fx = m.floor.map((p) => p[0]), fy = m.floor.map((p) => p[1]);
+        const stat = (k, val) => el('span', { class: 'hv-stat' }, el('b', {}, val), ' ' + k);
+        stats.replaceChildren(
+            stat('frei', Math.round(Math.max(0, occ.net - occ.used)) + ' m²'),
+            stat('belegt' + (occ.pct != null ? ' · ' + occ.pct + ' %' : ''), Math.round(occ.used) + ' m²'),
+            stat('ausgenommen', Math.round(occ.floorArea - occ.net) + ' m²'),
+            stat('Halle', fmtM(Math.max(...fx) - Math.min(...fx)) + ' × ' + fmtM(Math.max(...fy) - Math.min(...fy)) + ' m'),
+            stat('Torhöhe', fmtM(m.tor) + ' m'));
         hallPick.hidden = halls.length < 2;
         hallPick.replaceChildren(...halls.map((h) => { const o = el('option', { value: String(h.id) }, h.name); if (h.id === hallId) o.selected = true; return o; }));
         paintHead(); paintPanes(); paintOverlay(); paintTabs(); paintList(); paintDetail(); paintPlanState(); paintOffline();
@@ -259,6 +291,7 @@ export function mountHallView(page, ctx) {
         } else if (tab === 'frei') {
             const rows = unplaced.filter((v) => !t || [v.label, v.person_name, v.type].some((x) => x && x.toLowerCase().includes(t)));
             if (!rows.length) empty(t ? 'Kein nicht platziertes Gefährt passt zu „' + q.trim() + '“.' : 'Alle Gefährte haben einen Stellplatz.');
+            if (canAct && !t && unplaced.length > 1) list.append(el('button', { type: 'button', class: 'btn btn-sm hv-all', title: 'Stellt alle nicht platzierten Gefährte so ein, dass jedes einen Weg zur Fahrstraße behält. Bereits platzierte bleiben stehen.', onclick: placeAll }, 'Alle automatisch einstellen'));
             for (const v of rows) {
                 const dim = v.length_m && v.width_m ? fmtM(v.length_m) + ' × ' + fmtM(v.width_m) + ' m' : 'Maße offen';
                 const row = el(canAct ? 'button' : 'div', { class: 'hv-row', 'data-veh': String(v.id) },
@@ -391,7 +424,13 @@ export function mountHallView(page, ctx) {
     // ---------- modes: einstellen, umsetzen, aus anderer Halle ----------
     const footOf = (v) => { const f = app.catFoot(v.type); return { w: v.length_m || f[0], h: v.width_m || f[1] }; };
     function snapCand(c) {
-        const out = { ...c, x: Math.round(c.x * 10) / 10, y: Math.round(c.y * 10) / 10 };
+        // Flush to walls, areas and neighbours first; an axis that catches nothing lands on
+        // a 5 cm raster. A catch that would make the position invalid is not taken.
+        const reach = Math.max(0.15, Math.min(0.6, 14 / cam.k));
+        const d = magnet(m, c, mode.selfId, wallsC, reach), rnd = (n) => Math.round(n * 20) / 20;
+        const at = (dx, dy) => ({ ...c, x: dx ? c.x + dx : rnd(c.x), y: dy ? c.y + dy : rnd(c.y) });
+        const tries = [[d.dx, d.dy], [d.dx, 0], [0, d.dy], [0, 0]].map(([dx, dy]) => at(dx, dy));
+        const out = tries.find((t) => checkPlacement(m, t, mode.selfId, wallsC).ok) || tries[0];
         // A named place pulls the vehicle in when it fits: that is what the number is for.
         const cc = centre(out), z = m.zones.find((x) => x.kind === 'stell' && x.name && pointInBlock(cc.x, cc.y, x));
         if (z) { const f = fitInZone(z, out.w, out.h); if (f.fits && places(m).list.find((p) => p.zone === z).spots.every((s) => s.id === mode.selfId)) return { ...out, x: f.x, y: f.y, rot: f.rot }; }
@@ -399,7 +438,8 @@ export function mountHallView(page, ctx) {
     }
     function enter(next) {
         mode = next;
-        mode.sugg = suggest(m, mode.cand.w, mode.cand.h, { limit: 4, needsPower: mode.needsPower, selfId: mode.selfId });
+        mode.cx = exitContext(window.PG, m, wallsC);
+        mode.sugg = suggest(m, mode.cand.w, mode.cand.h, { limit: 4, needsPower: mode.needsPower, selfId: mode.selfId, PG: window.PG, urgency: mode.urgency || 0 });
         if (!mode.keep && mode.sugg.length) mode.cand = { ...mode.cand, ...pick(mode.sugg[0]) };
         root.classList.add('in-mode');
         if (isNarrow()) setPane('plan');
@@ -414,27 +454,50 @@ export function mountHallView(page, ctx) {
         let keep = false;
         if (place) { const z = fitInZone(place.zone, f.w, f.h); cand = { ...cand, x: z.x, y: z.y, rot: z.rot }; keep = true; }
         sel = null; placeHi = null;
-        enter({ type: 'place', title: v.label + ' einstellen', veh: v, cand, keep, selfId: null, needsPower: !!v.needs_power, okLabel: 'Hier einstellen' });
+        enter({ type: 'place', title: v.label + ' einstellen', veh: v, cand, keep, selfId: null, needsPower: !!v.needs_power, urgency: urgencyOf(v.end_date), okLabel: 'Hier einstellen' });
     }
+    // 0 = stays long, 1 = is collected soon: early pick-ups go near the gate.
+    function urgencyOf(end) { const d = dueDays(end ? String(end).slice(0, 10) : null); return d == null || !Number.isFinite(d) ? 0 : Math.max(0, Math.min(1, 1 - (d - 30) / 150)); }
     function startMove(s, dragging = false) {
-        enter({ type: 'move', title: s.label + ' umsetzen', spot: s, cand: { x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot, noBuf: s.noBuf }, keep: true, selfId: s.id, needsPower: s.needsPower, okLabel: 'Hier abstellen', dragging });
+        enter({ type: 'move', urgency: urgencyOf(s.endDate), title: s.label + ' umsetzen', spot: s, cand: { x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot, noBuf: s.noBuf }, keep: true, selfId: s.id, needsPower: s.needsPower, okLabel: 'Hier abstellen', dragging });
     }
     function setCand(c, light = false) {
         if (!mode) return;
         mode.cand = { ...mode.cand, x: c.x, y: c.y, rot: c.rot == null ? mode.cand.rot : c.rot };
-        mode.touched = true;
+        mode.touched = true; mode.light = light; mode.chk = null;
         renderMode();
         if (!light) { paintModePanel(); cam.reveal(spotBox(mode.cand), pad()); }
     }
     function modeCheck() {
-        const c = checkPlacement(m, mode.cand, mode.selfId);
+        const c = checkPlacement(m, mode.cand, mode.selfId, wallsC);
         if (!c.ok) return c;
         const pz = m.zones.find((z) => z.kind === 'stell' && z.name && pointInBlock(centre(mode.cand).x, centre(mode.cand).y, z));
-        return { ok: true, place: pz ? pz.name : null, power: inPower(m, mode.cand) };
+        const res = { ok: true, place: pz ? pz.name : null, power: inPower(m, mode.cand) };
+        // Way out: allowed either way, but said. Skipped while the pointer is still dragging.
+        if (!mode.light && mode.cx && mode.cx.on) {
+            const others = m.spots.filter((s) => s.id !== mode.selfId), without = (s) => others.filter((o) => o !== s);
+            if (!canExit(mode.cx, mode.cand, others)) res.warn = 'von hier führt kein Weg zur Fahrstraße';
+            else {
+                if (!mode.free) mode.free = others.filter((s) => canExit(mode.cx, s, without(s)));
+                const shut = mode.free.filter((s) => !canExit(mode.cx, s, without(s).concat([mode.cand])));
+                if (shut.length) res.warn = (shut.length === 1 ? shut[0].label + ' wäre' : shut.length + ' Gefährte wären') + ' zugeparkt';
+            }
+        }
+        return res;
+    }
+    // Rotation handle above the short side's middle, a constant size on screen.
+    function knob(b) {
+        const c = centre(b), d = b.h / 2 + 26 / cam.k;
+        const g = svgEl('g', { class: 'pl-rot', 'data-rot': 1, transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (b.rot || 0) + ')' },
+            svgEl('line', { x1: 0, y1: -b.h / 2, x2: 0, y2: -d }),
+            svgEl('circle', { class: 'pl-rot-hit', cx: 0, cy: -d, r: 20 / cam.k }),
+            svgEl('circle', { class: 'pl-rot-dot', cx: 0, cy: -d, r: 8 / cam.k }));
+        const t = svgEl('title'); t.textContent = 'Drehen (15°-Schritte, frei mit Alt)'; g.append(t);
+        return g;
     }
     function renderMode() {
         R.overlay.replaceChildren();
-        if (!mode) return;
+        if (!mode) { const s = canAct && sel ? vehOf(sel) : null; if (s) R.overlay.append(knob(s)); return; }
         mode.sugg.forEach((sg, i) => {
             const c = centre({ ...mode.cand, x: sg.x, y: sg.y });
             const g = svgEl('g', { class: 'pl-sugg', 'data-sugg': i, transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (sg.rot || 0) + ')' },
@@ -443,30 +506,32 @@ export function mountHallView(page, ctx) {
             t.textContent = String(i + 1);
             R.overlay.append(g, t);
         });
-        const chk = modeCheck(), c = centre(mode.cand);
-        R.overlay.append(svgEl('g', { class: 'pl-ghost ' + (chk.ok ? 'ok' : 'bad'), 'data-ghost': 1, transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (mode.cand.rot || 0) + ')' },
+        const chk = mode.chk || (mode.chk = modeCheck()), c = centre(mode.cand);
+        const tone = chk.ok ? (chk.warn ? 'warn' : 'ok') : 'bad';
+        R.overlay.append(svgEl('g', { class: 'pl-ghost ' + tone, 'data-ghost': 1, transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (mode.cand.rot || 0) + ')' },
             svgEl('rect', { x: -mode.cand.w / 2, y: -mode.cand.h / 2, width: mode.cand.w, height: mode.cand.h, rx: 0.2 }),
-            svgEl('path', { d: 'M' + (-mode.cand.w / 2 + 0.15) + ' 0l0.35 -0.3v0.6z', class: 'pl-ghost-front' })));
+            svgEl('path', { d: 'M' + (-mode.cand.w / 2 + 0.15) + ' 0l0.35 -0.3v0.6z', class: 'pl-ghost-front' })), knob(mode.cand));
         banner.hidden = false;
-        banner.className = 'hv-banner ' + (chk.ok ? 'ok' : 'bad');
-        banner.textContent = chk.ok ? (chk.place ? 'Platz ' + chk.place + ' ist frei.' : 'Hier ist frei.') : 'Hier geht es nicht: ' + chk.text + '.';
+        banner.className = 'hv-banner ' + tone;
+        banner.textContent = chk.ok ? (chk.place ? 'Platz ' + chk.place + ' ist frei' : 'Hier ist frei') + (chk.warn ? ', aber ' + chk.warn + '.' : '.') : 'Hier geht es nicht: ' + chk.text + '.';
         const ok = detail.querySelector('.hv-mode-ok');
         if (ok) ok.disabled = !chk.ok;
         const why = detail.querySelector('.hv-mode-why');
-        if (why) { why.textContent = chk.ok ? (chk.place ? 'Platz ' + chk.place : 'Freie Fläche') + (mode.needsPower && hasPowerZones(m) ? (chk.power ? ' · mit Strom' : ' · ohne Strom') : '') : 'Nicht möglich: ' + chk.text; why.className = 'hv-mode-why ' + (chk.ok ? 'ok' : 'bad'); }
+        const turn = Math.round(mode.cand.rot || 0) % 90 ? ' · ' + Math.round(mode.cand.rot) + '°' : '';
+        if (why) { why.textContent = chk.ok ? (chk.place ? 'Platz ' + chk.place : 'Freie Fläche') + (mode.needsPower && hasPowerZones(m) ? (chk.power ? ' · mit Strom' : ' · ohne Strom') : '') + turn + (chk.warn ? ' · Achtung: ' + chk.warn : '') : 'Nicht möglich: ' + chk.text; why.className = 'hv-mode-why ' + tone; }
     }
     function paintModePanel() {
         detail.replaceChildren();
         detail.hidden = false;
         const sugg = el('div', { class: 'hv-sugg' });
         if (mode.sugg.length) mode.sugg.forEach((sg, i) => sugg.append(el('button', { type: 'button', class: 'hv-sugg-btn', 'aria-label': 'Vorschlag ' + (i + 1) + (sg.place ? ', Platz ' + sg.place : '') + (sg.power ? ', mit Strom' : ''), onclick: () => setCand(pick(sg)) },
-            el('span', { class: 'hv-sugg-no' }, String(i + 1)), el('span', { class: 'hv-sugg-txt' }, sg.place ? 'Platz ' + sg.place : 'Freie Fläche'), sg.power ? el('span', { class: 'hv-chip hv-chip-ok' }, 'Strom') : null)));
-        else sugg.append(el('p', { class: 'hv-note' }, 'Kein freier Vorschlag für diese Größe. Stelle auf dem Plan antippen.'));
+            el('span', { class: 'hv-sugg-no' }, String(i + 1)), el('span', { class: 'hv-sugg-txt' }, sg.place ? 'Platz ' + sg.place : ((sg.reasons || []).filter((r) => r !== 'Strom').join(' · ') || 'Freie Fläche')), sg.power ? el('span', { class: 'hv-chip hv-chip-ok' }, 'Strom') : null)));
+        else sugg.append(el('p', { class: 'hv-note' }, mode.cx && mode.cx.on ? 'Kein freier Vorschlag mit Weg zur Fahrstraße für diese Größe. Stelle auf dem Plan antippen.' : 'Kein freier Vorschlag für diese Größe. Stelle auf dem Plan antippen.'));
         detail.append(
             el('div', { class: 'hv-d-head' }, el('div', { class: 'hv-d-title' }, el('h3', {}, mode.title), el('p', {}, fmtM(mode.cand.w) + ' × ' + fmtM(mode.cand.h) + ' m' + (mode.from ? ' · aus ' + mode.from : '')))),
             el('p', { class: 'hv-mode-why' }),
             el('span', { class: 'hv-d-lab' }, 'Vorschläge'), sugg,
-            el('p', { class: 'hv-note hv-mode-hint' }, 'Oder die Stelle auf dem Plan antippen und das Gefährt dorthin ziehen.'),
+            el('p', { class: 'hv-note hv-mode-hint' }, 'Oder die Stelle auf dem Plan antippen und das Gefährt dorthin ziehen. Es rastet an Wänden und Nachbarn ein; der runde Griff dreht es, auch schräg.'),
             el('div', { class: 'hv-acts' },
                 btn(mode.okLabel, confirmMode, 'btn-primary hv-mode-ok'),
                 btn('Drehen', () => setCand({ ...mode.cand, rot: ((mode.cand.rot || 0) + 90) % 360 }), 'hv-mode-rot'),
@@ -493,6 +558,62 @@ export function mountHallView(page, ctx) {
             const res = await act(() => api.post('/spots/' + md.spotId + '/move', { hall_id: hallId, geometry: { ...geom, status: s.status, noBuf: s.noBuf || undefined } }), s.label + ' steht jetzt in ' + m.name);
             if (res && res.id) select(res.id);
         }
+    }
+
+    // ---------- alle einstellen ----------
+    // Places every unplaced vehicle at once: free numbered places first, then the packer
+    // of the previous planner, which keeps a way out for every vehicle, the ones already
+    // standing included. Vehicles already on the plan are not moved.
+    async function placeAll() {
+        const PG = window.PG;
+        if (!PG || busyAll || mode || !unplaced.length) return;
+        busyAll = true;
+        try {
+            const walls = wallsC, cx = exitContext(PG, m, walls), pad = m.settings.buffer ? m.settings.bufferM : 0.3;
+            const rect = (s) => ({ x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot || 0 });
+            const sim = { ...m, spots: m.spots.slice() }, plan = [];
+            const take = (v, g) => { plan.push({ v, g }); sim.spots.push({ id: 'new' + v.id, label: v.label, ...g }); };
+            let rest = unplaced.map((v) => ({ v, f: footOf(v) }));
+            for (const p of places(m).list) {
+                if (p.spots.length) continue;
+                const i = rest.findIndex((it) => { const f = fitInZone(p.zone, it.f.w, it.f.h); return f.fits && checkPlacement(sim, { x: f.x, y: f.y, w: f.w, h: f.h, rot: f.rot }, null, walls).ok; });
+                if (i < 0) continue;
+                const it = rest.splice(i, 1)[0], f = fitInZone(p.zone, it.f.w, it.f.h);
+                take(it.v, { x: f.x, y: f.y, w: r2(f.w), h: r2(f.h), rot: f.rot });
+            }
+            if (rest.length) {
+                const grown = (s) => ({ x: s.x - pad, y: s.y - pad, w: s.w + 2 * pad, h: s.h + 2 * pad, rot: s.rot || 0 });
+                const hard = routeBlocks(m, walls).concat(m.zones.filter((z) => z.kind === 'lane' || z.kind === 'maint' || z.kind === 'exit' || z.kind === 'gate' || z.kind === 'door' || z.kind === 'window').map(rect), sim.spots.map(grown));
+                const res = PG.packRects(rest.map((it) => ({ id: it.v.id, w: it.f.w, h: it.f.h })), hard, cx.bounds, m.floor,
+                    { margin: pad, gap: pad, gates: cx.targets, routeObstacles: cx.blocks, allowBlocking: !cx.on, driveways: m.zones.filter((z) => z.kind === 'lane').map(rect), preplaced: sim.spots.map(rect) });
+                const by = new Map(res.placements.map((p) => [p.id, p]));
+                for (const it of rest) {
+                    const p = by.get(it.v.id);
+                    if (!p || !p.ok) continue;
+                    const g = { x: r2(p.x), y: r2(p.y), w: r2(it.f.w), h: r2(it.f.h), rot: Math.round(p.rot || 0) };
+                    if (checkPlacement(sim, g, null, walls).ok) take(it.v, g);
+                }
+            }
+            if (!plan.length) { toast(cx.on ? 'Für kein Gefährt ist ein Platz mit Weg zur Fahrstraße frei.' : 'Für kein Gefährt ist ein Platz frei.', 'error'); return; }
+            const all = unplaced.length, n = plan.length;
+            const msg = (n === all ? (n === 1 ? 'Das Gefährt passt' : 'Alle ' + n + ' Gefährte passen') : n + ' von ' + all + ' Gefährten passen') + ' in die Halle.'
+                + (cx.on ? ' Jedes behält einen Weg zur Fahrstraße.' : ' Diese Halle hat keine Fahrstraße und kein Tor; ein Weg hinaus wird deshalb nicht geprüft.')
+                + ' Bereits platzierte Gefährte bleiben stehen.' + (n < all ? ' Die übrigen bleiben unter „Nicht platziert“.' : '');
+            if (!(await app.confirmDialog('Alle automatisch einstellen', msg, 'Einstellen'))) return;
+            const made = [];
+            let failed = 0;
+            for (const { v, g } of plan) {
+                try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' } }); if (r && r.id) made.push(r.id); }
+                catch (err) { failed++; }
+            }
+            await refresh({ quiet: true });
+            tab = 'plan'; paintTabs(); paintList();
+            if (failed) toast(failed + (failed === 1 ? ' Gefährt konnte' : ' Gefährte konnten') + ' nicht gespeichert werden', 'error');
+            if (made.length) app.toastAction(made.length + (made.length === 1 ? ' Gefährt eingestellt' : ' Gefährte eingestellt'), 'Rückgängig', async () => {
+                for (const id of made) { try { await api.del('/spots/' + id); } catch (err) { /* already gone */ } }
+                await refresh({ quiet: true });
+            }, 9000);
+        } finally { busyAll = false; }
     }
 
     // ---------- actions ----------
@@ -627,7 +748,7 @@ export function mountHallView(page, ctx) {
         else if (e.key === '+' || e.key === '=') cam.zoomAt(cam.vw / 2, cam.vh / 2, 1.3);
         else if (e.key === '-') cam.zoomAt(cam.vw / 2, cam.vh / 2, 1 / 1.3);
         else if (e.key === '0') fit();
-        else if (mode && (e.key === 'r' || e.key === 'R')) setCand({ ...mode.cand, rot: ((mode.cand.rot || 0) + 90) % 360 });
+        else if (mode && (e.key === 'r' || e.key === 'R')) setCand({ ...mode.cand, rot: ((mode.cand.rot || 0) + (e.shiftKey ? 15 : 90)) % 360 });
         else if (mode && e.key === 'Enter') confirmMode();
         else if (mode && e.key.startsWith('Arrow')) { e.preventDefault(); const st = e.shiftKey ? 0.5 : 0.1, d = { ArrowLeft: [-st, 0], ArrowRight: [st, 0], ArrowUp: [0, -st], ArrowDown: [0, st] }[e.key]; setCand({ ...mode.cand, x: r2(mode.cand.x + d[0]), y: r2(mode.cand.y + d[1]) }); }
     };

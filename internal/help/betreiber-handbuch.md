@@ -599,6 +599,17 @@ umgeschaltet wird je Browser:
   einstellen“. Rot heißt: hier geht es nicht, der Grund steht dabei.
 - **Umsetzen:** Gefährt antippen, „Umsetzen“. Gespeichert wird erst mit „Hier
   abstellen“; danach gibt es einige Sekunden „Rückgängig“.
+- **Drehen und Einrasten:** das gewählte Gefährt direkt ziehen; es rastet bündig an
+  Wänden, Flächen und Nachbarn ein (mit Mindestabstand, wenn er eingeschaltet ist).
+  Der runde Griff dreht es in 15°-Schritten, mit Alt frei; „Drehen“ dreht um 90°.
+- **Weg zur Fahrstraße:** Vorschläge nennen nur Stellen, von denen ein Weg zur
+  Fahrstraße oder zum Tor führt und die niemanden zuparken. Von Hand geht jede freie
+  Stelle; fehlt der Weg oder wird jemand zugeparkt, steht das als Warnung dabei.
+- **Alle automatisch einstellen** (Reiter „Nicht platziert“, ab zwei Gefährten):
+  füllt zuerst freie nummerierte Plätze, ordnet den Rest so an, dass jedes Gefährt
+  einen Weg zur Fahrstraße behält. Bereits platzierte bleiben stehen. Mit „Rückgängig“.
+- **Zahlen:** unten rechts im Plan freie, belegte und ausgenommene Fläche,
+  Hallenmaße und Torhöhe.
 - **Einfärbung:** „Strom“ zeigt, wer Strom braucht und ohne steht; „Abholung“, wessen
   Mietende in 14 Tagen liegt oder überfällig ist.
 - **Nummerierte Plätze:** im Grundriss-Editor mit dem Werkzeug „Plätze“ (P) ein

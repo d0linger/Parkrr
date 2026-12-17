@@ -288,9 +288,83 @@ export function fitInZone(z, L, W) {
     return { x: r2(c.x - w / 2), y: r2(c.y - h / 2), w, h, rot, fits };
 }
 
-// Free positions for a footprint L×W: free places first, then a row scan of the
-// floor in half-metre steps, both orientations. Returns at most `limit` entries.
-export function suggest(m, L, W, { limit = 4, needsPower = false, selfId = null } = {}) {
+// ---------- way out ----------
+// A vehicle must be able to reach a Fahrstraße, an emergency exit area, a gate or a
+// door. These helpers describe the hall for PG.hasExitPath (geometry.js), the same
+// routine the previous planner uses, so both views judge "zugeparkt" alike.
+const aabbOf = (b) => { const q = quad(b), xs = q.map((p) => p[0]), ys = q.map((p) => p[1]); const x0 = Math.min(...xs), y0 = Math.min(...ys), x1 = Math.max(...xs), y1 = Math.max(...ys); return { x0, y0, x1, y1, w: x1 - x0, h: y1 - y0 }; };
+export function exitTargets(m, walls = null) {
+    const out = m.zones.filter((z) => z.kind === 'lane' || z.kind === 'exit').map((z) => ({ x: z.x, y: z.y, w: z.w, h: z.h, rot: z.rot || 0 }));
+    for (const w of walls || wallBodies(m)) {
+        const ang = Math.atan2(w.uy, w.ux) * 180 / Math.PI;
+        for (const sp of w.spans) {
+            if (sp.op.kind !== 'gate' && sp.op.kind !== 'door') continue;
+            const cx = w.ax + w.ux * w.len * sp.op.c, cy = w.ay + w.uy * w.len * sp.op.c, gh = 2 * w.h + 0.8;
+            out.push({ x: cx - sp.op.w / 2, y: cy - gh / 2, w: sp.op.w, h: gh, rot: ang });
+        }
+    }
+    return out;
+}
+// What a vehicle cannot drive through: wall pieces between gates and doors, and columns.
+// Fahrstraße, Wartung and markings are drivable.
+export function routeBlocks(m, walls = null) {
+    const out = [];
+    for (const w of walls || wallBodies(m)) {
+        const ang = Math.atan2(w.uy, w.ux) * 180 / Math.PI;
+        let from = -w.h;
+        const piece = (a, b) => { if (b - a < 0.02) return; const mid = (a + b) / 2, cx = w.ax + w.ux * mid, cy = w.ay + w.uy * mid; out.push({ x: cx - (b - a) / 2, y: cy - w.h, w: b - a, h: 2 * w.h, rot: ang }); };
+        for (const sp of w.spans) {
+            if (sp.op.kind !== 'gate' && sp.op.kind !== 'door') continue;
+            piece(from, sp.lo * w.len); from = sp.hi * w.len;
+        }
+        piece(from, w.len + w.h);
+    }
+    for (const z of m.zones) if (zoneDef(z.kind).solid) out.push({ x: z.x, y: z.y, w: z.w, h: z.h, rot: z.rot || 0 });
+    return out;
+}
+// Everything the exit check needs, built once per plan.
+export function exitContext(PG, m, walls = null) {
+    const wb = walls || wallBodies(m), targets = exitTargets(m, wb), b = layoutBounds({ ...m, spots: [] });
+    return { PG, targets, blocks: routeBlocks(m, wb), bounds: { minX: b.x0, minY: b.y0, maxX: b.x1, maxY: b.y1 }, on: !!PG && targets.length > 0 && !m.settings.allowBlocking };
+}
+const footRect = (s) => ({ x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot || 0 });
+// Can `foot` drive out when `others` stand where they stand?
+export function canExit(cx, foot, others) {
+    if (!cx.on) return true;
+    return cx.PG.hasExitPath(footRect(foot), cx.blocks.concat(others.map(footRect)), cx.targets, cx.bounds, { clearance: Math.min(foot.w, foot.h) / 2 + 0.15, exitTol: 0.5 });
+}
+
+// Pull a footprint flush to what is near: floor corners, wall faces, areas and other
+// vehicles (with the minimum distance, where it applies). `reach` is in metres.
+// Returns the shift { dx, dy }; an axis without a catch stays 0.
+export function magnet(m, cand, selfId, walls, reach) {
+    const a = aabbOf(cand), xs = [], ys = [];
+    m.floor.forEach(([x, y]) => { xs.push(x); ys.push(y); });
+    for (const w of walls || wallBodies(m)) {
+        const bx = w.quad.map((p) => p[0]), by = w.quad.map((p) => p[1]);
+        if (Math.abs(w.uy) < 0.02) ys.push(Math.min(...by), Math.max(...by));
+        else if (Math.abs(w.ux) < 0.02) xs.push(Math.min(...bx), Math.max(...bx));
+    }
+    for (const z of m.zones) { const b = aabbOf(z); xs.push(b.x0, b.x1); ys.push(b.y0, b.y1); }
+    for (const s of m.spots) {
+        if (s.id === selfId) continue;
+        const b = aabbOf(s), gap = m.settings.buffer && !cand.noBuf && !s.noBuf ? m.settings.bufferM : 0;
+        xs.push(b.x0, b.x1); ys.push(b.y0, b.y1);
+        if (gap) { xs.push(b.x0 - gap, b.x1 + gap); ys.push(b.y0 - gap, b.y1 + gap); }
+    }
+    const axis = (lo, hi, coords) => {
+        let best = 0, bd = reach + 1e-9;
+        for (const c of coords) { const dl = Math.abs(lo - c); if (dl < bd) { bd = dl; best = c - lo; } const dh = Math.abs(hi - c); if (dh < bd) { bd = dh; best = c - hi; } }
+        return bd <= reach ? best : 0;
+    };
+    return { dx: axis(a.x0, a.x1, xs), dy: axis(a.y0, a.y1, ys) };
+}
+
+// Free positions for a footprint L×W: free places first, then the best free
+// positions on the floor. With `PG` (geometry.js) these are scored as in the previous
+// planner (close to a wall or neighbour, power, near the gate for an early pick-up)
+// and only positions with a way out are offered. Returns at most `limit` entries.
+export function suggest(m, L, W, { limit = 4, needsPower = false, selfId = null, PG = null, urgency = 0 } = {}) {
     const walls = wallBodies(m), out = [];
     const pl = places(m);
     for (const p of pl.list) {
@@ -301,7 +375,20 @@ export function suggest(m, L, W, { limit = 4, needsPower = false, selfId = null 
         if (!checkPlacement(m, cand, selfId, walls).ok) continue;
         out.push({ ...cand, place: p.name, power: inPower(m, cand) });
     }
-    if (out.length < limit) {
+    if (out.length < limit && PG) {
+        const cx = exitContext(PG, m, walls), others = m.spots.filter((s) => s.id !== selfId);
+        const taken = out.map((f) => quad(f));
+        // A suggestion must not park anyone in who can drive out today.
+        const without = (s) => others.filter((o) => o !== s);
+        const free = cx.on ? others.filter((s) => canExit(cx, s, without(s))) : [];
+        const found = PG.suggestPlacements({ w: L, h: W }, {
+            bounds: cx.bounds, step: 0.5,
+            valid: (c) => checkPlacement(m, c, selfId, walls).ok && !taken.some((t) => quadsOverlap(t, quad(c))),
+            exitOK: cx.on ? (c) => canExit(cx, c, others) && free.every((s) => canExit(cx, s, without(s).concat([c]))) : null,
+            needsPower, powerZones: m.zones.filter((z) => z.kind === 'power'), gates: cx.targets, urgency, limit: limit - out.length,
+        });
+        out.push(...found.map((f) => ({ x: f.x, y: f.y, w: f.w, h: f.h, rot: f.rot, place: null, power: inPower(m, f), reasons: f.reasons || [] })));
+    } else if (out.length < limit) {
         const b = layoutBounds({ ...m, spots: [] }), step = 0.5, found = [];
         const scan = (w, h, rot) => {
             for (let y = b.y0; y + h <= b.y1 + 1e-6 && found.length < 40; y += step) {
@@ -339,11 +426,18 @@ export class Camera {
     toWorld(sx, sy) { return { x: (sx - this.tx) / this.k, y: (sy - this.ty) / this.k }; }
     toScreen(x, y) { return { x: x * this.k + this.tx, y: y * this.k + this.ty }; }
     // Show a world box with a margin (px); pad may be {t,r,b,l} for covered edges (sheet, bars).
+    // The scale at which a world box fills the viewport; remembered as 100 %.
+    fitScale(b, pad = 24) {
+        const p = typeof pad === 'number' ? { t: pad, r: pad, b: pad, l: pad } : pad;
+        const aw = Math.max(40, this.vw - p.l - p.r), ah = Math.max(40, this.vh - p.t - p.b);
+        this.fitK = Math.max(this.minK, Math.min(this.maxK, Math.min(aw / Math.max(b.w, 0.5), ah / Math.max(b.h, 0.5))));
+        return this.fitK;
+    }
     fit(b, pad = 24) {
         const p = typeof pad === 'number' ? { t: pad, r: pad, b: pad, l: pad } : pad;
         const aw = Math.max(40, this.vw - p.l - p.r), ah = Math.max(40, this.vh - p.t - p.b);
-        const k = Math.max(this.minK, Math.min(this.maxK, Math.min(aw / Math.max(b.w, 0.5), ah / Math.max(b.h, 0.5))));
-        this.k = k; this.fitK = k;
+        const k = this.fitScale(b, pad);
+        this.k = k;
         this.tx = p.l + (aw - b.w * k) / 2 - b.x0 * k; this.ty = p.t + (ah - b.h * k) / 2 - b.y0 * k;
         this.emit();
     }
