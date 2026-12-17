@@ -557,12 +557,19 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         // Die Frist bricht die Anfrage ab, statt nur nicht länger zu warten: der Server
         // beendet damit auch die Transaktion und gibt ihre Sperren frei. (Er setzt sich
         // dieselbe Frist selbst, falls der Abbruch ihn nicht erreicht.)
+        // Die Frist gilt außerdem für alles, was nach der Antwort noch folgt (bei einer
+        // abgelaufenen Sitzung etwa das Abmelden): auch dann geht es nach vier Sekunden
+        // ohne Vorschau weiter.
         const abort = new AbortController();
-        const timer = setTimeout(() => abort.abort(), 4000);
+        let timer;
+        const deadline = new Promise((resolve) => { timer = setTimeout(() => { abort.abort(); resolve(null); }, 4000); });
         try {
-            const res = await api.request('POST', path + '/delete-check', expect, {}, false, abort.signal);
+            const res = await Promise.race([
+                api.request('POST', path + '/delete-check', expect, {}, false, abort.signal).catch(() => null),
+                deadline,
+            ]);
             return res && typeof res.deletable === 'boolean' ? res : null;
-        } catch { return null; } finally { clearTimeout(timer); deleteCheckBusy = false; }
+        } finally { clearTimeout(timer); deleteCheckBusy = false; }
     }
     const deleteBlocked = (title, who, reason) =>
         confirmDialog(title, who + '\n\n' + reason, 'Verstanden', { tone: 'neutral', single: true });
@@ -2748,6 +2755,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         let deleted = false;
         const check = await deleteCheck('/persons/' + p.id);
         if (check === 'busy') return false;
+        // Die Vorschau braucht einen Moment. Wer inzwischen woanders ist, bekommt keine
+        // Rückfrage mehr zu einer Ansicht, die er verlassen hat.
+        if (location.hash !== here) return false;
         if (check && !check.deletable) {
             await deleteBlocked('Person kann nicht gelöscht werden', `„${personName(p)}“`, check.reason || 'Der Server lehnt das Löschen ab.');
             return false;
@@ -2764,7 +2774,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         return deleteWithUndo('Person löschen?', message,
             // Der Server löscht nur, solange genau die gezeigten Gefährte dazugehören.
             async () => { await api.del('/persons/' + p.id, list ? { expect_vehicle_ids: list.map((v) => v.id) } : undefined); deleted = true; },
-            () => { if (leave && deleted && location.hash === here) navigate('persons'); else render(); }, node);
+            // Neu aufgebaut wird nur die Ansicht, in der gelöscht wurde: wer während des
+            // Rückgängig-Fensters weitergegangen ist, behält seine neue Ansicht samt Arbeit.
+            () => { if (location.hash !== here) return; if (leave && deleted) navigate('persons'); else render(); }, node);
     }
 
     // DSGVO Art. 17, wenn Löschen nicht geht: sobald Rechnungen an einer Person
@@ -6674,14 +6686,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         const who = `„${v.label || v.license_plate || v.category_name}“` + (more ? ' (' + more + ')' : '');
         // Die Rückfrage nennt eine Person; der Server prüft, dass sie es noch ist.
         const expect = v.person_id ? { expect_person_id: v.person_id } : undefined;
+        const here = location.hash;
         const check = await deleteCheck('/vehicles/' + v.id, expect || {});
         if (check === 'busy') return;
+        if (location.hash !== here) return; // Ansicht verlassen: keine Rückfrage mehr
         if (check && !check.deletable) {
             await deleteBlocked('Gefährt kann nicht gelöscht werden', who, check.reason || 'Der Server lehnt das Löschen ab.');
             return;
         }
         deleteWithUndo('Gefährt löschen?', who + ' wird gelöscht.',
-            () => api.del('/vehicles/' + v.id, expect), () => render(), node);
+            () => api.del('/vehicles/' + v.id, expect), () => { if (location.hash === here) render(); }, node);
     }
 
     // ---------- VEHICLE DETAIL ----------

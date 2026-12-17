@@ -54,6 +54,9 @@ func vehicleOwnerChanged(ctx context.Context, tx pgx.Tx, id int64, expect *int64
 // same time and aborts the request).
 const deleteCheckTimeout = 4 * time.Second
 
+// deleteCheckCleanup bounds the rollback after a preview whose deadline has passed.
+const deleteCheckCleanup = 2 * time.Second
+
 // errDeleteCheckDone rolls the preview transaction back after a deletion that
 // would have succeeded.
 var errDeleteCheckDone = errors.New("delete check: roll back")
@@ -85,8 +88,13 @@ func (h *Handler) VehicleDeleteCheck(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "could not check vehicle deletion", err)
 		return
 	}
-	// Roll back even when the deadline has already passed.
-	defer func() { _ = tx.Rollback(context.WithoutCancel(r.Context())) }()
+	// Roll back even when the deadline has already passed, but not without a limit
+	// of its own: if the database does not answer, pgx drops the connection.
+	defer func() {
+		cleanup, done := context.WithTimeout(context.WithoutCancel(r.Context()), deleteCheckCleanup)
+		defer done()
+		_ = tx.Rollback(cleanup)
+	}()
 	if !lockFinancialSource(w, r, tx, "vehicle", id, 0) {
 		return
 	}
