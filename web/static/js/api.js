@@ -57,7 +57,8 @@ export function createAPI({ getCookie, handle, nextSequence, offlineMessage, unr
             return handle(await send('/api' + path, options), path, sequence);
         },
         async upload(path, formData, method = 'POST') {
-            if (offline()) throw new Error(offlineMessage);
+            // No veto on navigator.onLine here: the flag can be wrong while a route to the
+            // server exists, and an upload that cannot leave fails below with a sentence.
             const sequence = nextSequence();
             const response = await send('/api' + path, {
                 method,

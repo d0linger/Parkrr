@@ -6999,7 +6999,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     // und "78 %" der Unterschied zwischen Abbruch und Geduld.
     function uploadWithProgress(path, fd, onProgress) {
         return new Promise((resolve, reject) => {
-            if (navigator.onLine === false) { reject(new Error(t('offline.action'))); return; }
+            // Kein Vorab-Nein bei navigator.onLine === false: die Angabe irrt in beide
+            // Richtungen. Der Versuch entscheidet; scheitert er, sagt es der error-Zweig.
             const xhr = new XMLHttpRequest();
             xhr.open('POST', '/api' + path);
             xhr.setRequestHeader('X-CSRF-Token', getCookie('parkrr_csrf'));
@@ -7056,6 +7057,17 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         // zählt sie: frisch geholt, und beim Speichern prüft der Server sie noch einmal.
         const fresh = await api.get('/vehicles/' + vehicleId).catch(() => null);
         const ownerId = (fresh && fresh.person_id) || (vehicle && vehicle.person_id) || null;
+        // Zeigt die Ansicht noch eine andere Person als der Server, wird nicht still
+        // umgeschwenkt: wer gleich unterschreibt, soll wissen, in wessen Akte. Erst die
+        // Ansicht neu laden, dann bewusst neu öffnen.
+        if (fresh && fresh.person_id && vehicle && vehicle.person_id && fresh.person_id !== vehicle.person_id) {
+            await confirmDialog('Gefährt gehört inzwischen einer anderen Person',
+                'Die Ansicht ist nicht mehr aktuell' + (fresh.person_name ? ': das Gefährt ist jetzt „' + fresh.person_name + '“ zugeordnet' : '')
+                + '. Sie wird neu geladen; das Übergabeprotokoll danach bitte erneut öffnen.',
+                'Verstanden', { tone: 'neutral', single: true });
+            render();
+            return;
+        }
         const [templates, previous, loans, deposits] = await Promise.all([
             api.get('/handover-templates').catch(() => []),
             api.get('/vehicles/' + vehicleId + '/handovers').catch(() => []),

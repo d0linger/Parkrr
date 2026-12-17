@@ -261,6 +261,19 @@ test('Übergabeprotokoll öffnet direkt von der Gefährtkarte', async ({ page })
   await expect(dlg).toBeHidden();
 });
 
+test('Übergabeprotokoll: zeigt die Ansicht noch die alte Person, wird nicht still umgeschwenkt', async ({ page }) => {
+  const v = overrides['/vehicles'][0];
+  await mockUI(page, { role: 'hallendienst', overrides: { ...overrides,
+    ['/vehicles/' + v.id]: json({ ...v, person_id: v.person_id + 500, person_name: 'Neue Halterin' }) } });
+  await open(page, 'vehicles');
+  await page.getByRole('button', { name: 'Übergabeprotokoll für ' + v.label, exact: true }).click();
+  await expect(page.locator('#confirm-title')).toHaveText('Gefährt gehört inzwischen einer anderen Person');
+  await expect(page.locator('#confirm-body')).toContainText('Neue Halterin');
+  await page.locator('#confirm-ok').click();
+  await expect(page.locator('#confirm')).toBeHidden();
+  await expect(page.locator('#modal')).toBeHidden();
+});
+
 test('Übergabeprotokoll speichert für die Person, für die es geöffnet wurde', async ({ page }) => {
   const v = overrides['/vehicles'][0];
   let saved = null, returned = null;

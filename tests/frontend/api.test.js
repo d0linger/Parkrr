@@ -90,10 +90,10 @@ test('every answered request reports the server as reachable, uploads included',
     assert.deepEqual(reach, ['up', 'up']);
 });
 
-test('uploads are refused while the browser is offline and fail like requests when unreachable', async () => {
+test('uploads are attempted whatever the offline flag says and fail like requests when unreachable', async () => {
     const offline = harness({ online: false });
-    await assert.rejects(offline.api.upload('/bank-import', {}), /Synthetischer Offline-Hinweis/);
-    assert.equal(offline.calls.length, 0);
+    await offline.api.upload('/bank-import', {});
+    assert.equal(offline.calls.length, 1);
     const failure = new Error('synthetic network failure');
     const down = harness({ failure });
     await assert.rejects(down.api.upload('/bank-import', {}), error => error.network === true && error.cause === failure);
