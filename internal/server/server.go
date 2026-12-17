@@ -163,6 +163,8 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	route("POST /api/portal-requests/{id}/resolve", editor(hf(h.ResolvePortalRequest)))
 	route("PUT /api/persons/{id}", editor(hf(h.UpdatePerson)))
 	route("DELETE /api/persons/{id}", editor(hf(h.DeletePerson)))
+	// Vorschau fürs Löschen: dieselben Sperren wie DELETE, ohne etwas zu ändern.
+	route("POST /api/persons/{id}/delete-check", editor(hf(h.PersonDeleteCheck)))
 	// Anonymisieren ist der Ausweg, wenn DeletePerson wegen bestehender Rechnungen
 	// ablehnt — dieselbe Rolle wie das Löschen, weil es dieselbe Entscheidung ist.
 	route("POST /api/persons/{id}/anonymize", editor(hf(h.AnonymizePerson)))
@@ -287,6 +289,7 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	route("POST /api/vehicles", editor(hf(h.CreateVehicle)))
 	route("PUT /api/vehicles/{id}", editor(hf(h.UpdateVehicle)))
 	route("DELETE /api/vehicles/{id}", editor(hf(h.DeleteVehicle)))
+	route("POST /api/vehicles/{id}/delete-check", editor(hf(h.VehicleDeleteCheck)))
 	route("POST /api/vehicles/{id}/status", editor(hf(h.ChangeVehicleStatus)))
 	route("POST /api/vehicles/{id}/paid", editor(hf(h.MarkPaid)))
 	route("POST /api/vehicles/{id}/reactivate", editor(hf(h.ReactivateVehicle)))

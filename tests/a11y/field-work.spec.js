@@ -1,0 +1,376 @@
+const { test: base, expect } = require('@playwright/test');
+const { mockUI, origin } = require('./helpers/ui-fixture');
+const { overrides } = require('./helpers/overhaul-fixture');
+
+// Arbeit am Gefährt und unterwegs: Vorschläge ohne Extratipp, Löschen mit Vorschau,
+// Schutz ungespeicherter Eingaben, Erreichbarkeit des Servers, Übergabe von der Karte.
+const test = base.extend({
+  browserErrors: [async ({ page }, use) => {
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await use(errors);
+    expect(errors, 'uncaught browser errors').toEqual([]);
+  }, { auto: true }],
+});
+test.use({ serviceWorkers: 'block', locale: 'de-DE', timezoneId: 'Europe/Vienna', reducedMotion: 'reduce' });
+test.beforeEach(async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-12-17T10:00:00Z'));
+});
+async function open(page, route) {
+  await page.goto(origin + '/#/' + route);
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+}
+const json = (body, status = 200) => route => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+const bodyOf = route => JSON.parse(route.request().postData() || '{}');
+
+test('Planer: die Vorschläge stehen mit dem bereiten Gefährt da, ein Tipp legt es ab', async ({ page }) => {
+  const unassigned = overrides['/vehicles/unassigned'];
+  let posted = null;
+  await mockUI(page, { role: 'admin', overrides: { ...overrides,
+    '/halls/1/spots': route => { posted = bodyOf(route); return json({ id: 50, label: posted.label }, 201)(route); },
+    '/spots/50/vehicle': json({ ok: true }) } });
+  await open(page, 'hall/1');
+  await page.locator('.gp-vehc', { hasText: unassigned[0].label }).locator('.gp-vpick').click();
+  // Kein Tipp auf „Platz vorschlagen“ dazwischen.
+  await expect(page.locator('.gp-suggest')).toHaveCount(3);
+  await page.getByRole('button', { name: /^Vorschlag 1 übernehmen/ }).click();
+  await expect.poll(() => posted).not.toBeNull();
+  await expect(page.locator('.gp-suggest')).toHaveCount(0);
+});
+
+test('Gefährt löschen: die Rückfrage nennt Kennzeichen und Person', async ({ page }) => {
+  const fleet = overrides['/vehicles'];
+  const v = { ...fleet[0], label: 'Hymer B 580', license_plate: 'W-482 CM', person_name: 'Eva Leitner' };
+  const deletes = [];
+  let preview = null;
+  await mockUI(page, { role: 'editor', overrides: { ...overrides,
+    '/vehicles': [v, ...fleet.slice(1)],
+    '/vehicles/1/delete-check': route => { preview = { method: route.request().method(), body: bodyOf(route) }; return json({ deletable: true })(route); },
+    '/vehicles/1': route => { deletes.push(route.request().method()); return json({})(route); } } });
+  await open(page, 'vehicles');
+  await page.getByRole('button', { name: 'Hymer B 580 löschen' }).click();
+  await expect(page.locator('#confirm-title')).toHaveText('Gefährt löschen?');
+  await expect(page.locator('#confirm-body')).toHaveText('„Hymer B 580“ (W-482 CM · Eva Leitner) wird gelöscht.');
+  // Die Vorschau nimmt Sperren wie das Löschen: POST mit CSRF, und mit der Person,
+  // die die Rückfrage nennt.
+  expect(preview).toEqual({ method: 'POST', body: { expect_person_id: v.person_id } });
+  await page.locator('#confirm-cancel').click();
+  expect(deletes.filter(m => m === 'DELETE')).toEqual([]);
+});
+
+test('Gefährt löschen: eine Sperre steht vor der Rückfrage da, gelöscht wird nichts', async ({ page }) => {
+  const reason = 'Fahrzeug ist Teil einer Rechnung oder Zahlung und kann nicht gelöscht werden.';
+  const methods = [];
+  await mockUI(page, { role: 'editor', overrides: { ...overrides,
+    '/vehicles/1/delete-check': json({ deletable: false, reason }),
+    '/vehicles/1': route => { methods.push(route.request().method()); return json({})(route); } } });
+  await open(page, 'vehicles');
+  const title = overrides['/vehicles'][0].label;
+  await page.getByRole('button', { name: title + ' löschen' }).click();
+  await expect(page.locator('#confirm-title')).toHaveText('Gefährt kann nicht gelöscht werden');
+  await expect(page.locator('#confirm-body')).toContainText(reason);
+  await expect(page.locator('#confirm-cancel')).toBeHidden();
+  await page.locator('#confirm-ok').click();
+  await expect(page.locator('#confirm')).toBeHidden();
+  await expect(page.locator('#toast')).toBeHidden();
+  expect(methods.filter(m => m === 'DELETE')).toEqual([]);
+  // Der nächste Dialog hat wieder beide Knöpfe.
+  await page.getByRole('button', { name: overrides['/vehicles'][1].label + ' löschen' }).click();
+  await expect(page.locator('#confirm-title')).toHaveText('Gefährt löschen?');
+  await expect(page.locator('#confirm-cancel')).toBeVisible();
+});
+
+test('Person löschen: die Rückfrage zählt die Gefährte auf, die mitgehen', async ({ page }) => {
+  let sent = 'none';
+  await mockUI(page, { role: 'editor', overrides: { ...overrides,
+    '/persons/1/delete-check': json({ deletable: true, vehicles: [
+      { id: 11, label: 'Hymer B 580', license_plate: 'W-482 CM' }, { id: 12, label: '', license_plate: 'W-77 AB' }] }),
+    '/persons/1': route => {
+      if (route.request().method() !== 'DELETE') return route.fallback();
+      sent = bodyOf(route);
+      return json({ status: 'deleted' })(route);
+    } } });
+  await page.clock.install();
+  await open(page, 'persons/1');
+  await page.getByRole('button', { name: 'Bearbeiten', exact: true }).click();
+  await page.locator('.person-danger').getByRole('button', { name: 'Person löschen' }).click();
+  const body = page.locator('#confirm-body');
+  await expect(body).toContainText('alle 2 zugehörigen Gefährte werden gelöscht');
+  await expect(body).toContainText('• Hymer B 580 · W-482 CM');
+  await expect(body).toContainText('• W-77 AB');
+  // Gelöscht wird mit genau der gezeigten Liste: kam inzwischen ein Gefährt dazu,
+  // lehnt der Server ab, statt es ungesehen mitzunehmen.
+  await page.locator('#confirm-ok').click();
+  await page.clock.runFor(6000); // Rückgängig-Fenster
+  await expect.poll(() => sent).toEqual({ expect_vehicle_ids: [11, 12] });
+});
+
+test('Person löschen ohne Vorschau: die Rückfrage sagt, dass die Liste ungeprüft ist; lange Listen stehen ganz da', async ({ page }) => {
+  let answer = route => route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"x"}' });
+  const many = Array.from({ length: 12 }, (_, i) => ({ id: 100 + i, label: 'Wagen ' + (i + 1), license_plate: 'W-' + (i + 1) }));
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, '/persons/1/delete-check': route => answer(route) } });
+  await open(page, 'persons/1');
+  await page.getByRole('button', { name: 'Bearbeiten', exact: true }).click();
+  const del = page.locator('.person-danger').getByRole('button', { name: 'Person löschen' });
+  await del.click();
+  const body = page.locator('#confirm-body');
+  await expect(body).toContainText('ließ sich gerade nicht prüfen');
+  await page.locator('#confirm-cancel').click();
+
+  answer = json({ deletable: true, vehicles: many });
+  await del.click();
+  await expect(body).toContainText('alle 12 zugehörigen Gefährte');
+  await expect(body).toContainText('• Wagen 12 · W-12');
+  await expect(body).not.toContainText('weitere');
+  await page.locator('#confirm-cancel').click();
+});
+
+test('Eine verspätete Löschvorschau beantwortet nicht die Rückfrage zum Formular', async ({ page }) => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await mockUI(page, { role: 'editor', overrides: { ...overrides,
+    '/persons/1/delete-check': async route => { await held; return json({ deletable: false, reason: 'Person hat erfasste Zahlungen.' })(route); } } });
+  await open(page, 'persons/1');
+  await page.getByRole('button', { name: 'Bearbeiten', exact: true }).click();
+  const dlg = page.locator('#modal');
+  await expect(dlg.locator('#f_phone')).toBeVisible();
+  await dlg.locator('#f_phone').pressSequentially('0664');
+  await page.locator('.person-danger').getByRole('button', { name: 'Person löschen' }).click();
+  await dlg.getByRole('button', { name: 'Schließen' }).click();
+  await expect(page.locator('#confirm-title')).toHaveText('Eingaben verwerfen?');
+  release();
+  // Die Sperrmeldung wartet, bis die offene Rückfrage beantwortet ist.
+  await page.waitForTimeout(300);
+  await expect(page.locator('#confirm-title')).toHaveText('Eingaben verwerfen?');
+  await page.locator('#confirm-cancel').click();
+  await expect(page.locator('#confirm-title')).toHaveText('Person kann nicht gelöscht werden');
+  await page.locator('#confirm-ok').click();
+  await expect(page.locator('#confirm')).toBeHidden();
+  await expect(dlg).toBeVisible();
+  await expect(dlg.locator('#f_phone')).toHaveValue(/0664/);
+});
+
+test('Formular: ungespeicherte Eingaben überleben Escape und den Tipp daneben', async ({ page }) => {
+  await mockUI(page, { role: 'editor', overrides });
+  await open(page, 'persons/1');
+  const dlg = page.locator('#modal');
+  const confirm = page.locator('#confirm');
+
+  // Unverändert schließt Escape wie bisher, ohne Rückfrage.
+  await page.getByRole('button', { name: '+ Position' }).click();
+  await expect(dlg.locator('#f_description')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(dlg).toBeHidden();
+  await expect(confirm).toBeHidden();
+
+  await page.getByRole('button', { name: '+ Position' }).click();
+  // Erst tippen, wenn das neue Formular steht: die Felder des vorigen liegen noch im
+  // geschlossenen Dialog, und Tasten dorthin gingen ins Leere.
+  await expect(dlg.locator('#f_amount')).toBeVisible();
+  await dlg.locator('#f_amount').pressSequentially('45'); // echte Tasten: nur die zählen als Eingabe
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#confirm-title')).toHaveText('Eingaben verwerfen?');
+  await page.locator('#confirm-cancel').click();
+  await expect(dlg).toBeVisible();
+  await expect(dlg.locator('#f_amount')).toHaveValue('45');
+
+  // Escape hält auch beim zweiten und dritten Mal (der Browser lässt das
+  // cancel-Ereignis nicht beliebig oft aufhalten).
+  for (let i = 0; i < 2; i++) {
+    await dlg.locator('#f_quantity').pressSequentially('2');
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#confirm-title')).toHaveText('Eingaben verwerfen?');
+    await expect(confirm).toBeVisible();
+    await page.keyboard.press('Escape'); // schließt nur die Rückfrage
+    await expect(confirm).toBeHidden();
+    await expect(dlg).toBeVisible();
+  }
+  // Nach der Rückfrage lässt sich weiterschreiben.
+  await expect(dlg.locator('#f_quantity')).toHaveValue('221'); // Cursor steht vorn
+
+  // Schließt der Browser trotz Einspruch (Zurück-Geste: cancel nicht aufhaltbar),
+  // kommt das Formular mit Inhalt zurück und fragt.
+  await dlg.evaluate(node => { node.dispatchEvent(new Event('cancel', { cancelable: false })); node.close(); });
+  await expect(page.locator('#confirm-title')).toHaveText('Eingaben verwerfen?');
+  await expect(confirm).toBeVisible();
+  await page.locator('#confirm-cancel').click();
+  await expect(dlg).toBeVisible();
+  await expect(dlg.locator('#f_amount')).toHaveValue('45');
+
+  // Tipp neben den Dialog (Backdrop).
+  await dlg.click({ position: { x: 2, y: 2 }, force: true });
+  await expect(page.locator('#confirm-title')).toHaveText('Eingaben verwerfen?');
+  await page.locator('#confirm-cancel').click();
+  await expect(dlg.locator('#f_amount')).toHaveValue('45');
+
+  // Das ✕ fragt ebenfalls, „Verwerfen“ schließt.
+  await dlg.getByRole('button', { name: 'Schließen' }).click();
+  await page.locator('#confirm-ok').click();
+  await expect(dlg).toBeHidden();
+
+  // „Abbrechen“ bleibt ein Tipp.
+  await page.getByRole('button', { name: '+ Position' }).click();
+  // Erst tippen, wenn das neue Formular steht: die Felder des vorigen liegen noch im
+  // geschlossenen Dialog, und Tasten dorthin gingen ins Leere.
+  await expect(dlg.locator('#f_amount')).toBeVisible();
+  await dlg.locator('#f_amount').pressSequentially('45'); // echte Tasten: nur die zählen als Eingabe
+  await dlg.getByRole('button', { name: 'Abbrechen' }).click();
+  await expect(dlg).toBeHidden();
+  await expect(confirm).toBeHidden();
+});
+
+test('Server nicht erreichbar: Hinweis erscheint, die Eingabe bleibt, und er verschwindet von selbst', async ({ page }) => {
+  let reachable = true, probes = 0;
+  await mockUI(page, { role: 'editor', overrides: { ...overrides,
+    '/charges': route => {
+      if (route.request().method() !== 'POST') return json(overrides['/charges'])(route);
+      return reachable ? json({ id: 99 }, 201)(route) : route.abort('connectionreset');
+    } } });
+  await page.route('**/healthz', route => { probes++; return reachable ? json({ status: 'ok' })(route) : route.abort('connectionreset'); });
+  await open(page, 'persons/1');
+  const banner = page.locator('.offline-banner');
+  await expect(banner).toBeHidden();
+
+  reachable = false;
+  await page.getByRole('button', { name: '+ Position' }).click();
+  const dlg = page.locator('#modal');
+  await expect(dlg.locator('#f_description')).toBeVisible();
+  await dlg.locator('#f_description').fill('Innenreinigung');
+  await dlg.locator('#f_amount').fill('45');
+  await dlg.getByRole('button', { name: 'Speichern' }).click();
+  // Der Browser meldet weiter „online“; der fehlgeschlagene Abruf ist das Signal.
+  expect(await page.evaluate(() => navigator.onLine)).toBe(true);
+  await expect(dlg.locator('#modal-form-error')).toContainText('Keine Verbindung zum Server');
+  await expect(banner).toHaveText(/Server nicht erreichbar/);
+  await expect(dlg.locator('#f_description')).toHaveValue('Innenreinigung');
+
+  // Solange nichts antwortet, bleibt der Hinweis; danach räumt ihn die Nachfrage ab.
+  await page.clock.runFor(5000);
+  await expect.poll(() => probes).toBeGreaterThan(0);
+  await expect(banner).toBeVisible();
+  reachable = true;
+  await page.clock.runFor(10000);
+  await expect(banner).toBeHidden();
+  await dlg.getByRole('button', { name: 'Speichern' }).click();
+  await expect(dlg).toBeHidden();
+});
+
+test('Übergabeprotokoll öffnet direkt von der Gefährtkarte', async ({ page }) => {
+  await mockUI(page, { role: 'hallendienst', overrides });
+  await open(page, 'vehicles');
+  const title = overrides['/vehicles'][0].label;
+  await page.getByRole('button', { name: 'Übergabeprotokoll für ' + title, exact: true }).click();
+  await expect(page.locator('#modal-title')).toHaveText('Übergabeprotokoll');
+  expect(new URL(page.url()).hash).toBe('#/vehicles');
+  // Das Formular nennt, wofür unterschrieben wird.
+  await expect(page.locator('#modal .ho-for')).toContainText(title);
+  // Die Art-Knöpfe setzen ihren Wert per Skript; auch das ist eine Eingabe.
+  const dlg = page.locator('#modal');
+  await dlg.getByRole('button', { name: 'Auslagerung', exact: true }).click();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#confirm-title')).toHaveText('Eingaben verwerfen?');
+  await page.locator('#confirm-ok').click();
+  await expect(dlg).toBeHidden();
+
+  // Ein Knopf, der nur eine Zeile anlegt, meldet kein Feld-Ereignis; auch er zählt.
+  await page.getByRole('button', { name: 'Übergabeprotokoll für ' + title, exact: true }).click();
+  await expect(page.locator('#modal-title')).toHaveText('Übergabeprotokoll');
+  await dlg.getByRole('button', { name: '+ Schaden' }).click();
+  await dlg.getByRole('button', { name: 'Schaden 1 entfernen' }).click();
+  await dlg.getByRole('button', { name: 'Schließen' }).click();
+  await expect(page.locator('#confirm-title')).toHaveText('Eingaben verwerfen?');
+  await page.locator('#confirm-ok').click();
+  await expect(dlg).toBeHidden();
+});
+
+test('Übergabeprotokoll: zeigt die Ansicht noch die alte Person, wird nicht still umgeschwenkt', async ({ page }) => {
+  const v = overrides['/vehicles'][0];
+  await mockUI(page, { role: 'hallendienst', overrides: { ...overrides,
+    ['/vehicles/' + v.id]: json({ ...v, person_id: v.person_id + 500, person_name: 'Neue Halterin' }) } });
+  await open(page, 'vehicles');
+  await page.getByRole('button', { name: 'Übergabeprotokoll für ' + v.label, exact: true }).click();
+  await expect(page.locator('#confirm-title')).toHaveText('Gefährt gehört inzwischen einer anderen Person');
+  await expect(page.locator('#confirm-body')).toContainText('Neue Halterin');
+  await page.locator('#confirm-ok').click();
+  await expect(page.locator('#confirm')).toBeHidden();
+  await expect(page.locator('#modal')).toBeHidden();
+});
+
+test('Übergabeprotokoll speichert für die Person, für die es geöffnet wurde', async ({ page }) => {
+  const v = overrides['/vehicles'][0];
+  let saved = null, returned = null;
+  await mockUI(page, { role: 'hallendienst', overrides: { ...overrides,
+    ['/persons/' + v.person_id + '/access-media']: [{ id: 71, medium_id: 7, kind: 'karte', label: 'K-7', issued_on: '2026-10-01' }],
+    ['/vehicles/' + v.id + '/handovers']: route => {
+      if (route.request().method() !== 'POST') return json([])(route);
+      saved = bodyOf(route);
+      return json({ id: 5, vehicle_id: v.id, direction: saved.direction, photos: [], damages: [] }, 201)(route);
+    },
+    '/access-media/7/return': route => { returned = bodyOf(route); return json({ id: 7 })(route); } } });
+  await open(page, 'vehicles');
+  await page.getByRole('button', { name: 'Übergabeprotokoll für ' + v.label, exact: true }).click();
+  const dlg = page.locator('#modal');
+  await expect(page.locator('#modal-title')).toHaveText('Übergabeprotokoll');
+  await dlg.locator('.ho-key input').check();
+  await dlg.getByRole('button', { name: 'Speichern' }).click();
+  await expect.poll(() => saved && saved.expect_person_id).toBe(v.person_id);
+  // Zurückgenommen wird genau die gezeigte Ausgabe, nicht eine spätere desselben Mittels.
+  await expect.poll(() => returned).toEqual({ loan_id: 71 });
+});
+
+test('Planer: ein Übergabeprotokoll geht nicht mehr auf, wenn die Auswahl gewechselt hat', async ({ page }) => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  let asked = 0, vehicleId = 0;
+  await mockUI(page, { role: 'admin', overrides });
+  // Der Abruf des Gefährts hängt, bis die Auswahl gewechselt hat.
+  await page.route('**/api/vehicles/*', async route => {
+    if (route.request().method() !== 'GET' || !/\/api\/vehicles\/\d+$/.test(new URL(route.request().url()).pathname)) return route.fallback();
+    asked++;
+    vehicleId = Number(new URL(route.request().url()).pathname.split('/').pop());
+    await held;
+    return route.fallback();
+  });
+  await open(page, 'hall/1');
+  const blocks = page.locator('.gp-block');
+  await blocks.nth(0).click();
+  // Der Knopf ist beschäftigt, solange das Öffnen läuft. Den Knopf selbst festhalten:
+  // mit dem Aufheben der Auswahl verschwindet er aus der Seite, sein Zustand bleibt lesbar.
+  const first = await page.getByRole('button', { name: 'Übergabeprotokoll' }).elementHandle();
+  await first.click();
+  await expect.poll(() => asked).toBe(1);
+  expect(await first.getAttribute('aria-busy')).toBe('true');
+  await page.keyboard.press('Escape'); // Auswahl aufheben; die Seite wird dabei nicht neu aufgebaut
+  await expect(page.getByRole('button', { name: 'Übergabeprotokoll' })).toHaveCount(0);
+  // Erst wenn auch die Folgeabrufe des ersten Öffnens beantwortet sind, steht fest,
+  // dass es nicht mehr aufgeht.
+  // Alle vier: nach ihnen prüft das Formular die Auswahl. finished() heißt, der Inhalt
+  // ist ganz beim Browser angekommen.
+  const owner = overrides['/vehicles'].find(v => v.id === vehicleId).person_id;
+  const followUps = Promise.all([
+    '/api/handover-templates', '/api/vehicles/' + vehicleId + '/handovers',
+    '/api/persons/' + owner + '/access-media', '/api/persons/' + owner + '/deposits',
+  ].map(path => page.waitForResponse(r => new URL(r.url()).pathname === path).then(r => r.finished())));
+  release();
+  await followUps;
+  // Das Signal: das erste Öffnen ist ganz durchgelaufen, samt Prüfung der Auswahl.
+  await page.waitForFunction(button => button.getAttribute('aria-busy') === null, first);
+  await expect(page.locator('#modal')).toBeHidden();
+
+  // Ohne Wechsel der Auswahl geht es wie gewohnt auf und nennt das Gefährt.
+  await blocks.nth(0).click();
+  await page.getByRole('button', { name: 'Übergabeprotokoll' }).click();
+  await expect(page.locator('#modal-title')).toHaveText('Übergabeprotokoll');
+  const selected = overrides['/vehicles'].find(v => v.id === vehicleId);
+  await expect(page.locator('#modal .ho-for')).toContainText(selected.label);
+});
+
+test('Übergabeprotokoll: lässt sich das Gefährt nicht laden, geht kein Formular auf', async ({ page }) => {
+  const v = overrides['/vehicles'][0];
+  await mockUI(page, { role: 'hallendienst', overrides: { ...overrides,
+    ['/vehicles/' + v.id]: route => route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"x"}' }) } });
+  await open(page, 'vehicles');
+  await page.getByRole('button', { name: 'Übergabeprotokoll für ' + v.label, exact: true }).click();
+  await expect(page.locator('#toast')).toContainText('ließ sich nicht laden');
+  await expect(page.locator('#modal')).toBeHidden();
+});

@@ -199,7 +199,10 @@ test('saving form blocks duplicate submit and Escape, preserves input on failure
   await expect(page.locator('#modal-form-error')).toBeVisible();
   await expect(page.locator('#f_last_name')).toHaveValue('Entwurf');
   await expect(page.locator('#modal-submit')).toBeEnabled();
+  // Mit Eingaben fragt Escape nach, statt sie wortlos zu verwerfen.
   await page.keyboard.press('Escape');
+  await expect(page.locator('#confirm-title')).toHaveText('Eingaben verwerfen?');
+  await page.locator('#confirm-ok').click();
   await expect(page.locator('#modal')).not.toBeVisible();
 });
 

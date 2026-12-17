@@ -195,6 +195,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             'validation.number': 'Bitte eine gültige Zahl eingeben',
             'offline.banner': 'Offline – Änderungen werden erst nach erneuter Verbindung möglich.',
             'offline.action': 'Keine Internetverbindung – bitte später erneut versuchen.',
+            'offline.server': 'Server nicht erreichbar – Änderungen sind erst nach erneuter Verbindung möglich.',
+            // Bewusst ohne „nicht gespeichert“: geht nur die ANTWORT verloren, ist die
+            // Änderung angekommen. Der Satz behauptet nur, was sicher ist.
+            'offline.unreachable': 'Keine Verbindung zum Server – bitte erneut versuchen.',
         },
     };
     const LANG = (document.documentElement.lang || 'de').slice(0, 2);
@@ -206,11 +210,47 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
     // ---------- API ----------
+    // Erreichbarkeit des Servers, gemessen an den eigenen Anfragen statt an
+    // navigator.onLine allein (siehe api.js). Ein fehlgeschlagener Abruf setzt den
+    // Zustand, jede Antwort hebt ihn auf; dazwischen fragt ein leiser Abruf von
+    // /healthz nach (der Service Worker reicht ihn immer ans Netz durch), damit der
+    // Hinweis auch ohne weiteres Zutun wieder verschwindet. Schreibzugriffe werden
+    // hier NICHT gesperrt: ein einzelner Aussetzer darf niemanden aussperren, der
+    // nächste Versuch entscheidet selbst.
+    const reach = { down: false, timer: 0, delay: 0, onChange: null };
+    function setServerDown(down) {
+        if (down && !reach.timer) scheduleReachProbe(4000);
+        if (!down) { clearTimeout(reach.timer); reach.timer = 0; }
+        if (reach.down === down) return;
+        reach.down = down;
+        if (reach.onChange) reach.onChange();
+    }
+    // `delay` ist nur die Wartezeit bis zum nächsten Abruf. Der Takt für danach
+    // (reach.delay) bleibt mindestens vier Sekunden: ein sofortiger Abruf, etwa bei
+    // der Rückkehr in die App, darf bei Misserfolg keine Dauerschleife auslösen.
+    function scheduleReachProbe(delay) {
+        clearTimeout(reach.timer);
+        reach.delay = Math.max(delay, 4000);
+        reach.timer = setTimeout(probeReach, delay);
+    }
+    async function probeReach() {
+        reach.timer = 0;
+        if (!reach.down) return;
+        try {
+            // Mit Frist: ein Abruf, der hängt (Empfang ohne Route), darf die Nachfrage nicht anhalten.
+            const res = await fetch('/healthz', { cache: 'no-store', credentials: 'omit', signal: AbortSignal.timeout(8000) });
+            if (res.ok) { setServerDown(false); return; }
+        } catch { /* weiter nicht erreichbar */ }
+        if (reach.down) scheduleReachProbe(Math.min(reach.delay * 1.5, 30000));
+    }
     const api = createAPI({
         getCookie,
         handle: (response, path, sequence) => handle(response, path, sequence),
         nextSequence: () => ++reqSeq,
         offlineMessage: t('offline.action'),
+        unreachableMessage: t('offline.unreachable'),
+        onUnreachable: () => setServerDown(true),
+        onReached: () => setServerDown(false),
     });
     // One Idempotency-Key per create dialog, so a retry after a lost response
     // returns the first result instead of booking twice. randomUUID needs a
@@ -415,7 +455,24 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     // rot — auch "Rechnung erstellen?" —, und wer taeglich durch Rot klickt, klickt
     // auch beim Loeschen durch. tone 'neutral' behaelt denselben Dialog, aber ohne
     // Warnsymbol und mit der normalen Hauptaktion. Standard bleibt 'danger'.
-    function confirmDialog(title, message, okLabel = 'Löschen', { tone = 'danger' } = {}) {
+    // single: nur EIN Knopf (ein Hinweis, der nichts zu entscheiden lässt).
+    // Eine Rückfrage zur Zeit: #confirm gibt es nur einmal. Käme eine zweite, während
+    // die erste offen ist (eine verspätete Löschvorschau über „Eingaben verwerfen?“),
+    // tauschte sie Text und Knöpfe aus, und ein Tipp auf ihren Knopf beantwortete
+    // beide. Die zweite wartet deshalb, bis die erste beantwortet ist.
+    let confirmTail = null;
+    // valid (in den Optionen): wird unmittelbar vor dem Öffnen gefragt. Musste die
+    // Rückfrage warten und gilt inzwischen nicht mehr (die Ansicht, zu der sie gehört,
+    // wurde ersetzt), erscheint sie nicht und gilt als abgelehnt.
+    function confirmDialog(...args) {
+        const valid = args[3] && args[3].valid;
+        const open = () => (valid && !valid() ? false : confirmNow(...args));
+        const mine = confirmTail ? confirmTail.then(open) : Promise.resolve(open());
+        confirmTail = mine;
+        mine.then(() => { if (confirmTail === mine) confirmTail = null; });
+        return mine;
+    }
+    function confirmNow(title, message, okLabel = 'Löschen', { tone = 'danger', single = false } = {}) {
         return new Promise((resolve) => {
             const dlg = $('#confirm');
             const danger = tone !== 'neutral';
@@ -423,7 +480,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             dlg.querySelector('.confirm-ic').hidden = !danger;
             $('#confirm-title').textContent = title;
             $('#confirm-body').textContent = message;
+            $('#confirm-body').style.whiteSpace = 'pre-line'; // Aufzählungen (mitgelöschte Gefährte) zeilenweise
+            $('#confirm-body').style.maxHeight = '50vh'; // lange Listen rollen, die Knöpfe bleiben sichtbar
+            $('#confirm-body').style.overflowY = 'auto';
             const ok = $('#confirm-ok'); const cancel = $('#confirm-cancel');
+            cancel.hidden = single;
             ok.textContent = okLabel;
             ok.classList.toggle('btn-danger', danger);
             ok.classList.toggle('btn-primary', !danger);
@@ -431,6 +492,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             const done = (v) => {
                 ok.removeEventListener('click', onOk);
                 cancel.removeEventListener('click', onCancel);
+                dlg.removeEventListener('close', onClosed);
                 if (settled) return;
                 settled = true;
                 resolve(v); // resolve before close so the close-event's done(false) is a no-op
@@ -442,8 +504,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             // cancel and detach the listeners so they never accumulate on the shared
             // #confirm buttons (otherwise a re-opened confirm could fire a previously
             // backdrop-cancelled action).
-            dlg.addEventListener('close', () => done(false), { once: true });
+            // Das close-Ereignis kommt einen Takt NACH dem Schließen. Öffnet in diesem Takt
+            // schon die nächste Rückfrage, träfe das Ereignis der vorigen sie mit und
+            // schlösse sie sofort wieder. Ein Ereignis bei offenem Dialog ist also nicht
+            // das eigene und wird übergangen.
+            function onClosed() { if (!dlg.open) done(false); }
+            dlg.addEventListener('close', onClosed);
             dlg.showModal();
+            // Rollt der Text, muss er auch mit der Tastatur erreichbar sein.
+            const text = $('#confirm-body');
+            if (text.scrollHeight > text.clientHeight) text.tabIndex = 0; else text.removeAttribute('tabindex');
         });
     }
 
@@ -461,6 +531,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             title: 'Bestätigung erforderlich',
             submitLabel: 'Bestätigen',
             fields: [{ name: 'password', label: 'Kontopasswort', type: 'password', required: true, help: 'Zur Sicherheit bei sicherheitsrelevanten Änderungen.' }],
+            guardDiscard: false, // ein Passwort ist keine Arbeit, die verloren ginge
         });
         return data ? data.password : null;
     }
@@ -481,8 +552,38 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     // Rueckgaengig-Fenster danach: die Rueckfrage nennt, WAS mitgeht (Person samt
     // Gefaehrten, Garage samt Hallen), das Fenster faengt den Fehlgriff danach ab.
     // `confirm` setzt nur den Text der Hauptaktion (Zahlung: "Stornieren").
-    async function deleteWithUndo(title, message, doDelete, onDone, node, { confirm = 'Löschen' } = {}) {
-        if (!await confirmDialog(title, message, confirm)) return;
+    // Vorschau fürs Löschen (POST …/delete-check): der Server prüft dieselben Sperren
+    // wie beim echten Löschen, ändert aber nichts. So steht der Grund VOR der Rückfrage
+    // da — bisher kam die Absage erst, nachdem das Rückgängig-Fenster abgelaufen war.
+    // Ohne brauchbare Antwort (offline, alte Serverfassung) gilt der bisherige Weg.
+    // Höchstens vier Sekunden: auf einer zähen Verbindung soll die Rückfrage nicht
+    // ausbleiben, nur weil die Vorschau hängt. Und nur eine zur Zeit — ein zweiter Tipp
+    // während der Wartezeit würde sonst eine zweite Rückfrage über die erste legen.
+    let deleteCheckBusy = false;
+    async function deleteCheck(path, expect = {}) {
+        if (deleteCheckBusy) return 'busy';
+        deleteCheckBusy = true;
+        // Die Frist bricht die Anfrage ab, statt nur nicht länger zu warten: der Server
+        // beendet damit auch die Transaktion und gibt ihre Sperren frei. (Er setzt sich
+        // dieselbe Frist selbst, falls der Abbruch ihn nicht erreicht.)
+        // Die Frist gilt außerdem für alles, was nach der Antwort noch folgt (bei einer
+        // abgelaufenen Sitzung etwa das Abmelden): auch dann geht es nach vier Sekunden
+        // ohne Vorschau weiter.
+        const abort = new AbortController();
+        let timer;
+        const deadline = new Promise((resolve) => { timer = setTimeout(() => { abort.abort(); resolve(null); }, 4000); });
+        try {
+            const res = await Promise.race([
+                api.request('POST', path + '/delete-check', expect, {}, false, abort.signal).catch(() => null),
+                deadline,
+            ]);
+            return res && typeof res.deletable === 'boolean' ? res : null;
+        } finally { clearTimeout(timer); deleteCheckBusy = false; }
+    }
+    const deleteBlocked = (title, who, reason, valid) =>
+        confirmDialog(title, who + '\n\n' + reason, 'Verstanden', { tone: 'neutral', single: true, valid });
+    async function deleteWithUndo(title, message, doDelete, onDone, node, { confirm = 'Löschen', valid = null } = {}) {
+        if (!await confirmDialog(title, message, confirm, { valid })) return;
         let cancelled = false;
         // "Person löschen?" -> "Person wird gelöscht …": der Hinweis sagt, WAS gerade geht.
         const what = /^(.+) (löschen|stornieren)\?$/.exec(title);
@@ -532,7 +633,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     // save: optional async (data) => Promise. When given, formModal awaits it on
     // submit — showing a "Speichern…" busy button, keeping the modal open, and
     // surfacing a thrown error inline (with retry) instead of closing first.
-    function formModal({ title, fields, submitLabel = 'Speichern', onRender = null, save = null, danger = null }) {
+    function formModal({ title, fields, submitLabel = 'Speichern', onRender = null, save = null, danger = null, guardDiscard = true }) {
         return new Promise((resolve) => {
             const dlg = $('#modal');
             dlg.classList.remove('modal-booking');
@@ -547,7 +648,53 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             $('#modal-submit').disabled = false; // a prior form (e.g. onRender gating) may have disabled it
             $('#modal-submit').setAttribute('aria-busy', 'false');
             let pending = false;
-            dlg._canClose = () => !pending;
+            // Ungespeicherte Eingaben: ein Tipp neben den Dialog, Escape, die Zurück-Geste
+            // am Telefon oder das ✕ verwarfen bisher wortlos alles Getippte. Sobald im
+            // Formular etwas geändert wurde, fragen diese Wege nach. „Abbrechen“ bleibt
+            // ein Tipp: wer das Wort antippt, hat sich entschieden.
+            let dirty = false, asking = false;
+            // Nur echte Eingaben zählen (isTrusted): Formulare belegen Felder auch nach dem
+            // Öffnen noch selbst vor und melden das als Ereignis; das ist keine Arbeit,
+            // die verloren ginge. Die Datums-Schnellwahl meldet sich deshalb ausdrücklich.
+            // Eigene Bedienelemente (Zahlart-Knöpfe, Auswahllisten, Datums-Vorgaben) setzen
+            // den Wert per Skript und melden ihn selbst; auch das ist eine Eingabe, wenn es
+            // WÄHREND eines echten Tipps oder Tastendrucks im Dialog geschieht (`gesture`).
+            let gesture = false;
+            const onGesture = (e) => {
+                if (!e.isTrusted || gesture) return;
+                gesture = true;
+                setTimeout(() => { gesture = false; }, 0);
+            };
+            const markDirty = (e) => { if (!e || e.isTrusted || gesture) dirty = true; };
+            // Knöpfe im Formular ändern oft, was gespeichert würde, ohne dass ein Feld ein
+            // Ereignis meldet (Zeile entfernen, Gefährt hinzufügen, Schaden anlegen). Jeder
+            // echte Tipp auf einen Knopf im Formular zählt deshalb als Eingabe. Das ist
+            // bewusst zu weit gefasst: eine Rückfrage zu viel sieht man, eine verlorene
+            // Eingabe nicht.
+            const markPressed = (e) => { if (e.isTrusted && e.target.closest && e.target.closest('button')) dirty = true; };
+            const markDrawn = (e) => { if (e.target && e.target.tagName === 'CANVAS') dirty = true; };
+            // Eine Rückfrage zur Zeit. Ist die vorige schon zu, ihre Antwort aber noch
+            // unterwegs (das close-Ereignis kommt einen Takt später), wartet die neue
+            // darauf: sonst schlösse die Nachricht der alten die neue gleich wieder.
+            let askP = null;
+            const discardAndClose = () => {
+                if (settled || !dlg.open) return askP;
+                if (asking) return $('#confirm').open ? askP : askP.then(discardAndClose);
+                asking = true;
+                askP = (async () => {
+                    const ok = await confirmDialog('Eingaben verwerfen?', 'Die Änderungen in diesem Formular sind noch nicht gespeichert.', 'Verwerfen');
+                    asking = false;
+                    if (ok && !settled && !pending) { cleanup(); settle(null); dlg.close(); }
+                })();
+                return askP;
+            };
+            const mayClose = () => {
+                if (pending) return false;
+                if (!guardDiscard || !dirty) return true;
+                discardAndClose();
+                return false;
+            };
+            dlg._canClose = mayClose;
             $('#modal-cancel').disabled = false; $('#modal-close').disabled = false; // clear a prior busy state
             $('#modal-cancel').style.display = '';
             $('#modal-cancel').textContent = 'Abbrechen';
@@ -650,6 +797,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                         shortcuts.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: () => {
                             const date = new Date(); date.setDate(date.getDate() + offset);
                             input.value = localYMD(date);
+                            markDirty();
                             input.dispatchEvent(new Event('input', { bubbles: true }));
                             input.dispatchEvent(new Event('change', { bubbles: true }));
                             input.focus();
@@ -673,17 +821,50 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                 form.removeEventListener('submit', onSubmit);
                 form.removeEventListener('invalid', onInvalid, true);
                 $('#modal-cancel').removeEventListener('click', onCancel);
-                $('#modal-close').removeEventListener('click', onCancel);
+                $('#modal-close').removeEventListener('click', onClose);
                 dlg.removeEventListener('cancel', onEscape);
-                dlg._canClose = null;
+                dlg.removeEventListener('keydown', onKey);
+                body.removeEventListener('input', markDirty, true);
+                body.removeEventListener('change', markDirty, true);
+                body.removeEventListener('pointerdown', markDrawn);
+                body.removeEventListener('click', markPressed, true);
+                for (const type of ['click', 'keydown']) dlg.removeEventListener(type, onGesture, true);
+                if (dlg._canClose === mayClose) dlg._canClose = null; // nicht den Riegel eines Nachfolgers lösen
             };
             // Detach the submit handler on ANY close path (buttons, Escape, backdrop
             // click). Otherwise a re-opened form accumulates stale submit listeners on
             // the shared #modal-form, and a single OK fires the save once per prior
             // open — e.g. two accidental backdrop-dismisses then OK = three saves.
-            dlg.addEventListener('close', () => { cleanup(); settle(null); }, { once: true });
+            dlg.addEventListener('close', onDlgClose);
             const onCancel = () => { if (pending) return; cleanup(); settle(null); dlg.close(); };
-            const onEscape = (e) => { if (pending) e.preventDefault(); };
+            const onClose = () => { if (mayClose()) onCancel(); };
+            // Escape wird schon am Tastendruck abgefangen: das cancel-Ereignis lässt sich
+            // nur begrenzt aufhalten (der Browser erlaubt es je Dialog nicht beliebig oft,
+            // und für die Zurück-Geste am Telefon gar nicht verlässlich). Schließt der
+            // Browser trotzdem, obwohl noch Eingaben offen sind, steht `reopen`: das
+            // close-Ereignis öffnet das Formular samt Inhalt wieder und fragt dann.
+            let reopen = false;
+            const onKey = (e) => { if (e.key === 'Escape' && !e.defaultPrevented && !mayClose()) e.preventDefault(); };
+            const onEscape = (e) => {
+                if (mayClose()) return;
+                e.preventDefault();
+                if (!e.cancelable) reopen = true;
+            };
+            function onDlgClose() {
+                if (reopen && !settled) {
+                    reopen = false;
+                    const ask = $('#confirm');
+                    if (ask.open) ask.close(); // lag unter dem wieder geöffneten Formular
+                    dlg.showModal();
+                    discardAndClose();
+                    return;
+                }
+                // Verspätetes Ereignis eines früheren Dialogs, während dieser noch offen ist.
+                // Ist dagegen schon ein Nachfolger offen, räumt dieser hier hinter sich auf.
+                if (dlg.open && dlg._canClose === mayClose) return;
+                dlg.removeEventListener('close', onDlgClose);
+                cleanup(); settle(null);
+            }
             const onInvalid = (e) => {
                 revealFormField(e.target);
                 const err = body.querySelector('#err_' + e.target.name);
@@ -691,6 +872,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                 e.target.setAttribute('aria-invalid', 'true');
             };
             dlg.addEventListener('cancel', onEscape);
+            dlg.addEventListener('keydown', onKey);
             // Toggle the modal's busy state while an async save is in flight.
             const setPending = (on) => {
                 pending = on;
@@ -758,9 +940,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             form.addEventListener('submit', onSubmit);
             form.addEventListener('invalid', onInvalid, true);
             $('#modal-cancel').addEventListener('click', onCancel);
-            $('#modal-close').addEventListener('click', onCancel);
+            $('#modal-close').addEventListener('click', onClose);
             if (typeof onRender === 'function') onRender(body);
             dlg.showModal();
+            // Erst jetzt mithören: was onRender beim Aufbau vorbelegt, ist keine Eingabe.
+            // Capture: manche Bedienelemente melden ihre Änderung, ohne dass sie aufsteigt.
+            body.addEventListener('input', markDirty, true);
+            body.addEventListener('change', markDirty, true);
+            body.addEventListener('pointerdown', markDrawn);
+            body.addEventListener('click', markPressed, true);
+            for (const type of ['click', 'keydown']) dlg.addEventListener(type, onGesture, true);
             // Accessibility: move focus into the dialog's first field.
             const firstField = Array.from(body.querySelectorAll('input, select, textarea, button'))
                 .find((node) => !node.disabled && node.getClientRects().length && !node.closest('details:not([open])'));
@@ -1552,7 +1741,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         const tech = raw ? (status ? 'HTTP ' + status + ' · ' : '') + raw : '';
         const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
         let text;
-        if (!status && (offline || err instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(raw))) {
+        if (!status && (offline || (err && err.network) || err instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(raw))) {
             text = 'Keine Verbindung zum Server. Prüfe das Netz und versuche es erneut.';
         } else if (status === 403) {
             text = 'Für diese Ansicht fehlen dir die Rechte. Ein Admin kann sie freischalten.';
@@ -2551,11 +2740,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                         ? 'Die Stammdaten sind anonymisiert. Löschen ist nur möglich, solange keine Rechnungen bestehen.'
                         : 'Löschen entfernt die Person samt Gefährten. Bestehen Rechnungen, bleibt nur Anonymisieren: Stammdaten werden geleert, Belege bleiben erhalten.'),
                     el('div', { class: 'person-danger-actions' },
-                        existing.anonymized ? null : el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: async () => {
-                            if (await anonymizePerson(existing)) dlg.close();
+                        existing.anonymized ? null : el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: async (e) => {
+                            const btn = e.currentTarget; // steht dieses Formular danach noch?
+                            if (await anonymizePerson(existing) && btn.isConnected) dlg.close();
                         } }, icon('userx', 15), ' Anonymisieren (DSGVO)'),
-                        el('button', { class: 'btn btn-danger btn-sm', type: 'button', onclick: async () => {
-                            if (await delPerson(existing, null, { leave: true })) dlg.close();
+                        el('button', { class: 'btn btn-danger btn-sm', type: 'button', onclick: async (e) => {
+                            const btn = e.currentTarget;
+                            if (await delPerson(existing, null, { leave: true }) && btn.isConnected) dlg.close();
                         } }, icon('trash', 15), ' Person löschen'))));
             },
             save: async (data) => {
@@ -2568,12 +2759,42 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     // leave: von der Personenseite aus aufgerufen — nach dem tatsächlichen Löschen
     // zurück zur Liste, statt eine Seite neu aufzubauen, deren Person es nicht mehr
     // gibt. Ein abgelehntes Löschen (Rechnungen vorhanden) bleibt auf der Seite.
-    function delPerson(p, node, { leave = false } = {}) {
+    async function delPerson(p, node, { leave = false } = {}) {
         const here = location.hash;
+        const seq = renderSeq;
         let deleted = false;
-        return deleteWithUndo('Person löschen?', `„${personName(p)}“ und alle zugehörigen Gefährte werden gelöscht.`,
-            async () => { await api.del('/persons/' + p.id); deleted = true; },
-            () => { if (leave && deleted && location.hash === here) navigate('persons'); else render(); }, node);
+        const check = await deleteCheck('/persons/' + p.id);
+        if (check === 'busy') return false;
+        // Die Vorschau braucht einen Moment. Wer inzwischen woanders war (auch wenn er
+        // wieder hier ist: die Ansicht ist dann eine neue), bekommt keine Rückfrage mehr
+        // zu der Ansicht, die er verlassen hat.
+        // Dieselbe Frage noch einmal, wenn die Rückfrage hinter einer anderen warten musste.
+        const sameView = () => seq === renderSeq;
+        if (!sameView()) return false;
+        if (check && !check.deletable) {
+            await deleteBlocked('Person kann nicht gelöscht werden', `„${personName(p)}“`, check.reason || 'Der Server lehnt das Löschen ab.', sameView);
+            return false;
+        }
+        // Die Rückfrage nennt, WAS mitgeht: jedes Gefährt mit Bezeichnung und Kennzeichen.
+        // Ohne Vorschau (Zeitüberschreitung, Fehler) gibt es keine geprüfte Liste. Das
+        // sagt die Rückfrage dann auch, statt eine Zusage zu machen, die nicht gilt.
+        let message = `„${personName(p)}“ und alle zugehörigen Gefährte werden gelöscht.\n\n`
+            + 'Welche das sind, ließ sich gerade nicht prüfen. Gelöscht werden alle Gefährte, die der Person im Moment des Löschens zugeordnet sind.';
+        const list = check && Array.isArray(check.vehicles) ? check.vehicles : null;
+        if (list && !list.length) message = `„${personName(p)}“ wird gelöscht. Es sind keine Gefährte zugeordnet.`;
+        else if (list) {
+            // Alle, nicht nur die ersten: bestätigt wird genau diese Liste (der Dialog rollt).
+            const shown = list.map((v) => '• ' + ([v.label, v.license_plate].filter(Boolean).join(' · ') || 'Gefährt ohne Bezeichnung'));
+            message = `„${personName(p)}“ und ${list.length === 1 ? 'das zugehörige Gefährt werden' : 'alle ' + list.length + ' zugehörigen Gefährte werden'} gelöscht:\n` + shown.join('\n');
+        }
+        return deleteWithUndo('Person löschen?', message,
+            // Der Server löscht nur, solange genau die gezeigten Gefährte dazugehören.
+            async () => { await api.del('/persons/' + p.id, list ? { expect_vehicle_ids: list.map((v) => v.id) } : undefined); deleted = true; },
+            // Neu aufgebaut wird nur diese Route: wer während des Rückgängig-Fensters
+            // weitergegangen ist, behält seine neue Ansicht samt Arbeit. Hier zählt die
+            // Route, nicht die Ansicht von vorhin: wurde sie inzwischen neu aufgebaut, zeigte
+            // sie den Eintrag sonst weiter, obwohl er gelöscht ist.
+            () => { if (location.hash !== here) return; if (leave && deleted) navigate('persons'); else render(); }, node, { valid: sameView });
     }
 
     // DSGVO Art. 17, wenn Löschen nicht geht: sobald Rechnungen an einer Person
@@ -4686,7 +4907,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             fields: [{ name: 'returned_on', label: 'Zurück am', type: 'date', value: today(), quickDate: true }],
         });
         if (!d) return;
-        try { await api.post('/access-media/' + m.id + '/return', { returned_on: d.returned_on || null }); toast('Zurückgenommen', 'success'); render(); }
+        // loan_id: zurückgenommen wird die Ausgabe, die diese Zeile zeigte, nicht eine
+        // spätere desselben Mittels.
+        try { await api.post('/access-media/' + m.id + '/return', { returned_on: d.returned_on || null, ...(m.loan_id ? { loan_id: m.loan_id } : {}) }); toast('Zurückgenommen', 'success'); render(); }
         catch (err) { toast(err.message, 'error'); }
     }
     async function accessMediumHistory(m) {
@@ -5242,6 +5465,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             // Archived vehicles are read-only, so no inline edit; delete stays for
             // genuine mistakes.
             el('div', { class: 'card-actbtns' },
+                // Übergabe dort, wo man vor dem Gefährt steht: bisher nur auf der
+                // Detailseite, also Karte öffnen, scrollen, „+ Protokoll“.
+                canHall() && !v.archived && el('button', { class: 'btn btn-ghost btn-sm', title: 'Übergabeprotokoll für ' + title, 'aria-label': 'Übergabeprotokoll für ' + title, onclick: () => handoverForm(v.id, v) }, icon('key')),
                 canManage() && !v.archived && el('button', { class: 'btn btn-ghost btn-sm', title: title + ' bearbeiten', 'aria-label': title + ' bearbeiten', onclick: () => vehicleForm(v) }, icon('edit')),
                 canManage() && el('button', { class: 'btn btn-ghost btn-sm', title: title + ' löschen', 'aria-label': title + ' löschen', onclick: (e) => delVehicle(v, e.currentTarget.closest('.card')) }, icon('trash'))),
             // Standort as a compact pin icon under the edit/delete buttons — keeps the card
@@ -6471,9 +6697,25 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             },
         });
     }
-    function delVehicle(v, node) {
-        deleteWithUndo('Gefährt löschen?', `„${v.label || v.category_name}“ wird gelöscht.`,
-            () => api.del('/vehicles/' + v.id), () => render(), node);
+    async function delVehicle(v, node) {
+        // Bezeichnung allein reicht nicht, wenn zwei „Hymer“ nebeneinander stehen:
+        // Kennzeichen und Person gehören in die Rückfrage.
+        const more = [v.label ? v.license_plate : '', v.person_name].filter(Boolean).join(' · ');
+        const who = `„${v.label || v.license_plate || v.category_name}“` + (more ? ' (' + more + ')' : '');
+        // Die Rückfrage nennt eine Person; der Server prüft, dass sie es noch ist.
+        const expect = v.person_id ? { expect_person_id: v.person_id } : undefined;
+        const here = location.hash;
+        const seq = renderSeq;
+        const check = await deleteCheck('/vehicles/' + v.id, expect || {});
+        if (check === 'busy') return;
+        const sameView = () => seq === renderSeq; // auch noch, wenn die Rückfrage warten musste
+        if (!sameView()) return; // Ansicht verlassen oder neu aufgebaut: keine Rückfrage mehr
+        if (check && !check.deletable) {
+            await deleteBlocked('Gefährt kann nicht gelöscht werden', who, check.reason || 'Der Server lehnt das Löschen ab.', sameView);
+            return;
+        }
+        deleteWithUndo('Gefährt löschen?', who + ' wird gelöscht.',
+            () => api.del('/vehicles/' + v.id, expect), () => { if (location.hash === here) render(); }, node, { valid: sameView });
     }
 
     // ---------- VEHICLE DETAIL ----------
@@ -6794,6 +7036,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     // und "78 %" der Unterschied zwischen Abbruch und Geduld.
     function uploadWithProgress(path, fd, onProgress) {
         return new Promise((resolve, reject) => {
+            // Kein Vorab-Nein bei navigator.onLine === false: die Angabe irrt in beide
+            // Richtungen. Der Versuch entscheidet; scheitert er, sagt es der error-Zweig.
             const xhr = new XMLHttpRequest();
             xhr.open('POST', '/api' + path);
             xhr.setRequestHeader('X-CSRF-Token', getCookie('parkrr_csrf'));
@@ -6803,7 +7047,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                 if (xhr.status >= 200 && xhr.status < 300) resolve(data);
                 else reject(new Error((data && data.error) || 'HTTP ' + xhr.status));
             });
-            xhr.addEventListener('error', () => reject(new Error('Netzwerkfehler beim Hochladen')));
+            xhr.addEventListener('error', () => { setServerDown(true); reject(new Error('Netzwerkfehler beim Hochladen – bitte erneut versuchen.')); });
             xhr.send(fd);
         });
     }
@@ -6841,14 +7085,52 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     const HANDOVER_VIEWS = [['vorne', 'Vorne'], ['hinten', 'Hinten'], ['links', 'Links'], ['rechts', 'Rechts'], ['innen', 'Innenraum'], ['km', 'Kilometerstand'], ['schaden', 'Schaden']];
     const HANDOVER_VIEW_LABEL = Object.fromEntries(HANDOVER_VIEWS);
     const ACCESS_KIND_LABEL = { schluessel: 'Schlüssel', handsender: 'Handsender', karte: 'Karte', code: 'Code' };
-    async function handoverForm(vehicleId, vehicle) {
+    // rerender: false für Aufrufer, deren Ansicht ein Neuaufbau zurücksetzen würde
+    // (der Planer verlöre Auswahl, Zoom und Rückgängig-Verlauf).
+    // still: fragt der Aufrufer, ob das Gefährt noch das ausgewählte ist. Im Planer
+    // wechselt die Auswahl, ohne dass die Seite neu aufgebaut wird; ein Formular, das
+    // für A angefordert wurde, darf nicht über B aufgehen.
+    async function handoverForm(vehicleId, vehicle, { rerender = true, still = null } = {}) {
         let sigData = () => '';
+        // Karte und Planer kennen die Person nur aus einer Liste, die schon älter sein
+        // kann. Das Protokoll wird unter der HEUTIGEN Person des Gefährts abgelegt, also
+        // zählt sie: frisch geholt, und beim Speichern prüft der Server sie noch einmal.
+        const seq = renderSeq; // die Ansicht, aus der das Protokoll geöffnet wurde
+        const fresh = await api.get('/vehicles/' + vehicleId).catch(() => null);
+        // Ohne das Gefährt kein Formular: es könnte weder sagen, wofür unterschrieben
+        // wird, noch sicher sein, für wen gespeichert würde.
+        if (!fresh || !fresh.id) {
+            if (seq === renderSeq && (!still || still())) toast('Das Gefährt ließ sich nicht laden – bitte erneut versuchen.', 'error');
+            return;
+        }
+        const ownerId = (fresh && fresh.person_id) || (vehicle && vehicle.person_id) || null;
+        // Zeigt die Ansicht noch eine andere Person als der Server, wird nicht still
+        // umgeschwenkt: wer gleich unterschreibt, soll wissen, in wessen Akte. Erst die
+        // Ansicht neu laden, dann bewusst neu öffnen.
+        if (fresh && fresh.person_id && vehicle && vehicle.person_id && fresh.person_id !== vehicle.person_id) {
+            await confirmDialog('Gefährt gehört inzwischen einer anderen Person',
+                'Die Ansicht ist nicht mehr aktuell' + (fresh.person_name ? ': das Gefährt ist jetzt „' + fresh.person_name + '“ zugeordnet' : '')
+                + '. Bitte die Ansicht neu laden und das Übergabeprotokoll danach erneut öffnen.',
+                'Verstanden', { tone: 'neutral', single: true });
+            // Neu aufgebaut wird nur die Ansicht, aus der geöffnet wurde, und nur, wenn sie
+            // noch offen ist. Der Planer (rerender: false) bleibt stehen: ein Neuaufbau
+            // verwürfe dort ungespeicherte Arbeit und stellte einen zweiten Planer neben
+            // noch laufende Speichervorgänge des ersten.
+            if (rerender && seq === renderSeq) render();
+            return;
+        }
         const [templates, previous, loans, deposits] = await Promise.all([
             api.get('/handover-templates').catch(() => []),
             api.get('/vehicles/' + vehicleId + '/handovers').catch(() => []),
-            vehicle && vehicle.person_id ? api.get('/persons/' + vehicle.person_id + '/access-media').catch(() => []) : Promise.resolve([]),
-            vehicle && vehicle.person_id ? api.get('/persons/' + vehicle.person_id + '/deposits').catch(() => null) : Promise.resolve(null),
+            ownerId ? api.get('/persons/' + ownerId + '/access-media').catch(() => []) : Promise.resolve([]),
+            ownerId ? api.get('/persons/' + ownerId + '/deposits').catch(() => null) : Promise.resolve(null),
         ]);
+        // Das Laden hat gedauert. Ist die Ansicht inzwischen eine andere oder steht schon
+        // ein anderes Formular offen, wird dieses nicht mehr darübergelegt.
+        if (seq !== renderSeq || $('#modal').open || (still && !still())) return;
+        // Wer unterschreibt, sieht, wofür: Gefährt und Person stehen im Formular.
+        const about = fresh || vehicle || {};
+        const forWhom = [about.label, about.license_plate, about.person_name].filter(Boolean).join(' · ');
         const lastIn = (previous || []).find((h) => h.direction === 'einlagerung'); // neueste zuerst
         const photos = new Map(); // Ansicht -> Dateien, hochgeladen erst nach dem Speichern
         let damageRows = null, returnBoxes = [];
@@ -6864,6 +7146,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                 { name: 'signer_name', label: 'Name (Unterschrift)', type: 'text', placeholder: 'Name der unterschreibenden Person' },
             ],
             onRender: (body) => {
+                if (forWhom) body.prepend(el('p', { class: 'ho-for' }, 'Für ', el('strong', {}, forWhom)));
                 segmentedField(body, 'direction', [{ v: 'einlagerung', l: 'Einlagerung' }, { v: 'auslagerung', l: 'Auslagerung' }]);
                 const direction = body.querySelector('#f_direction');
                 const templateSelect = body.querySelector('#f_template_id');
@@ -6944,6 +7227,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                     returnBoxes = loans.map((l) => {
                         const cb = el('input', { type: 'checkbox' });
                         cb.dataset.mid = l.medium_id;
+                        if (l.id) cb.dataset.loan = l.id; // genau diese Ausgabe, nicht eine spätere
                         keys.append(el('label', { class: 'ho-key' }, cb, el('span', {},
                             (ACCESS_KIND_LABEL[l.kind] || l.kind) + ' ' + l.label + ' (seit ' + fmtDate(l.issued_on) + ') · zurückgenommen')));
                         return cb;
@@ -7002,6 +7286,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                     .filter((x) => x.area || x.note) : [];
                 const ho = await api.post('/vehicles/' + vehicleId + '/handovers', {
                     direction: d.direction, notes: d.notes || '', signer_name: d.signer_name || '', signature: sigData(), damages,
+                    ...(ownerId ? { expect_person_id: ownerId } : {}),
                 });
                 // Fotos erst nach dem Protokoll: sie hängen an ihm. Ein Fehlschlag kostet das
                 // Protokoll nicht; nachreichen geht 24 Stunden lang an der Protokollzeile.
@@ -7015,14 +7300,19 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                         await uploadWithProgress('/handovers/' + ho.id + '/photos', fd);
                     } catch (e) { failed++; }
                 }
-                let keyFailed = 0;
+                let keyFailed = 0, keyStale = 0;
                 for (const cb of returnBoxes.filter((c) => c.checked)) {
-                    try { await api.post('/access-media/' + cb.dataset.mid + '/return', {}); } catch (e) { keyFailed++; }
+                    try { await api.post('/access-media/' + cb.dataset.mid + '/return', cb.dataset.loan ? { loan_id: Number(cb.dataset.loan) } : {}); }
+                    // 409: genau diese Ausgabe ist nicht mehr offen (inzwischen zurückgenommen
+                    // oder neu ausgegeben). Da ist nichts nachzuholen, schon gar nicht an der
+                    // Ausgabe, die jetzt im Schlüsselbuch steht.
+                    catch (e) { if (e && e.status === 409) keyStale++; else keyFailed++; }
                 }
                 if (failed) toast(failed + (failed === 1 ? ' Foto' : ' Fotos') + ' nicht hochgeladen – an der Protokollzeile innerhalb von 24 Stunden nachreichen', 'warn');
                 else toast('Protokoll gespeichert' + (queue.length ? ' · ' + queue.length + (queue.length === 1 ? ' Foto' : ' Fotos') : ''), 'success');
                 if (keyFailed) toast('Zugangsmittel nicht zurückgenommen – im Schlüsselbuch nachholen', 'warn');
-                render();
+                if (keyStale) toast('Ein Zugangsmittel war nicht mehr an diese Person ausgegeben und wurde nicht zurückgenommen. Im Schlüsselbuch steht der aktuelle Stand.', 'warn');
+                if (rerender) render();
             },
         });
     }
@@ -11662,6 +11952,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             el0.append(row('Maße', b.L != null && b.W != null && b.H != null ? b.L.toFixed(1) + ' × ' + b.W.toFixed(1) + ' × ' + b.H.toFixed(1) + ' m' : 'offen'));
             el0.append(row('Position', b.x.toFixed(1) + ' / ' + b.y.toFixed(1) + ' m' + (b.rot ? ' · ' + Math.round(b.rot) + '°' : '')));
             if (b.vehId) el0.append(el('button', { class: 'btn btn-ghost btn-sm btn-block', style: 'margin:.4rem 0 .2rem', onclick: () => navigate('vehicles/' + b.vehId) }, icon('car', 15), ' Fahrzeug-Akte öffnen →'));
+            if (b.vehId && canHall()) el0.append(el('button', { class: 'btn btn-ghost btn-sm btn-block', style: 'margin:.2rem 0', onclick: async (e) => {
+                // Beschäftigt, bis das Formular steht oder verworfen ist: kein zweites
+                // Öffnen durch einen Doppeltipp, und sichtbar, dass geladen wird.
+                const btn = e.currentTarget;
+                if (btn.getAttribute('aria-busy') === 'true') return;
+                btn.setAttribute('aria-busy', 'true'); btn.disabled = true;
+                try { await handoverForm(b.vehId, { person_id: b.personId }, { rerender: false, still: () => P.sel === b._id }); }
+                finally { btn.removeAttribute('aria-busy'); btn.disabled = false; }
+            } }, icon('key', 15), ' Übergabeprotokoll'));
             if (b.personId) el0.append(el('button', { class: 'btn btn-ghost btn-sm btn-block', style: 'margin:.2rem 0 .4rem', onclick: () => navigate('persons/' + b.personId) }, '👤 Mieterdaten öffnen →'));
             if (canManageNow) {
                 const seg = el('div', { class: 'gp-segd' });
@@ -12345,9 +12644,18 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             let x, y;
             if (free) { x = free.x; y = free.y; }
             else { const xs = P.floor.map((q) => q[0]), ys = P.floor.map((q) => q[1]); x = round2((Math.min(...xs) + Math.max(...xs) - w) / 2); y = round2((Math.min(...ys) + Math.max(...ys) - h) / 2); }
-            armed = { p, x, y, w, h, sugg: null };
+            const a = armed = { p, x, y, w, h, sugg: null };
             renderRail(); updateArm();
             try { armPrev.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) { /* ältere Browser */ }
+            // Die Vorschläge stehen gleich mit da: bisher brauchte der häufigste Weg
+            // (Gefährt bereit, Vorschlag nehmen) einen dritten Tipp auf „Platz
+            // vorschlagen“. Einen Frame später, damit die Auswahl sofort sichtbar ist;
+            // ohne Hinweis, wenn nichts frei ist — danach fragt der Knopf ausdrücklich.
+            requestAnimationFrame(() => {
+                if (armed !== a || a.sugg || P.mode !== 'manage') return;
+                a.sugg = suggestFor(a.p);
+                if (a.sugg.length) updateArm();
+            });
             if (viaKeyboard) rail.querySelector('.gp-vehc[data-pid="' + p.id + '"] .gp-vpick')?.focus({ preventScroll: true });
         }
         // Platzvorschlag (Ausbau 33): drei gültige Plätze für das bereite Gefährt, bewertet
@@ -13237,11 +13545,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         document.body.append(banner);
         const update = () => {
             const off = navigator.onLine === false;
-            banner.hidden = !off;
-            document.body.classList.toggle('is-offline', off);
+            banner.textContent = t(off ? 'offline.banner' : 'offline.server');
+            banner.hidden = !(off || reach.down);
+            document.body.classList.toggle('is-offline', off || reach.down);
         };
-        window.addEventListener('online', update);
+        reach.onChange = update;
+        // Zurück im Netz oder zurück in der App: sofort nachfragen statt den Takt abzuwarten.
+        const recheck = () => { if (reach.down) scheduleReachProbe(0); };
+        window.addEventListener('online', () => { update(); recheck(); });
         window.addEventListener('offline', update);
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) recheck(); });
         update();
     }
 

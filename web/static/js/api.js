@@ -1,11 +1,50 @@
 // Small, dependency-injected HTTP client. Application-specific session handling
 // remains in app.js; this module owns only request construction and transport.
-export function createAPI({ getCookie, handle, nextSequence, offlineMessage }) {
+export function createAPI({ getCookie, handle, nextSequence, offlineMessage, unreachableMessage, onUnreachable, onReached }) {
+    const offline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
+    // fetch rejects only when no response arrived at all (no network, server down,
+    // connection reset). navigator.onLine misses most of these: a phone with bars
+    // but no route, or an app started from the offline cache, still reports "online".
+    // The failed request itself is the reliable signal, so it is reported to the app
+    // and turned into a sentence instead of the browser's "Failed to fetch".
+    const unreachable = (cause) => {
+        if (onUnreachable) onUnreachable();
+        const err = new Error(unreachableMessage || offlineMessage);
+        err.network = true;
+        err.cause = cause;
+        return err;
+    };
+    const send = async (url, options) => {
+        let response;
+        try {
+            response = await fetch(url, options);
+        } catch (cause) {
+            // An abort is the caller's own deadline, not news about the server.
+            if (cause && cause.name === 'AbortError') throw cause;
+            throw unreachable(cause);
+        }
+        if (onReached) onReached();
+        // The connection can still break after the headers: fetch has fulfilled by
+        // then, and the failure only shows when the body is read. That is the same
+        // network failure and is reported the same way. A body that arrived but is
+        // not valid JSON (SyntaxError) is a different matter and passes through.
+        for (const name of ['json', 'text', 'blob', 'arrayBuffer']) {
+            const read = response[name];
+            if (typeof read !== 'function') continue;
+            response[name] = async () => {
+                try {
+                    return await read.call(response);
+                } catch (cause) {
+                    if (cause && (cause.name === 'SyntaxError' || cause.name === 'AbortError')) throw cause;
+                    throw unreachable(cause);
+                }
+            };
+        }
+        return response;
+    };
     const api = {
-        async request(method, path, body, headers = {}, rawJSON = false) {
-            if (method !== 'GET' && typeof navigator !== 'undefined' && navigator.onLine === false) {
-                throw new Error(offlineMessage);
-            }
+        async request(method, path, body, headers = {}, rawJSON = false, signal = undefined) {
+            if (method !== 'GET' && offline()) throw new Error(offlineMessage);
             const options = {
                 method,
                 headers: { Accept: 'application/json', ...headers },
@@ -16,12 +55,15 @@ export function createAPI({ getCookie, handle, nextSequence, offlineMessage }) {
                 options.body = rawJSON ? body : JSON.stringify(body);
             }
             if (method !== 'GET') options.headers['X-CSRF-Token'] = getCookie('parkrr_csrf');
+            if (signal) options.signal = signal;
             const sequence = nextSequence();
-            return handle(await fetch('/api' + path, options), path, sequence);
+            return handle(await send('/api' + path, options), path, sequence);
         },
         async upload(path, formData, method = 'POST') {
+            // No veto on navigator.onLine here: the flag can be wrong while a route to the
+            // server exists, and an upload that cannot leave fails below with a sentence.
             const sequence = nextSequence();
-            const response = await fetch('/api' + path, {
+            const response = await send('/api' + path, {
                 method,
                 body: formData,
                 credentials: 'same-origin',

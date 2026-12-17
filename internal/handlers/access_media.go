@@ -343,7 +343,9 @@ func (h *Handler) IssueAccessMedium(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, out)
 }
 
-// ReturnAccessMedium: POST /api/access-media/{id}/return {returned_on?}.
+// ReturnAccessMedium: POST /api/access-media/{id}/return {returned_on?, loan_id?}.
+// loan_id binds the return to the loan the operator looked at: a medium that was
+// returned and handed out again in the meantime has a different open loan.
 func (h *Handler) ReturnAccessMedium(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
@@ -352,6 +354,7 @@ func (h *Handler) ReturnAccessMedium(w http.ResponseWriter, r *http.Request) {
 	}
 	var in struct {
 		ReturnedOn *string `json:"returned_on"`
+		LoanID     *int64  `json:"loan_id"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -372,7 +375,8 @@ func (h *Handler) ReturnAccessMedium(w http.ResponseWriter, r *http.Request) {
 		`UPDATE access_media_loans l SET returned_on = GREATEST($2::date, l.issued_on)
 		   FROM access_media m
 		  WHERE l.medium_id = $1 AND l.returned_on IS NULL AND m.id = l.medium_id
-		 RETURNING l.id, l.person_id, m.kind, m.label`, id, returned).Scan(&loanID, &personID, &kind, &label)
+		    AND ($3::bigint IS NULL OR l.id = $3)
+		 RETURNING l.id, l.person_id, m.kind, m.label`, id, returned, in.LoanID).Scan(&loanID, &personID, &kind, &label)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusConflict, "Ist gerade nicht ausgegeben")
 		return

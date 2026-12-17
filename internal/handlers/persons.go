@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
@@ -270,6 +271,141 @@ func scrubPersonMail(ctx context.Context, tx pgx.Tx, personID int64) error {
 	return err
 }
 
+// Reasons that keep a person from being deleted; personDeleteBlock words them.
+var (
+	errPersonPayments            = errors.New("recorded payments")
+	errPersonLoans               = errors.New("open access loans")
+	errPersonProtectedAttachment = errors.New("protected vehicle attachment")
+	errPersonScopeChanged        = errors.New("vehicles changed since the confirmation")
+	errPersonAcceptedContract    = errors.New("accepted contract evidence")
+)
+
+// deletePersonTx runs every deletion guard and then the deletion itself inside the
+// caller's transaction. DeletePerson commits it; PersonDeleteCheck rolls it back,
+// so the preview can never disagree with the real attempt.
+func (h *Handler) deletePersonTx(r *http.Request, tx pgx.Tx, id int64, expect *[]int64, taken *[]deleteCheckVehicle) (openLoans string, err error) {
+	ctx := r.Context()
+	// BAO §132: recorded payments are money-in Grundaufzeichnungen and must be kept.
+	// The payments/charges FKs cascade, so a person with a booked payment would have
+	// it silently wiped on delete — block that (invoices are already FK-RESTRICTed).
+	var lockedID int64
+	if e := tx.QueryRow(ctx, `SELECT id FROM persons WHERE id=$1 FOR UPDATE`, id).
+		Scan(&lockedID); e != nil {
+		return openLoans, e
+	}
+	var hasPayments bool
+	if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM payments WHERE person_id=$1)`, id).Scan(&hasPayments); e != nil {
+		return openLoans, e
+	}
+	if hasPayments {
+		return openLoans, errPersonPayments
+	}
+	var e error
+	if openLoans, e = openAccessLoans(ctx, tx, id); e != nil {
+		return openLoans, e
+	}
+	if openLoans != "" {
+		return openLoans, errPersonLoans
+	}
+	// Lock the vehicles before checking their attachments. A concurrent upload
+	// or transfer must finish before this check or wait until deletion commits.
+	if _, e := tx.Exec(ctx, `SELECT id FROM vehicles WHERE person_id=$1 ORDER BY id FOR UPDATE`, id); e != nil {
+		return openLoans, e
+	}
+	// What the cascade takes along, read under the locks above so that the list and
+	// the deletion describe the same state. The operator confirmed a specific set
+	// (expect); a vehicle that joined or left since then must not go unseen.
+	rows, e := tx.Query(ctx, `SELECT id, label, license_plate FROM vehicles WHERE person_id=$1 ORDER BY archived, label, id`, id)
+	if e != nil {
+		return openLoans, e
+	}
+	vehicles, e := pgx.CollectRows(rows, pgx.RowToStructByPos[deleteCheckVehicle])
+	if e != nil {
+		return openLoans, e
+	}
+	if taken != nil {
+		*taken = vehicles
+	}
+	if expect != nil && !sameVehicleSet(vehicles, *expect) {
+		return openLoans, errPersonScopeChanged
+	}
+	var protected bool
+	if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM attachments a JOIN vehicles v ON v.id=a.vehicle_id
+		WHERE (v.person_id=$1 AND `+protectedVehicleAttachment+`)
+		   OR (a.owner_person_id=$1 AND (a.created_at > `+recordedOwnerSince+`) IS NOT TRUE))`, id).Scan(&protected); e != nil {
+		return openLoans, e
+	}
+	if protected {
+		return openLoans, errPersonProtectedAttachment
+	}
+	// The stamped PDF of an accepted contract is the evidence of the acceptance
+	// (Art. 17(3)(e) GDPR). Deleting the person would cascade it away together
+	// with the acceptance; anonymisation keeps it. An admin who has decided to
+	// drop the evidence deletes the PDF first, then the person.
+	var accepted bool
+	if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM contract_acceptances
+		WHERE person_id=$1 AND attachment_id IS NOT NULL)`, id).Scan(&accepted); e != nil {
+		return openLoans, e
+	}
+	if accepted {
+		return openLoans, errPersonAcceptedContract
+	}
+	if e := anonymizeUnlinkedTraces(ctx, tx, id); e != nil {
+		return openLoans, e
+	}
+	if e := recordErasure(ctx, tx, id); e != nil {
+		return openLoans, e
+	}
+	if _, e := tx.Exec(ctx, `DELETE FROM persons WHERE id=$1`, id); e != nil {
+		return openLoans, e
+	}
+	return openLoans, h.auditDeletedTx(ctx, tx, r, "person", id, "Person gelöscht", map[string]any{"id": id})
+}
+
+// personDeleteScopeChanged answers a deletion whose confirmed vehicle list no
+// longer matches: asking again shows the current list.
+const personDeleteScopeChanged = "Die Gefährte dieser Person haben sich inzwischen geändert. Bitte erneut löschen – die Rückfrage zeigt dann den aktuellen Stand."
+
+// sameVehicleSet reports whether the vehicles are exactly the expected ids.
+func sameVehicleSet(vehicles []deleteCheckVehicle, expect []int64) bool {
+	if len(vehicles) != len(expect) {
+		return false
+	}
+	want := make(map[int64]bool, len(expect))
+	for _, id := range expect {
+		want[id] = true
+	}
+	for _, v := range vehicles {
+		if !want[v.ID] {
+			return false
+		}
+		delete(want, v.ID) // a repeated id must not stand in for a second vehicle
+	}
+	return true
+}
+
+// personDeleteBlock turns a refusal from deletePersonTx into the sentence the
+// operator reads. ok is false for errors that are not a refusal.
+func personDeleteBlock(err error, openLoans string) (msg string, ok bool) {
+	switch {
+	case errors.Is(err, errPersonPayments):
+		return "Person hat erfasste Zahlungen und kann nicht gelöscht werden (Aufbewahrungspflicht).", true
+	case errors.Is(err, errPersonLoans):
+		return "Person hat noch Zugangsmittel: " + openLoans + ". Erst zurücknehmen.", true
+	case errors.Is(err, errPersonScopeChanged):
+		return personDeleteScopeChanged, true
+	case errors.Is(err, errPersonAcceptedContract):
+		return "Die Person hat einen Vertrag angenommen; das Vertrags-PDF ist der Nachweis und bleibt erhalten. Bitte anonymisieren statt löschen.", true
+	case errors.Is(err, errPersonProtectedAttachment):
+		return "Die Zuordnung von Gefährt-Anhängen ist ungeklärt oder verweist auf eine andere Person. Bitte vor dem Löschen prüfen.", true
+	case isForeignKeyViolation(err):
+		// Invoices reference the person (ON DELETE RESTRICT) for immutability —
+		// a person with issued invoices must be kept (storniere statt löschen).
+		return "Person hat geschützte Rechnungen, Übergabeprotokolle oder Kautionsbuchungen und kann nicht gelöscht werden.", true
+	}
+	return "", false
+}
+
 // DeletePerson removes a person and (via cascade) their vehicles.
 func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
@@ -277,97 +413,28 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
-	// BAO §132: recorded payments are money-in Grundaufzeichnungen and must be kept.
-	// The payments/charges FKs cascade, so a person with a booked payment would have
-	// it silently wiped on delete — block that (invoices are already FK-RESTRICTed).
+	// Optional: the vehicles the operator saw in the confirmation. Without a body
+	// (older clients, bulk paths) the deletion runs as before.
+	var in struct {
+		ExpectVehicleIDs *[]int64 `json:"expect_vehicle_ids"`
+	}
+	if err := decodeJSON(r, &in); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
 	var openLoans string
-	errPayments := errors.New("recorded payments")
-	errLoans := errors.New("open access loans")
-	errProtectedAttachment := errors.New("protected vehicle attachment")
-	errAcceptedContract := errors.New("accepted contract evidence")
 	err := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
-		var lockedID int64
-		if e := tx.QueryRow(r.Context(), `SELECT id FROM persons WHERE id=$1 FOR UPDATE`, id).
-			Scan(&lockedID); e != nil {
-			return e
-		}
-		var hasPayments bool
-		if e := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM payments WHERE person_id=$1)`, id).Scan(&hasPayments); e != nil {
-			return e
-		}
-		if hasPayments {
-			return errPayments
-		}
 		var e error
-		if openLoans, e = openAccessLoans(r.Context(), tx, id); e != nil {
-			return e
-		}
-		if openLoans != "" {
-			return errLoans
-		}
-		// Lock the vehicles before checking their attachments. A concurrent upload
-		// or transfer must finish before this check or wait until deletion commits.
-		if _, e := tx.Exec(r.Context(), `SELECT id FROM vehicles WHERE person_id=$1 ORDER BY id FOR UPDATE`, id); e != nil {
-			return e
-		}
-		var protected bool
-		if e := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM attachments a JOIN vehicles v ON v.id=a.vehicle_id
-			WHERE (v.person_id=$1 AND `+protectedVehicleAttachment+`)
-			   OR (a.owner_person_id=$1 AND (a.created_at > `+recordedOwnerSince+`) IS NOT TRUE))`, id).Scan(&protected); e != nil {
-			return e
-		}
-		if protected {
-			return errProtectedAttachment
-		}
-		// The stamped PDF of an accepted contract is the evidence of the acceptance
-		// (Art. 17(3)(e) GDPR). Deleting the person would cascade it away together
-		// with the acceptance; anonymisation keeps it. An admin who has decided to
-		// drop the evidence deletes the PDF first, then the person.
-		var accepted bool
-		if e := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM contract_acceptances
-			WHERE person_id=$1 AND attachment_id IS NOT NULL)`, id).Scan(&accepted); e != nil {
-			return e
-		}
-		if accepted {
-			return errAcceptedContract
-		}
-		if e := anonymizeUnlinkedTraces(r.Context(), tx, id); e != nil {
-			return e
-		}
-		if e := recordErasure(r.Context(), tx, id); e != nil {
-			return e
-		}
-		if _, e := tx.Exec(r.Context(), `DELETE FROM persons WHERE id=$1`, id); e != nil {
-			return e
-		}
-		return h.auditDeletedTx(r.Context(), tx, r, "person", id, "Person gelöscht", map[string]any{"id": id})
+		openLoans, e = h.deletePersonTx(r, tx, id, in.ExpectVehicleIDs, nil)
+		return e
 	})
 	if err != nil {
-		if errors.Is(err, errPayments) {
-			writeError(w, http.StatusConflict, "Person hat erfasste Zahlungen und kann nicht gelöscht werden (Aufbewahrungspflicht).")
-			return
-		}
-		if errors.Is(err, errLoans) {
-			writeError(w, http.StatusConflict, "Person hat noch Zugangsmittel: "+openLoans+". Erst zurücknehmen.")
-			return
-		}
-		if errors.Is(err, errAcceptedContract) {
-			writeError(w, http.StatusConflict, "Die Person hat einen Vertrag angenommen; das Vertrags-PDF ist der Nachweis und bleibt erhalten. Bitte anonymisieren statt löschen.")
-			return
-		}
-		if errors.Is(err, errProtectedAttachment) {
-			writeError(w, http.StatusConflict, "Die Zuordnung von Gefährt-Anhängen ist ungeklärt oder verweist auf eine andere Person. Bitte vor dem Löschen prüfen.")
+		if msg, blocked := personDeleteBlock(err, openLoans); blocked {
+			writeError(w, http.StatusConflict, msg)
 			return
 		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "person not found")
-			return
-		}
-		if isForeignKeyViolation(err) {
-			// Invoices reference the person (ON DELETE RESTRICT) for immutability —
-			// a person with issued invoices must be kept (storniere statt löschen).
-			writeError(w, http.StatusConflict,
-				"Person hat geschützte Rechnungen, Übergabeprotokolle oder Kautionsbuchungen und kann nicht gelöscht werden.")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "could not delete person")

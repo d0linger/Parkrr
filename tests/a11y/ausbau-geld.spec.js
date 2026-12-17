@@ -87,7 +87,7 @@ test('Kaution: verlorene Bestätigung nach Neuladen mit demselben Schlüssel wie
   const card = page.locator('.person-deposit');
   await card.getByRole('button', { name: 'Zurückzahlen' }).click();
   await page.locator('#modal-submit').click();
-  await expect(page.locator('#modal-form-error')).toContainText('Antwort verloren');
+  await expect(page.locator('#modal-form-error')).toContainText('Keine Verbindung zum Server');
   await page.locator('#modal-cancel').click();
   await page.reload();
   await expect(card.getByRole('button', { name: '+ Erhalten' })).toHaveCount(0);

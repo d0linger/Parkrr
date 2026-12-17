@@ -48,7 +48,9 @@ async function open(page, route) {
   await expect(page.locator('.route-error')).toHaveCount(0);
 }
 
-const noWrites = requests => expect(requests.filter(r => !['GET', 'HEAD'].includes(r.method)), 'must not write').toEqual([]);
+// The delete preview is a POST (it takes the locks of a deletion, so it sits behind
+// the CSRF check), but it changes nothing: the server rolls it back.
+const noWrites = requests => expect(requests.filter(r => !['GET', 'HEAD'].includes(r.method) && !r.path.endsWith('/delete-check')), 'must not write').toEqual([]);
 const noOverflow = async page => expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'page overflow').toBe(true);
 const seriousAxe = async (page, include) => {
   const builder = new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa']);

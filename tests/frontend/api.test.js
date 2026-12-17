@@ -10,6 +10,7 @@ const source = fs.readFileSync(path.join(__dirname, '../../web/static/js/api.js'
 function harness({ online = true, failure } = {}) {
     const calls = [];
     const handled = [];
+    const reach = [];
     let sequence = 0;
     const response = { ok: true, status: 200 };
     const createAPI = vm.runInNewContext(source.replace('export function createAPI', 'function createAPI') + '\ncreateAPI;', {
@@ -28,8 +29,11 @@ function harness({ online = true, failure } = {}) {
             return { preview: true, persisted: false };
         },
         offlineMessage: 'Synthetischer Offline-Hinweis',
+        unreachableMessage: 'Synthetischer Server-Hinweis',
+        onUnreachable: () => reach.push('down'),
+        onReached: () => reach.push('up'),
     });
-    return { api, calls, handled, response };
+    return { api, calls, handled, response, reach };
 }
 
 test('raw JSON preview preserves duplicate keys, whitespace and Unicode without serialization', async () => {
@@ -69,10 +73,31 @@ test('offline raw JSON preview fails before fetching and does not enter the resp
 
 test('raw JSON preview propagates network failures for retry without a false success', async () => {
     const failure = new Error('synthetic network failure');
-    const { api, calls, handled } = harness({ failure });
-    await assert.rejects(api.postJSONText('/reports/tax-import/preview', '{}'), error => error === failure);
+    const { api, calls, handled, reach } = harness({ failure });
+    // The browser's own text ("Failed to fetch") is replaced by a sentence; the
+    // original stays reachable as the cause, and the app learns the server is down.
+    await assert.rejects(api.postJSONText('/reports/tax-import/preview', '{}'),
+        error => error.message === 'Synthetischer Server-Hinweis' && error.network === true && error.cause === failure);
     assert.equal(calls.length, 1);
     assert.equal(handled.length, 0);
+    assert.deepEqual(reach, ['down']);
+});
+
+test('every answered request reports the server as reachable, uploads included', async () => {
+    const { api, reach } = harness();
+    await api.get('/persons');
+    await api.upload('/bank-import', {});
+    assert.deepEqual(reach, ['up', 'up']);
+});
+
+test('uploads are attempted whatever the offline flag says and fail like requests when unreachable', async () => {
+    const offline = harness({ online: false });
+    await offline.api.upload('/bank-import', {});
+    assert.equal(offline.calls.length, 1);
+    const failure = new Error('synthetic network failure');
+    const down = harness({ failure });
+    await assert.rejects(down.api.upload('/bank-import', {}), error => error.network === true && error.cause === failure);
+    assert.deepEqual(down.reach, ['down']);
 });
 
 test('DELETE forwards an optional step-up body with CSRF and same-origin credentials', async () => {
@@ -98,4 +123,31 @@ test('offline DELETE does not send step-up credentials', async () => {
     const { api, calls } = harness({ online: false });
     await assert.rejects(api.del('/passkeys/12', { password: 'synthetic-password' }), /Offline/);
     assert.equal(calls.length, 0);
+});
+
+test('a connection that breaks while the body is read counts as unreachable, bad JSON does not', async () => {
+    const cut = harness();
+    const failure = new TypeError('synthetic body failure');
+    cut.response.json = async () => { throw failure; };
+    const fetched = await cut.api.get('/persons');
+    assert.deepEqual(fetched, { preview: true, persisted: false }); // the harness' handle does not read the body
+    await assert.rejects(cut.response.json(), error => error.network === true && error.cause === failure
+        && error.message === 'Synthetischer Server-Hinweis');
+    assert.deepEqual(cut.reach, ['up', 'down']);
+
+    const garbled = harness();
+    const syntax = new SyntaxError('synthetic invalid JSON');
+    garbled.response.json = async () => { throw syntax; };
+    await garbled.api.get('/persons');
+    await assert.rejects(garbled.response.json(), error => error === syntax);
+    assert.deepEqual(garbled.reach, ['up']);
+});
+
+test('an aborted request is the caller\'s deadline, not an unreachable server', async () => {
+    const abort = Object.assign(new Error('synthetic abort'), { name: 'AbortError' });
+    const { api, calls, reach } = harness({ failure: abort });
+    const signal = { aborted: false };
+    await assert.rejects(api.request('POST', '/vehicles/1/delete-check', {}, {}, false, signal), error => error === abort);
+    assert.equal(calls[0].options.signal, signal);
+    assert.deepEqual(reach, []);
 });
