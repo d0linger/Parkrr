@@ -340,13 +340,17 @@ test('Planer: ein Übergabeprotokoll geht nicht mehr auf, wenn die Auswahl gewec
   await expect(page.getByRole('button', { name: 'Übergabeprotokoll' })).toHaveCount(0);
   // Erst wenn auch die Folgeabrufe des ersten Öffnens beantwortet sind, steht fest,
   // dass es nicht mehr aufgeht.
+  // Alle vier: nach ihnen prüft das Formular die Auswahl. finished() heißt, der Inhalt
+  // ist ganz beim Browser angekommen.
+  const owner = overrides['/vehicles'].find(v => v.id === vehicleId).person_id;
   const followUps = Promise.all([
-    page.waitForResponse(r => new URL(r.url()).pathname === '/api/handover-templates'),
-    page.waitForResponse(r => new URL(r.url()).pathname === '/api/vehicles/' + vehicleId + '/handovers'),
-  ]);
+    '/api/handover-templates', '/api/vehicles/' + vehicleId + '/handovers',
+    '/api/persons/' + owner + '/access-media', '/api/persons/' + owner + '/deposits',
+  ].map(path => page.waitForResponse(r => new URL(r.url()).pathname === path).then(r => r.finished())));
   release();
   await followUps;
-  await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 0)));
+  // Zwei Takte: die Antworten werden verarbeitet, dann läuft die Prüfung der Auswahl.
+  await page.evaluate(() => new Promise(resolve => setTimeout(() => setTimeout(resolve, 0), 0)));
   await expect(page.locator('#modal')).toBeHidden();
 
   // Ohne Wechsel der Auswahl geht es wie gewohnt auf und nennt das Gefährt.
