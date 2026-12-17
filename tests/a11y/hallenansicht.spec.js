@@ -281,3 +281,16 @@ test('place all: free numbered places first, the rest packed, nothing lands in t
   await expect(page.locator('.pl-veh')).toHaveCount(4);
   await expect(page.locator('.toast')).toContainText('2 Gefährte eingestellt');
 });
+
+test('phone: the rotation handle of the vehicle being moved is never under the status banner', async ({ page }) => {
+  const w = world();
+  await open(page, w, { width: 390, height: 844 });
+  // Demo Hobby steht an der oberen Hallenkante: sein Griff läge ohne Nachrücken unter dem Hinweis.
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-act-move').click();
+  await expect(page.locator('.hv-banner')).toBeVisible();
+  await expect.poll(async () => {
+    const k = await page.locator('.pl-rot-dot').boundingBox(), b = await page.locator('.hv-banner').boundingBox();
+    return !!k && !!b && k.y >= b.y + b.height;
+  }).toBe(true);
+});

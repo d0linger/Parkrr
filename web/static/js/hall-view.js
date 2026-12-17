@@ -77,9 +77,12 @@ export function mountHallView(page, ctx) {
     });
     // Only a zoom the user chose is remembered; otherwise the plan fills the stage again.
     cam.onChange(() => { zoomLabel.textContent = cam.percent + ' %'; mem.cam = { k: cam.k, tx: cam.tx, ty: cam.ty, zoomed: Math.abs(cam.percent - 100) >= 1 }; if (m) renderMode(); });
-    const pad = () => (isNarrow() ? { t: mode ? 104 : 56, r: 16, b: detail.hidden ? 56 : Math.min(window.innerHeight * 0.5, detail.offsetHeight + 16), l: 16 } : { t: 60, r: 28, b: 60, l: 28 });
+    // The banner lies over the top of the plan while a vehicle is being placed: nothing
+    // that has to be reached (the vehicle, its rotation handle) may end up beneath it.
+    const padTop = (base) => (mode && !banner.hidden ? Math.max(base, banner.offsetTop + banner.offsetHeight + 10) : base);
+    const pad = () => (isNarrow() ? { t: padTop(56), r: 16, b: detail.hidden ? 56 : Math.min(window.innerHeight * 0.5, detail.offsetHeight + 16), l: 16 } : { t: padTop(60), r: 28, b: 60, l: 28 });
     const fit = () => { if (m) cam.fit(layoutBounds(m), pad()); };
-    const spotBox = (b) => { const qd = quad(b), xs = qd.map((p) => p[0]), ys = qd.map((p) => p[1]); const x0 = Math.min(...xs), y0 = Math.min(...ys), x1 = Math.max(...xs), y1 = Math.max(...ys); return { x0, y0, x1, y1, w: x1 - x0, h: y1 - y0 }; };
+    const spotBox = (b) => { const qd = quad(b), xs = qd.map((p) => p[0]), ys = qd.map((p) => p[1]); const g = canAct ? 46 / cam.k : 0, x0 = Math.min(...xs) - g, y0 = Math.min(...ys) - g, x1 = Math.max(...xs) + g, y1 = Math.max(...ys) + g; return { x0, y0, x1, y1, w: x1 - x0, h: y1 - y0 }; };
     const ro = new ResizeObserver(() => {
         const r = svg.getBoundingClientRect();
         if (r.width < 2 || r.height < 2) return;
@@ -114,7 +117,7 @@ export function mountHallView(page, ctx) {
                 // The handle turns the vehicle about its centre: 15° steps, free with Alt.
                 if (!mode) { const s = vehOf(sel); if (!s) return null; startMove(s, true); }
                 const c = centre(mode.cand);
-                const done = () => { if (mode) { mode.light = false; mode.chk = null; renderMode(); } };
+                const done = () => { if (mode) { mode.light = false; mode.chk = null; renderMode(); cam.reveal(spotBox(mode.cand), pad()); } };
                 return {
                     move(e2, w2) {
                         let a = Math.atan2(w2.y - c.y, w2.x - c.x) * 180 / Math.PI + 90;
@@ -133,7 +136,7 @@ export function mountHallView(page, ctx) {
             const off = { x: w.x - mode.cand.x, y: w.y - mode.cand.y };
             return {
                 move(e2, w2) { setCand(snapCand({ ...mode.cand, x: w2.x - off.x, y: w2.y - off.y }), true); },
-                end() { if (mode) { mode.light = false; mode.chk = null; renderMode(); } },
+                end() { if (mode) { mode.light = false; mode.chk = null; renderMode(); cam.reveal(spotBox(mode.cand), pad()); } },
                 cancel() { if (mode) { mode.light = false; mode.chk = null; renderMode(); } },
             };
         },
