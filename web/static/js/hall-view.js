@@ -184,6 +184,7 @@ export function mountHallView(page, ctx) {
     function paintHead() {
         headActions.replaceChildren();
         if (canEdit && m.draft) headActions.append(el('span', { class: 'hv-chip hv-chip-warn', title: 'Ein Grundriss-Entwurf ist noch nicht übernommen' }, 'Entwurf: ' + (m.draft.by_name || 'offen')));
+        headActions.append(el('button', { type: 'button', class: 'btn btn-sm hv-scan-btn', title: 'QR-Code eines Etiketts oder Platzschilds scannen', onclick: scan }, 'Scannen'));
         if (canEdit) headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-edit', onclick: () => app.openEditor(hallId) }, 'Grundriss bearbeiten'));
         if (canEdit) headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: hallSettings }, 'Abstand'));
         headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-classic', title: 'Zur bisherigen Planer-Ansicht wechseln', onclick: () => app.openClassic(hallId) }, 'Bisherige Ansicht'));
@@ -551,6 +552,65 @@ export function mountHallView(page, ctx) {
         refresh({ quiet: true });
     }
 
+    // ---------- scanner ----------
+    // Reads the QR of a vehicle label or a place sign with the device camera. Only
+    // routes of this app are followed (vehicles/<id>, hall/<id>), whatever host the
+    // code names; anything else is refused.
+    let stopScan = null;
+    function openScanned(text) {
+        let u;
+        try { u = new URL(text); } catch (e) { return false; }
+        const h = u.hash.replace(/^#\/?/, '');
+        const mv = /^vehicles\/(\d+)$/.exec(h);
+        if (mv) {
+            const id = Number(mv[1]), s = m.spots.find((x) => x.vehId === id), free = unplaced.find((x) => x.id === id);
+            if (s) select(s.id, true);
+            else if (free && canAct) { tab = 'frei'; paintTabs(); paintList(); startPlace(free); }
+            else app.navigate('vehicles/' + id);
+            return true;
+        }
+        const mh = /^hall\/(\d+)(?:\?(.*))?$/.exec(h);
+        if (mh) {
+            const name = new URLSearchParams(mh[2] || '').get('platz');
+            if (Number(mh[1]) === hallId && name && showPlace(name, true)) return true;
+            app.navigate('hall/' + mh[1] + (name ? '?platz=' + encodeURIComponent(name) : ''));
+            return true;
+        }
+        return false;
+    }
+    async function scan() {
+        if (stopScan) return;
+        if (!('BarcodeDetector' in window) || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            toast('Dieser Browser kann im Programm nicht scannen. Die Kamera-App des Telefons öffnet die QR-Codes der Etiketten und Platzschilder genauso.', '');
+            return;
+        }
+        let stream;
+        try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false }); }
+        catch (err) { toast(err && err.name === 'NotAllowedError' ? 'Die Kamera ist für diese Seite nicht freigegeben.' : 'Keine Kamera gefunden.', 'error'); return; }
+        const video = el('video', { class: 'hv-scan-video', playsinline: '', 'aria-label': 'Kamerabild' });
+        video.muted = true; video.srcObject = stream;
+        const msg = el('p', { class: 'hv-note', role: 'status' }, 'QR-Code eines Etiketts oder Platzschilds vor die Kamera halten.');
+        const dlg = el('dialog', { class: 'he-dialog hv-scan', 'aria-labelledby': 'hv-scan-title' });
+        let on = true;
+        stopScan = () => { on = false; stopScan = null; stream.getTracks().forEach((t) => t.stop()); if (dlg.open) dlg.close(); dlg.remove(); };
+        dlg.append(el('h3', { id: 'hv-scan-title' }, 'Scannen'), video, msg, el('div', { class: 'he-dlg-acts' }, el('button', { type: 'button', class: 'btn', onclick: () => stopScan && stopScan() }, 'Schließen')));
+        dlg.addEventListener('cancel', () => stopScan && stopScan());
+        root.append(dlg);
+        dlg.showModal();
+        // Not awaited: a camera that is slow to deliver its first frame must not hold up the reading.
+        video.play().catch(() => { /* the stream still feeds the detector */ });
+        const det = new window.BarcodeDetector({ formats: ['qr_code'] });
+        const tick = async () => {
+            if (!on) return;
+            try {
+                const hit = (await det.detect(video)).map((c) => c.rawValue).find(Boolean);
+                if (hit && on) { if (openScanned(hit)) { if (stopScan) stopScan(); return; } msg.textContent = 'Dieser Code gehört nicht zu Parkrr.'; }
+            } catch (e) { /* frame not ready */ }
+            setTimeout(tick, 250);
+        };
+        tick();
+    }
+
     // ---------- wiring ----------
     search.addEventListener('input', () => { q = search.value; if (tab === 'plan' || tab === 'plaetze') paintPlanState(); paintList(); });
     search.addEventListener('keydown', (e) => {
@@ -576,7 +636,7 @@ export function mountHallView(page, ctx) {
     document.addEventListener('visibilitychange', onVisible);
     const onOnline = () => refresh({ quiet: true });
     window.addEventListener('online', onOnline);
-    app.setCleanup(() => { alive = false; ro.disconnect(); document.removeEventListener('keydown', onKey); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('online', onOnline); memo.set(hallId, { ...mem, sel, tab, overlay, pane: root.dataset.pane }); });
+    app.setCleanup(() => { alive = false; if (stopScan) stopScan(); ro.disconnect(); document.removeEventListener('keydown', onKey); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('online', onOnline); memo.set(hallId, { ...mem, sel, tab, overlay, pane: root.dataset.pane }); });
     memo.set(hallId, mem);
 
     // ---------- start ----------

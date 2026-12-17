@@ -818,7 +818,7 @@ func securityHeaders(authMgr *auth.Manager, next http.Handler) http.Handler {
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
 		h.Set("Cross-Origin-Resource-Policy", "same-origin")
 		h.Set("Permissions-Policy",
-			"geolocation=(), camera=(), microphone=(), payment=(), usb=(), interest-cohort=()")
+			"geolocation=(), camera=(self), microphone=(), payment=(), usb=(), interest-cohort=()")
 		// blob: for object URLs the SPA builds itself (e.g. the portal pay-QR fetched
 		// with an auth header and shown via URL.createObjectURL) — same-origin, local.
 		csp := "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; " +

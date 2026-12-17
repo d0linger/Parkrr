@@ -704,3 +704,52 @@ Total: 61 to 77 days for phases 0-4, 65 to 83 with phase 6. (An earlier version 
 | Q8 | May these be **dropped or demoted**: wall materials (display only), Parkfläche "Automatisch aus", "Umriss aus Wänden übernehmen", spot status "Ein/Aus", free vehicle resize by handles, the fullscreen button? | Each one kept costs space in the new editor | Demote to "⋯"; remove resize handles and fullscreen |
 | Q9 | Is **auto-arrange** used in practice, and on which device? | It is the heaviest feature to carry over | Keep, desktop and tablet only |
 | Q10 | The test garage "UX-Audit Testgarage" is still in the dev database. Delete it or keep it as a fixture for the redesign work? | Housekeeping | Keep until phase 0 is done |
+
+---
+
+## 10. Implementation status (2026-12-17)
+
+Phases 0 to 4 and a reduced phase 6 are implemented on branch `feat/hallenansicht`. The new screens are opt-in: every hall still opens in the previous planner until a user switches.
+
+### 10.1 How to try it
+
+| Step | Where |
+|---|---|
+| Switch to the new view | Open a hall, press **"Neue Ansicht"** in the planner header. The choice is kept per browser. `#/hall/{id}?ansicht=neu` or `?ansicht=alt` sets it by address. |
+| Switch back | **"Bisherige Ansicht"** in the header of the new view. |
+| Edit the layout | **"Grundriss bearbeiten"** in the new view (admin and editor, from 1024 px width). |
+| Deep links | `#/hall/{id}?fz={vehicleId}` selects a vehicle, `?platz=A3` shows a place. |
+
+### 10.2 What was built
+
+| Phase | Built | Checked by |
+|---|---|---|
+| 0 | Pinch and pan, fullscreen and selection on phones, zoom buttons, rename without geometry, no vehicle resize handles, undo for "Entfernen", corrected guide texts | touch emulation at 390×844 and 768×1024, 86 existing planner specs |
+| 1 | `plan-core.js` (model, rules, camera, SVG renderer), `hall-view.js` (list, search with highlight, overlays Belegung / Strom / Abholung, detail panel, bottom sheet, no-connection notice) | `tests/a11y/hallenansicht.spec.js` |
+| 2 | Place with suggestions, move with tap or drag, move to another hall, remove with undo, spot status, dimensions, hand-over, Kurz weg / Wieder da, minimum distance per hall; revision check on layout saves | same spec; `internal/handlers/hall_view_test.go` |
+| 3 | Numbered places (a named Stellplatz area), "Plätze" tab with free and occupied, free places suggested first, snap into a place, place signs with QR, place name on vehicle labels | `internal/handlers/places_test.go`, both specs |
+| 4 | `hall-editor.js`: tools V H W T Z P M B, inspector with number fields, guides, align and distribute, undo and redo, rectangle hall, floor from walls; draft on the server, "Übernehmen" with a check list | `tests/a11y/hallen-editor.spec.js` |
+| 6 | "Scannen" in the new view, using the browser's own `BarcodeDetector` | spec with a replaced camera and detector |
+
+### 10.3 Deviations from this proposal
+
+| Proposal | Built | Reason |
+|---|---|---|
+| The new view replaces the planner | Both exist; the previous planner is the default | Lets the operator verify first and keeps the 17 existing planner spec files valid. Removing the old planner is a later, separate step. |
+| `PATCH /api/halls/{id}` | `PUT /api/halls/{id}/name` | The server has no PATCH routes. |
+| `POST /api/placements/{id}/move` | `POST /api/spots/{id}/move` | A placement is a spot row; this matches the existing routes. |
+| Stable zone id in `id`, place name in `label` | `zid` and `name` | The previous planner already uses `id` and `label` for other things. |
+| Phase 3: "Plätze erzeugen" in the old editor | Only in the new editor (tool P) | The new editor arrived in the same delivery. |
+| Phase 6: fallback decoder for iOS | None. Without `BarcodeDetector` the button explains that the phone's camera app opens the same codes | A QR decoder in plain JavaScript without a library is a project of its own. Android Chrome and Edge scan in the app; Safari on iPhone does not. |
+| Editor: underlay import (image, DXF) and calibration | Not ported. A stored image underlay is shown and can be hidden; import stays in the previous planner | Effort. DXF underlays are not drawn in the new editor. |
+| Editor: auto-arrange, wall materials, templates, room detection, SVG/DXF export | Not ported; available in the previous planner | Effort; see Q8 and Q9. |
+| Editor from 1024 px | As proposed. Tablets in portrait get the view, not the editor. | |
+| Free/occupied places on the dashboard | Not done; the hall view shows them | The dashboard reads a stored area figure that only the previous planner writes. |
+
+### 10.4 Known gaps
+
+- **Area figure (`park`)**: the dashboard's "Flächenauslastung" uses a number the previous planner stores with the layout. The new editor does not recompute it. After a layout change in the new editor, open the hall once in the previous planner as an editor to refresh it.
+- **Two views, two rule sets**: the previous planner and the new view check collisions with their own code. Both use the same rules (floor, walls, blocking areas, minimum distance); they were not compared case by case.
+- **Minimum distance**: now stored per hall (`geometry.settings`). The previous planner reads it as its starting value; its own switch still changes only the open session.
+- **Not exercised with real data**: everything was tested on a demo database and with synthetic fixtures, not on the production halls.
+- **Roles**: the Hallendienst role may place, move and remove (same as before); only admin and editor reach the editor. Checked by the role matrix test for the routes, not by a browser session as Hallendienst.

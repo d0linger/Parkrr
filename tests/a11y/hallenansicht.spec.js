@@ -185,3 +185,39 @@ test('phone: list first, a tap opens the plan with the sheet; the plan request f
   await page.locator('.hv-offline button').click();
   await expect(page.locator('.hv-offline')).toBeHidden();
 });
+
+// Der Scanner folgt nur Wegen dieses Programms. Die Kamera und der Detektor des Browsers
+// sind hier ersetzt: geprüft wird, was mit dem gelesenen Text geschieht.
+async function fakeCamera(page, values) {
+  await page.addInitScript((values) => {
+    const canvas = document.createElement('canvas'); canvas.width = 64; canvas.height = 48; canvas.getContext('2d').fillRect(0, 0, 64, 48);
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: async () => canvas.captureStream(5) } });
+    let i = 0;
+    window.BarcodeDetector = class { async detect() { const v = values[Math.min(i++, values.length - 1)]; return v ? [{ rawValue: v }] : []; } };
+  }, values);
+}
+test('scanner: a foreign code is refused, a vehicle label selects the vehicle, a place sign shows the place', async ({ page }) => {
+  const w = world();
+  await fakeCamera(page, ['https://example.org/#/users', 'https://parkrr.example/#/vehicles/2']);
+  await open(page, w);
+  await page.locator('.hv-scan-btn').click();
+  await expect(page.locator('.hv-scan')).toContainText('Dieser Code gehört nicht zu Parkrr.');
+  await expect(page.locator('.hv-detail h3')).toHaveText('Demo Knaus');
+  await expect(page.locator('.hv-scan')).toHaveCount(0);
+  expect(page.url()).toContain('#/hall/1');
+});
+test('scanner: a place sign of this hall shows the place', async ({ page }) => {
+  const w = world();
+  await fakeCamera(page, ['http://other-host/#/hall/1?ansicht=neu&platz=A2']);
+  await open(page, w);
+  await page.locator('.hv-scan-btn').click();
+  await expect(page.locator('.hv-detail h3')).toHaveText('Platz A2');
+  await expect(page.locator('.pl-zone.is-hit')).toHaveCount(1);
+});
+test('scanner: without a detector the view says so and points to the camera app', async ({ page }) => {
+  const w = world();
+  await page.addInitScript(() => { delete window.BarcodeDetector; });
+  await open(page, w);
+  await page.locator('.hv-scan-btn').click();
+  await expect(page.locator('.toast')).toContainText('Kamera-App des Telefons');
+});

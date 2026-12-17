@@ -584,3 +584,35 @@ vollständig; für den Rechnungsversand außerdem der automatische Rechnungslauf
 2. Einstellvertrag-Vorlage speichern.
 3. Abholzeitfenster eintragen.
 4. Die erste Wertsicherung anpassen, mit Mail an die Kunden nur, wenn gewollt.
+
+## Neue Hallenansicht (zum Ausprobieren)
+
+Jede Halle öffnet weiterhin im bisherigen Planer. Daneben gibt es eine neue Ansicht;
+umgeschaltet wird je Browser:
+
+- **Einschalten:** im Planer oben „Neue Ansicht“. **Zurück:** „Bisherige Ansicht“.
+- **Finden:** links die Liste, oben das Suchfeld (Name, Kennzeichen, Person,
+  Platznummer). Treffer sind im Plan hervorgehoben. Am Telefon zuerst die Liste;
+  ein Tipp öffnet den Plan mit dem Gefährt.
+- **Einstellen:** Reiter „Nicht platziert“, Gefährt antippen. Der Plan zeigt bis zu
+  vier freie Stellen; eine antippen oder selbst auf den Plan tippen, dann „Hier
+  einstellen“. Rot heißt: hier geht es nicht, der Grund steht dabei.
+- **Umsetzen:** Gefährt antippen, „Umsetzen“. Gespeichert wird erst mit „Hier
+  abstellen“; danach gibt es einige Sekunden „Rückgängig“.
+- **Einfärbung:** „Strom“ zeigt, wer Strom braucht und ohne steht; „Abholung“, wessen
+  Mietende in 14 Tagen liegt oder überfällig ist.
+- **Nummerierte Plätze:** im Grundriss-Editor mit dem Werkzeug „Plätze“ (P) ein
+  Rechteck aufziehen und Anzahl und Nummern wählen. Danach zeigt die Halle, wie viele
+  Plätze frei sind, und schlägt freie Plätze zuerst vor. „Platzschild“ druckt ein
+  Schild mit QR-Code.
+- **Grundriss bearbeiten:** nur Administrator und Bearbeiter, ab 1024 Pixel Breite.
+  Der Editor arbeitet an einem **Entwurf**; der gültige Grundriss ändert sich erst mit
+  „Übernehmen“. Der Entwurf speichert sich selbst und bleibt nach dem Schließen
+  erhalten.
+- **Scannen:** liest Etiketten und Platzschilder in Chrome und Edge. Wo der Browser
+  das nicht kann (iPhone), öffnet die Kamera-App dieselben Codes.
+
+Nicht in der neuen Ansicht, weiterhin im bisherigen Planer: Bauplan hinterlegen (Bild,
+DXF), automatisch anordnen, Vorlagen, Export als SVG oder DXF. Nach einer Änderung im
+neuen Editor die Halle einmal als Bearbeiter im bisherigen Planer öffnen, damit die
+Flächenauslastung der Startseite neu gerechnet wird.

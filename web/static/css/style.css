@@ -3959,6 +3959,8 @@ div.hv-row{cursor:default}
 .hv-sugg-btn:hover{border-color:var(--primary)}
 .hv-sugg-no{width:1.6rem;height:1.6rem;border-radius:999px;background:var(--primary);color:var(--on-primary);display:grid;place-items:center;font-weight:700;flex:none}
 .hv-placeno-lg{min-width:3rem;height:3rem;font-size:var(--text-md)}
+.hv-scan{width:min(30rem,calc(100vw - 2rem))}
+.hv-scan-video{display:block;width:100%;aspect-ratio:4 / 3;object-fit:cover;background:#000;border-radius:10px;margin-bottom:.6rem}
 @media (max-width:1199px) and (min-width:900px){.hv-body{grid-template-columns:16rem minmax(0,1fr) auto}.hv-detail{width:17rem}}
 @media (max-width:899px){
   .hv{height:calc(100dvh - var(--header-h) - var(--tabbar-h) - 1.6rem - env(safe-area-inset-bottom));gap:.45rem}
