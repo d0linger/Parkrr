@@ -161,6 +161,10 @@ func (h *Handler) CreateHandover(w http.ResponseWriter, r *http.Request) {
 		SignerName string           `json:"signer_name"`
 		Signature  string           `json:"signature"`
 		Damages    []handoverDamage `json:"damages"`
+		// The owner the form was opened for. The protocol is stored under the
+		// vehicle's owner at this moment; if that is someone else by now, the
+		// signature would end up in the wrong person's file.
+		ExpectPersonID *int64 `json:"expect_person_id"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -214,10 +218,17 @@ func (h *Handler) CreateHandover(w http.ResponseWriter, r *http.Request) {
 	if err := h.Pool.QueryRow(r.Context(),
 		`INSERT INTO handover_protocols (vehicle_id, person_id, direction, notes, signer_name, signature, created_by, damages)
 		 SELECT v.id, v.person_id, $2, $3, $4, $5, $6, $7
-		   FROM vehicles v WHERE v.id = $1 FOR SHARE
+		   FROM vehicles v WHERE v.id = $1 AND ($8::bigint IS NULL OR v.person_id = $8) FOR SHARE
 		 RETURNING id, vehicle_id, direction, notes, signer_name, (signature IS NOT NULL), created_at`,
-		id, direction, notes, signerName, sig, createdBy, damagesJSON,
+		id, direction, notes, signerName, sig, createdBy, damagesJSON, req.ExpectPersonID,
 	).Scan(&meta.ID, &meta.VehicleID, &meta.Direction, &meta.Notes, &meta.SignerName, &meta.HasSignature, &meta.CreatedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) && req.ExpectPersonID != nil {
+			var exists bool
+			if e := h.Pool.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM vehicles WHERE id=$1)`, id).Scan(&exists); e == nil && exists {
+				writeError(w, http.StatusConflict, "Das Gefährt gehört inzwischen einer anderen Person. Bitte das Protokoll neu öffnen.")
+				return
+			}
+		}
 		if errors.Is(err, pgx.ErrNoRows) || isForeignKeyViolation(err) {
 			writeError(w, http.StatusNotFound, "vehicle not found")
 			return

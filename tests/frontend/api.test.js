@@ -124,3 +124,21 @@ test('offline DELETE does not send step-up credentials', async () => {
     await assert.rejects(api.del('/passkeys/12', { password: 'synthetic-password' }), /Offline/);
     assert.equal(calls.length, 0);
 });
+
+test('a connection that breaks while the body is read counts as unreachable, bad JSON does not', async () => {
+    const cut = harness();
+    const failure = new TypeError('synthetic body failure');
+    cut.response.json = async () => { throw failure; };
+    const fetched = await cut.api.get('/persons');
+    assert.deepEqual(fetched, { preview: true, persisted: false }); // the harness' handle does not read the body
+    await assert.rejects(cut.response.json(), error => error.network === true && error.cause === failure
+        && error.message === 'Synthetischer Server-Hinweis');
+    assert.deepEqual(cut.reach, ['up', 'down']);
+
+    const garbled = harness();
+    const syntax = new SyntaxError('synthetic invalid JSON');
+    garbled.response.json = async () => { throw syntax; };
+    await garbled.api.get('/persons');
+    await assert.rejects(garbled.response.json(), error => error === syntax);
+    assert.deepEqual(garbled.reach, ['up']);
+});

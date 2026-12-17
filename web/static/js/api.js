@@ -7,18 +7,37 @@ export function createAPI({ getCookie, handle, nextSequence, offlineMessage, unr
     // but no route, or an app started from the offline cache, still reports "online".
     // The failed request itself is the reliable signal, so it is reported to the app
     // and turned into a sentence instead of the browser's "Failed to fetch".
+    const unreachable = (cause) => {
+        if (onUnreachable) onUnreachable();
+        const err = new Error(unreachableMessage || offlineMessage);
+        err.network = true;
+        err.cause = cause;
+        return err;
+    };
     const send = async (url, options) => {
         let response;
         try {
             response = await fetch(url, options);
         } catch (cause) {
-            if (onUnreachable) onUnreachable();
-            const err = new Error(unreachableMessage || offlineMessage);
-            err.network = true;
-            err.cause = cause;
-            throw err;
+            throw unreachable(cause);
         }
         if (onReached) onReached();
+        // The connection can still break after the headers: fetch has fulfilled by
+        // then, and the failure only shows when the body is read. That is the same
+        // network failure and is reported the same way. A body that arrived but is
+        // not valid JSON (SyntaxError) is a different matter and passes through.
+        for (const name of ['json', 'text', 'blob', 'arrayBuffer']) {
+            const read = response[name];
+            if (typeof read !== 'function') continue;
+            response[name] = async () => {
+                try {
+                    return await read.call(response);
+                } catch (cause) {
+                    if (cause && cause.name === 'SyntaxError') throw cause;
+                    throw unreachable(cause);
+                }
+            };
+        }
         return response;
     };
     const api = {

@@ -1,7 +1,9 @@
 package handlers
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net/http"
 
 	"github.com/jackc/pgx/v5"
@@ -16,9 +18,29 @@ type deleteCheck struct {
 	Vehicles []deleteCheckVehicle `json:"vehicles,omitempty"`
 }
 
+// deleteCheckVehicle carries the id so that the browser can send the confirmed
+// set back with the DELETE (expect_vehicle_ids).
 type deleteCheckVehicle struct {
+	ID           int64  `json:"id"`
 	Label        string `json:"label"`
 	LicensePlate string `json:"license_plate"`
+}
+
+// vehicleDeleteOwnerChanged answers a vehicle deletion that was confirmed under
+// another owner's name.
+const vehicleDeleteOwnerChanged = "Das Gefährt gehört inzwischen einer anderen Person. Bitte neu laden und erneut prüfen."
+
+// vehicleOwnerChanged reports whether the vehicle's owner differs from the one
+// the operator saw. The caller holds the row lock (lockFinancialSource).
+func vehicleOwnerChanged(ctx context.Context, tx pgx.Tx, id int64, expect *int64) (bool, error) {
+	if expect == nil {
+		return false, nil
+	}
+	var owner int64
+	if err := tx.QueryRow(ctx, `SELECT person_id FROM vehicles WHERE id=$1`, id).Scan(&owner); err != nil {
+		return false, err
+	}
+	return owner != *expect, nil
 }
 
 // errDeleteCheckDone rolls the preview transaction back after a deletion that
@@ -28,10 +50,20 @@ var errDeleteCheckDone = errors.New("delete check: roll back")
 // VehicleDeleteCheck reports whether DELETE /api/vehicles/{id} would succeed. It
 // takes the same locks, runs the same guards and the same DELETE, then rolls
 // everything back: nothing is removed and nothing is written to the audit log.
+//
+// Both previews are POST although they change nothing: they take the locks of a
+// deletion, and that work belongs behind the same CSRF proof as the DELETE.
 func (h *Handler) VehicleDeleteCheck(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	var in struct {
+		ExpectPersonID *int64 `json:"expect_person_id"`
+	}
+	if err := decodeJSON(r, &in); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	tx, err := h.Pool.Begin(r.Context())
@@ -41,6 +73,15 @@ func (h *Handler) VehicleDeleteCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
 	if !lockFinancialSource(w, r, tx, "vehicle", id, 0) {
+		return
+	}
+	changed, err := vehicleOwnerChanged(r.Context(), tx, id, in.ExpectPersonID)
+	if err != nil {
+		serverError(w, r, "could not check vehicle deletion", err)
+		return
+	}
+	if changed {
+		writeJSON(w, http.StatusOK, deleteCheck{Reason: vehicleDeleteOwnerChanged})
 		return
 	}
 	reason, err := h.vehicleDeletionBlock(r.Context(), tx, id)
@@ -72,15 +113,10 @@ func (h *Handler) PersonDeleteCheck(w http.ResponseWriter, r *http.Request) {
 	out := deleteCheck{Vehicles: []deleteCheckVehicle{}}
 	var openLoans string
 	err := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
-		rows, e := tx.Query(r.Context(),
-			`SELECT label, license_plate FROM vehicles WHERE person_id=$1 ORDER BY archived, label, id`, id)
-		if e != nil {
-			return e
-		}
-		if out.Vehicles, e = pgx.CollectRows(rows, pgx.RowToStructByPos[deleteCheckVehicle]); e != nil {
-			return e
-		}
-		if openLoans, e = h.deletePersonTx(r, tx, id); e != nil {
+		// deletePersonTx fills the list under its own locks, so it describes the
+		// state the trial deletion ran against.
+		var e error
+		if openLoans, e = h.deletePersonTx(r, tx, id, nil, &out.Vehicles); e != nil {
 			return e
 		}
 		return errDeleteCheckDone

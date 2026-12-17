@@ -225,9 +225,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         reach.down = down;
         if (reach.onChange) reach.onChange();
     }
+    // `delay` ist nur die Wartezeit bis zum nächsten Abruf. Der Takt für danach
+    // (reach.delay) bleibt mindestens vier Sekunden: ein sofortiger Abruf, etwa bei
+    // der Rückkehr in die App, darf bei Misserfolg keine Dauerschleife auslösen.
     function scheduleReachProbe(delay) {
         clearTimeout(reach.timer);
-        reach.delay = delay;
+        reach.delay = Math.max(delay, 4000);
         reach.timer = setTimeout(probeReach, delay);
     }
     async function probeReach() {
@@ -453,7 +456,19 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     // auch beim Loeschen durch. tone 'neutral' behaelt denselben Dialog, aber ohne
     // Warnsymbol und mit der normalen Hauptaktion. Standard bleibt 'danger'.
     // single: nur EIN Knopf (ein Hinweis, der nichts zu entscheiden lässt).
-    function confirmDialog(title, message, okLabel = 'Löschen', { tone = 'danger', single = false } = {}) {
+    // Eine Rückfrage zur Zeit: #confirm gibt es nur einmal. Käme eine zweite, während
+    // die erste offen ist (eine verspätete Löschvorschau über „Eingaben verwerfen?“),
+    // tauschte sie Text und Knöpfe aus, und ein Tipp auf ihren Knopf beantwortete
+    // beide. Die zweite wartet deshalb, bis die erste beantwortet ist.
+    let confirmTail = null;
+    function confirmDialog(...args) {
+        const open = () => confirmNow(...args);
+        const mine = confirmTail ? confirmTail.then(open) : open();
+        confirmTail = mine;
+        mine.then(() => { if (confirmTail === mine) confirmTail = null; });
+        return mine;
+    }
+    function confirmNow(title, message, okLabel = 'Löschen', { tone = 'danger', single = false } = {}) {
         return new Promise((resolve) => {
             const dlg = $('#confirm');
             const danger = tone !== 'neutral';
@@ -528,7 +543,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     // Rueckgaengig-Fenster danach: die Rueckfrage nennt, WAS mitgeht (Person samt
     // Gefaehrten, Garage samt Hallen), das Fenster faengt den Fehlgriff danach ab.
     // `confirm` setzt nur den Text der Hauptaktion (Zahlung: "Stornieren").
-    // Vorschau fürs Löschen (GET …/delete-check): der Server prüft dieselben Sperren
+    // Vorschau fürs Löschen (POST …/delete-check): der Server prüft dieselben Sperren
     // wie beim echten Löschen, ändert aber nichts. So steht der Grund VOR der Rückfrage
     // da — bisher kam die Absage erst, nachdem das Rückgängig-Fenster abgelaufen war.
     // Ohne brauchbare Antwort (offline, alte Serverfassung) gilt der bisherige Weg.
@@ -536,13 +551,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     // ausbleiben, nur weil die Vorschau hängt. Und nur eine zur Zeit — ein zweiter Tipp
     // während der Wartezeit würde sonst eine zweite Rückfrage über die erste legen.
     let deleteCheckBusy = false;
-    async function deleteCheck(path) {
+    async function deleteCheck(path, expect = {}) {
         if (deleteCheckBusy) return 'busy';
         deleteCheckBusy = true;
         let timer;
         try {
             const res = await Promise.race([
-                api.get(path + '/delete-check'),
+                api.post(path + '/delete-check', expect),
                 new Promise((resolve) => { timer = setTimeout(resolve, 4000, null); }),
             ]);
             return res && typeof res.deletable === 'boolean' ? res : null;
@@ -624,7 +639,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             // Nur echte Eingaben zählen (isTrusted): Formulare belegen Felder auch nach dem
             // Öffnen noch selbst vor und melden das als Ereignis; das ist keine Arbeit,
             // die verloren ginge. Die Datums-Schnellwahl meldet sich deshalb ausdrücklich.
-            const markDirty = (e) => { if (!e || e.isTrusted) dirty = true; };
+            // Eigene Bedienelemente (Zahlart-Knöpfe, Auswahllisten, Datums-Vorgaben) setzen
+            // den Wert per Skript und melden ihn selbst; auch das ist eine Eingabe, wenn es
+            // WÄHREND eines echten Tipps oder Tastendrucks im Dialog geschieht (`gesture`).
+            let gesture = false;
+            const onGesture = (e) => {
+                if (!e.isTrusted || gesture) return;
+                gesture = true;
+                setTimeout(() => { gesture = false; }, 0);
+            };
+            const markDirty = (e) => { if (!e || e.isTrusted || gesture) dirty = true; };
             const markDrawn = (e) => { if (e.target && e.target.tagName === 'CANVAS') dirty = true; };
             // Eine Rückfrage zur Zeit. Ist die vorige schon zu, ihre Antwort aber noch
             // unterwegs (das close-Ereignis kommt einen Takt später), wartet die neue
@@ -777,10 +801,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                 $('#modal-close').removeEventListener('click', onClose);
                 dlg.removeEventListener('cancel', onEscape);
                 dlg.removeEventListener('keydown', onKey);
-                body.removeEventListener('input', markDirty);
-                body.removeEventListener('change', markDirty);
+                body.removeEventListener('input', markDirty, true);
+                body.removeEventListener('change', markDirty, true);
                 body.removeEventListener('pointerdown', markDrawn);
-                dlg._canClose = null;
+                for (const type of ['click', 'keydown']) dlg.removeEventListener(type, onGesture, true);
+                if (dlg._canClose === mayClose) dlg._canClose = null; // nicht den Riegel eines Nachfolgers lösen
             };
             // Detach the submit handler on ANY close path (buttons, Escape, backdrop
             // click). Otherwise a re-opened form accumulates stale submit listeners on
@@ -810,7 +835,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                     discardAndClose();
                     return;
                 }
-                if (dlg.open) return; // verspätetes Ereignis eines früheren Dialogs
+                // Verspätetes Ereignis eines früheren Dialogs, während dieser noch offen ist.
+                // Ist dagegen schon ein Nachfolger offen, räumt dieser hier hinter sich auf.
+                if (dlg.open && dlg._canClose === mayClose) return;
                 dlg.removeEventListener('close', onDlgClose);
                 cleanup(); settle(null);
             }
@@ -893,9 +920,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             if (typeof onRender === 'function') onRender(body);
             dlg.showModal();
             // Erst jetzt mithören: was onRender beim Aufbau vorbelegt, ist keine Eingabe.
-            body.addEventListener('input', markDirty);
-            body.addEventListener('change', markDirty);
+            // Capture: manche Bedienelemente melden ihre Änderung, ohne dass sie aufsteigt.
+            body.addEventListener('input', markDirty, true);
+            body.addEventListener('change', markDirty, true);
             body.addEventListener('pointerdown', markDrawn);
+            for (const type of ['click', 'keydown']) dlg.addEventListener(type, onGesture, true);
             // Accessibility: move focus into the dialog's first field.
             const firstField = Array.from(body.querySelectorAll('input, select, textarea, button'))
                 .find((node) => !node.disabled && node.getClientRects().length && !node.closest('details:not([open])'));
@@ -2724,7 +2753,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             message = `„${personName(p)}“ und ${list.length === 1 ? 'das zugehörige Gefährt werden' : 'alle ' + list.length + ' zugehörigen Gefährte werden'} gelöscht:\n` + shown.join('\n');
         }
         return deleteWithUndo('Person löschen?', message,
-            async () => { await api.del('/persons/' + p.id); deleted = true; },
+            // Der Server löscht nur, solange genau die gezeigten Gefährte dazugehören.
+            async () => { await api.del('/persons/' + p.id, list ? { expect_vehicle_ids: list.map((v) => v.id) } : undefined); deleted = true; },
             () => { if (leave && deleted && location.hash === here) navigate('persons'); else render(); }, node);
     }
 
@@ -6631,14 +6661,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         // Kennzeichen und Person gehören in die Rückfrage.
         const more = [v.label ? v.license_plate : '', v.person_name].filter(Boolean).join(' · ');
         const who = `„${v.label || v.license_plate || v.category_name}“` + (more ? ' (' + more + ')' : '');
-        const check = await deleteCheck('/vehicles/' + v.id);
+        // Die Rückfrage nennt eine Person; der Server prüft, dass sie es noch ist.
+        const expect = v.person_id ? { expect_person_id: v.person_id } : undefined;
+        const check = await deleteCheck('/vehicles/' + v.id, expect || {});
         if (check === 'busy') return;
         if (check && !check.deletable) {
             await deleteBlocked('Gefährt kann nicht gelöscht werden', who, check.reason || 'Der Server lehnt das Löschen ab.');
             return;
         }
         deleteWithUndo('Gefährt löschen?', who + ' wird gelöscht.',
-            () => api.del('/vehicles/' + v.id), () => render(), node);
+            () => api.del('/vehicles/' + v.id, expect), () => render(), node);
     }
 
     // ---------- VEHICLE DETAIL ----------
@@ -7011,11 +7043,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     // (der Planer verlöre Auswahl, Zoom und Rückgängig-Verlauf).
     async function handoverForm(vehicleId, vehicle, { rerender = true } = {}) {
         let sigData = () => '';
+        // Karte und Planer kennen die Person nur aus einer Liste, die schon älter sein
+        // kann. Das Protokoll wird unter der HEUTIGEN Person des Gefährts abgelegt, also
+        // zählt sie: frisch geholt, und beim Speichern prüft der Server sie noch einmal.
+        const fresh = await api.get('/vehicles/' + vehicleId).catch(() => null);
+        const ownerId = (fresh && fresh.person_id) || (vehicle && vehicle.person_id) || null;
         const [templates, previous, loans, deposits] = await Promise.all([
             api.get('/handover-templates').catch(() => []),
             api.get('/vehicles/' + vehicleId + '/handovers').catch(() => []),
-            vehicle && vehicle.person_id ? api.get('/persons/' + vehicle.person_id + '/access-media').catch(() => []) : Promise.resolve([]),
-            vehicle && vehicle.person_id ? api.get('/persons/' + vehicle.person_id + '/deposits').catch(() => null) : Promise.resolve(null),
+            ownerId ? api.get('/persons/' + ownerId + '/access-media').catch(() => []) : Promise.resolve([]),
+            ownerId ? api.get('/persons/' + ownerId + '/deposits').catch(() => null) : Promise.resolve(null),
         ]);
         const lastIn = (previous || []).find((h) => h.direction === 'einlagerung'); // neueste zuerst
         const photos = new Map(); // Ansicht -> Dateien, hochgeladen erst nach dem Speichern
@@ -7112,6 +7149,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                     returnBoxes = loans.map((l) => {
                         const cb = el('input', { type: 'checkbox' });
                         cb.dataset.mid = l.medium_id;
+                        if (l.id) cb.dataset.loan = l.id; // genau diese Ausgabe, nicht eine spätere
                         keys.append(el('label', { class: 'ho-key' }, cb, el('span', {},
                             (ACCESS_KIND_LABEL[l.kind] || l.kind) + ' ' + l.label + ' (seit ' + fmtDate(l.issued_on) + ') · zurückgenommen')));
                         return cb;
@@ -7170,6 +7208,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                     .filter((x) => x.area || x.note) : [];
                 const ho = await api.post('/vehicles/' + vehicleId + '/handovers', {
                     direction: d.direction, notes: d.notes || '', signer_name: d.signer_name || '', signature: sigData(), damages,
+                    ...(ownerId ? { expect_person_id: ownerId } : {}),
                 });
                 // Fotos erst nach dem Protokoll: sie hängen an ihm. Ein Fehlschlag kostet das
                 // Protokoll nicht; nachreichen geht 24 Stunden lang an der Protokollzeile.
@@ -7185,7 +7224,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                 }
                 let keyFailed = 0;
                 for (const cb of returnBoxes.filter((c) => c.checked)) {
-                    try { await api.post('/access-media/' + cb.dataset.mid + '/return', {}); } catch (e) { keyFailed++; }
+                    try { await api.post('/access-media/' + cb.dataset.mid + '/return', cb.dataset.loan ? { loan_id: Number(cb.dataset.loan) } : {}); } catch (e) { keyFailed++; }
                 }
                 if (failed) toast(failed + (failed === 1 ? ' Foto' : ' Fotos') + ' nicht hochgeladen – an der Protokollzeile innerhalb von 24 Stunden nachreichen', 'warn');
                 else toast('Protokoll gespeichert' + (queue.length ? ' · ' + queue.length + (queue.length === 1 ? ' Foto' : ' Fotos') : ''), 'success');

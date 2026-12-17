@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
@@ -275,13 +276,14 @@ var (
 	errPersonPayments            = errors.New("recorded payments")
 	errPersonLoans               = errors.New("open access loans")
 	errPersonProtectedAttachment = errors.New("protected vehicle attachment")
+	errPersonScopeChanged        = errors.New("vehicles changed since the confirmation")
 	errPersonAcceptedContract    = errors.New("accepted contract evidence")
 )
 
 // deletePersonTx runs every deletion guard and then the deletion itself inside the
 // caller's transaction. DeletePerson commits it; PersonDeleteCheck rolls it back,
 // so the preview can never disagree with the real attempt.
-func (h *Handler) deletePersonTx(r *http.Request, tx pgx.Tx, id int64) (openLoans string, err error) {
+func (h *Handler) deletePersonTx(r *http.Request, tx pgx.Tx, id int64, expect *[]int64, taken *[]deleteCheckVehicle) (openLoans string, err error) {
 	ctx := r.Context()
 	// BAO §132: recorded payments are money-in Grundaufzeichnungen and must be kept.
 	// The payments/charges FKs cascade, so a person with a booked payment would have
@@ -309,6 +311,23 @@ func (h *Handler) deletePersonTx(r *http.Request, tx pgx.Tx, id int64) (openLoan
 	// or transfer must finish before this check or wait until deletion commits.
 	if _, e := tx.Exec(ctx, `SELECT id FROM vehicles WHERE person_id=$1 ORDER BY id FOR UPDATE`, id); e != nil {
 		return openLoans, e
+	}
+	// What the cascade takes along, read under the locks above so that the list and
+	// the deletion describe the same state. The operator confirmed a specific set
+	// (expect); a vehicle that joined or left since then must not go unseen.
+	rows, e := tx.Query(ctx, `SELECT id, label, license_plate FROM vehicles WHERE person_id=$1 ORDER BY archived, label, id`, id)
+	if e != nil {
+		return openLoans, e
+	}
+	vehicles, e := pgx.CollectRows(rows, pgx.RowToStructByPos[deleteCheckVehicle])
+	if e != nil {
+		return openLoans, e
+	}
+	if taken != nil {
+		*taken = vehicles
+	}
+	if expect != nil && !sameVehicleSet(vehicles, *expect) {
+		return openLoans, errPersonScopeChanged
 	}
 	var protected bool
 	if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM attachments a JOIN vehicles v ON v.id=a.vehicle_id
@@ -343,6 +362,28 @@ func (h *Handler) deletePersonTx(r *http.Request, tx pgx.Tx, id int64) (openLoan
 	return openLoans, h.auditDeletedTx(ctx, tx, r, "person", id, "Person gelöscht", map[string]any{"id": id})
 }
 
+// personDeleteScopeChanged answers a deletion whose confirmed vehicle list no
+// longer matches: asking again shows the current list.
+const personDeleteScopeChanged = "Die Gefährte dieser Person haben sich inzwischen geändert. Bitte erneut löschen – die Rückfrage zeigt dann den aktuellen Stand."
+
+// sameVehicleSet reports whether the vehicles are exactly the expected ids.
+func sameVehicleSet(vehicles []deleteCheckVehicle, expect []int64) bool {
+	if len(vehicles) != len(expect) {
+		return false
+	}
+	want := make(map[int64]bool, len(expect))
+	for _, id := range expect {
+		want[id] = true
+	}
+	for _, v := range vehicles {
+		if !want[v.ID] {
+			return false
+		}
+		delete(want, v.ID) // a repeated id must not stand in for a second vehicle
+	}
+	return true
+}
+
 // personDeleteBlock turns a refusal from deletePersonTx into the sentence the
 // operator reads. ok is false for errors that are not a refusal.
 func personDeleteBlock(err error, openLoans string) (msg string, ok bool) {
@@ -351,6 +392,8 @@ func personDeleteBlock(err error, openLoans string) (msg string, ok bool) {
 		return "Person hat erfasste Zahlungen und kann nicht gelöscht werden (Aufbewahrungspflicht).", true
 	case errors.Is(err, errPersonLoans):
 		return "Person hat noch Zugangsmittel: " + openLoans + ". Erst zurücknehmen.", true
+	case errors.Is(err, errPersonScopeChanged):
+		return personDeleteScopeChanged, true
 	case errors.Is(err, errPersonAcceptedContract):
 		return "Die Person hat einen Vertrag angenommen; das Vertrags-PDF ist der Nachweis und bleibt erhalten. Bitte anonymisieren statt löschen.", true
 	case errors.Is(err, errPersonProtectedAttachment):
@@ -370,10 +413,19 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
+	// Optional: the vehicles the operator saw in the confirmation. Without a body
+	// (older clients, bulk paths) the deletion runs as before.
+	var in struct {
+		ExpectVehicleIDs *[]int64 `json:"expect_vehicle_ids"`
+	}
+	if err := decodeJSON(r, &in); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
 	var openLoans string
 	err := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
 		var e error
-		openLoans, e = h.deletePersonTx(r, tx, id)
+		openLoans, e = h.deletePersonTx(r, tx, id, in.ExpectVehicleIDs, nil)
 		return e
 	})
 	if err != nil {

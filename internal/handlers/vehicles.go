@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -823,6 +824,14 @@ func (h *Handler) DeleteVehicle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
+	// Optional: the owner the operator saw in the confirmation.
+	var in struct {
+		ExpectPersonID *int64 `json:"expect_person_id"`
+	}
+	if err := decodeJSON(r, &in); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not delete vehicle")
@@ -830,6 +839,14 @@ func (h *Handler) DeleteVehicle(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
 	if !lockFinancialSource(w, r, tx, "vehicle", id, 0) {
+		return
+	}
+	// The confirmation named an owner; delete only while that is still true.
+	if changed, err := vehicleOwnerChanged(r.Context(), tx, id, in.ExpectPersonID); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not delete vehicle")
+		return
+	} else if changed {
+		writeError(w, http.StatusConflict, vehicleDeleteOwnerChanged)
 		return
 	}
 	if !h.allowVehicleDeletion(w, r, tx, id) {
