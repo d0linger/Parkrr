@@ -324,6 +324,56 @@ func (h *Handler) UpdateHall(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+// RenameHall changes only a hall's name (editor). The floor plan is not part of
+// the request, so a rename can neither reset nor overwrite a plan that another
+// session changed in the meantime.
+func (h *Handler) RenameHall(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	req.Name = trim(req.Name)
+	if req.Name == "" {
+		writeError(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	if !validNameLength(req.Name) {
+		writeError(w, http.StatusBadRequest, "name is too long")
+		return
+	}
+	var prevName string
+	err := h.Pool.QueryRow(r.Context(),
+		`WITH prev AS (SELECT name FROM halls WHERE id=$2)
+		 UPDATE halls SET name=$1, updated_at=now() WHERE id=$2
+		 RETURNING (SELECT name FROM prev)`, req.Name, id).Scan(&prevName)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "hall not found")
+			return
+		}
+		if isUniqueViolation(err) {
+			writeError(w, http.StatusConflict, "a hall with that name already exists in this garage")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "could not rename hall")
+		return
+	}
+	type hallName struct {
+		Name string `json:"name"`
+	}
+	h.auditChange(r, "update", "hall", id, "renamed hall "+req.Name,
+		diffFields(hallName{Name: prevName}, hallName{Name: req.Name}))
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
 // DeleteHall removes a hall and (CASCADE) its spots; vehicles on those spots are
 // freed (SET NULL).
 func (h *Handler) DeleteHall(w http.ResponseWriter, r *http.Request) {

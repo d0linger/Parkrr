@@ -387,6 +387,7 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	route("GET /api/garages/{id}/halls", authed(hf(h.ListHalls)))
 	route("POST /api/garages/{id}/halls", editor(hf(h.CreateHall)))
 	route("PUT /api/halls/{id}", editor(hf(h.UpdateHall)))
+	route("PUT /api/halls/{id}/name", editor(hf(h.RenameHall)))
 	route("PUT /api/halls/{id}/park-area", editor(hf(h.SetHallParkArea)))
 	route("DELETE /api/halls/{id}", editor(hf(h.DeleteHall)))
 	route("GET /api/halls/{id}/plan", authed(hf(h.GetHallPlan)))

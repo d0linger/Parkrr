@@ -2143,6 +2143,9 @@ h1,h2,h3{ font-weight:800; letter-spacing:-.02em; }
 .gp-block.excl.power{background:var(--gpc-amber-68-a12);border:1.5px dashed var(--gpc-amber-68)}
 .gp-block.excl.power .gp-who,.gp-block.excl.power .gp-rl-name{color:var(--gpc-amber-82)}
 .gp-block.dimctx{opacity:.5;cursor:default}
+/* Gefährte liegen über Zonen: sonst fing eine Strom- oder Stellfläche jeden Klick auf das
+   Gefährt ab, das in ihr steht. */
+.gp-block.veh{z-index:2}
 .gp-block.sel{box-shadow:0 0 0 2px var(--gpc-white),0 0 0 4px var(--gpteal2),0 12px 24px -8px var(--gpc-black-a60);z-index:6;overflow:visible}
 .gp-block.moving{opacity:.94;z-index:9;cursor:grabbing}
 .gp-block.invalid{outline:2px solid var(--gpinvalid);outline-offset:-1px}
@@ -2267,6 +2270,8 @@ h1,h2,h3{ font-weight:800; letter-spacing:-.02em; }
   .gp-rail{display:contents}
   .gp-rail > .gp-rcard{order:2}
   .gp-rail > .gp-unplaced{order:-1}
+  .gp-rail > .gp-selcard{order:1}
+  .gp-planwrap{scroll-margin-top:4.75rem}
   .gp-unplaced .gp-palsearch{display:none}
   .gp-unplaced .gp-pal{display:flex;flex-direction:row;overflow-x:auto;overflow-y:hidden;gap:.5rem;max-height:none;padding-bottom:.3rem;scroll-snap-type:x proximity;overscroll-behavior-x:contain}
   .gp-unplaced .gp-pal > .gp-vehc{flex:0 0 min(78%,17rem);scroll-snap-align:start}
@@ -2332,7 +2337,7 @@ h1,h2,h3{ font-weight:800; letter-spacing:-.02em; }
 .gp.maxed{position:fixed;inset:0;z-index:9500;margin:0;padding:.7rem;gap:.6rem;background:linear-gradient(180deg,var(--gpbg2),var(--gpbg));overflow:hidden;display:flex;flex-direction:column}
 .gp.maxed .gp-stage{grid-template-columns:minmax(0,1fr) 340px;flex:1;min-height:0}
 .gp.maxed .gp-rail{max-height:calc(100vh - 108px);overflow:auto;padding-right:2px}
-@media(max-width:900px){.gp.maxed .gp-stage{grid-template-columns:1fr}}
+@media(max-width:900px){.gp.maxed{overflow:auto;overscroll-behavior:contain}.gp.maxed .gp-stage{grid-template-columns:1fr;flex:none}.gp.maxed .gp-rail{max-height:none;overflow:visible}.gp.maxed .gp-metrics,.gp.maxed .planner-guide,.gp.maxed .gp-occ,.gp.maxed .gp-ctitle{display:none}.gp.maxed .gp-appbar{flex-wrap:nowrap;gap:.4rem;padding:.4rem .5rem}.gp.maxed .gp-brand .muted{display:none}.gp.maxed .gp-stage > .gp-canvas{order:-2}.gp.maxed .gp-appbar .gp-switch{display:none}}
 /* app shared controls, restyled to sit on the dark planner panels */
 .gp .btn{background:var(--gpglass);border:1px solid var(--gpline);color:var(--gpink)}
 .gp .btn:hover{border-color:var(--gpline2)}

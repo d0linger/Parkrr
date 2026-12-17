@@ -9909,7 +9909,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         await formModal({ title: hl ? 'Halle umbenennen' : 'Neue Halle', submitLabel: 'Speichern',
             fields: [{ name: 'name', label: 'Name', required: true, value: hl ? hl.name : '' }],
             save: async (d) => {
-                if (hl) await api.put('/halls/' + hl.id, { name: d.name.trim(), geometry: asObj(hl.geometry) });
+                if (hl) await api.put('/halls/' + hl.id + '/name', { name: d.name.trim() });
                 else await api.post('/garages/' + garageID + '/halls', { name: d.name.trim(), geometry: { floor: gpShape('rect', 14, 9), Wm: 14, Hm: 9, tor: 3, load: 5, shape: 'rect', excl: [] } });
             } });
         render();
@@ -10041,8 +10041,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         // Die zwei Speicherwege stehen schon in der Zusammenfassung — vorher nur im
         // zugeklappten Text, und wer den Grundriss änderte, verlor ihn beim Wechsel.
         const plannerGuide = el('details', { class: 'planner-guide' }, el('summary', {}, 'Bedienung & Speichern',
-            el('span', { class: 'planner-guide-hint' }, 'Gültige Platzierungen speichern sofort · Grundriss mit „Speichern“')),
-            el('p', {}, 'Stellplätze: Gefährt in „Nicht platziert“ antippen (oder Enter) und dann die Fläche antippen – oder es auf die Fläche ziehen. Gültige Platzierungen werden direkt gespeichert. Im Garagenplaner den Grundriss bearbeiten und mit „Speichern“ übernehmen.'));
+            el('span', { class: 'planner-guide-hint' }, 'Alles speichert automatisch · ungültige Lagen erst, wenn sie gültig sind')),
+            el('p', {}, 'Stellplätze: Gefährt in „Nicht platziert“ antippen (oder Enter) und dann die Fläche antippen – oder es auf die Fläche ziehen. Gültige Platzierungen werden direkt gespeichert. Auch der Grundriss im Garagenplaner speichert nach jeder Änderung von selbst; „Speichern“ in der Werkzeugleiste zeigt nur den Stand. Ansicht: mit zwei Fingern zoomen und verschieben, mit einem Finger auf freier Fläche verschieben; am Rechner Strg + Mausrad zum Zoomen, Leertaste + Ziehen zum Verschieben.'));
         root.append(appbar, plannerGuide, stage);
 
         // Transparent capture layer for interactive wall drawing / node editing (plan mode).
@@ -10221,8 +10221,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             return { x: ncx - nw / 2, y: ncy - nh / 2, w: nw, h: nh };
         }
         // 8 resize handles + the rotate knob on the selected, editable block.
-        function addHandles(d, id) {
-            ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'].forEach((dir) => { const h = el('div', { class: 'gp-rz gp-rz-' + dir }); h.dataset.rz = id; h.dataset.dir = dir; d.append(h); });
+        // Gefährte bekommen KEINE Größen-Griffe: ein Ziehen daran überschrieb Länge × Breite
+        // im Stammdatensatz. Maße ändert der Dialog „Maße“; der Dreh-Knopf bleibt.
+        function addHandles(d, id, resize = true) {
+            if (resize) ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'].forEach((dir) => { const h = el('div', { class: 'gp-rz gp-rz-' + dir }); h.dataset.rz = id; h.dataset.dir = dir; d.append(h); });
             const rot = el('div', { class: 'gp-rot', title: 'Drehen (Snap 15°, frei mit Alt)' }); rot.dataset.rotid = id; d.append(rot);
         }
         // After a free floor edit, re-home the polygon into [0,Wm]×[0,Hm]: shift any
@@ -10355,7 +10357,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                 ['F', 'Einpassen (Zoom-to-fit) — bei ausgewählter Tür: spiegeln'],
                 ['Leertaste (halten) + ziehen', 'Ansicht verschieben — bei ausgewählter Tür: Anschlag wechseln'],
                 ['Mittlere Maustaste + ziehen', 'Ansicht verschieben (Pan)'],
-                ['Mausrad', 'Zoomen'],
+                ['Strg / ⌘ + Mausrad', 'Zoomen (ohne Strg: scrollen)'],
+                ['Zwei Finger', 'Zoomen und verschieben (Touch)'],
+                ['Ein Finger auf freier Fläche', 'Ansicht verschieben (Touch, Stellplätze)'],
                 ['⇧ beim Ziehen', 'Ortho-Snap (horizontal / vertikal)'],
                 ['R', 'Ausgewählte Fläche 90° drehen'],
                 ['P', 'Pufferzonen an / aus'],
@@ -10563,7 +10567,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             // maxBudget is the tallest the wrapper may get. Fit derives ONLY from availW
             // and maxBudget (both stable), never from the wrapper's own height → no
             // scrollbar/height feedback loop.
-            const maxBudget = P.maxed ? Math.max(260, Math.floor(window.innerHeight - planWrap.getBoundingClientRect().top - 14))
+            // Schmal (≤ 900 px) steht im Vollbild alles untereinander und die Seite scrollt:
+            // dort bekommt der Plan einen festen Anteil der Höhe, statt des Rests unter einer
+            // umbrochenen Werkzeugleiste (der Rest war am Telefon 82 px).
+            const narrow = window.matchMedia('(max-width:900px)').matches;
+            const maxBudget = P.maxed ? (narrow ? Math.max(300, Math.round(window.innerHeight * 0.66)) : Math.max(260, Math.floor(window.innerHeight - planWrap.getBoundingClientRect().top - 14)))
                 : Math.min(720, Math.max(320, Math.round(window.innerHeight * 0.72)));
             const availW = (planWrap.clientWidth || 640) - 2 * M, availH = maxBudget - 2 * M;
             const fit = Math.max(6, Math.floor(Math.min(availW / P.Wm, availH / P.Hm)));
@@ -10623,6 +10631,69 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         const endMidPan = (e) => { if (midPan) { midPan = null; try { planWrap.releasePointerCapture(e.pointerId); } catch (er) { /* ignore */ } planWrap.style.cursor = spaceDown ? 'grab' : ''; } };
         planWrap.addEventListener('pointerup', endMidPan);
         planWrap.addEventListener('pointercancel', endMidPan);
+
+        // ---- Touch: zwei Finger zoomen und verschieben, ein Finger auf freier Fläche verschiebt ----
+        // Der Plan hat touch-action:none (Ziehen von Gefährten), also muss er Wischen und
+        // Pinch selbst beantworten; vorher tat ein Wisch auf dem Plan gar nichts. Die
+        // Handler laufen in der Capture-Phase und nehmen der Fläche das Ereignis nur weg,
+        // wenn wirklich eine Geste läuft.
+        const touchPts = new Map(); let pinch = null, tpan = null; const swallow = new Set();
+        const scroller = () => document.scrollingElement || document.documentElement;
+        function cancelPointerWork() {
+            if (marq) { if (marq.el) marq.el.remove(); marq = null; }
+            if (act) {
+                const d = act; act = null;
+                if (d.mode === 'move') { if (d.group) d.group.forEach((m) => { m.b.x = m.ox; m.b.y = m.oy; }); else { d.b.x = d.ox; d.b.y = d.oy; } }
+                else if (d.mode === 'rotate') d.b.rot = d.orot;
+                else if (d.mode === 'resize') { d.b.x = d.o0.x; d.b.y = d.o0.y; d.b.w = d.o0.w; d.b.h = d.o0.h; }
+                draw();
+            }
+        }
+        const pinchState = () => { const [a, b] = [...touchPts.values()]; return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 }; };
+        function panBy(dx, dy) {
+            const l0 = planWrap.scrollLeft, t0 = planWrap.scrollTop;
+            planWrap.scrollLeft = l0 + dx; planWrap.scrollTop = t0 + dy;
+            // Was der Plan nicht selbst scrollen kann, scrollt die Seite: ein Wisch nach oben
+            // auf einem Plan, der ganz zu sehen ist, soll weiterblättern statt zu versanden.
+            const rest = dy - (planWrap.scrollTop - t0);
+            if (Math.abs(rest) >= 1) scroller().scrollTop += rest;
+        }
+        planWrap.addEventListener('pointerdown', (e) => {
+            if (e.pointerType !== 'touch') return;
+            touchPts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+            if (touchPts.size === 2) {
+                cancelPointerWork(); tpan = null; pinch = pinchState();
+                touchPts.forEach((v, id) => swallow.add(id));
+                e.stopPropagation(); e.preventDefault(); return;
+            }
+            if (touchPts.size > 2) { e.stopPropagation(); return; }
+            const free = P.mode === 'manage' && !armed && !P.calib && !e.target.closest('.gp-block.veh,.gp-rz,.gp-rot,.gp-sugg,.gp-wallpop,button,input,select');
+            tpan = free ? { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, moved: false } : null;
+        }, true);
+        planWrap.addEventListener('pointermove', (e) => {
+            if (e.pointerType !== 'touch' || !touchPts.has(e.pointerId)) return;
+            touchPts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+            if (pinch && touchPts.size >= 2) {
+                const n = pinchState();
+                panBy(pinch.mx - n.mx, pinch.my - n.my);
+                if (Math.abs(n.d / pinch.d - 1) > 0.02) { zoomAt(n.mx, n.my, n.d / pinch.d); pinch.d = n.d; }
+                pinch.mx = n.mx; pinch.my = n.my;
+                e.stopPropagation(); e.preventDefault(); return;
+            }
+            if (!tpan) { if (swallow.has(e.pointerId)) e.stopPropagation(); return; }
+            if (!tpan.moved) { if (Math.hypot(e.clientX - tpan.sx, e.clientY - tpan.sy) < 8) return; tpan.moved = true; cancelPointerWork(); swallow.add(e.pointerId); }
+            panBy(tpan.x - e.clientX, tpan.y - e.clientY); tpan.x = e.clientX; tpan.y = e.clientY;
+            e.stopPropagation(); e.preventDefault();
+        }, true);
+        const touchEnd = (e) => {
+            if (e.pointerType !== 'touch') return;
+            touchPts.delete(e.pointerId);
+            if (touchPts.size < 2) pinch = null;
+            if (!touchPts.size) tpan = null;
+            if (swallow.delete(e.pointerId)) e.stopPropagation();
+        };
+        planWrap.addEventListener('pointerup', touchEnd, true);
+        planWrap.addEventListener('pointercancel', touchEnd, true);
 
         // ---- draw ----
         function ptsAttr() { return P.floor.map((p) => (p[0] * P.CELL) + ',' + (p[1] * P.CELL)).join(' '); }
@@ -10746,7 +10817,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                     const miss = powerZones.length > 0 && !powerZones.some((z) => PG.pointInBlock(...PG.blockCenter(b), z));
                     d.append(el('span', { class: 'gp-power' + (miss ? ' gp-power-miss' : ''), title: miss ? 'Ladebedarf, aber nicht in einer Stromzone' : 'Ladebedarf (Strom)' }, miss ? '⚡ ohne Strom' : '⚡'));
                 }
-                if (b._id === P.sel && interactive(b) && canManageNow) addHandles(d, b._id);
+                if (b._id === P.sel && interactive(b) && canManageNow) addHandles(d, b._id, false);
                 positionBlock(d, b);
                 layer.append(d);
             });
@@ -11567,9 +11638,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             // the toolbar so it's reachable without first selecting a vehicle.
             if (canManage() && P.mode === 'manage') toolbar.append(tb(el('span', {}, icon('image', 15), ' Icons'), 'Eigene Planer-Icons verwalten', async () => { await plannerIconsDialog(); try { P.plannerIcons = await api.get('/planner-icons'); } catch (e) { /* keep old */ } draw(); if (P.sel) renderRail(); }, undefined, 'gp-rare'));
             if (canManageNow && P.mode === 'manage') { const rb = tb(el('span', {}, icon('rotate', 15), ' Drehen'), 'Auswahl drehen', rotateSel); rb.disabled = !(P.sel && P.spots.find((s) => s._id === P.sel)); toolbar.append(rb); }
-            toolbar.append(tb('−', 'Verkleinern', () => { P.zoom = Math.max(0.5, +(P.zoom - 0.15).toFixed(2)); layout(); }, undefined, 'gp-rare'));
-            toolbar.append(el('span', { class: 'gp-zoomlbl gp-rare' }, Math.round((P.zoom || 1) * 100) + '%'));
-            toolbar.append(tb('+', 'Vergrößern', () => { P.zoom = Math.min(8, +(P.zoom + 0.15).toFixed(2)); layout(); }, undefined, 'gp-rare'));
+            toolbar.append(tb('−', 'Verkleinern', () => { P.zoom = Math.max(0.5, +(P.zoom - 0.15).toFixed(2)); layout(); }));
+            toolbar.append(el('span', { class: 'gp-zoomlbl' }, Math.round((P.zoom || 1) * 100) + '%'));
+            toolbar.append(tb('+', 'Vergrößern', () => { P.zoom = Math.min(8, +(P.zoom + 0.15).toFixed(2)); layout(); }));
             toolbar.append(tb(tbLabel('maximize', 'Passen'), 'Einpassen & Raster an die Wände anpassen', () => { fitView(); }));
             toolbar.append(tb(tbLabel('download', 'Export'), 'Als PNG / PDF / SVG / DXF exportieren', () => openExportMenu(), undefined, 'gp-rare'));
             if (canManage()) toolbar.append(tb(tbLabel('layers', 'Vorlagen'), 'Wand-Layouts speichern & wiederverwenden', () => openTemplateMenu(), undefined, 'gp-rare'));
@@ -11736,7 +11807,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             card.append(el('div', { class: 'gp-hallrow' }, sel));
             if (withCrud && canManage()) card.append(el('div', { class: 'gp-addrow', style: 'margin-top:.5rem' },
                 el('button', { class: 'btn btn-sm', onclick: () => hallForm(P.garageId) }, '+ Neue Halle'),
-                el('button', { class: 'btn btn-sm', onclick: () => hallForm(P.garageId, { id: P.hallId, name: P.hallName, geometry: currentGeometry() }) }, 'Umbenennen'),
+                el('button', { class: 'btn btn-sm', onclick: () => hallForm(P.garageId, { id: P.hallId, name: P.hallName }) }, 'Umbenennen'),
                 el('button', { class: 'btn btn-sm', onclick: dupHall }, 'Duplizieren'),
                 el('button', { class: 'btn btn-sm btn-danger', onclick: delHallHere }, 'Löschen')));
             return card;
@@ -11942,10 +12013,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                 draw();
             } catch (err) { toast(err.message || 'Speichern fehlgeschlagen', 'error'); }
         }
+        let shownSel = null;
         function renderVehDetail() {
             const el0 = el('div', { class: 'gp-rcard card' });
             const b = P.spots.find((x) => x._id === P.sel);
-            if (!b) { el0.append(el('h3', {}, 'Auswahl'), el('div', { class: 'muted', style: 'font-size:var(--text-sm)' }, 'Klick auf ein Gefährt im Plan, oder ein Fahrzeug aus der Liste auf die Fläche ziehen.')); return el0; }
+            if (!b) { shownSel = null; el0.append(el('h3', {}, 'Auswahl'), el('div', { class: 'muted', style: 'font-size:var(--text-sm)' }, 'Klick auf ein Gefährt im Plan, oder ein Fahrzeug aus der Liste auf die Fläche ziehen.')); return el0; }
+            // Telefon: die Auswahl steht direkt unter dem Plan (CSS order), und der Plan rückt an
+            // den oberen Rand: so sind Plan und Beginn der Auswahl zusammen im Bild, statt dass die
+            // Auswahl unter „Nicht platziert“ und den Kennzahlen aus dem Bildschirm fällt.
+            el0.classList.add('gp-selcard');
+            if (shownSel !== b._id) { shownSel = b._id; if (window.matchMedia('(max-width:900px)').matches) requestAnimationFrame(() => { if (el0.isConnected) planWrap.scrollIntoView({ block: 'start', behavior: 'smooth' }); }); }
             el0.append(el('h3', {}, (b.type || 'Gefährt') + ' · ' + (b.personName || '')));
             const row = (k, v) => el('div', { class: 'gp-row' }, el('span', { class: 'gp-k' }, k), el('span', { class: 'gp-v num' }, v));
             el0.append(row('Fahrzeug', b.label));
@@ -12163,7 +12240,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             try { await api.del('/spots/' + b._id); P.spots = P.spots.filter((x) => x !== b);
                 const pv = { id: b.vehId, label: b.label, type: b.type, person_id: b.personId, person_name: b.personName, length_m: b.L, width_m: b.W, height_m: b.H, weight_t: b.t };
                 if (b.vehId) P.palette.push(pv);
-                if (P.sel === b._id) P.sel = null; draw(); toast('Gefährt entfernt'); }
+                if (P.sel === b._id) P.sel = null; draw();
+                // „Entfernen“ fragte nicht nach und ließ sich nicht zurücknehmen. Rückgängig legt
+                // das Gefährt an dieselbe Stelle zurück (gleiche Lage, gleicher Status).
+                if (b.vehId) toastAction((b.label || 'Gefährt') + ' aus dem Plan entfernt', 'Rückgängig', async () => {
+                    if (!root.isConnected) return;
+                    const ok = await placeFromPalette(pv, { x: b.x, y: b.y, w: b.w, h: b.h, rot: b.rot || 0 });
+                    const nb = ok && P.spots.find((x) => x.vehId === b.vehId);
+                    if (nb && (b.status !== 'busy' || b.noBuf)) { nb.status = b.status; nb.noBuf = b.noBuf; dirtySpot(nb); markDirty(); draw(); }
+                }, 7000);
+                else toast('Platz entfernt'); }
             catch (err) { toast(err.message || 'Entfernen fehlgeschlagen', 'error'); }
         }
 
