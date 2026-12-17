@@ -11952,7 +11952,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             el0.append(row('Maße', b.L != null && b.W != null && b.H != null ? b.L.toFixed(1) + ' × ' + b.W.toFixed(1) + ' × ' + b.H.toFixed(1) + ' m' : 'offen'));
             el0.append(row('Position', b.x.toFixed(1) + ' / ' + b.y.toFixed(1) + ' m' + (b.rot ? ' · ' + Math.round(b.rot) + '°' : '')));
             if (b.vehId) el0.append(el('button', { class: 'btn btn-ghost btn-sm btn-block', style: 'margin:.4rem 0 .2rem', onclick: () => navigate('vehicles/' + b.vehId) }, icon('car', 15), ' Fahrzeug-Akte öffnen →'));
-            if (b.vehId && canHall()) el0.append(el('button', { class: 'btn btn-ghost btn-sm btn-block', style: 'margin:.2rem 0', onclick: () => handoverForm(b.vehId, { person_id: b.personId }, { rerender: false, still: () => P.sel === b._id }) }, icon('key', 15), ' Übergabeprotokoll'));
+            if (b.vehId && canHall()) el0.append(el('button', { class: 'btn btn-ghost btn-sm btn-block', style: 'margin:.2rem 0', onclick: async (e) => {
+                // Beschäftigt, bis das Formular steht oder verworfen ist: kein zweites
+                // Öffnen durch einen Doppeltipp, und sichtbar, dass geladen wird.
+                const btn = e.currentTarget;
+                if (btn.getAttribute('aria-busy') === 'true') return;
+                btn.setAttribute('aria-busy', 'true'); btn.disabled = true;
+                try { await handoverForm(b.vehId, { person_id: b.personId }, { rerender: false, still: () => P.sel === b._id }); }
+                finally { btn.removeAttribute('aria-busy'); btn.disabled = false; }
+            } }, icon('key', 15), ' Übergabeprotokoll'));
             if (b.personId) el0.append(el('button', { class: 'btn btn-ghost btn-sm btn-block', style: 'margin:.2rem 0 .4rem', onclick: () => navigate('persons/' + b.personId) }, '👤 Mieterdaten öffnen →'));
             if (canManageNow) {
                 const seg = el('div', { class: 'gp-segd' });

@@ -334,8 +334,12 @@ test('Planer: ein Übergabeprotokoll geht nicht mehr auf, wenn die Auswahl gewec
   await open(page, 'hall/1');
   const blocks = page.locator('.gp-block');
   await blocks.nth(0).click();
-  await page.getByRole('button', { name: 'Übergabeprotokoll' }).click();
+  // Der Knopf ist beschäftigt, solange das Öffnen läuft. Den Knopf selbst festhalten:
+  // mit dem Aufheben der Auswahl verschwindet er aus der Seite, sein Zustand bleibt lesbar.
+  const first = await page.getByRole('button', { name: 'Übergabeprotokoll' }).elementHandle();
+  await first.click();
   await expect.poll(() => asked).toBe(1);
+  expect(await first.getAttribute('aria-busy')).toBe('true');
   await page.keyboard.press('Escape'); // Auswahl aufheben; die Seite wird dabei nicht neu aufgebaut
   await expect(page.getByRole('button', { name: 'Übergabeprotokoll' })).toHaveCount(0);
   // Erst wenn auch die Folgeabrufe des ersten Öffnens beantwortet sind, steht fest,
@@ -349,8 +353,8 @@ test('Planer: ein Übergabeprotokoll geht nicht mehr auf, wenn die Auswahl gewec
   ].map(path => page.waitForResponse(r => new URL(r.url()).pathname === path).then(r => r.finished())));
   release();
   await followUps;
-  // Zwei Takte: die Antworten werden verarbeitet, dann läuft die Prüfung der Auswahl.
-  await page.evaluate(() => new Promise(resolve => setTimeout(() => setTimeout(resolve, 0), 0)));
+  // Das Signal: das erste Öffnen ist ganz durchgelaufen, samt Prüfung der Auswahl.
+  await page.waitForFunction(button => button.getAttribute('aria-busy') === null, first);
   await expect(page.locator('#modal')).toBeHidden();
 
   // Ohne Wechsel der Auswahl geht es wie gewohnt auf und nennt das Gefährt.
