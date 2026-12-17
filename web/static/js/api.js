@@ -1,11 +1,29 @@
 // Small, dependency-injected HTTP client. Application-specific session handling
 // remains in app.js; this module owns only request construction and transport.
-export function createAPI({ getCookie, handle, nextSequence, offlineMessage }) {
+export function createAPI({ getCookie, handle, nextSequence, offlineMessage, unreachableMessage, onUnreachable, onReached }) {
+    const offline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
+    // fetch rejects only when no response arrived at all (no network, server down,
+    // connection reset). navigator.onLine misses most of these: a phone with bars
+    // but no route, or an app started from the offline cache, still reports "online".
+    // The failed request itself is the reliable signal, so it is reported to the app
+    // and turned into a sentence instead of the browser's "Failed to fetch".
+    const send = async (url, options) => {
+        let response;
+        try {
+            response = await fetch(url, options);
+        } catch (cause) {
+            if (onUnreachable) onUnreachable();
+            const err = new Error(unreachableMessage || offlineMessage);
+            err.network = true;
+            err.cause = cause;
+            throw err;
+        }
+        if (onReached) onReached();
+        return response;
+    };
     const api = {
         async request(method, path, body, headers = {}, rawJSON = false) {
-            if (method !== 'GET' && typeof navigator !== 'undefined' && navigator.onLine === false) {
-                throw new Error(offlineMessage);
-            }
+            if (method !== 'GET' && offline()) throw new Error(offlineMessage);
             const options = {
                 method,
                 headers: { Accept: 'application/json', ...headers },
@@ -17,11 +35,12 @@ export function createAPI({ getCookie, handle, nextSequence, offlineMessage }) {
             }
             if (method !== 'GET') options.headers['X-CSRF-Token'] = getCookie('parkrr_csrf');
             const sequence = nextSequence();
-            return handle(await fetch('/api' + path, options), path, sequence);
+            return handle(await send('/api' + path, options), path, sequence);
         },
         async upload(path, formData, method = 'POST') {
+            if (offline()) throw new Error(offlineMessage);
             const sequence = nextSequence();
-            const response = await fetch('/api' + path, {
+            const response = await send('/api' + path, {
                 method,
                 body: formData,
                 credentials: 'same-origin',

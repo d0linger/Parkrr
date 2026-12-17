@@ -117,7 +117,7 @@ for (const [endDate, expected] of [['2026-11-01', 1], ['2026-11-01T00:00:00Z', 1
     const pick = page.locator('.gp-vehc', { hasText: palette[0].label }).locator('.gp-vpick');
     await pick.press('Enter');
     await expect(pick).toHaveAttribute('aria-pressed', 'true');
-    await page.getByRole('button', { name: 'Platz vorschlagen', exact: true }).click();
+    // Die Vorschläge kommen mit dem bereiten Gefährt, ohne Tipp auf „Platz vorschlagen“.
     await expect.poll(() => page.evaluate(() => window.__urgencies)).toEqual([expected]);
     await expect(page.locator('.gp-suggest').first()).toBeVisible();
   });

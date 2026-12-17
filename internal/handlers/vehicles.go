@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"net/http"
@@ -769,34 +770,47 @@ func (h *Handler) UpdateVehiclePlanner(w http.ResponseWriter, r *http.Request) {
 // A later attachment stays with its recorded owner after a vehicle transfer.
 const protectedVehicleAttachment = `(a.owner_person_id <> v.person_id OR (a.created_at > ` + recordedOwnerSince + `) IS NOT TRUE)`
 
-// Call while holding the owner's billing lock and the vehicle row lock.
-func (h *Handler) allowVehicleDeletion(w http.ResponseWriter, r *http.Request, tx pgx.Tx, id int64) bool {
-	if locked, err := h.refFinanciallyLocked(r.Context(), tx, "vehicle", id); err != nil {
-		serverError(w, r, "could not check vehicle settlement", err)
-		return false
+// Wording shared by DeleteVehicle and VehicleDeleteCheck.
+const vehicleDeleteProtectedRefs = "Fahrzeug hat geschützte Belege oder Übergabeprotokolle und kann nicht gelöscht werden."
+
+// vehicleDeletionBlock names the reason a vehicle must be kept, or "" when the
+// guards allow the deletion. Call while holding the owner's billing lock and the
+// vehicle row lock.
+func (h *Handler) vehicleDeletionBlock(ctx context.Context, tx pgx.Tx, id int64) (string, error) {
+	if locked, err := h.refFinanciallyLocked(ctx, tx, "vehicle", id); err != nil {
+		return "", fmt.Errorf("could not check vehicle settlement: %w", err)
 	} else if locked {
-		writeError(w, http.StatusConflict, "Fahrzeug ist Teil einer Rechnung oder Zahlung und kann nicht gelöscht werden.")
-		return false
+		return "Fahrzeug ist Teil einer Rechnung oder Zahlung und kann nicht gelöscht werden.", nil
 	}
 	// Migration 077 kept the settlement of vehicles marked paid before payments were
 	// recorded. No payment row refers to them, so the stored state is the evidence.
 	var paid bool
-	if err := tx.QueryRow(r.Context(), `SELECT paid FROM vehicles WHERE id=$1`, id).Scan(&paid); err != nil {
-		serverError(w, r, "could not check vehicle settlement", err)
-		return false
+	if err := tx.QueryRow(ctx, `SELECT paid FROM vehicles WHERE id=$1`, id).Scan(&paid); err != nil {
+		return "", fmt.Errorf("could not check vehicle settlement: %w", err)
 	}
 	if paid {
-		writeError(w, http.StatusConflict, "Fahrzeug ist als bezahlt erfasst. Erst die Bezahlung zurücknehmen, dann löschen.")
-		return false
+		return "Fahrzeug ist als bezahlt erfasst. Erst die Bezahlung zurücknehmen, dann löschen.", nil
 	}
 	var protected bool
-	if err := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM attachments a
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM attachments a
 		JOIN vehicles v ON v.id=a.vehicle_id WHERE v.id=$1 AND `+protectedVehicleAttachment+`)`, id).Scan(&protected); err != nil {
-		serverError(w, r, "could not check vehicle attachments", err)
-		return false
+		return "", fmt.Errorf("could not check vehicle attachments: %w", err)
 	}
 	if protected {
-		writeError(w, http.StatusConflict, "Die Zuordnung von Gefährt-Anhängen ist ungeklärt oder verweist auf eine andere Person. Bitte vor dem Löschen prüfen.")
+		return "Die Zuordnung von Gefährt-Anhängen ist ungeklärt oder verweist auf eine andere Person. Bitte vor dem Löschen prüfen.", nil
+	}
+	return "", nil
+}
+
+// Call while holding the owner's billing lock and the vehicle row lock.
+func (h *Handler) allowVehicleDeletion(w http.ResponseWriter, r *http.Request, tx pgx.Tx, id int64) bool {
+	reason, err := h.vehicleDeletionBlock(r.Context(), tx, id)
+	if err != nil {
+		serverError(w, r, "could not check vehicle deletion", err)
+		return false
+	}
+	if reason != "" {
+		writeError(w, http.StatusConflict, reason)
 		return false
 	}
 	return true
@@ -829,8 +843,7 @@ func (h *Handler) DeleteVehicle(w http.ResponseWriter, r *http.Request) {
 		Scan(&delLabel, &delPlate, &delStatus, &delPerson)
 	if err != nil {
 		if isForeignKeyViolation(err) {
-			writeError(w, http.StatusConflict,
-				"Fahrzeug hat geschützte Belege oder Übergabeprotokolle und kann nicht gelöscht werden.")
+			writeError(w, http.StatusConflict, vehicleDeleteProtectedRefs)
 			return
 		}
 		if errors.Is(err, pgx.ErrNoRows) {

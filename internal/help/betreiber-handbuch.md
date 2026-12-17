@@ -482,7 +482,8 @@ Rolle getestet.
 - **Platz vorschlagen** (Planer, beim bereiten Gefährt): drei gültige Plätze,
   bewertet nach Strom, Abholtermin und dichtem Packen. Steht der Platz vom
   letzten Mal noch leer in der Halle, kommt er zuerst; beim Saisonwechsel ist das
-  der Platz des Vorjahres.
+  der Platz des Vorjahres. Die Vorschläge erscheinen von selbst, sobald ein
+  Gefährt bereitsteht; der Knopf rechnet sie neu, etwa nach einem Umstellen.
 - **Zustandsfotos** gehören zur Übergabe, mit festen Ansichten und einer
   Schadenliste (siehe §6).
 - **Serviceaufgaben** (Menü): fällig nach Intervall, je Gefährt, Tarif oder für

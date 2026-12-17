@@ -11,6 +11,24 @@ der Implementierung („neue Spalte in export.go").
 
 ## [Unreleased]
 
+### Arbeit am Gefährt und unterwegs · 17. Dezember 2026
+
+- Im Planer stehen die drei Platzvorschläge sofort da, sobald ein Gefährt
+  bereitsteht; der Tipp auf „Platz vorschlagen“ davor entfällt.
+- Löschen sagt vorher, was Sache ist: Die Rückfrage nennt beim Gefährt Kennzeichen
+  und Person und zählt bei einer Person die Gefährte auf, die mitgehen. Steht dem
+  Löschen etwas entgegen (Rechnung, Zahlung, Übergabeprotokoll), erscheint der
+  Grund gleich – nicht erst, nachdem das Rückgängig-Fenster abgelaufen ist.
+- Ein Formular mit Eingaben schließt nicht mehr wortlos: Escape, die Zurück-Geste,
+  das ✕ und ein Tipp neben den Dialog fragen „Eingaben verwerfen?“. „Abbrechen“
+  bleibt ein Tipp.
+- Ist der Server nicht erreichbar, obwohl das Gerät „online“ meldet (Funkloch,
+  Start aus dem Offline-Speicher), zeigt Parkrr das an und meldet beim Speichern
+  die fehlende Verbindung in einem Satz; die Eingabe bleibt stehen. Der Hinweis
+  verschwindet von selbst, sobald der Server wieder antwortet.
+- Das Übergabeprotokoll lässt sich direkt von der Gefährtkarte und im Planer am
+  ausgewählten Gefährt anlegen, ohne erst die Detailseite zu öffnen.
+
 ### Sicherheitsprüfung · 11. Dezember 2026
 
 - Ein Passwortwechsel (eigener oder durch einen Admin), das Sperren eines Kontos,
