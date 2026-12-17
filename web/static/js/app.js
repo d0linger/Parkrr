@@ -7087,7 +7087,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     const ACCESS_KIND_LABEL = { schluessel: 'Schlüssel', handsender: 'Handsender', karte: 'Karte', code: 'Code' };
     // rerender: false für Aufrufer, deren Ansicht ein Neuaufbau zurücksetzen würde
     // (der Planer verlöre Auswahl, Zoom und Rückgängig-Verlauf).
-    async function handoverForm(vehicleId, vehicle, { rerender = true } = {}) {
+    // still: fragt der Aufrufer, ob das Gefährt noch das ausgewählte ist. Im Planer
+    // wechselt die Auswahl, ohne dass die Seite neu aufgebaut wird; ein Formular, das
+    // für A angefordert wurde, darf nicht über B aufgehen.
+    async function handoverForm(vehicleId, vehicle, { rerender = true, still = null } = {}) {
         let sigData = () => '';
         // Karte und Planer kennen die Person nur aus einer Liste, die schon älter sein
         // kann. Das Protokoll wird unter der HEUTIGEN Person des Gefährts abgelegt, also
@@ -7118,7 +7121,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         ]);
         // Das Laden hat gedauert. Ist die Ansicht inzwischen eine andere oder steht schon
         // ein anderes Formular offen, wird dieses nicht mehr darübergelegt.
-        if (seq !== renderSeq || $('#modal').open) return;
+        if (seq !== renderSeq || $('#modal').open || (still && !still())) return;
+        // Wer unterschreibt, sieht, wofür: Gefährt und Person stehen im Formular.
+        const about = fresh || vehicle || {};
+        const forWhom = [about.label, about.license_plate, about.person_name].filter(Boolean).join(' · ');
         const lastIn = (previous || []).find((h) => h.direction === 'einlagerung'); // neueste zuerst
         const photos = new Map(); // Ansicht -> Dateien, hochgeladen erst nach dem Speichern
         let damageRows = null, returnBoxes = [];
@@ -7134,6 +7140,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
                 { name: 'signer_name', label: 'Name (Unterschrift)', type: 'text', placeholder: 'Name der unterschreibenden Person' },
             ],
             onRender: (body) => {
+                if (forWhom) body.prepend(el('p', { class: 'ho-for' }, 'Für ', el('strong', {}, forWhom)));
                 segmentedField(body, 'direction', [{ v: 'einlagerung', l: 'Einlagerung' }, { v: 'auslagerung', l: 'Auslagerung' }]);
                 const direction = body.querySelector('#f_direction');
                 const templateSelect = body.querySelector('#f_template_id');
@@ -11939,7 +11946,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             el0.append(row('Maße', b.L != null && b.W != null && b.H != null ? b.L.toFixed(1) + ' × ' + b.W.toFixed(1) + ' × ' + b.H.toFixed(1) + ' m' : 'offen'));
             el0.append(row('Position', b.x.toFixed(1) + ' / ' + b.y.toFixed(1) + ' m' + (b.rot ? ' · ' + Math.round(b.rot) + '°' : '')));
             if (b.vehId) el0.append(el('button', { class: 'btn btn-ghost btn-sm btn-block', style: 'margin:.4rem 0 .2rem', onclick: () => navigate('vehicles/' + b.vehId) }, icon('car', 15), ' Fahrzeug-Akte öffnen →'));
-            if (b.vehId && canHall()) el0.append(el('button', { class: 'btn btn-ghost btn-sm btn-block', style: 'margin:.2rem 0', onclick: () => handoverForm(b.vehId, { person_id: b.personId }, { rerender: false }) }, icon('key', 15), ' Übergabeprotokoll'));
+            if (b.vehId && canHall()) el0.append(el('button', { class: 'btn btn-ghost btn-sm btn-block', style: 'margin:.2rem 0', onclick: () => handoverForm(b.vehId, { person_id: b.personId }, { rerender: false, still: () => P.sel === b._id }) }, icon('key', 15), ' Übergabeprotokoll'));
             if (b.personId) el0.append(el('button', { class: 'btn btn-ghost btn-sm btn-block', style: 'margin:.2rem 0 .4rem', onclick: () => navigate('persons/' + b.personId) }, '👤 Mieterdaten öffnen →'));
             if (canManageNow) {
                 const seg = el('div', { class: 'gp-segd' });

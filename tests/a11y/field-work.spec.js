@@ -262,6 +262,8 @@ test('Übergabeprotokoll öffnet direkt von der Gefährtkarte', async ({ page })
   await page.getByRole('button', { name: 'Übergabeprotokoll für ' + title, exact: true }).click();
   await expect(page.locator('#modal-title')).toHaveText('Übergabeprotokoll');
   expect(new URL(page.url()).hash).toBe('#/vehicles');
+  // Das Formular nennt, wofür unterschrieben wird.
+  await expect(page.locator('#modal .ho-for')).toContainText(title);
   // Die Art-Knöpfe setzen ihren Wert per Skript; auch das ist eine Eingabe.
   const dlg = page.locator('#modal');
   await dlg.getByRole('button', { name: 'Auslagerung', exact: true }).click();
@@ -314,4 +316,34 @@ test('Übergabeprotokoll speichert für die Person, für die es geöffnet wurde'
   await expect.poll(() => saved && saved.expect_person_id).toBe(v.person_id);
   // Zurückgenommen wird genau die gezeigte Ausgabe, nicht eine spätere desselben Mittels.
   await expect.poll(() => returned).toEqual({ loan_id: 71 });
+});
+
+test('Planer: ein Übergabeprotokoll geht nicht mehr auf, wenn die Auswahl gewechselt hat', async ({ page }) => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  let asked = 0;
+  await mockUI(page, { role: 'admin', overrides });
+  // Der Abruf des Gefährts hängt, bis die Auswahl gewechselt hat.
+  await page.route('**/api/vehicles/*', async route => {
+    if (route.request().method() !== 'GET' || !/\/api\/vehicles\/\d+$/.test(new URL(route.request().url()).pathname)) return route.fallback();
+    asked++;
+    await held;
+    return route.fallback();
+  });
+  await open(page, 'hall/1');
+  const blocks = page.locator('.gp-block');
+  await blocks.nth(0).click();
+  await page.getByRole('button', { name: 'Übergabeprotokoll' }).click();
+  await expect.poll(() => asked).toBe(1);
+  await page.keyboard.press('Escape'); // Auswahl aufheben; die Seite wird dabei nicht neu aufgebaut
+  await expect(page.getByRole('button', { name: 'Übergabeprotokoll' })).toHaveCount(0);
+  release();
+  await page.waitForTimeout(400);
+  await expect(page.locator('#modal')).toBeHidden();
+
+  // Ohne Wechsel der Auswahl geht es wie gewohnt auf und nennt das Gefährt.
+  await blocks.nth(0).click();
+  await page.getByRole('button', { name: 'Übergabeprotokoll' }).click();
+  await expect(page.locator('#modal-title')).toHaveText('Übergabeprotokoll');
+  await expect(page.locator('#modal .ho-for')).toBeVisible();
 });
