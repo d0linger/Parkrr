@@ -1,0 +1,623 @@
+// Hall plan core: model, geometry rules, camera and SVG renderer.
+//
+// Shared by the Hallenansicht (hall-view.js) and the layout editor
+// (hall-editor.js). Nothing in here knows about the app shell: data comes in
+// as plain objects, the DOM surface is one <svg> the caller owns.
+//
+// Coordinates are metres in a FIXED world: the camera maps world to screen,
+// and no view action (fit, zoom, pan) ever writes a coordinate.
+
+const SVGNS = 'http://www.w3.org/2000/svg';
+
+// ---------- small helpers ----------
+export const num = (v, d) => (typeof v === 'number' && Number.isFinite(v) ? v : (v === null ? 0 : d));
+export const r2 = (v) => Math.round(v * 100) / 100;
+const obj = (v) => { if (v && typeof v === 'object' && !Array.isArray(v)) return v; if (typeof v === 'string') { try { const o = JSON.parse(v); return o && typeof o === 'object' ? o : {}; } catch (e) { return {}; } } return {}; };
+export const fmtM = (v, digits = 1) => v.toFixed(digits).replace('.', ',');
+
+// ---------- catalogue ----------
+// marking: a named area a vehicle may stand in. blocking: no vehicle may overlap it.
+export const ZONES = {
+    stell: { label: 'Stellplatz', marking: true, w: 5, h: 2.5 },
+    power: { label: 'Strom', marking: true, w: 3, h: 2.5 },
+    lane: { label: 'Fahrstraße', blocking: true, w: 6, h: 2 },
+    maint: { label: 'Wartung', blocking: true, w: 4, h: 3 },
+    exit: { label: 'Notausgang', blocking: true, w: 2, h: 1 },
+    column: { label: 'Stütze', blocking: true, solid: true, w: 0.4, h: 0.4 },
+    wall: { label: 'Säule/Wand', blocking: true, solid: true, legacy: true, w: 1, h: 1 },
+    gate: { label: 'Tor', blocking: true, legacy: true, w: 3, h: 0.3 },
+    door: { label: 'Tür', blocking: true, legacy: true, w: 1, h: 0.3 },
+    window: { label: 'Fenster', blocking: true, legacy: true, w: 1.4, h: 0.3 },
+};
+export const WALLS = {
+    wall_ext: { label: 'Außenwand', thick: 0.3 },
+    wall_load: { label: 'Tragende Wand', thick: 0.24 },
+    wall_part: { label: 'Trennwand', thick: 0.115 },
+    wall_fire: { label: 'Brandwand', thick: 0.3 },
+};
+export const OPENINGS = { gate: { label: 'Tor', w: 3 }, door: { label: 'Tür', w: 1 }, window: { label: 'Fenster', w: 1.4 } };
+export const STATUS = { busy: 'Belegt', resv: 'Reserviert', move: 'Ein/Aus' };
+const zoneDef = (k) => ZONES[k] || { label: 'Fläche', blocking: true };
+
+// ---------- geometry ----------
+export const centre = (b) => ({ x: b.x + b.w / 2, y: b.y + b.h / 2 });
+// Corners of a block rotated about its centre (degrees).
+export function quad(b) {
+    const c = centre(b), r = (b.rot || 0) * Math.PI / 180, cos = Math.cos(r), sin = Math.sin(r);
+    return [[b.x, b.y], [b.x + b.w, b.y], [b.x + b.w, b.y + b.h], [b.x, b.y + b.h]].map(([px, py]) => {
+        const dx = px - c.x, dy = py - c.y;
+        return [c.x + dx * cos - dy * sin, c.y + dx * sin + dy * cos];
+    });
+}
+export function pointInPoly(x, y, pts) {
+    let inside = false;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+        const xi = pts[i][0], yi = pts[i][1], xj = pts[j][0], yj = pts[j][1];
+        if (((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / ((yj - yi) || 1e-12) + xi)) inside = !inside;
+    }
+    return inside;
+}
+export function pointInBlock(x, y, b) {
+    const c = centre(b), r = -(b.rot || 0) * Math.PI / 180, dx = x - c.x, dy = y - c.y;
+    const lx = dx * Math.cos(r) - dy * Math.sin(r), ly = dx * Math.sin(r) + dy * Math.cos(r);
+    return Math.abs(lx) <= b.w / 2 + 1e-9 && Math.abs(ly) <= b.h / 2 + 1e-9;
+}
+const segCross = (a, b, c, d) => {
+    const o = (p, q, r) => (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+    const d1 = o(c, d, a), d2 = o(c, d, b), d3 = o(a, b, c), d4 = o(a, b, d);
+    return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+};
+// A quad lies inside a polygon when all corners are inside and no edge crosses
+// the outline. The quad is shrunk by 2 cm first, so standing flush against the
+// floor border counts as inside.
+export function quadInPoly(q, pts) {
+    if (!pts || pts.length < 3) return true;
+    const cx = (q[0][0] + q[1][0] + q[2][0] + q[3][0]) / 4, cy = (q[0][1] + q[1][1] + q[2][1] + q[3][1]) / 4, e = 0.02;
+    const s = q.map(([x, y]) => { const dx = cx - x, dy = cy - y, l = Math.hypot(dx, dy) || 1; return [x + dx / l * e, y + dy / l * e]; });
+    if (!s.every(([x, y]) => pointInPoly(x, y, pts))) return false;
+    for (let i = 0; i < 4; i++) {
+        const a = s[i], b = s[(i + 1) % 4];
+        for (let j = 0, k = pts.length - 1; j < pts.length; k = j++) if (segCross(a, b, pts[k], pts[j])) return false;
+    }
+    return true;
+}
+// Separating-axis test for two convex quads; touching edges do not overlap.
+export function quadsOverlap(q1, q2, eps = 0.01) {
+    for (const q of [q1, q2]) {
+        for (let i = 0; i < q.length; i++) {
+            const a = q[i], b = q[(i + 1) % q.length], nx = -(b[1] - a[1]), ny = b[0] - a[0];
+            let min1 = Infinity, max1 = -Infinity, min2 = Infinity, max2 = -Infinity;
+            for (const p of q1) { const d = p[0] * nx + p[1] * ny; if (d < min1) min1 = d; if (d > max1) max1 = d; }
+            for (const p of q2) { const d = p[0] * nx + p[1] * ny; if (d < min2) min2 = d; if (d > max2) max2 = d; }
+            const l = Math.hypot(nx, ny) || 1;
+            if (max1 - min2 <= eps * l || max2 - min1 <= eps * l) return false;
+        }
+    }
+    return true;
+}
+const grow = (b, m) => ({ x: b.x - m, y: b.y - m, w: b.w + 2 * m, h: b.h + 2 * m, rot: b.rot });
+export function polyArea(pts) { let a = 0; for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) a += pts[j][0] * pts[i][1] - pts[i][0] * pts[j][1]; return Math.abs(a / 2); }
+
+// ---------- model ----------
+let uidSeq = 0;
+export const newId = (prefix = 'z') => prefix + Date.now().toString(36) + (uidSeq++).toString(36) + Math.random().toString(36).slice(2, 5);
+
+function parseWalls(w) {
+    const nodes = Array.isArray(w && w.nodes) ? w.nodes.map((n) => ({ x: num(n.x, 0), y: num(n.y, 0) })) : [];
+    const edges = (Array.isArray(w && w.edges) ? w.edges : [])
+        .filter((e) => e && Number.isInteger(e.a) && Number.isInteger(e.b) && e.a !== e.b && nodes[e.a] && nodes[e.b])
+        .map((e) => {
+            const kind = WALLS[e.kind] ? e.kind : 'wall_ext';
+            return {
+                a: e.a, b: e.b, kind, thick: num(e.thick, WALLS[kind].thick) || WALLS[kind].thick,
+                ops: (Array.isArray(e.ops) ? e.ops : []).map((o) => {
+                    const op = { c: Math.max(0, Math.min(1, num(o.c, 0.5))), w: Math.max(0.1, num(o.w, 1)), kind: OPENINGS[o.kind] ? o.kind : 'door' };
+                    if (o.side === -1) op.side = -1;
+                    if (o.hinge === 1) op.hinge = 1;
+                    if (num(o.frame, 0) > 0) op.frame = num(o.frame, 0);
+                    return op;
+                }),
+            };
+        });
+    return { nodes, edges };
+}
+
+// geometry (object or JSON text) -> layout part of the model. Unknown keys of the
+// source stay in `raw` and are written back unchanged by layoutOut().
+export function parseLayout(geometry) {
+    const geo = obj(geometry);
+    const Wm = num(geo.Wm, 14), Hm = num(geo.Hm, 9);
+    const floor = Array.isArray(geo.floor) && geo.floor.length >= 3
+        ? geo.floor.map((p) => [num(p[0], 0), num(p[1], 0)])
+        : [[0, 0], [Wm, 0], [Wm, Hm], [0, Hm]];
+    const set = obj(geo.settings);
+    return {
+        raw: geo, Wm, Hm, floor,
+        tor: num(geo.tor, 3), load: num(geo.load, 5),
+        wallRef: geo.wallRef === 'inner' || geo.wallRef === 'outer' ? geo.wallRef : 'axis',
+        walls: parseWalls(geo.walls),
+        zones: (Array.isArray(geo.excl) ? geo.excl : []).filter((e) => e && typeof e === 'object').map((e) => ({
+            id: typeof e.zid === 'string' && e.zid ? e.zid : newId(),
+            kind: ZONES[e.kind] ? e.kind : 'wall',
+            x: num(e.x, 0), y: num(e.y, 0), w: Math.max(0.05, num(e.w, 1)), h: Math.max(0.05, num(e.h, 1)), rot: num(e.rot, 0),
+            name: typeof e.name === 'string' ? e.name.trim().slice(0, 40) : '',
+            mat: e.mat || undefined,
+        })),
+        underlay: geo.plan && typeof geo.plan === 'object' ? geo.plan : null,
+        settings: {
+            buffer: !!set.buffer, bufferM: Math.max(0, Math.min(5, num(set.bufferM, 1))),
+            allowBlocking: !!set.allowBlocking,
+        },
+    };
+}
+
+// Layout part of the model -> geometry JSON. Coordinates are written as they are.
+export function layoutOut(m) {
+    const out = { ...m.raw };
+    const xs = m.floor.map((p) => p[0]), ys = m.floor.map((p) => p[1]);
+    // Wm/Hm stay for the old planner and the miniatures: the extent that holds everything.
+    const b = layoutBounds(m);
+    out.Wm = r2(Math.max(m.Wm, b.x1, ...xs)); out.Hm = r2(Math.max(m.Hm, b.y1, ...ys));
+    out.floor = m.floor.map(([x, y]) => [r2(x), r2(y)]);
+    out.tor = m.tor; out.load = m.load;
+    if (m.wallRef !== 'axis') out.wallRef = m.wallRef; else delete out.wallRef;
+    out.excl = m.zones.map((z) => {
+        const e = { kind: z.kind, x: r2(z.x), y: r2(z.y), w: r2(z.w), h: r2(z.h), rot: Math.round(z.rot || 0), label: zoneDef(z.kind).label, zid: z.id };
+        if (z.mat) e.mat = z.mat;
+        if (z.name) e.name = z.name;
+        return e;
+    });
+    if (m.walls.edges.length) {
+        out.walls = {
+            nodes: m.walls.nodes.map((n) => ({ x: r2(n.x), y: r2(n.y) })),
+            edges: m.walls.edges.map((e) => ({ a: e.a, b: e.b, kind: e.kind, thick: e.thick, ops: e.ops.map((o) => ({ ...o, c: Math.round(o.c * 10000) / 10000, w: r2(o.w) })) })),
+        };
+    } else delete out.walls;
+    if (m.underlay) out.plan = m.underlay; else delete out.plan;
+    out.settings = { ...obj(m.raw.settings), buffer: m.settings.buffer, bufferM: m.settings.bufferM, allowBlocking: m.settings.allowBlocking };
+    out.v = 2;
+    return out;
+}
+
+// GET /halls/{id}/plan -> full model (layout + placements).
+export function parseHall(data, { catFoot } = {}) {
+    const hall = data.hall || {};
+    const m = parseLayout(hall.geometry);
+    m.id = hall.id; m.name = hall.name || ''; m.garageId = hall.garage_id; m.garageName = data.garage_name || '';
+    m.rev = num(hall.rev, 0);
+    m.draft = hall.draft || null;
+    const foot = (type) => (catFoot ? catFoot(type) : [4.5, 2]);
+    m.spots = (data.spots || []).map((s) => {
+        const g = obj(s.geometry), f = foot(s.vehicle_type);
+        return {
+            id: s.id, spotLabel: s.label || '',
+            x: num(g.x, 1), y: num(g.y, 1), w: num(g.w, s.length_m || f[0]), h: num(g.h, s.width_m || f[1]), rot: num(g.rot, 0),
+            status: STATUS[g.status] ? g.status : 'busy', noBuf: !!g.noBuf,
+            vehId: s.vehicle_id || null, label: s.vehicle_label || s.label || 'Gefährt', type: s.vehicle_type || '',
+            plate: s.license_plate || '', vehStatus: s.vehicle_status || '', startDate: s.start_date || null, endDate: s.end_date || null,
+            personId: s.person_id || null, personName: s.person_name || '',
+            L: s.length_m, W: s.width_m, H: s.height_m, t: s.weight_t,
+            needsPower: !!s.needs_power, away: !!s.away, pauseId: s.pause_id || null, symbol: s.planner_symbol || null, photoId: s.photo_id || null,
+        };
+    });
+    return m;
+}
+
+// Extent of everything drawn, in metres.
+export function layoutBounds(m) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    const add = (x, y) => { if (x < x0) x0 = x; if (y < y0) y0 = y; if (x > x1) x1 = x; if (y > y1) y1 = y; };
+    m.floor.forEach(([x, y]) => add(x, y));
+    wallBodies(m).forEach((w) => w.quad.forEach(([x, y]) => add(x, y)));
+    m.zones.forEach((z) => quad(z).forEach(([x, y]) => add(x, y)));
+    (m.spots || []).forEach((s) => quad(s).forEach(([x, y]) => add(x, y)));
+    if (!Number.isFinite(x0)) { x0 = 0; y0 = 0; x1 = m.Wm; y1 = m.Hm; }
+    return { x0, y0, x1, y1, w: x1 - x0, h: y1 - y0 };
+}
+
+// One body per wall edge: the drawn line shifted by the reference (Innen / Achse /
+// Außen), as a quad, plus its openings as [lo, hi] spans along the edge.
+export function wallBodies(m) {
+    const N = m.walls.nodes;
+    return m.walls.edges.map((e, i) => {
+        const a = N[e.a], b = N[e.b], dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy);
+        if (len < 0.02) return null;
+        const ux = dx / len, uy = dy / len, nx = -uy, ny = ux, h = e.thick / 2;
+        let ox = 0, oy = 0;
+        if (m.wallRef !== 'axis') {
+            // The side of the wall that lies in the floor is the inside. A drawn INNER face
+            // means the body sits outside of it; a drawn OUTER face, inside. A wall with
+            // floor on both sides (a partition) or on neither stays centred.
+            const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2, t = h + 0.15;
+            const inL = pointInPoly(mx + nx * t, my + ny * t, m.floor), inR = pointInPoly(mx - nx * t, my - ny * t, m.floor);
+            if (inL !== inR) { const toIn = inL ? 1 : -1, s = m.wallRef === 'inner' ? -toIn : toIn; ox = nx * h * s; oy = ny * h * s; }
+        }
+        const ax = a.x + ox, ay = a.y + oy, bx = b.x + ox, by = b.y + oy;
+        const spans = e.ops.map((o, oi) => { const hp = o.w / len / 2; return { lo: Math.max(0, o.c - hp), hi: Math.min(1, o.c + hp), oi, op: o }; }).sort((p, q) => p.lo - q.lo);
+        // Square caps (half a thickness past each node) close right-angle corners.
+        const q = [[ax - ux * h + nx * h, ay - uy * h + ny * h], [bx + ux * h + nx * h, by + uy * h + ny * h], [bx + ux * h - nx * h, by + uy * h - ny * h], [ax - ux * h - nx * h, ay - uy * h - ny * h]];
+        return { i, edge: e, ax, ay, bx, by, ux, uy, nx, ny, len, h, spans, quad: q };
+    }).filter(Boolean);
+}
+
+// ---------- rules ----------
+export const heightOK = (m, s) => s.H == null || s.H <= m.tor + 0.001;
+export const weightOK = (m, s) => s.t == null || s.t <= m.load + 0.001;
+export const inPower = (m, s) => { const c = centre(s); return m.zones.some((z) => z.kind === 'power' && pointInBlock(c.x, c.y, z)); };
+export const hasPowerZones = (m) => m.zones.some((z) => z.kind === 'power');
+
+// May a vehicle footprint stand here? selfId = the spot being moved (ignored).
+// Returns { ok, why } with why in: outside, vehicle, zone, wall.
+export function checkPlacement(m, cand, selfId = null, walls = null) {
+    const q = quad(cand);
+    if (!quadInPoly(q, m.floor)) return { ok: false, why: 'outside', text: 'außerhalb der Hallenfläche' };
+    const buf = m.settings.buffer && !cand.noBuf ? m.settings.bufferM / 2 : 0;
+    for (const s of m.spots) {
+        if (s.id === selfId) continue;
+        const b = buf && !s.noBuf ? buf : 0;
+        if (quadsOverlap(b ? quad(grow(cand, b)) : q, b ? quad(grow(s, b)) : quad(s))) return { ok: false, why: 'vehicle', text: (b ? 'zu nah an ' : 'überschneidet ') + s.label, other: s };
+    }
+    for (const z of m.zones) {
+        if (!zoneDef(z.kind).blocking) continue;
+        if (quadsOverlap(q, quad(z))) return { ok: false, why: 'zone', text: 'steht in: ' + (z.name || zoneDef(z.kind).label), other: z };
+    }
+    for (const w of walls || wallBodies(m)) if (quadsOverlap(q, w.quad)) return { ok: false, why: 'wall', text: 'steht in einer Wand' };
+    return { ok: true };
+}
+
+// ---------- places ----------
+// A Stellplatz zone with a name is a place. The vehicle whose centre lies in it
+// occupies it; a vehicle outside every place is placed but "ohne Platz".
+export const isPlace = (z) => z.kind === 'stell' && !!z.name;
+export function places(m) {
+    const list = m.zones.filter(isPlace).map((z) => ({ zone: z, name: z.name, spots: [] }));
+    const free = [];
+    for (const s of m.spots) {
+        const c = centre(s), p = list.find((x) => pointInBlock(c.x, c.y, x.zone));
+        if (p) p.spots.push(s); else free.push(s);
+    }
+    list.sort((a, b) => a.name.localeCompare(b.name, 'de', { numeric: true }));
+    return { list, without: free, total: list.length, occupied: list.filter((p) => p.spots.length).length };
+}
+export function placeOf(m, s) { const c = centre(s); const z = m.zones.find((x) => isPlace(x) && pointInBlock(c.x, c.y, x)); return z || null; }
+// Footprint of a vehicle of size L×W centred in a zone, turned to its long side.
+export function fitInZone(z, L, W) {
+    const along = z.w >= z.h, c = centre(z);
+    const w = L, h = W, rot = ((z.rot || 0) + (along ? 0 : 90)) % 360;
+    const fits = along ? (L <= z.w + 0.01 && W <= z.h + 0.01) : (L <= z.h + 0.01 && W <= z.w + 0.01);
+    return { x: r2(c.x - w / 2), y: r2(c.y - h / 2), w, h, rot, fits };
+}
+
+// Free positions for a footprint L×W: free places first, then a row scan of the
+// floor in half-metre steps, both orientations. Returns at most `limit` entries.
+export function suggest(m, L, W, { limit = 4, needsPower = false, selfId = null } = {}) {
+    const walls = wallBodies(m), out = [];
+    const pl = places(m);
+    for (const p of pl.list) {
+        if (p.spots.some((s) => s.id !== selfId)) continue;
+        const f = fitInZone(p.zone, L, W);
+        if (!f.fits) continue;
+        const cand = { x: f.x, y: f.y, w: f.w, h: f.h, rot: f.rot };
+        if (!checkPlacement(m, cand, selfId, walls).ok) continue;
+        out.push({ ...cand, place: p.name, power: inPower(m, cand) });
+    }
+    if (out.length < limit) {
+        const b = layoutBounds({ ...m, spots: [] }), step = 0.5, found = [];
+        const scan = (w, h, rot) => {
+            for (let y = b.y0; y + h <= b.y1 + 1e-6 && found.length < 40; y += step) {
+                for (let x = b.x0; x + w <= b.x1 + 1e-6 && found.length < 40; x += step) {
+                    const cand = { x: r2(x), y: r2(y), w, h, rot };
+                    if (found.some((f) => quadsOverlap(quad(f), quad(cand)))) continue;
+                    if (out.some((f) => quadsOverlap(quad(f), quad(cand)))) continue;
+                    if (checkPlacement(m, cand, selfId, walls).ok) found.push({ ...cand, place: null, power: inPower(m, cand) });
+                }
+            }
+        };
+        scan(L, W, 0);
+        if (found.length < 6) scan(L, W, 90);
+        // Without places, the ones that touch a wall or a neighbour come first: they waste least.
+        out.push(...found);
+    }
+    if (needsPower) out.sort((p, q) => Number(q.power) - Number(p.power));
+    return out.slice(0, limit);
+}
+
+// Occupied share of the usable floor, as the old planner counts it.
+export function occupancy(m) {
+    const floorArea = polyArea(m.floor);
+    const blocked = m.zones.filter((z) => zoneDef(z.kind).blocking).reduce((a, z) => a + z.w * z.h, 0);
+    const used = m.spots.reduce((a, s) => a + s.w * s.h, 0), net = Math.max(0, floorArea - blocked);
+    return { floorArea, net, used, pct: net > 0 ? Math.round(used / net * 100) : null };
+}
+
+// ---------- camera ----------
+export class Camera {
+    constructor() { this.k = 30; this.tx = 0; this.ty = 0; this.vw = 800; this.vh = 600; this.minK = 2; this.maxK = 240; this.listeners = new Set(); }
+    onChange(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
+    emit() { this.listeners.forEach((fn) => fn(this)); }
+    setViewport(w, h) { this.vw = Math.max(1, w); this.vh = Math.max(1, h); }
+    toWorld(sx, sy) { return { x: (sx - this.tx) / this.k, y: (sy - this.ty) / this.k }; }
+    toScreen(x, y) { return { x: x * this.k + this.tx, y: y * this.k + this.ty }; }
+    // Show a world box with a margin (px); pad may be {t,r,b,l} for covered edges (sheet, bars).
+    fit(b, pad = 24) {
+        const p = typeof pad === 'number' ? { t: pad, r: pad, b: pad, l: pad } : pad;
+        const aw = Math.max(40, this.vw - p.l - p.r), ah = Math.max(40, this.vh - p.t - p.b);
+        const k = Math.max(this.minK, Math.min(this.maxK, Math.min(aw / Math.max(b.w, 0.5), ah / Math.max(b.h, 0.5))));
+        this.k = k; this.fitK = k;
+        this.tx = p.l + (aw - b.w * k) / 2 - b.x0 * k; this.ty = p.t + (ah - b.h * k) / 2 - b.y0 * k;
+        this.emit();
+    }
+    zoomAt(sx, sy, factor) {
+        const k = Math.max(this.minK, Math.min(this.maxK, this.k * factor));
+        if (k === this.k) return;
+        const w = this.toWorld(sx, sy);
+        this.k = k; this.tx = sx - w.x * k; this.ty = sy - w.y * k; this.emit();
+    }
+    panBy(dx, dy) { this.tx += dx; this.ty += dy; this.emit(); }
+    // Bring a world box into view without changing the zoom more than needed.
+    reveal(b, pad = 40) {
+        const p = typeof pad === 'number' ? { t: pad, r: pad, b: pad, l: pad } : pad;
+        const aw = this.vw - p.l - p.r, ah = this.vh - p.t - p.b;
+        if (b.w * this.k > aw || b.h * this.k > ah) { this.fit(b, pad); return; }
+        const a = this.toScreen(b.x0, b.y0), c = this.toScreen(b.x1, b.y1);
+        let dx = 0, dy = 0;
+        if (a.x < p.l) dx = p.l - a.x; else if (c.x > this.vw - p.r) dx = this.vw - p.r - c.x;
+        if (a.y < p.t) dy = p.t - a.y; else if (c.y > this.vh - p.b) dy = this.vh - p.b - c.y;
+        if (dx || dy) this.panBy(dx, dy);
+    }
+    get percent() { return Math.round(this.k / (this.fitK || this.k) * 100); }
+}
+
+// Pointer handling for a plan surface. One finger or the mouse on free floor
+// pans; two fingers pinch and pan; the wheel zooms at the cursor. `hooks`:
+//   tap(ev, world)            a press that did not move
+//   dragStart(ev, world)      return { move(ev, world), end(ev, world), cancel() } to take the drag,
+//                             or nothing to pan the view
+//   hover(ev, world)          pointer move without a button (mouse only)
+export function bindPointer(svg, cam, hooks = {}) {
+    const pts = new Map();
+    let drag = null, pinch = null, start = null, moved = false, panning = false;
+    const local = (e) => { const r = svg.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+    const world = (e) => { const p = local(e); return cam.toWorld(p.x, p.y); };
+    const pinchNow = () => { const [a, b] = [...pts.values()]; return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }; };
+    const down = (e) => {
+        if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
+        const p = local(e);
+        pts.set(e.pointerId, p);
+        try { svg.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+        if (pts.size === 2) {
+            if (drag && drag.cancel) drag.cancel();
+            drag = null; panning = false; moved = true; pinch = pinchNow();
+            return;
+        }
+        if (pts.size > 2) return;
+        start = { x: p.x, y: p.y, e, w: world(e), t: Date.now() }; moved = false; panning = false; drag = null;
+        if (e.pointerType === 'mouse' && e.button === 1) { panning = true; moved = true; e.preventDefault(); }
+    };
+    const move = (e) => {
+        if (!pts.has(e.pointerId)) { if (hooks.hover && e.pointerType === 'mouse') hooks.hover(e, world(e)); return; }
+        const p = local(e), prev = pts.get(e.pointerId);
+        pts.set(e.pointerId, p);
+        if (pinch && pts.size >= 2) {
+            const n = pinchNow();
+            cam.panBy(n.x - pinch.x, n.y - pinch.y);
+            cam.zoomAt(n.x, n.y, n.d / pinch.d);
+            pinch = n; return;
+        }
+        if (!start) return;
+        if (!moved) {
+            if (Math.hypot(p.x - start.x, p.y - start.y) < (e.pointerType === 'mouse' ? 4 : 8)) return;
+            moved = true;
+            drag = hooks.dragStart ? hooks.dragStart(start.e, start.w) || null : null;
+            if (!drag) { panning = true; svg.classList.add('is-panning'); }
+        }
+        if (drag) drag.move(e, world(e));
+        else if (panning) cam.panBy(p.x - prev.x, p.y - prev.y);
+    };
+    const up = (e) => {
+        if (!pts.has(e.pointerId)) return;
+        pts.delete(e.pointerId);
+        try { svg.releasePointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+        if (pinch) { if (pts.size < 2) pinch = null; if (!pts.size) start = null; return; }
+        if (!start) return;
+        const cancelled = e.type === 'pointercancel';
+        if (drag) { if (cancelled && drag.cancel) drag.cancel(); else drag.end(e, world(e)); }
+        else if (!moved && !cancelled && hooks.tap) hooks.tap(e, start.w);
+        svg.classList.remove('is-panning');
+        drag = null; start = null; panning = false;
+    };
+    const wheel = (e) => {
+        e.preventDefault();
+        const p = local(e);
+        // A mouse wheel and a trackpad pinch (ctrlKey) zoom; a two-finger trackpad scroll pans.
+        if (e.ctrlKey || e.metaKey || (e.deltaMode !== 0) || (Math.abs(e.deltaX) < 0.5 && Math.abs(e.deltaY) >= 40)) cam.zoomAt(p.x, p.y, Math.exp(-e.deltaY * (e.ctrlKey ? 0.012 : 0.0016)));
+        else cam.panBy(-e.deltaX, -e.deltaY);
+    };
+    svg.addEventListener('pointerdown', down);
+    svg.addEventListener('pointermove', move);
+    svg.addEventListener('pointerup', up);
+    svg.addEventListener('pointercancel', up);
+    svg.addEventListener('wheel', wheel, { passive: false });
+    svg.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefault(); });
+    return { cancelDrag() { if (drag && drag.cancel) drag.cancel(); drag = null; start = null; } };
+}
+
+// ---------- renderer ----------
+export const svgEl = (tag, attrs = {}, ...kids) => {
+    const n = document.createElementNS(SVGNS, tag);
+    for (const k in attrs) { const v = attrs[k]; if (v == null || v === false) continue; n.setAttribute(k, v); }
+    kids.forEach((c) => { if (c != null) n.append(c); });
+    return n;
+};
+const ptsAttr = (q) => q.map(([x, y]) => r2(x) + ',' + r2(y)).join(' ');
+
+// Draws a model into an <svg>. The world group is scaled by the camera; labels sit
+// in an unscaled group and keep a constant size. opts:
+//   vehIcon(spot) -> image URL or null      labelMode() -> 'name' | 'place' | 'none'
+//   editor: true  draws wall nodes and dimension labels
+export function createRenderer(svg, cam, opts = {}) {
+    const uid = 'pl' + Math.random().toString(36).slice(2, 8);
+    svg.classList.add('pl-svg');
+    const defs = svgEl('defs', {},
+        svgEl('pattern', { id: uid + 'g', width: 1, height: 1, patternUnits: 'userSpaceOnUse' }, svgEl('path', { d: 'M1 0H0V1', class: 'pl-gridline' })),
+        svgEl('pattern', { id: uid + 'h', width: 0.6, height: 0.6, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)' }, svgEl('rect', { width: 0.3, height: 0.6, class: 'pl-hatch' })));
+    const world = svgEl('g', { class: 'pl-world' });
+    const gUnder = svgEl('g', { class: 'pl-under' }), gFloor = svgEl('g'), gZones = svgEl('g'), gWalls = svgEl('g'), gVeh = svgEl('g'), gOver = svgEl('g', { class: 'pl-over' });
+    world.append(gUnder, gFloor, gZones, gWalls, gVeh, gOver);
+    const labels = svgEl('g', { class: 'pl-labels' });
+    svg.replaceChildren(defs, world, labels);
+    let model = null, labelItems = [], state = { sel: null, hi: null, dim: null, overlay: 'belegung', dueIds: null };
+    const sync = () => {
+        world.setAttribute('transform', 'matrix(' + cam.k + ' 0 0 ' + cam.k + ' ' + cam.tx + ' ' + cam.ty + ')');
+        svg.style.setProperty('--pl-k', cam.k);
+        placeLabels();
+    };
+    const off = cam.onChange(sync);
+
+    function drawFloor() {
+        gFloor.replaceChildren();
+        const b = layoutBounds({ ...model, spots: [] }), mg = 60;
+        gFloor.append(svgEl('rect', { x: Math.floor(b.x0 - mg), y: Math.floor(b.y0 - mg), width: Math.ceil(b.w + 2 * mg), height: Math.ceil(b.h + 2 * mg), fill: 'url(#' + uid + 'g)', class: 'pl-grid' }));
+        gFloor.append(svgEl('polygon', { points: ptsAttr(model.floor), class: 'pl-floor' }));
+    }
+    function drawUnderlay() {
+        gUnder.replaceChildren();
+        const u = model.underlay;
+        if (!u || u.hidden || !opts.editor) return;
+        if (u.href) gUnder.append(svgEl('image', { href: u.href, x: num(u.x, 0), y: num(u.y, 0), width: num(u.w, model.Wm), height: num(u.h, model.Hm), opacity: num(u.opacity, 0.55), preserveAspectRatio: 'none' }));
+    }
+    function zoneNode(z) {
+        const c = centre(z), def = zoneDef(z.kind);
+        const g = svgEl('g', { class: 'pl-zone pl-z-' + z.kind + (isPlace(z) ? ' is-place' : ''), 'data-zone': z.id, transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (z.rot || 0) + ')' });
+        g.append(svgEl('rect', { x: -z.w / 2, y: -z.h / 2, width: z.w, height: z.h, rx: def.solid ? 0 : 0.08, class: 'pl-zone-body' }));
+        if (z.kind === 'lane' || z.kind === 'maint' || z.kind === 'exit') g.append(svgEl('rect', { x: -z.w / 2, y: -z.h / 2, width: z.w, height: z.h, fill: 'url(#' + uid + 'h)', class: 'pl-zone-hatch' }));
+        return g;
+    }
+    function drawZones() { gZones.replaceChildren(...model.zones.map(zoneNode)); }
+    function drawWalls() {
+        gWalls.replaceChildren();
+        for (const w of wallBodies(model)) {
+            const P = (u, s) => [w.ax + (w.bx - w.ax) * u + w.nx * w.h * s, w.ay + (w.by - w.ay) * u + w.ny * w.h * s];
+            const cap = (u, s, end) => { const p = P(u, s); return [p[0] + w.ux * w.h * end, p[1] + w.uy * w.h * end]; };
+            const piece = (u0, u1) => {
+                if (u1 - u0 < 1e-4) return;
+                const a0 = u0 <= 1e-6 ? -1 : 0, a1 = u1 >= 1 - 1e-6 ? 1 : 0;
+                gWalls.append(svgEl('polygon', { points: ptsAttr([cap(u0, 1, a0), cap(u1, 1, a1), cap(u1, -1, a1), cap(u0, -1, a0)]), class: 'pl-wall pl-w-' + w.edge.kind, 'data-edge': w.i }));
+            };
+            let t = 0;
+            for (const sp of w.spans) { piece(t, sp.lo); t = sp.hi; }
+            piece(t, 1);
+            w.spans.forEach((sp) => gWalls.append(openingNode(w, sp, P)));
+        }
+        if (opts.editor) model.walls.nodes.forEach((n, i) => gWalls.append(svgEl('circle', { cx: n.x, cy: n.y, r: 0.14, class: 'pl-node', 'data-node': i })));
+    }
+    function openingNode(w, sp, P) {
+        const o = sp.op, g = svgEl('g', { class: 'pl-open pl-o-' + o.kind, 'data-edge': w.i, 'data-op': sp.oi });
+        const A = P(sp.lo, 0), B = P(sp.hi, 0), wd = Math.hypot(B[0] - A[0], B[1] - A[1]);
+        const line = (p, q, cls) => g.append(svgEl('line', { x1: p[0], y1: p[1], x2: q[0], y2: q[1], class: cls || '' }));
+        // invisible wide line so a thin opening is easy to hit
+        g.append(svgEl('line', { x1: A[0], y1: A[1], x2: B[0], y2: B[1], class: 'pl-open-hit', 'stroke-width': Math.max(w.h * 2, 0.5) }));
+        line(P(sp.lo, 1), P(sp.lo, -1), 'pl-open-jamb'); line(P(sp.hi, 1), P(sp.hi, -1), 'pl-open-jamb');
+        if (o.kind === 'window') { line(P(sp.lo, 0.4), P(sp.hi, 0.4)); line(P(sp.lo, -0.4), P(sp.hi, -0.4)); }
+        else if (o.kind === 'door') {
+            const side = o.side || 1, hinge = o.hinge ? B : A, jamb = o.hinge ? A : B;
+            const leaf = [hinge[0] + w.nx * side * wd, hinge[1] + w.ny * side * wd];
+            line(hinge, leaf, 'pl-open-leaf');
+            const a0 = Math.atan2(leaf[1] - hinge[1], leaf[0] - hinge[0]); let da = Math.atan2(jamb[1] - hinge[1], jamb[0] - hinge[0]) - a0;
+            while (da > Math.PI) da -= 2 * Math.PI; while (da < -Math.PI) da += 2 * Math.PI;
+            let d = 'M' + leaf[0] + ' ' + leaf[1];
+            for (let s = 1; s <= 10; s++) { const a = a0 + da * s / 10; d += 'L' + (hinge[0] + Math.cos(a) * wd) + ' ' + (hinge[1] + Math.sin(a) * wd); }
+            g.append(svgEl('path', { d, class: 'pl-open-swing' }));
+        } else {
+            line(P(sp.lo, 1), P(sp.hi, 1)); line(P(sp.lo, -1), P(sp.hi, -1));
+            const n = Math.max(2, Math.round(wd / 0.35));
+            for (let s = 1; s < n; s++) { const u = sp.lo + (sp.hi - sp.lo) * s / n; line(P(u, 1), P(u, -1), 'pl-open-slat'); }
+        }
+        return g;
+    }
+    function vehNode(s) {
+        const c = centre(s);
+        const cls = ['pl-veh', 'st-' + s.status];
+        if (s.away) cls.push('is-away');
+        if (s.id === state.sel) cls.push('is-sel');
+        if (state.hi && state.hi.has(s.id)) cls.push('is-hit');
+        if (state.hi && !state.hi.has(s.id)) cls.push('is-dim');
+        if (!heightOK(model, s) || !weightOK(model, s)) cls.push('is-warn');
+        if (state.overlay === 'strom') cls.push(s.needsPower ? (inPower(model, s) || !hasPowerZones(model) ? 'ov-ok' : 'ov-miss') : 'ov-off');
+        if (state.overlay === 'abholung') cls.push(state.dueIds && state.dueIds.has(s.vehId) ? 'ov-due' : 'ov-off');
+        const g = svgEl('g', { class: cls.join(' '), 'data-spot': s.id, transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (s.rot || 0) + ')' });
+        g.append(svgEl('rect', { x: -s.w / 2, y: -s.h / 2, width: s.w, height: s.h, rx: Math.min(0.25, s.h / 4), class: 'pl-veh-body' }));
+        const icon = opts.vehIcon ? opts.vehIcon(s) : null;
+        if (icon) {
+            const img = svgEl('image', { href: icon, x: -s.w / 2 + 0.08, y: -s.h / 2 + 0.08, width: Math.max(0.1, s.w - 0.16), height: Math.max(0.1, s.h - 0.16), preserveAspectRatio: 'xMidYMid meet', class: 'pl-veh-icon' });
+            img.addEventListener('error', () => img.remove());
+            g.append(img);
+        }
+        if (s.needsPower) g.append(svgEl('circle', { cx: s.w / 2 - 0.3, cy: -s.h / 2 + 0.3, r: 0.17, class: 'pl-veh-power' }));
+        return g;
+    }
+    function drawVehicles() { gVeh.replaceChildren(...model.spots.map(vehNode)); }
+
+    function buildLabels() {
+        labels.replaceChildren(); labelItems = [];
+        const add = (x, y, text, cls, box) => { const t = svgEl('text', { class: 'pl-lab ' + cls, 'text-anchor': 'middle' }); t.textContent = text; labels.append(t); labelItems.push({ t, x, y, box, text }); return t; };
+        for (const z of model.zones) {
+            const c = centre(z);
+            if (isPlace(z)) {
+                // The place name sits in the corner nearest the top left, so a vehicle label has the middle.
+                const q = quad(z), tl = q.reduce((a, p) => (p[0] + p[1] < a[0] + a[1] ? p : a));
+                const t = add(tl[0] + (c.x - tl[0]) * 0.22, tl[1] + (c.y - tl[1]) * 0.3, z.name, 'pl-lab-place', { w: Math.min(z.w, z.h), min: 16 });
+                t.dataset.zone = z.id;
+            } else if (z.kind !== 'column' && z.kind !== 'wall' && z.kind !== 'stell') add(c.x, c.y, (z.name || zoneDef(z.kind).label).toUpperCase(), 'pl-lab-zone pl-lz-' + z.kind, { w: Math.max(z.w, z.h), min: 70 });
+        }
+        const mode = opts.labelMode ? opts.labelMode() : 'name';
+        if (mode !== 'none') for (const s of model.spots) {
+            const c = centre(s);
+            add(c.x, c.y, s.label, 'pl-lab-veh' + (s.id === state.sel ? ' is-sel' : '') + (state.hi && !state.hi.has(s.id) ? ' is-dim' : ''), { w: Math.max(s.w, s.h) * (Math.abs(((s.rot || 0) % 180) - 90) < 45 ? s.h / Math.max(s.w, s.h) : s.w / Math.max(s.w, s.h)), min: 46, veh: true }).dataset.spot = s.id;
+        }
+        if (opts.editor) for (const w of wallBodies(model)) {
+            if (w.len < 0.6) continue;
+            const mx = (w.ax + w.bx) / 2 + w.nx * (w.h + 0.001), my = (w.ay + w.by) / 2 + w.ny * (w.h + 0.001);
+            const t = add(mx, my, fmtM(w.len, 2) + ' m', 'pl-lab-dim', { w: w.len, min: 44, off: { x: w.nx * 12, y: w.ny * 12 } });
+            t.dataset.edge = w.i;
+        }
+        placeLabels();
+    }
+    function placeLabels() {
+        for (const it of labelItems) {
+            const p = cam.toScreen(it.x, it.y), px = it.box ? it.box.w * cam.k : 999;
+            const show = !it.box || px >= it.box.min;
+            it.t.style.display = show ? '' : 'none';
+            if (!show) continue;
+            it.t.setAttribute('x', r2(p.x + (it.box && it.box.off ? it.box.off.x : 0)));
+            it.t.setAttribute('y', r2(p.y + (it.box && it.box.off ? it.box.off.y : 0) + 4));
+            if (it.box && it.box.veh) {
+                // Shorten the name to what fits the vehicle on screen (about 6.2 px per letter).
+                const max = Math.max(3, Math.floor(px / 6.2));
+                it.t.textContent = it.text.length > max ? it.text.slice(0, max - 1) + '…' : it.text;
+            }
+        }
+    }
+    function draw(m) {
+        if (m) model = m;
+        if (!model) return;
+        drawUnderlay(); drawFloor(); drawZones(); drawWalls(); drawVehicles(); gOver.replaceChildren(); buildLabels(); sync();
+    }
+    return {
+        draw, sync, overlay: gOver, labels, world, defsId: uid,
+        setState(patch) { Object.assign(state, patch); if (model) { drawVehicles(); buildLabels(); } },
+        get state() { return state; },
+        redrawVehicles() { drawVehicles(); buildLabels(); },
+        // What lies under a pointer event: { spot } | { zone } | { edge, op } | { node } | {}
+        hit(target) {
+            const n = target && target.closest ? target.closest('[data-spot],[data-zone],[data-node],[data-edge]') : null;
+            if (!n || !svg.contains(n)) return {};
+            if (n.dataset.spot) return { spot: model.spots.find((s) => String(s.id) === n.dataset.spot) };
+            if (n.dataset.zone) return { zone: model.zones.find((z) => z.id === n.dataset.zone) };
+            if (n.dataset.node) return { node: Number(n.dataset.node) };
+            if (n.dataset.op != null) return { edge: Number(n.dataset.edge), op: Number(n.dataset.op) };
+            return { edge: Number(n.dataset.edge) };
+        },
+        destroy() { off(); svg.replaceChildren(); },
+    };
+}

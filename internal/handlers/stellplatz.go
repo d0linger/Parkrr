@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -181,7 +182,7 @@ func (h *Handler) ListHalls(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows, err := h.Pool.Query(r.Context(),
-		`SELECT h.id, h.garage_id, h.name, h.geometry, h.sort_order, h.created_at, h.updated_at,
+		`SELECT h.id, h.garage_id, h.name, h.geometry, h.sort_order, h.created_at, h.updated_at, h.rev,
 		        (SELECT count(*) FROM spots WHERE hall_id = h.id)
 		   FROM halls h
 		  WHERE h.garage_id = $1
@@ -195,7 +196,7 @@ func (h *Handler) ListHalls(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var hl models.Hall
 		if err := rows.Scan(&hl.ID, &hl.GarageID, &hl.Name, &hl.Geometry, &hl.SortOrder,
-			&hl.CreatedAt, &hl.UpdatedAt, &hl.SpotCount); err != nil {
+			&hl.CreatedAt, &hl.UpdatedAt, &hl.Rev, &hl.SpotCount); err != nil {
 			writeError(w, http.StatusInternalServerError, "scan failed")
 			return
 		}
@@ -212,6 +213,9 @@ type hallRequest struct {
 	Name      string          `json:"name"`
 	Geometry  json.RawMessage `json:"geometry"`
 	SortOrder int             `json:"sort_order"`
+	// Rev is the revision the client loaded. Absent (a browser tab that still runs
+	// an older script) means "do not check"; present and stale is answered with 409.
+	Rev *int `json:"rev"`
 }
 
 // CreateHall adds a hall to a garage (editor).
@@ -293,13 +297,21 @@ func (h *Handler) UpdateHall(w http.ResponseWriter, r *http.Request) {
 	var prevName string
 	var prevSort int
 	var prevGeom []byte
+	var newRev int
 	err := h.Pool.QueryRow(r.Context(),
 		`WITH prev AS (SELECT name, sort_order, geometry FROM halls WHERE id=$4)
-		 UPDATE halls SET name=$1, geometry=$2, sort_order=$3, updated_at=now() WHERE id=$4
-		 RETURNING (SELECT name FROM prev), (SELECT sort_order FROM prev), (SELECT geometry FROM prev)`,
-		req.Name, geom, req.SortOrder, id).Scan(&prevName, &prevSort, &prevGeom)
+		 UPDATE halls SET name=$1, geometry=$2, sort_order=$3, rev=rev+1, updated_at=now()
+		  WHERE id=$4 AND ($5::int IS NULL OR rev=$5)
+		 RETURNING (SELECT name FROM prev), (SELECT sort_order FROM prev), (SELECT geometry FROM prev), rev`,
+		req.Name, geom, req.SortOrder, id, req.Rev).Scan(&prevName, &prevSort, &prevGeom, &newRev)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
+			// Either the hall is gone or another session saved first.
+			var cur int
+			if h.Pool.QueryRow(r.Context(), `SELECT rev FROM halls WHERE id=$1`, id).Scan(&cur) == nil {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "the hall layout was changed in the meantime", "rev": cur})
+				return
+			}
 			writeError(w, http.StatusNotFound, "hall not found")
 			return
 		}
@@ -321,7 +333,7 @@ func (h *Handler) UpdateHall(w http.ResponseWriter, r *http.Request) {
 		hallAudit{Name: prevName, SortOrder: prevSort, FloorPlanOf: blobState(prevGeom)},
 		hallAudit{Name: req.Name, SortOrder: req.SortOrder, FloorPlanOf: blobState(geom)})
 	h.auditChange(r, "update", "hall", id, "updated hall "+req.Name, changes)
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "rev": newRev})
 }
 
 // RenameHall changes only a hall's name (editor). The floor plan is not part of
@@ -416,7 +428,12 @@ func (h *Handler) spotsOfHall(r *http.Request, hallID int64) ([]models.Spot, err
 		        COALESCE(v.needs_power, false),
 		        v.planner_symbol,
 		        (SELECT vp.id FROM vehicle_photos vp WHERE vp.vehicle_id = v.id AND vp.handover_id IS NULL ORDER BY vp.sort_order, vp.created_at DESC, vp.id LIMIT 1),
-		        EXISTS (SELECT 1 FROM vehicle_pauses pz WHERE pz.vehicle_id = v.id AND NOT pz.ended AND pz.start_date <= CURRENT_DATE)
+		        EXISTS (SELECT 1 FROM vehicle_pauses pz WHERE pz.vehicle_id = v.id AND NOT pz.ended AND pz.start_date <= CURRENT_DATE),
+		        -- Hallenansicht: Kennzeichen für die Suche, Status und Vertragsende für
+		        -- "Abholung in N Tagen", die laufende Ruhezeit für "Wieder da". Keine Beträge.
+		        COALESCE(v.license_plate, ''), COALESCE(v.status, ''),
+		        to_char(v.start_date, 'YYYY-MM-DD'), to_char(v.end_date, 'YYYY-MM-DD'),
+		        (SELECT pz.id FROM vehicle_pauses pz WHERE pz.vehicle_id = v.id AND NOT pz.ended AND pz.start_date <= CURRENT_DATE ORDER BY pz.start_date DESC, pz.id DESC LIMIT 1)
 		   FROM spots s
 		   LEFT JOIN vehicles   v   ON v.spot_id = s.id
 		   LEFT JOIN categories cat ON cat.id = v.category_id
@@ -434,7 +451,8 @@ func (h *Handler) spotsOfHall(r *http.Request, hallID int64) ([]models.Spot, err
 		var vehLabel, vehType, personName *string
 		if err := rows.Scan(&s.ID, &s.HallID, &s.Label, &s.Geometry, &s.CreatedAt, &s.UpdatedAt,
 			&vehID, &vehLabel, &vehType, &personID, &personName,
-			&s.LengthM, &s.WidthM, &s.HeightM, &s.WeightT, &s.NeedsPower, &s.PlannerSymbol, &s.PhotoID, &s.Away); err != nil {
+			&s.LengthM, &s.WidthM, &s.HeightM, &s.WeightT, &s.NeedsPower, &s.PlannerSymbol, &s.PhotoID, &s.Away,
+			&s.LicensePlate, &s.VehicleStatus, &s.StartDate, &s.EndDate, &s.PauseID); err != nil {
 			return nil, err
 		}
 		if vehID != nil {
@@ -443,6 +461,8 @@ func (h *Handler) spotsOfHall(r *http.Request, hallID int64) ([]models.Spot, err
 			s.VehicleType = derefStr(vehType, "")
 			s.PersonID = personID
 			s.PersonName = derefStr(personName, "")
+		} else {
+			s.LicensePlate, s.VehicleStatus, s.StartDate, s.EndDate, s.PauseID = "", "", nil, nil, nil
 		}
 		out = append(out, s)
 	}
@@ -458,12 +478,18 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var hl models.Hall
-	var garageName string
+	var garageName, draftName string
+	var hasDraft bool
+	var draftBy *int64
+	var draftAt *time.Time
+	var draftBase *int
 	err := h.Pool.QueryRow(r.Context(),
-		`SELECT h.id, h.garage_id, h.name, h.geometry, h.sort_order, h.created_at, h.updated_at, g.name
+		`SELECT h.id, h.garage_id, h.name, h.geometry, h.sort_order, h.created_at, h.updated_at, g.name,
+		        h.rev, h.draft_geometry IS NOT NULL, h.draft_by, h.draft_by_name, h.draft_at, h.draft_base_rev
 		   FROM halls h JOIN garages g ON g.id = h.garage_id
 		  WHERE h.id=$1`, id,
-	).Scan(&hl.ID, &hl.GarageID, &hl.Name, &hl.Geometry, &hl.SortOrder, &hl.CreatedAt, &hl.UpdatedAt, &garageName)
+	).Scan(&hl.ID, &hl.GarageID, &hl.Name, &hl.Geometry, &hl.SortOrder, &hl.CreatedAt, &hl.UpdatedAt, &garageName,
+		&hl.Rev, &hasDraft, &draftBy, &draftName, &draftAt, &draftBase)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "hall not found")
@@ -471,6 +497,19 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
+	}
+	if hasDraft {
+		info := hallDraftInfo{ByName: draftName}
+		if draftBy != nil {
+			info.ByID = *draftBy
+		}
+		if draftAt != nil {
+			info.At = *draftAt
+		}
+		if draftBase != nil {
+			info.BaseRev = *draftBase
+		}
+		hl.Draft = info
 	}
 	spots, err := h.spotsOfHall(r, id)
 	if err != nil {

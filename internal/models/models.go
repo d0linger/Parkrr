@@ -858,8 +858,13 @@ type Hall struct {
 	CreatedAt time.Time       `json:"created_at"`
 	UpdatedAt time.Time       `json:"updated_at"`
 
+	// Rev counts the writes of Geometry; a client sends back the one it loaded.
+	Rev int `json:"rev"`
+
 	// SpotCount is a derived count for the hall list (not stored).
 	SpotCount int `json:"spot_count,omitempty"`
+	// Draft names who holds an unpublished layout draft, if there is one.
+	Draft any `json:"draft,omitempty"`
 }
 
 // Spot is a single Stellplatz placed on a hall floor. Geometry holds the block's
@@ -888,6 +893,12 @@ type Spot struct {
 	PhotoID       *int64   `json:"photo_id,omitempty"`       // first photo of the Gefährt (foto mode)
 	// Away: das Gefährt ist kurz weg (Ruhezeit läuft); der gehaltene Platz bleibt belegt.
 	Away bool `json:"away,omitempty"`
+	// Hallenansicht (search, "Abholung in N Tagen", "Wieder da"); no amounts.
+	LicensePlate  string  `json:"license_plate,omitempty"`
+	VehicleStatus string  `json:"vehicle_status,omitempty"`
+	StartDate     *string `json:"start_date,omitempty"`
+	EndDate       *string `json:"end_date,omitempty"`
+	PauseID       *int64  `json:"pause_id,omitempty"`
 }
 
 func maxTime(a, b time.Time) time.Time {
