@@ -1,9 +1,11 @@
 const { test, expect } = require('@playwright/test');
-const { mockUI, origin } = require('./helpers/ui-fixture');
+const { mockUI, origin, classicHallView } = require('./helpers/ui-fixture');
 const { overrides } = require('./helpers/overhaul-fixture');
 test.use({ serviceWorkers: 'block' });
 
 test.beforeEach(async ({ page }) => {
+  // Diese Datei prüft den bisherigen Planer; Standard ist inzwischen die neue Hallenansicht.
+  await classicHallView(page);
   await page.addInitScript(() => localStorage.setItem('parkrr_portal_lang', 'de'));
 });
 

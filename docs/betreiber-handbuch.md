@@ -585,12 +585,14 @@ vollständig; für den Rechnungsversand außerdem der automatische Rechnungslauf
 3. Abholzeitfenster eintragen.
 4. Die erste Wertsicherung anpassen, mit Mail an die Kunden nur, wenn gewollt.
 
-## Neue Hallenansicht (zum Ausprobieren)
+## Hallenansicht
 
-Jede Halle öffnet weiterhin im bisherigen Planer. Daneben gibt es eine neue Ansicht;
-umgeschaltet wird je Browser:
+Jede Halle öffnet in der Hallenansicht. Der bisherige Planer bleibt vorerst als
+Ausweichansicht erhalten; umgeschaltet wird je Browser, und die Wahl bleibt, bis man
+zurückwechselt:
 
-- **Einschalten:** im Planer oben „Neue Ansicht“. **Zurück:** „Bisherige Ansicht“.
+- **Zum bisherigen Planer:** oben „Bisherige Ansicht“. **Zurück:** im Planer oben
+  „Neue Ansicht“.
 - **Finden:** links die Liste, oben das Suchfeld (Name, Kennzeichen, Person,
   Platznummer). Treffer sind im Plan hervorgehoben. Am Telefon zuerst die Liste;
   ein Tipp öffnet den Plan mit dem Gefährt.

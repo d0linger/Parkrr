@@ -56,17 +56,21 @@ async function open(page, w, { role = 'admin', width = 1440, height = 900, route
 }
 const writesOf = (requests) => requests.filter((r) => r.method !== 'GET').map((r) => r.method + ' ' + r.path);
 
-test('the previous planner stays the default; the switch is remembered per browser', async ({ page }) => {
+test('the new hall view is the default; the previous planner is one press away and remembered per browser', async ({ page }) => {
   const w = world();
   await open(page, w, { route: 'hall/1' });
-  await expect(page.locator('.gp')).toBeVisible();
-  await expect(page.locator('.hv')).toHaveCount(0);
-  await page.locator('.gp-newview').click();
   await expect(page.locator('.hv')).toBeVisible();
-  expect(await page.evaluate(() => localStorage.getItem('parkrr-hall-ui'))).toBe('neu');
+  await expect(page.locator('.gp')).toHaveCount(0);
+  expect(await page.evaluate(() => localStorage.getItem('parkrr-hall-ui'))).toBe(null);
   await page.locator('.hv-classic').click();
   await expect(page.locator('.gp')).toBeVisible();
   expect(await page.evaluate(() => localStorage.getItem('parkrr-hall-ui'))).toBe('alt');
+  // Die Wahl hält über ein Neuladen.
+  await page.reload();
+  await expect(page.locator('.gp')).toBeVisible();
+  await page.locator('.gp-newview').click();
+  await expect(page.locator('.hv')).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem('parkrr-hall-ui'))).toBe('neu');
 });
 
 test('view: counts, list, search highlight, place numbers and detail without any write', async ({ page }) => {

@@ -9920,9 +9920,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
     }
 
     // ---- the planner ----
-    // Hallenansicht (neu) oder bisheriger Planer. Die Wahl gilt je Browser und bleibt,
-    // bis sie jemand ändert; ?ansicht=neu|alt in der Adresse setzt sie.
-    const hallUi = () => { try { return localStorage.getItem('parkrr-hall-ui') === 'neu' ? 'neu' : 'alt'; } catch (e) { return 'alt'; } };
+    // Hallenansicht (Standard) oder bisheriger Planer (Ausweichansicht, bis die neue
+    // im Betrieb geprüft ist). Wer "Bisherige Ansicht" wählt, bleibt je Browser dort,
+    // bis er zurückwechselt; ?ansicht=neu|alt in der Adresse setzt die Wahl.
+    const hallUi = () => { try { return localStorage.getItem('parkrr-hall-ui') === 'alt' ? 'alt' : 'neu'; } catch (e) { return 'neu'; } };
     const setHallUi = (v) => { try { localStorage.setItem('parkrr-hall-ui', v); } catch (e) { /* storage blocked */ } };
     // Draufsicht-Symbol eines Gefährts: eigenes Icon, gewähltes Symbol oder der Typ.
     const hallVehIcon = (s) => {

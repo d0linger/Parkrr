@@ -1,5 +1,5 @@
 const { test: base, expect } = require('@playwright/test');
-const { mockUI, origin } = require('./helpers/ui-fixture');
+const { mockUI, origin, classicHallView } = require('./helpers/ui-fixture');
 const { overrides, hall } = require('./helpers/overhaul-fixture');
 
 // Ausbauplan, offene Punkte (Entscheidungen vom 22.10.2026): O1 Flächenauslastung auf
@@ -16,6 +16,8 @@ const test = base.extend({
 });
 test.use({ serviceWorkers: 'block', locale: 'de-DE', timezoneId: 'Europe/Vienna', reducedMotion: 'reduce' });
 test.beforeEach(async ({ page }) => {
+  // Diese Datei prüft den bisherigen Planer; Standard ist inzwischen die neue Hallenansicht.
+  await classicHallView(page);
   await page.clock.setFixedTime(new Date('2026-10-22T10:00:00Z'));
 });
 const json = (body, status = 200) => route => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });

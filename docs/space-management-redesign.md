@@ -709,14 +709,15 @@ Total: 61 to 77 days for phases 0-4, 65 to 83 with phase 6. (An earlier version 
 
 ## 10. Implementation status (2026-12-17)
 
-Phases 0 to 4 and a reduced phase 6 are implemented on branch `feat/hallenansicht`. The new screens are opt-in: every hall still opens in the previous planner until a user switches.
+Phases 0 to 4 and a reduced phase 6 are implemented on branch `feat/hallenansicht`. Since 2026-12-18 the Hallenansicht is the default for `#/hall/{id}`; the previous planner stays as the alternate view until the new one has been checked in production (see 10.6).
 
-### 10.1 How to try it
+### 10.1 Where to find it
 
 | Step | Where |
 |---|---|
-| Switch to the new view | Open a hall, press **"Neue Ansicht"** in the planner header. The choice is kept per browser. `#/hall/{id}?ansicht=neu` or `?ansicht=alt` sets it by address. |
-| Switch back | **"Bisherige Ansicht"** in the header of the new view. |
+| Open the new view | Open a hall. |
+| Switch to the previous planner | **"Bisherige Ansicht"** in the header of the new view. The choice is kept per browser until switched back. `#/hall/{id}?ansicht=neu` or `?ansicht=alt` sets it by address. |
+| Switch back | **"Neue Ansicht"** in the planner header. |
 | Edit the layout | **"Grundriss bearbeiten"** in the new view (admin and editor, from 1024 px width). |
 | Deep links | `#/hall/{id}?fz={vehicleId}` selects a vehicle, `?platz=A3` shows a place. |
 
@@ -735,7 +736,7 @@ Phases 0 to 4 and a reduced phase 6 are implemented on branch `feat/hallenansich
 
 | Proposal | Built | Reason |
 |---|---|---|
-| The new view replaces the planner | Both exist; the previous planner is the default | Lets the operator verify first and keeps the 17 existing planner spec files valid. Removing the old planner is a later, separate step. |
+| The new view replaces the planner | Both exist; the new view is the default, the previous planner the alternate | Lets the operator fall back while the new view is checked in production. Removing the old planner is a later, separate step. |
 | `PATCH /api/halls/{id}` | `PUT /api/halls/{id}/name` | The server has no PATCH routes. |
 | `POST /api/placements/{id}/move` | `POST /api/spots/{id}/move` | A placement is a spot row; this matches the existing routes. |
 | Stable zone id in `id`, place name in `label` | `zid` and `name` | The previous planner already uses `id` and `label` for other things. |
@@ -762,3 +763,10 @@ Phases 0 to 4 and a reduced phase 6 are implemented on branch `feat/hallenansich
 - **Way out**: suggestions use the scoring and the exit-path check of the previous planner (`PG.suggestPlacements`, `PG.hasExitPath`) and never park in a vehicle that can leave today. A manual position without a way out, or one that parks someone in, is allowed but shown as a warning.
 - **Alle automatisch einstellen**: places all unplaced vehicles with the previous planner's packer (`PG.packRects`), free numbered places first; vehicles already placed are not moved. Re-arranging placed vehicles stays in the previous planner.
 - **Statistics**: free, occupied and excluded area, hall size and gate height at the bottom of the plan.
+
+### 10.6 New view as the default (2026-12-18)
+
+- `#/hall/{id}` opens the Hallenansicht unless this browser has chosen the previous planner. A browser that never chose gets the new view, so no setting has to be changed after the update.
+- "Bisherige Ansicht" stores the choice `alt` in this browser (`localStorage` key `parkrr-hall-ui`); "Neue Ansicht" stores `neu`. Nothing is stored on the server.
+- Functions that exist only in the previous planner (building-plan underlay, DXF import, templates, export, auto-arrange of placed vehicles) are reached through "Bisherige Ansicht".
+- The browser tests of the previous planner select it explicitly (`classicHallView` in `tests/a11y/helpers/ui-fixture.js`, `?ansicht=alt` in `planner.spec.js`). When the planner is removed, these tests go with it.
