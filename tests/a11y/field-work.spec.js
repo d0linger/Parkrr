@@ -321,12 +321,13 @@ test('Übergabeprotokoll speichert für die Person, für die es geöffnet wurde'
 test('Planer: ein Übergabeprotokoll geht nicht mehr auf, wenn die Auswahl gewechselt hat', async ({ page }) => {
   let release;
   const held = new Promise(resolve => { release = resolve; });
-  let asked = 0;
+  let asked = 0, vehicleId = 0;
   await mockUI(page, { role: 'admin', overrides });
   // Der Abruf des Gefährts hängt, bis die Auswahl gewechselt hat.
   await page.route('**/api/vehicles/*', async route => {
     if (route.request().method() !== 'GET' || !/\/api\/vehicles\/\d+$/.test(new URL(route.request().url()).pathname)) return route.fallback();
     asked++;
+    vehicleId = Number(new URL(route.request().url()).pathname.split('/').pop());
     await held;
     return route.fallback();
   });
@@ -337,13 +338,31 @@ test('Planer: ein Übergabeprotokoll geht nicht mehr auf, wenn die Auswahl gewec
   await expect.poll(() => asked).toBe(1);
   await page.keyboard.press('Escape'); // Auswahl aufheben; die Seite wird dabei nicht neu aufgebaut
   await expect(page.getByRole('button', { name: 'Übergabeprotokoll' })).toHaveCount(0);
+  // Erst wenn auch die Folgeabrufe des ersten Öffnens beantwortet sind, steht fest,
+  // dass es nicht mehr aufgeht.
+  const followUps = Promise.all([
+    page.waitForResponse(r => new URL(r.url()).pathname === '/api/handover-templates'),
+    page.waitForResponse(r => new URL(r.url()).pathname === '/api/vehicles/' + vehicleId + '/handovers'),
+  ]);
   release();
-  await page.waitForTimeout(400);
+  await followUps;
+  await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 0)));
   await expect(page.locator('#modal')).toBeHidden();
 
   // Ohne Wechsel der Auswahl geht es wie gewohnt auf und nennt das Gefährt.
   await blocks.nth(0).click();
   await page.getByRole('button', { name: 'Übergabeprotokoll' }).click();
   await expect(page.locator('#modal-title')).toHaveText('Übergabeprotokoll');
-  await expect(page.locator('#modal .ho-for')).toBeVisible();
+  const selected = overrides['/vehicles'].find(v => v.id === vehicleId);
+  await expect(page.locator('#modal .ho-for')).toContainText(selected.label);
+});
+
+test('Übergabeprotokoll: lässt sich das Gefährt nicht laden, geht kein Formular auf', async ({ page }) => {
+  const v = overrides['/vehicles'][0];
+  await mockUI(page, { role: 'hallendienst', overrides: { ...overrides,
+    ['/vehicles/' + v.id]: route => route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"x"}' }) } });
+  await open(page, 'vehicles');
+  await page.getByRole('button', { name: 'Übergabeprotokoll für ' + v.label, exact: true }).click();
+  await expect(page.locator('#toast')).toContainText('ließ sich nicht laden');
+  await expect(page.locator('#modal')).toBeHidden();
 });
