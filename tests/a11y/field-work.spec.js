@@ -105,6 +105,26 @@ test('Person löschen: die Rückfrage zählt die Gefährte auf, die mitgehen', a
   await expect.poll(() => sent).toEqual({ expect_vehicle_ids: [11, 12] });
 });
 
+test('Person löschen ohne Vorschau: die Rückfrage sagt, dass die Liste ungeprüft ist; lange Listen stehen ganz da', async ({ page }) => {
+  let answer = route => route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"x"}' });
+  const many = Array.from({ length: 12 }, (_, i) => ({ id: 100 + i, label: 'Wagen ' + (i + 1), license_plate: 'W-' + (i + 1) }));
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, '/persons/1/delete-check': route => answer(route) } });
+  await open(page, 'persons/1');
+  await page.getByRole('button', { name: 'Bearbeiten', exact: true }).click();
+  const del = page.locator('.person-danger').getByRole('button', { name: 'Person löschen' });
+  await del.click();
+  const body = page.locator('#confirm-body');
+  await expect(body).toContainText('ließ sich gerade nicht prüfen');
+  await page.locator('#confirm-cancel').click();
+
+  answer = json({ deletable: true, vehicles: many });
+  await del.click();
+  await expect(body).toContainText('alle 12 zugehörigen Gefährte');
+  await expect(body).toContainText('• Wagen 12 · W-12');
+  await expect(body).not.toContainText('weitere');
+  await page.locator('#confirm-cancel').click();
+});
+
 test('Eine verspätete Löschvorschau beantwortet nicht die Rückfrage zum Formular', async ({ page }) => {
   let release;
   const held = new Promise(resolve => { release = resolve; });

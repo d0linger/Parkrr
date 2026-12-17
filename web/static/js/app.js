@@ -477,6 +477,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             $('#confirm-title').textContent = title;
             $('#confirm-body').textContent = message;
             $('#confirm-body').style.whiteSpace = 'pre-line'; // Aufzählungen (mitgelöschte Gefährte) zeilenweise
+            $('#confirm-body').style.maxHeight = '50vh'; // lange Listen rollen, die Knöpfe bleiben sichtbar
+            $('#confirm-body').style.overflowY = 'auto';
             const ok = $('#confirm-ok'); const cancel = $('#confirm-cancel');
             cancel.hidden = single;
             ok.textContent = okLabel;
@@ -505,6 +507,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             function onClosed() { if (!dlg.open) done(false); }
             dlg.addEventListener('close', onClosed);
             dlg.showModal();
+            // Rollt der Text, muss er auch mit der Tastatur erreichbar sein.
+            const text = $('#confirm-body');
+            if (text.scrollHeight > text.clientHeight) text.tabIndex = 0; else text.removeAttribute('tabindex');
         });
     }
 
@@ -2752,30 +2757,37 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
     // gibt. Ein abgelehntes Löschen (Rechnungen vorhanden) bleibt auf der Seite.
     async function delPerson(p, node, { leave = false } = {}) {
         const here = location.hash;
+        const seq = renderSeq;
         let deleted = false;
         const check = await deleteCheck('/persons/' + p.id);
         if (check === 'busy') return false;
-        // Die Vorschau braucht einen Moment. Wer inzwischen woanders ist, bekommt keine
-        // Rückfrage mehr zu einer Ansicht, die er verlassen hat.
-        if (location.hash !== here) return false;
+        // Die Vorschau braucht einen Moment. Wer inzwischen woanders war (auch wenn er
+        // wieder hier ist: die Ansicht ist dann eine neue), bekommt keine Rückfrage mehr
+        // zu der Ansicht, die er verlassen hat.
+        if (seq !== renderSeq) return false;
         if (check && !check.deletable) {
             await deleteBlocked('Person kann nicht gelöscht werden', `„${personName(p)}“`, check.reason || 'Der Server lehnt das Löschen ab.');
             return false;
         }
         // Die Rückfrage nennt, WAS mitgeht: jedes Gefährt mit Bezeichnung und Kennzeichen.
-        let message = `„${personName(p)}“ und alle zugehörigen Gefährte werden gelöscht.`;
+        // Ohne Vorschau (Zeitüberschreitung, Fehler) gibt es keine geprüfte Liste. Das
+        // sagt die Rückfrage dann auch, statt eine Zusage zu machen, die nicht gilt.
+        let message = `„${personName(p)}“ und alle zugehörigen Gefährte werden gelöscht.\n\n`
+            + 'Welche das sind, ließ sich gerade nicht prüfen. Gelöscht werden alle Gefährte, die der Person im Moment des Löschens zugeordnet sind.';
         const list = check && Array.isArray(check.vehicles) ? check.vehicles : null;
         if (list && !list.length) message = `„${personName(p)}“ wird gelöscht. Es sind keine Gefährte zugeordnet.`;
         else if (list) {
-            const shown = list.slice(0, 8).map((v) => '• ' + ([v.label, v.license_plate].filter(Boolean).join(' · ') || 'Gefährt ohne Bezeichnung'));
-            if (list.length > shown.length) shown.push('… und ' + (list.length - shown.length) + ' weitere');
+            // Alle, nicht nur die ersten: bestätigt wird genau diese Liste (der Dialog rollt).
+            const shown = list.map((v) => '• ' + ([v.label, v.license_plate].filter(Boolean).join(' · ') || 'Gefährt ohne Bezeichnung'));
             message = `„${personName(p)}“ und ${list.length === 1 ? 'das zugehörige Gefährt werden' : 'alle ' + list.length + ' zugehörigen Gefährte werden'} gelöscht:\n` + shown.join('\n');
         }
         return deleteWithUndo('Person löschen?', message,
             // Der Server löscht nur, solange genau die gezeigten Gefährte dazugehören.
             async () => { await api.del('/persons/' + p.id, list ? { expect_vehicle_ids: list.map((v) => v.id) } : undefined); deleted = true; },
-            // Neu aufgebaut wird nur die Ansicht, in der gelöscht wurde: wer während des
-            // Rückgängig-Fensters weitergegangen ist, behält seine neue Ansicht samt Arbeit.
+            // Neu aufgebaut wird nur diese Route: wer während des Rückgängig-Fensters
+            // weitergegangen ist, behält seine neue Ansicht samt Arbeit. Hier zählt die
+            // Route, nicht die Ansicht von vorhin: wurde sie inzwischen neu aufgebaut, zeigte
+            // sie den Eintrag sonst weiter, obwohl er gelöscht ist.
             () => { if (location.hash !== here) return; if (leave && deleted) navigate('persons'); else render(); }, node);
     }
 
@@ -6687,9 +6699,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
         // Die Rückfrage nennt eine Person; der Server prüft, dass sie es noch ist.
         const expect = v.person_id ? { expect_person_id: v.person_id } : undefined;
         const here = location.hash;
+        const seq = renderSeq;
         const check = await deleteCheck('/vehicles/' + v.id, expect || {});
         if (check === 'busy') return;
-        if (location.hash !== here) return; // Ansicht verlassen: keine Rückfrage mehr
+        if (seq !== renderSeq) return; // Ansicht verlassen oder neu aufgebaut: keine Rückfrage mehr
         if (check && !check.deletable) {
             await deleteBlocked('Gefährt kann nicht gelöscht werden', who, check.reason || 'Der Server lehnt das Löschen ab.');
             return;
@@ -7096,6 +7109,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry } from './
             ownerId ? api.get('/persons/' + ownerId + '/access-media').catch(() => []) : Promise.resolve([]),
             ownerId ? api.get('/persons/' + ownerId + '/deposits').catch(() => null) : Promise.resolve(null),
         ]);
+        // Das Laden hat gedauert. Ist die Ansicht inzwischen eine andere oder steht schon
+        // ein anderes Formular offen, wird dieses nicht mehr darübergelegt.
+        if (seq !== renderSeq || $('#modal').open) return;
         const lastIn = (previous || []).find((h) => h.direction === 'einlagerung'); // neueste zuerst
         const photos = new Map(); // Ansicht -> Dateien, hochgeladen erst nach dem Speichern
         let damageRows = null, returnBoxes = [];
