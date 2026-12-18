@@ -520,6 +520,11 @@ test('Planer: lehnt der Server das Löschen beim Auto-Anordnen als geändert ab,
   expect(calls, 'kein zweites Löschen, kein Batch, kein Zurückschreiben').toEqual(['DELETE /spots/1?hall_rev=4&vehicle_id=1']);
   expect(puts, 'keine Lage wird geschrieben').toEqual([]);
   await expect(page.locator('.gp-block.veh'), 'kein Gefährt wurde aus dem Plan genommen').toHaveCount(3);
+  // Auch „Speichern“ hebt das Anhalten nicht auf: erst das Neuladen.
+  await page.locator('.gp-tbtn', { hasText: 'Speichern' }).click();
+  await expect(page.locator('#toast')).toContainText('Speichern ist angehalten, bis die Seite neu geladen ist.');
+  await page.waitForTimeout(600);
+  expect(calls, 'auch nach „Speichern“ kein Request').toEqual(['DELETE /spots/1?hall_rev=4&vehicle_id=1']);
 });
 
 // Ein Auto-Speichern während des Laufs (hier ausgelöst über den Status von Gefährt 3)
@@ -697,4 +702,25 @@ test('Planer: ein Platz, den das Wegräumen nicht löschen darf, hält das Speic
   await expect.poll(() => calls.includes('DELETE /spots/50?expect_empty=1')).toBe(true);
   await expect(page.locator('.gp-block.veh[data-id="50"]'), 'kein erfundener Platz im Plan').toHaveCount(0);
   expect(calls.filter(c => c.startsWith('PUT /spots/50')), 'kein Verknüpfen').toEqual([]);
+});
+
+// Scheitert das Wegräumen eines eben angelegten Platzes aus einem anderen Grund, bleibt
+// er leer am Server stehen: auch dann hält das Speichern an, bis neu geladen wird.
+test('Planer: ein gescheitertes Wegräumen hält das Speichern an und sagt es', async ({ page }) => {
+  const { calls, data } = linkCalls(null, {
+    '/spots/2': [json({ ok: true })],
+    '/spots/50/vehicle': [json({ error: 'boom' }, 500)],
+    '/spots/50': [json({ error: 'boom' }, 500)],
+    '/spots/1': [json({ ok: true })] });
+  await open(page, { '/halls/1/plan': plan({ spots: [spot(1, 1, 1), spot(2, 1, 5)] }), ...data });
+  await page.locator('.gp-block.veh[data-id="2"]').click();
+  await page.getByRole('button', { name: 'Entfernen', exact: true }).click();
+  await expect(page.locator('#toast')).toContainText('aus dem Plan entfernt');
+  await page.locator('#toast').getByRole('button', { name: 'Rückgängig' }).click();
+  await expect(page.locator('#toast')).toContainText('Ein nicht verknüpfter Stellplatz konnte nicht entfernt werden');
+  // Danach geht kein Platz mehr hinaus, auch nicht über „Pufferzone“.
+  await selectFirst(page);
+  await page.locator('.gp button', { hasText: 'Pufferzone:' }).click();
+  await page.waitForTimeout(600);
+  expect(calls.filter(c => c === 'PUT /spots/1'), 'angehalten').toEqual([]);
 });

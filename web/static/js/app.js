@@ -10341,6 +10341,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         // verwaister Planer nach Sitzungsablauf alle 800 ms weiter — und nach erneuter
         // Anmeldung überschrieb er neuere Arbeit mit seiner alten Geometrie.
         let saveHalted = false, saveFails = 0, detached = false;
+        // Nach einem abgelehnten Schritt, dessen Stand nur der Server kennt (ein Platz ist
+        // inzwischen ein anderer, ein Wegräumen scheiterte), hebt erst das Neuladen das
+        // Anhalten auf, nicht „Speichern“: die geänderten Plätze rechnen mit dem alten Plan.
+        let mustReload = false;
         const saveDelay = () => Math.min(800 * 2 ** saveFails, 60000);
         function scheduleSave() {
             clearTimeout(saveTimer); saveTimer = null;
@@ -11816,10 +11820,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             const ver = typeof spot.updated_at === 'string' && spot.updated_at ? '&expect_version=' + encodeURIComponent(spot.updated_at) : '';
             try { await api.del('/spots/' + spot.id + '?expect_empty=1' + ver); }
             catch (e) {
-                if (!isSpotChanged(e) || plannerLeft()) return;
+                if (plannerLeft()) return;
                 const was = saveHalted;
-                haltSave(e);
-                if (!was) toast('Ein Stellplatz wurde inzwischen geändert. Speichern ist angehalten, bitte neu laden.', 'error');
+                mustReload = true; haltSave(e);
+                if (!was) toast(isSpotChanged(e) ? 'Ein Stellplatz wurde inzwischen geändert. Speichern ist angehalten, bitte neu laden.'
+                    : 'Ein nicht verknüpfter Stellplatz konnte nicht entfernt werden. Speichern ist angehalten, bitte neu laden.', 'error');
             }
         }
         // Persist a resized vehicle's footprint as its real Länge×Breite via the existing
@@ -11850,7 +11855,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         let layoutSaved = null;
         const layoutKey = (g) => JSON.stringify({ name: P.hallName, g: Object.assign({}, g, { park: undefined }) });
         async function doSaveGeom(silent) {
-            if (!silent) saveHalted = false; // manuelles "Speichern" versucht es erneut
+            if (!silent) {
+                if (mustReload) { toast('Speichern ist angehalten, bis die Seite neu geladen ist.', 'error'); return; }
+                saveHalted = false; // manuelles "Speichern" versucht es erneut
+            }
             // Angehalten schreibt kein stilles Speichern mehr, egal woher es kommt (Timer,
             // Verlassen, Nachlauf): sonst gingen nach einem Konflikt noch Plätze hinaus.
             else if (saveHalted) return;
@@ -11891,6 +11899,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                         let release; layoutBusy = new Promise((r) => { release = r; });
                         try {
                             await Promise.allSettled([...spotBusy]);
+                            // Während des Wartens angehalten (ein Platz-Schreibzugriff wurde
+                            // abgelehnt): auch der Grundriss geht nicht mehr hinaus.
+                            if (saveHalted) { P.dirty = true; renderToolbar(); return false; }
                             const saved = await api.put('/halls/' + P.hallId, { name: P.hallName, geometry, rev: P.rev }); if (saved && typeof saved.rev === 'number') P.rev = saved.rev;
                         } catch (err) {
                             // Anhalten, bevor die Wartenden weiterlaufen; gemeldet wird unten.
@@ -12127,7 +12138,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                             // kehrt dorthin zurück), die übrigen waren aber ohne ihn gepackt:
                             // der Lauf endet vor jedem weiteren Request, ohne Batch, und das
                             // Speichern hält an. Was am Server gilt, zeigt das Neuladen.
-                            if (isSpotChanged(e)) { errs++; spotChanged = true; haltSave(e); break; }
+                            if (isSpotChanged(e)) { errs++; spotChanged = true; mustReload = true; haltSave(e); break; }
                             // The delete failed, so this vehicle stays on the plan at its OLD position —
                             // but the pack was computed WITHOUT it, so its neighbours may already have
                             // been moved onto that space. Leaving it flagged valid would show an overlap
@@ -12942,7 +12953,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         }
         // SAVE_HALTED: nicht geschickt, die Meldung zum Konflikt steht schon da und bleibt.
         function placeFailed(err, p) {
-            if (err === SAVE_HALTED) return;
+            // Angehalten (auch durch ein gescheitertes Wegräumen): dessen Meldung bleibt stehen.
+            if (err === SAVE_HALTED || mustReload) return;
             if (err === PLANNER_LEFT) toast((p.label || 'Gefährt') + ' wurde nicht platziert, weil die Ansicht verlassen wurde', 'warn');
             else if (isLayoutConflict(err)) layoutConflict(err);
             else toast(err.message || 'Platzieren fehlgeschlagen', 'error');

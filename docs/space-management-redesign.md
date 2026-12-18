@@ -868,7 +868,8 @@ Known limits, stated on the pull request:
 Design rule for the previous planner, stated on the pull request: it is the temporary alternate view. Its sequences of several requests (create a spot, then link the vehicle; remove spots, then save the new arrangement) are deliberately not one transaction. When the server refuses any step, it stops saving and asks for a reload; it then writes nothing more, except removing a spot it has just created and could not link, and only while that spot is still empty and unchanged. It does not try to repair positions on its own; the reload shows what the server holds.
 
 - Auto-arrange that meets a refused removal therefore halts instead of putting vehicles back (the round-ten repair is taken out).
-- A refused clean-up halts as well, instead of showing a guessed spot in the plan.
+- A refused or failed clean-up halts as well, instead of showing a guessed spot in the plan.
+- After such a refusal only a reload lifts the halt; "Speichern" does not, and a layout save that was waiting is not sent.
 
 Known limits, stated on the pull request:
 
