@@ -35,7 +35,8 @@ function world({ draft = null, rev = 3 } = {}) {
       const m = route.request().method();
       if (m === 'GET') {
         if (w.holdGet) await w.holdGet;
-        const r = (w.get && w.get(++w.gets)) || [200, w.draft ? w.draft : { geometry: null, rev }];
+        // rev: wie am Server die Revision des Grundrisses im Augenblick der Abfrage.
+        const r = (w.get && w.get(++w.gets)) || [200, { ...(w.draft || { geometry: null }), rev: w.hall.rev }];
         return json(route, r[0], r[1]);
       }
       if (m === 'PUT') {
@@ -721,7 +722,7 @@ test('declining an outdated draft that was changed meanwhile loads the current d
 // Ein Editor, dessen letzte Speicherung beim Verlassen scheitert; danach liegt ein
 // anderer Entwurf am Server (zweites Fenster desselben Benutzers), und der Editor
 // wird wieder geöffnet.
-async function strandedOverNewer(page) {
+async function strandedOverNewer(page, { liveRev = 3 } = {}) {
   const w = world();
   let down = false;
   w.put = () => (down ? [500, { error: 'could not save draft' }] : null);
@@ -737,11 +738,14 @@ async function strandedOverNewer(page) {
   await expect(page.locator('#toast')).toContainText('Die letzte Änderung am Entwurf ist nicht gespeichert');
   down = false;
   const other = { ...w.hall.geometry, excl: [{ kind: 'power', x: 2, y: 2, w: 4, h: 3, rot: 0, zid: 'zp', label: 'Strom' }] };
-  w.draft = { geometry: other, draft: { by_id: 1, by_name: 'Demo', at: '2026-12-18T11:00:00Z', base_rev: 3 }, rev: 3 };
+  // liveRev 4: Der neuere Entwurf beruht auf einem inzwischen übernommenen Grundriss.
+  w.hall = { ...w.hall, rev: liveRev };
+  w.draft = { geometry: other, draft: { by_id: 1, by_name: 'Demo', at: '2026-12-18T11:00:00Z', base_rev: liveRev }, rev: liveRev };
   await page.evaluate(() => { location.hash = '#/hall/1?grundriss=1'; });
   const dlg = page.locator('.he-newer');
   await expect(dlg).toContainText('Es gibt einen neueren Entwurf');
   await expect(dlg).toContainText('ersetzt er den neueren Entwurf vollständig');
+  if (liveRev === 3) await expect(dlg.locator('.he-nw-live')).toHaveCount(0);
   // Die gewöhnliche Frage kommt nicht, und bis zur Antwort wird nichts geschrieben.
   await expect(page.locator('#confirm')).not.toBeVisible();
   await expect(page.locator('.he')).toHaveAttribute('aria-busy', 'true');
@@ -1013,6 +1017,125 @@ test('apply and discard on a draft changed elsewhere write nothing; leaving writ
   await expect(page.locator('.hv')).toBeVisible();
   await page.waitForTimeout(1500);
   expect(w.log).toHaveLength(n);
+});
+
+test('reloading a changed draft also takes where the vehicles stand now, so apply warns about them', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  await ready(page);
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  // Im anderen Fenster: eine Wartungsfläche im Entwurf. Inzwischen wurde das Gefährt
+  // genau dorthin umgestellt; das ändert die Revision des Grundrisses nicht.
+  const other = { ...w.hall.geometry, excl: [{ kind: 'maint', x: 8, y: 6.5, w: 11, h: 5, rot: 0, zid: 'zm', label: 'Wartung' }] };
+  w.draft = { geometry: other, draft: { by_id: 1, by_name: 'Demo', at: '2026-12-18T11:00:00Z', base_rev: 3 }, rev: 3 };
+  w.spots = [{ ...w.spots[0], geometry: { ...w.spots[0].geometry, x: 11, y: 8.5 } }];
+  await drag(page, [9, 1], [13, 4]);
+  await page.locator('.he-changed .he-ch-reload').click();
+  await loaded(page);
+  await expect(page.locator('.he-status')).toHaveText('Entwurf geladen');
+  await expect(page.locator('.pl-zone')).toHaveCount(1);
+  await page.locator('.he-apply').click();
+  const dlg = page.locator('.he-dialog');
+  await expect(dlg.locator('.he-rv.warn')).toContainText('1 Gefährt steht danach ungültig');
+  await expect(dlg.locator('.he-rv.warn')).toContainText('Demo Hobby');
+});
+
+test('an editor reopened while apply is pending stays closed when the layout cannot be read afterwards', async ({ page }) => {
+  const w = world();
+  const hold = gate();
+  w.holdApply = hold.p;
+  await open(page, w);
+  await ready(page);
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  await page.locator('.he-apply').click();
+  await page.locator('.he-dialog .he-apply-ok').click();
+  await expect.poll(() => w.log.includes('apply')).toBe(true);
+  await page.evaluate(() => { location.hash = '#/settings'; });
+  await expect(page.locator('.he')).toHaveCount(0);
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+  // Wieder geöffnet mit dem Grundriss von vor dem Übernehmen (Revision 3).
+  await page.evaluate(() => { location.hash = '#/hall/1?grundriss=1'; });
+  await expect(page.locator('.he')).toHaveAttribute('aria-busy', 'true');
+  let down = true;
+  const plan = w.overrides['/halls/1/plan'];
+  await page.route('**/api/halls/1/plan', (route) => (down ? route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"could not load plan"}' }) : plan(route)));
+  hold.open();
+  await expect(page.locator('.he-status')).toHaveText('Grundriss konnte nicht geladen werden');
+  await expect(page.locator('.he')).toHaveAttribute('aria-busy', 'true');
+  await expect(page.locator('.he-body')).toHaveAttribute('inert', '');
+  await expect(page.locator('.he-reload')).toHaveText('Erneut versuchen');
+  down = false;
+  await page.locator('.he-reload').click();
+  await ready(page);
+  await expect(page.locator('.pl-zone')).toHaveCount(2);
+  await zone(page, 'Wartung', [9, 8.5], [13, 11]);
+  await expect.poll(() => w.drafts.length).toBe(2);
+  expect(w.drafts[1]).toMatchObject({ base_rev: 4, seen_at: null });
+});
+
+test('a layout applied between the plan read and the draft read: the editor starts on the new one', async ({ page }) => {
+  const w = world();
+  // Ein anderes Fenster übernimmt, nachdem der Grundriss gelesen wurde: Die Antwort
+  // auf die Entwurfsabfrage nennt schon Revision 4, ohne Entwurf.
+  const live = { ...w.hall.geometry, excl: [...w.hall.geometry.excl, { kind: 'power', x: 10, y: 1, w: 4, h: 3, rot: 0, zid: 'zp', label: 'Strom' }] };
+  w.get = (n) => { if (n === 1) w.hall = { ...w.hall, rev: 4, geometry: live }; return null; };
+  const requests = await open(page, w);
+  await ready(page);
+  await expect(page.locator('.pl-zone')).toHaveCount(2);
+  expect(w.gets).toBe(2);
+  expect(requests.filter((r) => r.method === 'GET' && r.path === '/halls/1/plan')).toHaveLength(2);
+  await zone(page, 'Wartung', [9, 8.5], [13, 11]);
+  await expect.poll(() => w.drafts.length).toBe(1);
+  expect(w.drafts[0]).toMatchObject({ base_rev: 4, seen_at: null });
+  expect(kinds(w.drafts[0])).toEqual(['stell', 'power', 'maint']);
+});
+
+test('a revision that never matches ends in the closed editor with a retry, not in a loop', async ({ page }) => {
+  const w = world();
+  w.get = () => [200, { geometry: null, rev: 99 }];
+  const requests = await open(page, w);
+  await expect(page.locator('.he-status')).toHaveText('Grundriss konnte nicht geladen werden');
+  await expect(page.locator('.he-reload')).toHaveText('Erneut versuchen');
+  await expect(page.locator('.he')).toHaveAttribute('aria-busy', 'true');
+  await expect(page.locator('.he-body')).toHaveAttribute('inert', '');
+  // Zwei neue Anläufe, dann Schluss.
+  await page.waitForTimeout(400);
+  expect(w.gets).toBe(3);
+  expect(requests.filter((r) => r.method === 'GET' && r.path === '/halls/1/plan')).toHaveLength(3);
+  expect(w.drafts).toHaveLength(0);
+  w.get = null;
+  await page.locator('.he-reload').click();
+  await ready(page);
+  await expect(page.locator('.he-reload')).toBeHidden();
+});
+
+test('a revision check whose plan read fails keeps the editor closed and offers to try again', async ({ page }) => {
+  const w = world();
+  let down = false;
+  w.get = (n) => { if (n === 1) { w.hall = { ...w.hall, rev: 4 }; down = true; } return null; };
+  const plan = w.overrides['/halls/1/plan'];
+  w.overrides['/halls/1/plan'] = (route) => (down ? route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"could not load plan"}' }) : plan(route));
+  await open(page, w);
+  await expect(page.locator('.he-status')).toHaveText('Grundriss konnte nicht geladen werden');
+  await expect(page.locator('.he')).toHaveAttribute('aria-busy', 'true');
+  down = false;
+  await page.locator('.he-reload').click();
+  await ready(page);
+  await zone(page, 'Wartung', [9, 8.5], [13, 11]);
+  await expect.poll(() => w.drafts.length).toBe(1);
+  expect(w.drafts[0]).toMatchObject({ base_rev: 4, seen_at: null });
+});
+
+test('recovered work over a newer draft and a newer live layout: the question names both', async ({ page }) => {
+  const { w, dlg, n } = await strandedOverNewer(page, { liveRev: 4 });
+  await expect(dlg.locator('.he-nw-live')).toContainText('Auch der gültige Grundriss wurde seither geändert');
+  await expect(dlg.locator('.he-nw-live')).toContainText('ersetzt er beim Übernehmen auch diese Änderung');
+  await dlg.locator('.he-nw-mine').click();
+  await loaded(page);
+  await expect.poll(() => w.drafts.length).toBe(n + 1);
+  expect(w.drafts[n]).toMatchObject({ base_rev: 4, seen_at: '2026-12-18T11:00:00Z' });
 });
 
 test('below 1024 px the editor explains itself and offers the hall view', async ({ page }) => {

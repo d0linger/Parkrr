@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -783,11 +785,113 @@ func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+// spotDeleteExpect is what a client believes about the spot it deletes, from the
+// query of DELETE /api/spots/{id}: expect_version (the spot's version as the
+// plan or a move gave it) and vehicle_id or expect_empty=1 (who stands on it).
+// Undo of a placement sends them, so it does not take away a placement another
+// operator has moved or re-assigned since.
+type spotDeleteExpect struct {
+	Version   *time.Time
+	VehicleID *int64
+	Empty     bool
+}
+
+func (e spotDeleteExpect) any() bool { return e.Version != nil || e.VehicleID != nil || e.Empty }
+
+// parseSpotDeleteExpect reads the preconditions; ok is false for a value that
+// cannot be read. An unreadable precondition must not count as none.
+func parseSpotDeleteExpect(q url.Values) (e spotDeleteExpect, ok bool) {
+	if v := q.Get("expect_version"); v != "" {
+		t, err := time.Parse(time.RFC3339Nano, v)
+		if err != nil {
+			return e, false
+		}
+		e.Version = &t
+	}
+	if v := q.Get("vehicle_id"); v != "" {
+		id, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return e, false
+		}
+		e.VehicleID = &id
+	}
+	if v := q.Get("expect_empty"); v != "" {
+		empty, err := strconv.ParseBool(v)
+		if err != nil {
+			return e, false
+		}
+		e.Empty = empty
+	}
+	return e, true
+}
+
+// deleteSpotIfUnchanged deletes the spot only when it is still the one the client
+// saw. Locks as a move takes them: the hall, then the spot, then the vehicle.
+func (h *Handler) deleteSpotIfUnchanged(w http.ResponseWriter, r *http.Request, id int64, expect spotDeleteExpect) {
+	ctx := r.Context()
+	tx, err := h.Pool.Begin(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not delete spot")
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	locked, err := lockSpotInHalls(ctx, tx, id, 0)
+	if errors.Is(err, errSpotGone) {
+		writeError(w, http.StatusNotFound, "spot not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not delete spot")
+		return
+	}
+	if expect.Version != nil && !expect.Version.Equal(locked.Version) {
+		writeConflict(w, "changed", "the spot was moved again in the meantime")
+		return
+	}
+	// Assigning a vehicle writes the vehicle, not the spot: the version alone
+	// does not notice another occupant.
+	var vehicleID *int64
+	err = tx.QueryRow(ctx, `SELECT id FROM vehicles WHERE spot_id=$1 FOR UPDATE`, id).Scan(&vehicleID)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusInternalServerError, "could not delete spot")
+		return
+	}
+	if !occupantMatches(expect.VehicleID, expect.Empty, vehicleID) {
+		writeConflict(w, "changed", "another vehicle stands on the spot by now")
+		return
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM spots WHERE id=$1`, id); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not delete spot")
+		return
+	}
+	if err := h.auditDeletedTx(ctx, tx, r, "spot", id, "deleted spot "+locked.Label,
+		map[string]any{"label": locked.Label, "hall_id": locked.FromHall}); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not delete spot")
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not delete spot")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
 // DeleteSpot removes a spot; a vehicle standing on it is freed (SET NULL).
+// With preconditions in the query (spotDeleteExpect) it answers 409 "changed"
+// and deletes nothing when the spot is no longer the one the client saw.
 func (h *Handler) DeleteSpot(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	expect, ok := parseSpotDeleteExpect(r.URL.Query())
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid precondition")
+		return
+	}
+	if expect.any() {
+		h.deleteSpotIfUnchanged(w, r, id, expect)
 		return
 	}
 	var delLabel string

@@ -130,3 +130,30 @@ test('layout: wall blocks typed by the previous planner keep their type', async 
   m.zones[1].kind = 'column';
   assert.equal(layoutOut(m).excl[1].kind, 'column');
 });
+
+test('place: the identifier is the first 40 characters of the trimmed name, counted in code points', async () => {
+  const { parseLayout, placeId } = await core();
+  assert.equal(placeId('  A1 '), 'A1');
+  assert.equal(placeId('x'.repeat(45)), 'x'.repeat(40));
+  // Ein Zeichen außerhalb der Grundebene zählt als eines und wird nicht halbiert.
+  const long = 'P' + '\u{1F697}'.repeat(45);
+  assert.equal(placeId(long), 'P' + '\u{1F697}'.repeat(39));
+  assert.equal(placeId(null), '');
+  const m = parseLayout({ ...geometry(), excl: [{ kind: 'stell', x: 1, y: 8, w: 7, h: 3, name: ' ' + long }] });
+  assert.equal(m.zones[0].name, placeId(long));
+});
+
+test('plan: a stored layout that is neither an object nor empty is marked, an empty one is not', async () => {
+  const { parseHall } = await core();
+  const of = (g) => parseHall({ hall: { id: 1, geometry: g, rev: 1 }, spots: [] }).foreign;
+  assert.equal(of(geometry()), false);
+  assert.equal(of({}), false);
+  assert.equal(of([]), false);
+  assert.equal(of(null), false);
+  assert.equal(of(undefined), false);
+  assert.equal(of([1]), true);
+  assert.equal(of(7), true);
+  assert.equal(of('text'), true);
+  // Gezeichnet wird trotzdem die Standardhalle.
+  assert.equal(parseHall({ hall: { id: 1, geometry: [1], rev: 1 }, spots: [] }).Wm, 14);
+});

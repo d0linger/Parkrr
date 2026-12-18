@@ -8,7 +8,7 @@
 import {
     parseHall, layoutBounds, checkPlacement, wallBodies, places, placeOf, fitInZone, suggest, occupancy,
     inPower, hasPowerZones, heightOK, weightOK, centre, pointInBlock, quad, Camera, bindPointer, createRenderer, svgEl, r2, fmtM, STATUS,
-    exitContext, canExit, routeBlocks, magnet,
+    exitContext, canExit, routeBlocks, magnet, placeId,
 } from './plan-core.js';
 // Sets window.PG: packing, way-out check and scored suggestions, shared with the previous planner.
 import './geometry.js';
@@ -241,7 +241,13 @@ export function mountHallView(page, ctx) {
         if (canEdit && m.draft) headActions.append(el('span', { class: 'hv-chip hv-chip-warn', title: 'Ein Grundriss-Entwurf ist noch nicht übernommen' }, 'Entwurf: ' + (m.draft.by_name || 'offen')));
         headActions.append(el('button', { type: 'button', class: 'btn btn-sm hv-scan-btn', title: 'QR-Code eines Etiketts oder Platzschilds scannen', onclick: scan }, 'Scannen'));
         if (canEdit) headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-edit', onclick: () => app.openEditor(hallId) }, 'Grundriss bearbeiten'));
-        if (canEdit) headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: hallSettings }, 'Abstand'));
+        if (canEdit) {
+            // A stored layout the server cannot merge settings into: saving would be refused every
+            // time, so the button says what has to happen first.
+            const b = el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-buffer', onclick: hallSettings }, 'Abstand');
+            if (m.foreign) { b.disabled = true; b.title = 'Der Grundriss muss zuerst im Editor übernommen werden'; }
+            headActions.append(b);
+        }
         headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-classic', title: 'Zur bisherigen Planer-Ansicht wechseln', onclick: () => app.openClassic(hallId) }, 'Bisherige Ansicht'));
     }
     function paintPanes() {
@@ -352,7 +358,9 @@ export function mountHallView(page, ctx) {
     }
     function showPlace(name, fromList = false) {
         if (mode) return;
-        const z = m.zones.find((x) => x.kind === 'stell' && x.name === name);
+        // A link or sign may carry the full name; a place is known by its identifier.
+        name = placeId(name);
+        const z = name && m.zones.find((x) => x.kind === 'stell' && x.name === name);
         if (!z) return false;
         sel = null; mem.sel = null; placeHi = name;
         paintDetail(); paintPlanState(); paintList();
@@ -570,8 +578,10 @@ export function mountHallView(page, ctx) {
         // hall's layout is another one by now. For a vehicle from another hall that is this hall.
         const rev = m.rev;
         // What a move rests on: the spot as it was when the move began (`md.spot` is not replaced
-        // by a reload) and the vehicle standing on it. Changed since, the server refuses.
-        const held = (s) => ({ expect_version: s.version || undefined, vehicle_id: s.vehId || undefined });
+        // by a reload) and the vehicle standing on it, or that none does. Changed since, the server refuses.
+        const held = (s) => ({ expect_version: s.version || undefined, ...occupant(s) });
+        // The plan the position was checked against, for the way back of a move.
+        const lay = m, layWalls = wallsC;
         if (md.type === 'place') {
             leave();
             const res = await act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: md.veh.id, geometry: { ...geom, status: 'busy' }, hall_rev: rev }), md.veh.label + ' steht im Plan');
@@ -584,9 +594,12 @@ export function mountHallView(page, ctx) {
             // write, so a vehicle moved away and back again is noticed too; an answer without one
             // falls back to `expect`, where the move put the vehicle. If someone moved it again
             // since, the server refuses and the plan is reloaded.
-            // The place it goes back to was valid in the layout of the move, hence that revision.
+            // The place it goes back to must be valid in the layout of the move, the one `rev` names:
+            // the plan may have been reloaded while the vehicle was being moved, with a wall where it
+            // stood. Then there is no way back to offer.
             const mine = res && res.version != null ? { expect_version: res.version } : { expect: geom };
-            if (res) app.toastAction(s.label + ' umgesetzt', 'Rückgängig', () => act(() => api.post('/spots/' + s.id + '/move', { geometry: before, ...mine, vehicle_id: s.vehId || undefined, hall_rev: rev })));
+            if (res && checkPlacement(lay, before, s.id, layWalls).ok) app.toastAction(s.label + ' umgesetzt', 'Rückgängig', () => act(() => api.post('/spots/' + s.id + '/move', { geometry: before, ...mine, ...occupant(s), hall_rev: rev })));
+            else if (res) toast(s.label + ' umgesetzt', 'success');
         } else {
             const s = md.spot;
             leave(); incoming = null;
@@ -648,34 +661,73 @@ export function mountHallView(page, ctx) {
                 + ' Bereits platzierte Gefährte bleiben stehen.' + (n < all ? ' Die übrigen bleiben unter „Nicht platziert“.' : '');
             if (!(await app.confirmDialog('Alle automatisch einstellen', msg, 'Einstellen'))) return;
             const made = [];
-            let failed = 0, stopped = null;
+            let failed = 0, stopped = null, unsure = null;
             for (const { v, g } of plan) {
-                try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' }, hall_rev: rev }); if (r && r.id) made.push(r.id); }
+                try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' }, hall_rev: rev }); if (r && r.id) made.push({ id: r.id, v, g }); }
                 catch (err) {
                     // Any conflict means the plan is no longer the one this run was worked out for:
                     // the rest of it is void. The code only chooses the words.
                     if (err && err.status === 409) { stopped = conflictText(err) || 'Der Plan wurde inzwischen geändert'; break; }
+                    // No answer at all: the server may have stored this placement all the same. The
+                    // run stops here, and the reload below tells whether the vehicle stands.
+                    if (!err || !err.status) { stopped = 'Keine Verbindung zum Server'; unsure = { v, g }; break; }
                     failed++;
                 }
             }
             const fresh = await refresh({ quiet: true });
             if (!alive) return;
+            // What Undo may take back. The answer to a placement names no version; the reload does.
+            // A spot that does not stand, in that reload, where this run put it was changed by someone
+            // else already and is not this run's to delete; one that is gone needs no Undo. Without
+            // a reload the version stays unknown, and the vehicle alone is the condition.
+            const same = (s, g) => s.vehId != null && ['x', 'y', 'w', 'h'].every((k) => Math.abs(s[k] - g[k]) < 0.011) && (Math.round(s.rot || 0) - g.rot) % 360 === 0;
+            let undo = made, changed = 0;
+            if (fresh) {
+                if (unsure) { const s = m.spots.find((x) => x.vehId === unsure.v.id); if (s && same(s, unsure.g)) made.push({ id: s.id, ...unsure }); }
+                undo = [];
+                for (const u of made) {
+                    const s = vehOf(u.id);
+                    if (s && s.vehId === u.v.id && same(s, u.g)) undo.push({ ...u, version: s.version });
+                    else if (s) changed++;
+                }
+            }
             tab = 'plan'; paintTabs(); paintList();
             if (stopped) toast(stopped + '. ' + made.length + ' von ' + n + (n === 1 ? ' Gefährt' : ' Gefährten') + ' eingestellt' + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
             if (failed) toast(failed + (failed === 1 ? ' Gefährt konnte' : ' Gefährte konnten') + ' nicht gespeichert werden', 'error');
-            if (made.length) app.toastAction(made.length + (made.length === 1 ? ' Gefährt eingestellt' : ' Gefährte eingestellt'), 'Rückgängig', async () => {
-                for (const id of made) { try { await api.del('/spots/' + id); } catch (err) { /* already gone */ } }
+            const done = made.length + (made.length === 1 ? ' Gefährt eingestellt' : ' Gefährte eingestellt');
+            if (undo.length) app.toastAction(done, 'Rückgängig', async () => {
+                // A spot someone changed since is refused by the server and stays; the others go.
+                let kept = changed;
+                for (const u of undo) {
+                    // The reload after the run failed: a later one may have brought the spot.
+                    const now = u.version ? null : vehOf(u.id);
+                    if (now && !(now.vehId === u.v.id && same(now, u.g))) { kept++; continue; }
+                    try { await delSpot(u.id, u.version || (now && now.version), u.v.id); } catch (err) { if (!err || err.status !== 404) kept++; }
+                }
                 await refresh({ quiet: true });
+                if (alive && kept) toast(kept + (kept === 1 ? ' Gefährt konnte' : ' Gefährte konnten') + ' nicht zurückgenommen werden', 'error');
             }, 9000);
+            else if (made.length) toast(done, 'success');
         } finally { busyAll = false; }
     }
 
     // ---------- actions ----------
     const spotGeom = (s, patch = {}) => { const g = { x: r2(s.x), y: r2(s.y), w: r2(s.w), h: r2(s.h), rot: Math.round(s.rot || 0), status: s.status, noBuf: s.noBuf || undefined, ...patch }; if (!g.noBuf) delete g.noBuf; return g; };
     const saveSpot = (s, patch) => act(() => api.put('/spots/' + s.id, { label: s.spotLabel || s.label, geometry: spotGeom(s, patch) }));
+    // Who stands on a spot as this view believes: the vehicle, or expressly nobody. A write that
+    // names neither would skip the server's check of the occupant.
+    const occupant = (s) => (s.vehId ? { vehicle_id: s.vehId } : { expect_empty: true });
+    // A delete names the stand of the spot it means (its version, where known, and its occupant):
+    // a spot someone else moved or assigned since is refused, not taken out of the plan.
+    function delSpot(id, version, vehId) {
+        const p = new URLSearchParams();
+        if (version) p.set('expect_version', version);
+        if (vehId) p.set('vehicle_id', String(vehId)); else p.set('expect_empty', '1');
+        return api.del('/spots/' + id + '?' + p);
+    }
     async function removeSpot(s) {
         const geom = spotGeom(s), rev = m.rev;
-        const ok = await act(() => api.del('/spots/' + s.id));
+        const ok = await act(() => delSpot(s.id, s.version, s.vehId));
         if (!ok) return;
         if (s.vehId) app.toastAction(s.label + ' aus dem Plan genommen', 'Rückgängig', () => act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: s.vehId, geometry: geom, hall_rev: rev })), 7000);
         else toast('Stellplatz entfernt', 'success');
@@ -714,6 +766,7 @@ export function mountHallView(page, ctx) {
     async function hallSettings() {
         // The revision the form's values come from. The plan may be reloaded while the form is
         // open; with the newer revision the server would take the old values for current ones.
+        if (m.foreign) return;
         const st = m.settings, rev = m.rev;
         await app.formModal({
             title: 'Abstand zwischen Gefährten', submitLabel: 'Speichern',

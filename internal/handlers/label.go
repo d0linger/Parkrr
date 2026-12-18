@@ -199,6 +199,10 @@ func (h *Handler) HallLabels(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "query failed", err)
 		return
 	}
+	// Everything is read: give the connection back before the sheet goes out at
+	// the pace of the client.
+	rows.Close()
+	_ = tx.Rollback(ctx)
 	setLabelHeaders(w)
 	_, _ = w.Write([]byte(renderLabelSheet(html.EscapeString(hallName), n, cards.String()))) // #nosec G705 -- inputs HTML-escaped above
 }

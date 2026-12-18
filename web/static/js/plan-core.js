@@ -14,6 +14,9 @@ export const num = (v, d) => (typeof v === 'number' && Number.isFinite(v) ? v : 
 export const r2 = (v) => Math.round(v * 100) / 100;
 const obj = (v) => { if (v && typeof v === 'object' && !Array.isArray(v)) return v; if (typeof v === 'string') { try { const o = JSON.parse(v); return o && typeof o === 'object' ? o : {}; } catch (e) { return {}; } } return {}; };
 export const fmtM = (v, digits = 1) => v.toFixed(digits).replace('.', ',');
+// What identifies a numbered place: the first 40 characters of its trimmed name. Counted in
+// code points, as the server counts them, so a sign link never ends in half a character.
+export const placeId = (name) => (typeof name === 'string' ? Array.from(name.trim()).slice(0, 40).join('').trim() : '');
 
 // ---------- catalogue ----------
 // marking: a named area a vehicle may stand in. blocking: no vehicle may overlap it.
@@ -141,7 +144,7 @@ export function parseLayout(geometry) {
                 id: typeof e.zid === 'string' && e.zid && !seen.has(e.zid) ? (seen.add(e.zid), e.zid) : newId(),
                 kind: ZONES[e.kind] ? e.kind : 'wall',
                 x: num(e.x, 0), y: num(e.y, 0), w: Math.max(0.05, num(e.w, 1)), h: Math.max(0.05, num(e.h, 1)), rot: num(e.rot, 0),
-                name: typeof e.name === 'string' ? e.name.trim().slice(0, 40) : '',
+                name: placeId(e.name),
                 mat: e.mat || undefined,
             };
             // A block the previous planner typed as Brandwand, Außenwand … is a plain wall
@@ -190,6 +193,10 @@ export function layoutOut(m) {
 export function parseHall(data, { catFoot } = {}) {
     const hall = data.hall || {};
     const m = parseLayout(hall.geometry);
+    // A stored layout that is neither an object nor empty ([] or null) is drawn as the default
+    // hall, but the server cannot merge settings into it: it has to be published again first.
+    const sg = hall.geometry;
+    m.foreign = !(sg == null || (Array.isArray(sg) ? sg.length === 0 : typeof sg === 'object'));
     m.id = hall.id; m.name = hall.name || ''; m.garageId = hall.garage_id; m.garageName = data.garage_name || '';
     m.rev = num(hall.rev, 0);
     m.draft = hall.draft || null;

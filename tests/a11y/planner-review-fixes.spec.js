@@ -205,8 +205,8 @@ for (const inFlight of [false, true]) {
 }
 
 // Das Speichern des Grundrisses prüft dessen Revision. Wer nur ein Gefährt verschiebt,
-// darf daran nicht hängen: sein Platz wird geschrieben, auch wenn inzwischen jemand
-// anderes den Grundriss geändert hat.
+// hängt daran nicht: der Grundriss geht dann gar nicht mit. Ist er aber geändert und der
+// Server lehnt ihn ab, hält das Speichern an, bis neu geladen wird.
 const VEH = '.gp-block.veh';
 async function openWithSaves(page, wallNodes, layoutStatus) {
   const saves = { layout: [], spot: [] };
@@ -244,30 +244,55 @@ test('Planer: wer nur ein Gefährt verschiebt, schickt den Grundriss nicht mit',
   expect(saves.layout).toEqual([]);
 });
 
-test('Planer: nach einem Konflikt am Grundriss wird der verschobene Platz trotzdem gespeichert', async ({ page }) => {
+test('Planer: ein Konflikt am Grundriss hält das Speichern an, kein Platz wird geschrieben', async ({ page }) => {
   // Diese Wände rückt das Einpassen beim Öffnen um 0,5 m (auf 0,7 m Rand): der Grundriss
-  // gilt damit als geändert und geht mit dem ersten Speichern mit. Der Server lehnt ihn ab.
+  // ist damit geändert, alle Plätze stehen im verschobenen Rahmen, und er geht mit dem
+  // ersten Speichern mit. Der Server lehnt ihn ab: jemand anderes war schneller.
   const saves = await openWithSaves(page, walls.nodes.map(n => ({ x: n.x + 0.2, y: n.y + 0.2 })), 409);
   await dragVehicle(page, 90);
-  await expect.poll(() => saves.spot.length).toBe(1);
-  expect(saves.layout.length).toBe(1);
+  await expect.poll(() => saves.layout.length).toBe(1);
   await expect(page.locator('#toast')).toContainText('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert');
-  // Geschrieben wird im Rahmen des gespeicherten Grundrisses (y = 2), nicht im
-  // verschobenen (y = 2,5).
-  expect(saves.spot[0].geometry.y).toBe(2);
-  expect(saves.spot[0].geometry.x).toBeGreaterThan(2);
-  // Der Grundriss bleibt offen, das zeigt die Leiste; die nächste Verschiebung speichert
-  // wieder, ohne den Grundriss noch einmal zu versuchen.
   await expect(page.locator('.gp button', { hasText: '● Speichern' })).toBeVisible();
+  // Eine weitere Verschiebung löst kein Speichern mehr aus, weder Grundriss noch Platz.
+  // Gewartet wird deutlich länger als die Entprellung (0,8 s).
   await dragVehicle(page, -60);
-  await expect.poll(() => saves.spot.length).toBe(2);
-  expect(saves.spot[1].geometry.y).toBe(2);
-  expect(saves.spot[1].geometry.x).toBeLessThan(saves.spot[0].geometry.x);
+  await page.waitForTimeout(2500);
   expect(saves.layout.length).toBe(1);
-  // „Speichern“ von Hand versucht den Grundriss erneut und meldet den Konflikt wieder.
+  expect(saves.spot, 'kein Platz über den Stand der anderen Sitzung geschrieben').toEqual([]);
+  // „Speichern“ von Hand versucht den Grundriss erneut, bekommt den Konflikt wieder und
+  // schreibt auch dann keinen Platz.
   await page.locator('.gp button', { hasText: '● Speichern' }).click();
   await expect.poll(() => saves.layout.length).toBe(2);
+  await page.waitForTimeout(1200);
+  expect(saves.layout.length).toBe(2);
+  expect(saves.spot).toEqual([]);
 });
+
+// Wer weitergeht, während die Halle noch lädt, bekommt sie nicht mehr eingehängt: keine
+// weiteren Abfragen, kein Dialog des Editors auf der neuen Seite.
+for (const [name, hash, later] of [['Hallenansicht', '#/hall/1', '/vehicles/unassigned'], ['Editor', '#/hall/1?grundriss=1', '/halls/1/draft']]) {
+  test(name + ': wer während des Ladens weitergeht, bekommt die Halle nicht mehr eingehängt', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    let release; const held = new Promise(resolve => { release = resolve; });
+    const requests = await mockUI(page, { role: 'admin', overrides: { ...overrides,
+      '/halls/1/plan': async route => { await held; return json({ ...basePlan, hall: { ...basePlan.hall, rev: 3 } })(route); },
+      // Ein fremder Entwurf: der Editor fragte beim Einhängen, ob man ihn übernimmt.
+      '/halls/1/draft': json({ geometry: basePlan.hall.geometry, draft: { by_id: 2, by_name: 'Anna', at: '2026-12-17T09:00:00Z', base_rev: 3 }, rev: 3 }) } });
+    await page.goto(origin + '/' + hash);
+    await expect.poll(() => requests.some(r => r.path === '/halls/1/plan')).toBe(true);
+    await page.evaluate(() => { location.hash = '#/persons'; });
+    await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+    const answered = page.waitForResponse(r => new URL(r.url()).pathname === '/api/halls/1/plan');
+    release();
+    await answered;
+    // Zeit für alles, was die überholte Route nach der Antwort noch anstoßen würde.
+    await page.waitForTimeout(500);
+    expect(requests.filter(r => r.path === later)).toEqual([]);
+    await expect(page.locator('dialog[open]')).toHaveCount(0);
+    await expect(page.locator('.hv, .he')).toHaveCount(0);
+    expect(await page.evaluate(() => location.hash)).toBe('#/persons');
+  });
+}
 
 test('Planer: ein gespeicherter Abstand von 0 m bleibt 0 m', async ({ page }) => {
   await open(page, { '/halls/1/plan': plan({ geometry: { settings: { buffer: true, bufferM: 0 } } }) });

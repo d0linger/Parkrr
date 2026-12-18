@@ -62,6 +62,9 @@ export function mountHallEditor(page, ctx) {
     let writing = null, busy = false, take = false, seenAt = null, lockErr = null, opClash = 0;
     let op = null, opEnd = null, discarding = false, stale = false, loadErr = '', loading = false;
     let chain = null, hoverPt = null, preview = null, measure = null, guides = [];
+    // How often this editor was already started over because the hall's revision
+    // moved between the plan read and the draft read (see load).
+    let revTries = ctx.revTries || 0;
 
     // ---------- skeleton ----------
     const status = el('span', { class: 'he-status', role: 'status', 'aria-live': 'polite' });
@@ -913,19 +916,22 @@ export function mountHallEditor(page, ctx) {
     // The state kept from the last visit (strand) was based on another stored draft
     // than the one there is now. Restoring it replaces that one as a whole, so it
     // is asked by name: 'mine', 'stored', or (Esc) null to decide another time.
-    function askNewer(info) {
+    // moved: the live layout is also not the one that state was made on.
+    function askNewer(info, moved) {
         return new Promise((resolve) => {
             const who = ctx.user && info.by_id === ctx.user.id ? '' : info.by_name || '';
             const since = info.at ? new Date(info.at).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' }) : '';
             const dlg = el('dialog', { class: 'he-dialog he-newer', 'aria-labelledby': 'he-nw-title' });
             const done = (v) => { if (dlg.open) dlg.close(); dlg.remove(); resolve(v); };
-            dlg.append(
+            dlg.append(...[
                 el('h3', { id: 'he-nw-title' }, 'Es gibt einen neueren Entwurf'),
                 el('p', {}, 'Als du den Editor zuletzt verlassen hast, ließ sich dein Stand nicht speichern. Inzwischen wurde ein anderer Entwurf gespeichert' + (who ? ' (von ' + who + (since ? ', ' + since : '') + ')' : since ? ' (' + since + ')' : '') + '.'),
                 el('p', {}, 'Stellst du deinen Stand wieder her, ersetzt er den neueren Entwurf vollständig. Behältst du den neueren Entwurf, geht dein nicht gespeicherter Stand verloren.'),
+                moved ? el('p', { class: 'he-nw-live' }, 'Auch der gültige Grundriss wurde seither geändert. Stellst du deinen Stand wieder her, ersetzt er beim Übernehmen auch diese Änderung.') : null,
                 el('div', { class: 'he-dlg-acts' },
                     el('button', { type: 'button', class: 'btn btn-ghost he-nw-mine', onclick: () => done('mine') }, 'Meinen Stand wiederherstellen'),
-                    el('button', { type: 'button', class: 'btn btn-primary he-nw-stored', onclick: () => done('stored') }, 'Neueren Entwurf behalten')));
+                    el('button', { type: 'button', class: 'btn btn-primary he-nw-stored', onclick: () => done('stored') }, 'Neueren Entwurf behalten')),
+            ].filter(Boolean));
             dlg.addEventListener('cancel', () => { dlg.remove(); resolve(null); });
             root.append(dlg);
             dlg.showModal();
@@ -986,7 +992,7 @@ export function mountHallEditor(page, ctx) {
     paintRail(); paintOpts(); paintInsp(); redraw(); paintStatus();
     function start(mode) { loading = true; paintStatus(); return load(mode).finally(() => { loading = false; if (alive) paintStatus(); }); }
     // From the button next to the status: after a failed load, or to replace a stale draft.
-    function reload() { if (!loading && !busy && alive) start(stale ? 'changed' : 'retry'); }
+    function reload() { if (!loading && !busy && alive) { revTries = 0; start(stale ? 'changed' : 'retry'); } }
     // mode '': the first load. 'retry': again after a failed one. 'changed': the
     // stored draft is not the one shown (between the takeover question and its
     // answer, or changed elsewhere), so what is on screen is replaced by it, and a
@@ -1008,15 +1014,20 @@ export function mountHallEditor(page, ctx) {
                 if (now && now.hall && now.hall.rev !== liveRev) {
                     teardown();
                     if (mode) toast('Der gültige Grundriss wurde inzwischen geändert. Der Editor zeigt jetzt den aktuellen Stand.', '');
-                    mountHallEditor(page, { ...ctx, data: now });
+                    mountHallEditor(page, { ...ctx, data: now, revTries });
                     return;
                 }
+                // Same layout, but a vehicle moved meanwhile does not advance the
+                // revision: the check before Apply needs where they stand now.
+                if (now && now.hall) m.spots = parseHall(now, { catFoot: app.catFoot }).spots;
             } catch (err) {
                 if (!alive) return;
-                // Loading again must not end on a layout that may be outdated. On the
-                // first load the plan was read a moment ago; there the draft load
-                // below reports a server that does not answer.
-                if (mode) { loadErr = 'Grundriss konnte nicht geladen werden'; paintStatus(); toast((err && err.message) || loadErr, 'error'); return; }
+                // Loading again must not end on a layout that may be outdated, and
+                // neither may an editor that waited for an Apply of the one before
+                // it: the plan it was opened with can be from before that Apply. On
+                // a plain first load the plan was read a moment ago; there the
+                // draft load below reports a server that does not answer.
+                if (mode || before) { loadErr = 'Grundriss konnte nicht geladen werden'; paintStatus(); toast((err && err.message) || loadErr, 'error'); return; }
             }
         }
         if (!alive) return;
@@ -1032,6 +1043,24 @@ export function mountHallEditor(page, ctx) {
             }
         }
         if (!alive) return;
+        // The draft answer names the hall's revision at that read, also without a
+        // draft. If it is not the one this editor stands on, a layout was applied
+        // between the two reads (another window), and editing would start on an
+        // outdated one: read the plan again and start over on it. A hall that keeps
+        // changing ends that after two rounds, and so does a plan that cannot be
+        // read: the editor stays closed and the button next to the status tries again.
+        if (draft && Number.isFinite(draft.rev) && draft.rev !== liveRev) {
+            let now = null, why = 'Der Grundriss wird gerade an anderer Stelle geändert. Bitte versuche es erneut.';
+            if (revTries < 2) {
+                try { now = await api.get('/halls/' + hallId + '/plan'); } catch (err) { why = (err && err.message) || ''; }
+                if (!alive) return;
+            }
+            if (!now || !now.hall) { loadErr = 'Grundriss konnte nicht geladen werden'; setReady(false); paintStatus(); toast(why || loadErr, 'error'); return; }
+            teardown();
+            if (mode) toast('Der gültige Grundriss wurde inzwischen geändert. Der Editor zeigt jetzt den aktuellen Stand.', '');
+            mountHallEditor(page, { ...ctx, data: now, revTries: revTries + 1 });
+            return;
+        }
         loadErr = '';
         if (mode) { Object.assign(m, parseLayout(JSON.parse(liveGeom))); sel = null; chain = null; preview = null; take = false; seenAt = null; dirty = false; hasDraft = false; savedAt = null; locked = false; lockErr = null; stale = false; }
         if (draft && draft.geometry) {
@@ -1091,7 +1120,7 @@ export function mountHallEditor(page, ctx) {
             if (kept.user === (ctx.user && ctx.user.id) && kept.snap !== hist[0]) {
                 let yes;
                 if (stored && !sameAt(kept.at, seenAt)) {
-                    const pick = await askNewer(stored);
+                    const pick = await askNewer(stored, kept.rev !== liveRev);
                     if (!alive) return;
                     yes = pick === 'mine'; drop = pick !== null;
                 } else yes = await app.confirmDialog('Nicht gespeicherte Änderung wiederherstellen?', 'Als du den Editor zuletzt verlassen hast, ließ sich die letzte Änderung nicht speichern. Sie ist in diesem Fenster noch vorhanden und wird jetzt erneut gespeichert. Sonst geht sie verloren.' + (kept.rev !== liveRev ? ' Der gültige Grundriss wurde seither geändert; beim Übernehmen ersetzt der Entwurf auch diese Änderung.' : ''), 'Wiederherstellen', { tone: 'neutral' });

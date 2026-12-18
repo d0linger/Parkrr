@@ -920,6 +920,9 @@ func TestUpdateHallSettings(t *testing.T) {
 func TestLayoutSaveDoesNotAuditConcurrentRename(t *testing.T) {
 	h := testHandler(t)
 	ctx := context.Background()
+	if h.Pool.Config().MaxConns < 3 {
+		t.Skip("the rename, the layout save and the lock observer need three database connections")
+	}
 	garage, _ := testGarage(t, h)
 	hall := testHall(t, h, garage, "Vorher", `{"Wm":10}`)
 	id := strconv.FormatInt(hall, 10)
@@ -950,10 +953,14 @@ func TestLayoutSaveDoesNotAuditConcurrentRename(t *testing.T) {
 			t.Fatalf("layout save did not wait for the row: %d", c)
 		case <-time.After(20 * time.Millisecond):
 		}
-		if err := h.Pool.QueryRow(ctx,
+		// Mit Frist: auch das Warten auf eine freie Verbindung zählt so gegen die Zeit.
+		probeCtx, cancelProbe := context.WithTimeout(ctx, 5*time.Second)
+		err := h.Pool.QueryRow(probeCtx,
 			`SELECT EXISTS(SELECT 1 FROM pg_stat_activity
 			                WHERE $1 = ANY(pg_blocking_pids(pid)) AND wait_event_type = 'Lock' AND query LIKE '%UPDATE halls SET%')`,
-			renamer).Scan(&blocked); err != nil {
+			renamer).Scan(&blocked)
+		cancelProbe()
+		if err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1112,8 +1119,27 @@ func TestMoveSpotPreconditions(t *testing.T) {
 	if x != 30 {
 		t.Fatalf("refused undo wrote the spot: x %v, want 30", x)
 	}
-	// Steht das Gefährt wieder dort und ist der Platz unverändert, geht das Undo.
+	// Ein leerer Platz, wie ihn die Ansicht zeigte, lässt sich versetzen (hin und zurück).
+	empty := `,"expect_empty":true,"expect_version":"`
+	w, there := move(spot, `{"geometry":{"x":40,"y":1,"w":5,"h":2,"rot":0}`+empty+mine.Version+`"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("move of an empty spot expected empty: %d %s", w.Code, w.Body.String())
+	}
+	w, back := move(spot, `{"geometry":{"x":30,"y":1,"w":5,"h":2,"rot":0}`+empty+there.Version+`"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("undo of the move of an empty spot: %d %s", w.Code, w.Body.String())
+	}
+	// Steht inzwischen ein Gefährt dort, würde es mitversetzt: der Stand des
+	// Platzes merkt das nicht, die Angabe "leer" schon.
 	assign(spot, vidA)
+	w, _ = move(spot, `{"geometry":{"x":40,"y":1,"w":5,"h":2,"rot":0}`+empty+back.Version+`"}`)
+	changed("move of a spot believed empty that a vehicle took", w)
+	_ = h.Pool.QueryRow(ctx, `SELECT (geometry->>'x')::float FROM spots WHERE id=$1`, spot).Scan(&x)
+	if x != 30 {
+		t.Fatalf("refused move of a spot believed empty wrote it: x %v, want 30", x)
+	}
+	// Steht das Gefährt wieder dort und ist der Platz unverändert, geht das Undo.
+	undo = `{"geometry":{"x":10,"y":1,"w":5,"h":2,"rot":0},"expect_version":"` + back.Version + `","vehicle_id":`
 	if w, _ := move(spot, undo+a+`}`); w.Code != http.StatusOK {
 		t.Fatalf("undo with the same vehicle and version: %d %s", w.Code, w.Body.String())
 	}
@@ -1292,5 +1318,116 @@ func TestUpdateHallSettingsSizeCap(t *testing.T) {
 	}
 	if hallRev(t, h, room) != 1 {
 		t.Fatalf("rev %d, want 1", hallRev(t, h, room))
+	}
+}
+
+// Löschen mit Vorbedingung (Undo des Platzierens): hat ein anderer den Platz
+// inzwischen versetzt oder neu belegt, bleibt er stehen. Ohne Angaben löscht die
+// Anfrage wie bisher.
+func TestDeleteSpotPreconditions(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	garage, _ := testGarage(t, h)
+	hall := testHall(t, h, garage, "Bedingtes Löschen", `{}`)
+	_, vidA, _ := seasonFixture(t, h, "")
+	_, vidB, _ := seasonFixture(t, h, "")
+	spot := testSpot(t, h, hall, "D1", `{"x":1,"y":1,"w":5,"h":2,"rot":0}`)
+	setVehicle := func(vehicle int64) {
+		t.Helper()
+		if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET spot_id=NULL WHERE spot_id=$1`, spot); err != nil {
+			t.Fatal(err)
+		}
+		if vehicle == 0 {
+			return
+		}
+		if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET spot_id=$1 WHERE id=$2`, spot, vehicle); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Der Stand des Platzes, wie ihn der Plan liefert.
+	planVersion := func() string {
+		t.Helper()
+		var plan struct {
+			Spots []struct {
+				ID        int64  `json:"id"`
+				UpdatedAt string `json:"updated_at"`
+			} `json:"spots"`
+		}
+		w := callJSONRaw(h, h.GetHallPlan, http.MethodGet, "/api/halls/x/plan", strconv.FormatInt(hall, 10), "")
+		if err := json.Unmarshal(w.Body.Bytes(), &plan); err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range plan.Spots {
+			if s.ID == spot && s.UpdatedAt != "" {
+				return s.UpdatedAt
+			}
+		}
+		t.Fatalf("plan does not carry spot %d with updated_at", spot)
+		return ""
+	}
+	del := func(query string) *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.DeleteSpot, http.MethodDelete, "/api/spots/x"+query, strconv.FormatInt(spot, 10), "")
+	}
+	kept := func(what string, w *httptest.ResponseRecorder, wantCode int, wantBody string) {
+		t.Helper()
+		if w.Code != wantCode || !strings.Contains(w.Body.String(), wantBody) {
+			t.Fatalf("%s: %d %s, want %d with %s", what, w.Code, w.Body.String(), wantCode, wantBody)
+		}
+		var n int
+		_ = h.Pool.QueryRow(ctx, `SELECT count(*) FROM spots WHERE id=$1`, spot).Scan(&n)
+		if n != 1 {
+			t.Fatalf("%s: the spot was deleted", what)
+		}
+	}
+	a, b := strconv.FormatInt(vidA, 10), strconv.FormatInt(vidB, 10)
+	setVehicle(vidA)
+	seen := "?expect_version=" + url.QueryEscape(planVersion())
+	// Ein anderer versetzt den Platz: das Undo des Platzierens nimmt ihn nicht weg.
+	if w := callJSONRaw(h, h.MoveSpot, http.MethodPost, "/api/spots/x/move", strconv.FormatInt(spot, 10),
+		`{"geometry":{"x":10,"y":1,"w":5,"h":2,"rot":0}}`); w.Code != http.StatusOK {
+		t.Fatalf("foreign move: %d", w.Code)
+	}
+	kept("delete of a spot that was moved since", del(seen+"&vehicle_id="+a), http.StatusConflict, `"code":"changed"`)
+	var onSpot *int64
+	_ = h.Pool.QueryRow(ctx, `SELECT spot_id FROM vehicles WHERE id=$1`, vidA).Scan(&onSpot)
+	if onSpot == nil || *onSpot != spot {
+		t.Fatalf("refused delete freed the vehicle: spot %v", onSpot)
+	}
+	// Stand aktuell, aber ein anderes Gefährt, oder keines, steht dort.
+	seen = "?expect_version=" + url.QueryEscape(planVersion())
+	setVehicle(vidB)
+	kept("delete with another vehicle on the spot", del(seen+"&vehicle_id="+a), http.StatusConflict, `"code":"changed"`)
+	kept("delete of a spot believed empty that is taken", del(seen+"&expect_empty=1"), http.StatusConflict, `"code":"changed"`)
+	kept("delete naming only the wrong vehicle", del("?vehicle_id="+a), http.StatusConflict, `"code":"changed"`)
+	setVehicle(0)
+	kept("delete of a spot nobody stands on any more", del(seen+"&vehicle_id="+b), http.StatusConflict, `"code":"changed"`)
+	// Eine unlesbare Vorbedingung ist keine fehlende.
+	kept("unreadable version", del("?expect_version=gestern"), http.StatusBadRequest, "invalid precondition")
+	kept("unreadable vehicle", del(seen+"&vehicle_id=x"), http.StatusBadRequest, "invalid precondition")
+	// Unverändert: weg damit, das Gefährt ist frei, das Protokoll nennt den Platz.
+	setVehicle(vidB)
+	if w := del(seen + "&vehicle_id=" + b); w.Code != http.StatusOK {
+		t.Fatalf("delete of an unchanged spot: %d %s", w.Code, w.Body.String())
+	}
+	var n int
+	_ = h.Pool.QueryRow(ctx, `SELECT count(*) FROM spots WHERE id=$1`, spot).Scan(&n)
+	_ = h.Pool.QueryRow(ctx, `SELECT spot_id FROM vehicles WHERE id=$1`, vidB).Scan(&onSpot)
+	var summary string
+	_ = h.Pool.QueryRow(ctx, `SELECT summary FROM audit_log WHERE entity='spot' AND entity_id=$1 AND action='delete'`, spot).Scan(&summary)
+	if n != 0 || onSpot != nil || summary != "deleted spot D1" {
+		t.Fatalf("after the delete: %d spots, vehicle on %v, audit %q", n, onSpot, summary)
+	}
+	if c := del(seen + "&vehicle_id=" + b).Code; c != http.StatusNotFound {
+		t.Fatalf("conditional delete of a deleted spot: %d, want 404", c)
+	}
+	// Ein leerer Platz mit expect_empty, und ohne Angaben wie bisher.
+	spot = testSpot(t, h, hall, "D2", `{"x":1,"y":10,"w":5,"h":2,"rot":0}`)
+	if w := del("?expect_empty=1&expect_version=" + url.QueryEscape(planVersion())); w.Code != http.StatusOK {
+		t.Fatalf("delete of an empty spot expected empty: %d %s", w.Code, w.Body.String())
+	}
+	spot = testSpot(t, h, hall, "D3", `{"x":1,"y":20,"w":5,"h":2,"rot":0}`)
+	setVehicle(vidA)
+	if w := del(""); w.Code != http.StatusOK {
+		t.Fatalf("delete without preconditions: %d %s", w.Code, w.Body.String())
 	}
 }

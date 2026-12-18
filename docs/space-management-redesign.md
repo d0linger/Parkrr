@@ -809,3 +809,13 @@ Known limit, kept on purpose: the "space still free" check on the server covers 
 - **Editor recovery.** "Entwurf neu laden" also reloads the valid layout when it changed; a discard that fails is reported before the editor opens; an unsaved state kept from a failed last save does not replace a newer draft without asking.
 - **Previous planner.** Moving a vehicle no longer sends the layout along, and a layout conflict no longer stops vehicle positions from being saved (this dependency came in with the revision check of this pull request).
 - **Signs and labels** use the same defaults as the plan for a numbered place without a stored size, and read layout and spots from one snapshot. "Abstand" works on halls with an empty legacy layout.
+
+### 10.11 Changes after the fourth review of the pull request (2026-12-18)
+
+- **Previous planner, settled rule.** Moving, rotating or placing vehicles never sends the layout. A real layout change that meets a newer layout on the server stops saving until the page is reloaded; no vehicle positions are written after that conflict. (The third round had let positions through after a conflict; that is taken back.) Opening a hall whose content the planner has to re-fit counts as a layout change.
+- **Deletes are conditional.** "Aus dem Plan nehmen" and the undo of "Alle platzieren" name the spot version and the vehicle they saw; a spot someone else moved or re-assigned stays, and the undo says how many it could not take back. An empty spot is moved or deleted only while it is still empty.
+- **Undo of a move** is offered only if the old position is still valid in the current layout.
+- **Place identifier.** A numbered place goes by the first 40 characters of its trimmed name, the same on the server and in the plan; longer stored names get a working sign.
+- **Editor.** Opening compares the revision of the draft answer with the plan and starts over on a mismatch (at most twice, then "Erneut versuchen"); reloading also takes current vehicle positions; restoring kept work warns when the valid layout changed as well.
+- **Navigation.** A hall page whose data arrives after the user has moved on is no longer mounted.
+- "Abstand" is disabled with a reason on a hall whose stored layout has an unexpected shape.

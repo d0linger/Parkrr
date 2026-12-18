@@ -749,3 +749,171 @@ test('touch: after a pinch the finger that stays goes on moving the view', async
   // Der übrige Finger hat weder etwas angetippt noch aufgenommen.
   await expect(page.locator('.hv-detail')).toBeHidden();
 });
+
+test('move: an empty spot says that nobody stands on it, on the move and on its undo', async ({ page }) => {
+  const w = world();
+  w.spots[0] = spot(11, null, 'Lager', 1, 1, { label: 'Lager', vehicle_label: null, person_id: null, person_name: null });
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Lager' }).click();
+  await page.locator('.hv-act-move').click();
+  await page.locator('.hv-sugg-btn').first().click();
+  await page.locator('.hv-mode-ok').click();
+  await expect.poll(() => w.writes.length).toBe(1);
+  // Ohne Gefährt geht kein `vehicle_id` mit; ausgelassen hieße es „nicht prüfen“.
+  expect(w.writes[0][2]).toEqual({ geometry: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect_version: V0, expect_empty: true, hall_rev: 3 });
+  await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
+  await expect.poll(() => w.writes.length).toBe(2);
+  expect(w.writes[1][2]).toMatchObject({ geometry: { x: 1, y: 1 }, expect_empty: true, hall_rev: 3 });
+  expect(w.writes[1][2]).not.toHaveProperty('vehicle_id');
+});
+
+test('move: no undo when a wall was published where the vehicle stood', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-act-move').click();
+  await page.locator('.hv-sugg-btn').first().click();
+  await expect(page.locator('.hv-mode-why')).toHaveText('Platz A2');
+  // Solange die Wahl offen ist, wird ein Grundriss mit einer Wand quer über die alte Stelle
+  // veröffentlicht, und der Plan lädt neu.
+  w.hall.rev = 4;
+  w.hall.geometry.excl.push({ kind: 'wall', x: 3, y: 0.5, w: 0.4, h: 3, rot: 0 });
+  w.spots[1].geometry = { ...w.spots[1].geometry, y: 8.6 };
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.locator('.pl-veh[data-spot="12"]')).toHaveAttribute('transform', 'translate(4.5 9.7) rotate(0)');
+  await page.locator('.hv-mode-ok').click();
+  await expect.poll(() => w.writes.length).toBe(1);
+  expect(w.writes[0][2].hall_rev).toBe(4);
+  // Der Zug gilt; zurück in die Wand führt kein Weg.
+  await expect(page.locator('.toast')).toContainText('Demo Hobby umgesetzt');
+  await expect(page.locator('.toast button', { hasText: 'Rückgängig' })).toHaveCount(0);
+});
+
+// Löschen mit Bedingung, wie der Server es prüft: Stand und Gefährt müssen die genannten sein.
+function conditionalDelete(w, id) {
+  w.overrides['/spots/' + id] = (route) => {
+    const q = new URL(route.request().url()).searchParams, s = w.spots.find((x) => x.id === id);
+    w.writes.push([route.request().method(), id, Object.fromEntries(q)]);
+    if (!s) return w.json(route, 404, { error: 'spot not found' });
+    if ((q.has('expect_version') && q.get('expect_version') !== s.updated_at) || (q.has('vehicle_id') && Number(q.get('vehicle_id')) !== s.vehicle_id))
+      return w.json(route, 409, { error: 'the spot was changed in the meantime', code: 'changed' });
+    w.spots = w.spots.filter((x) => x !== s);
+    return w.json(route, 200, { status: 'deleted' });
+  };
+}
+const extra = (id, label) => ({ id, label, type: 'PKW', person_id: id, person_name: 'Demo Person ' + id, length_m: 4, width_m: 1.6, needs_power: false, end_date: null });
+async function runAll(page, n) {
+  await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+  await page.locator('.hv-all').click();
+  const dlg = page.locator('dialog[open]').first();
+  await expect(dlg).toContainText('Alle ' + n + ' Gefährte passen in die Halle.');
+  await dlg.getByRole('button', { name: 'Einstellen' }).click();
+}
+
+test('remove: the delete names the stand and the vehicle; a spot changed since stays', async ({ page }) => {
+  const w = world();
+  conditionalDelete(w, 11);
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  // Jemand anderes setzt das Gefährt um, bevor hier gedrückt wird.
+  w.spots[0].geometry = { x: 12, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' };
+  w.spots[0].updated_at = '2026-12-10T11:59:00.654321Z';
+  await page.locator('.hv-act-remove').click();
+  await expect(page.locator('.toast')).toContainText('Der Stellplatz wurde inzwischen geändert – Plan neu geladen');
+  expect(w.writes).toEqual([['DELETE', 11, { expect_version: V0, vehicle_id: '1' }]]);
+  await expect(page.locator('.pl-veh[data-spot="11"]')).toHaveAttribute('transform', 'translate(15 2.1) rotate(0)');
+  await expect(page.locator('.toast button', { hasText: 'Rückgängig' })).toHaveCount(0);
+});
+
+test('remove: an empty spot is deleted on the condition that it is still empty', async ({ page }) => {
+  const w = world();
+  w.spots[0] = spot(11, null, 'Lager', 1, 1, { label: 'Lager', vehicle_label: null, person_id: null, person_name: null });
+  conditionalDelete(w, 11);
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Lager' }).click();
+  await page.locator('.hv-act-remove').click();
+  await expect(page.locator('.pl-veh')).toHaveCount(1);
+  expect(w.writes).toEqual([['DELETE', 11, { expect_version: V0, expect_empty: '1' }]]);
+});
+
+test('place all: undo leaves a vehicle that someone moved since, takes the others back and says so', async ({ page }) => {
+  const w = world();
+  w.unplaced.push(extra(4, 'Demo MG'));
+  conditionalDelete(w, 20); conditionalDelete(w, 21);
+  await open(page, w);
+  await runAll(page, 2);
+  await expect(page.locator('.pl-veh')).toHaveCount(4);
+  await expect(page.locator('.toast')).toContainText('2 Gefährte eingestellt');
+  // Jemand anderes setzt das zweite Gefährt um: gleicher Platz-Datensatz, neuer Stand.
+  const moved = w.spots.find((x) => x.id === 21);
+  moved.geometry = { ...moved.geometry, x: moved.geometry.x + 0.5 };
+  moved.updated_at = '2026-12-10T12:00:01.000001Z';
+  await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
+  await expect(page.locator('.toast')).toContainText('1 Gefährt konnte nicht zurückgenommen werden');
+  // Der Stand kommt aus dem Plan, der nach dem Einstellen geladen wurde.
+  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 20, { expect_version: V0, vehicle_id: '3' }], ['DELETE', 21, { expect_version: V0, vehicle_id: '4' }]]);
+  await expect(page.locator('.pl-veh')).toHaveCount(3);
+  await expect(page.locator('.pl-veh[data-spot="21"]')).toHaveCount(1);
+});
+
+test('place all: a vehicle moved while the run was still going is not offered to undo at all', async ({ page }) => {
+  const w = world();
+  w.unplaced.push(extra(4, 'Demo MG'));
+  conditionalDelete(w, 20); conditionalDelete(w, 21);
+  const place = w.overrides['/halls/1/placements'];
+  let n = 0;
+  w.overrides['/halls/1/placements'] = (route) => {
+    // Mit der zweiten Anfrage steht das erste Gefährt schon woanders, mit neuem Stand.
+    if (++n === 2) { const s = w.spots.find((x) => x.id === 20); s.geometry = { ...s.geometry, x: s.geometry.x + 0.5 }; s.updated_at = '2026-12-10T12:00:01.000001Z'; }
+    return place(route);
+  };
+  await open(page, w);
+  await runAll(page, 2);
+  await expect(page.locator('.pl-veh')).toHaveCount(4);
+  await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
+  await expect(page.locator('.toast')).toContainText('1 Gefährt konnte nicht zurückgenommen werden');
+  // Der neue Stand aus dem Plan würde die Bedingung erfüllen; gelöscht wird trotzdem nur das andere.
+  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 21, { expect_version: V0, vehicle_id: '4' }]]);
+  await expect(page.locator('.pl-veh[data-spot="20"]')).toHaveCount(1);
+});
+
+test('place all: a placement whose answer is lost stops the run and still counts for undo when the plan shows it', async ({ page }) => {
+  const w = world();
+  w.unplaced.push(extra(4, 'Demo MG'), extra(5, 'Demo Mini'));
+  conditionalDelete(w, 20); conditionalDelete(w, 21);
+  const place = w.overrides['/halls/1/placements'];
+  let n = 0;
+  w.overrides['/halls/1/placements'] = (route) => {
+    if (++n !== 2) return place(route);
+    // Der Server speichert, die Antwort kommt nicht an.
+    const b = route.request().postDataJSON(); w.writes.push(['lost', b]);
+    const v = w.unplaced.find((x) => x.id === b.vehicle_id); w.unplaced = w.unplaced.filter((x) => x !== v);
+    w.spots.push(spot(w.nextSpot++, v.id, v.label, 0, 0, { geometry: b.geometry, vehicle_type: v.type, length_m: v.length_m, width_m: v.width_m }));
+    return route.abort();
+  };
+  await open(page, w);
+  await runAll(page, 3);
+  await expect(page.locator('.toast').filter({ hasText: 'von 3' })).toContainText('Keine Verbindung zum Server. 2 von 3 Gefährten eingestellt – Plan neu geladen');
+  // Das dritte wurde nicht mehr versucht.
+  expect(w.writes.map((x) => x[0])).toEqual(['place', 'lost']);
+  await expect(page.locator('.pl-veh')).toHaveCount(4);
+  await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
+  await expect(page.locator('.pl-veh')).toHaveCount(2);
+  expect(w.writes.filter((x) => x[0] === 'DELETE').map((x) => x[1])).toEqual([20, 21]);
+});
+
+test('Abstand: disabled with the reason when the stored layout cannot take settings; an empty one can', async ({ page }) => {
+  const w = world();
+  w.hall.geometry = [1];
+  const requests = await open(page, w);
+  const b = page.locator('.hv-head .hv-buffer');
+  await expect(b).toBeVisible();
+  await expect(b).toBeDisabled();
+  await expect(b).toHaveAttribute('title', 'Der Grundriss muss zuerst im Editor übernommen werden');
+  // Eine leere Altlast ([] oder null) nimmt der Server an: dort bleibt der Knopf.
+  w.hall.geometry = [];
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(b).toBeEnabled();
+  await expect(page.locator('.hv-head .hv-buffer')).not.toHaveAttribute('title', /.+/);
+  expect(writesOf(requests)).toEqual([]);
+});

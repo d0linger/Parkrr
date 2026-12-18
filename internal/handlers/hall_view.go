@@ -207,6 +207,9 @@ type moveRequest struct {
 	// spot. Assigning another vehicle to a spot writes the vehicle, not the spot,
 	// so the version alone does not notice it.
 	VehicleID *int64 `json:"vehicle_id"`
+	// ExpectEmpty says the client believes no vehicle stands on the spot. Leaving
+	// out VehicleID cannot say that: previous clients leave it out for any spot.
+	ExpectEmpty bool `json:"expect_empty"`
 	// HallRev, when present, is the layout revision of the target hall the new
 	// position was computed against.
 	HallRev *int `json:"hall_rev"`
@@ -276,6 +279,16 @@ func lockSpotInHalls(ctx context.Context, tx pgx.Tx, spotID, toHall int64) (lock
 	return s, err
 }
 
+// occupantMatches compares who a client believes stands on a spot with who does
+// (nil: nobody). A client that names neither a vehicle nor an empty spot did not
+// ask. One that names both contradicts itself and matches nothing.
+func occupantMatches(wantVehicle *int64, wantEmpty bool, got *int64) bool {
+	if wantEmpty && got != nil {
+		return false
+	}
+	return wantVehicle == nil || (got != nil && *got == *wantVehicle)
+}
+
 // errHallGone: the target hall of a move does not exist.
 var errHallGone = errors.New("hall gone")
 
@@ -342,7 +355,7 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 	}
 	// Another vehicle, or none, stands here by now: the client would move something
 	// it never showed. The spot's version stays the same through that.
-	if req.VehicleID != nil && (vehicleID == nil || *vehicleID != *req.VehicleID) {
+	if !occupantMatches(req.VehicleID, req.ExpectEmpty, vehicleID) {
 		writeConflict(w, "changed", "another vehicle stands on the spot by now")
 		return
 	}

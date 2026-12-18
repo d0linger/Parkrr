@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -50,7 +49,7 @@ func hallPlaces(geometry []byte) []hallPlace {
 		if json.Unmarshal(e["kind"], &kind) != nil || kind != "stell" || json.Unmarshal(e["name"], &name) != nil {
 			continue
 		}
-		if name = strings.TrimSpace(name); name == "" {
+		if name = placeID(name); name == "" {
 			continue
 		}
 		out = append(out, hallPlace{
@@ -61,6 +60,36 @@ func hallPlaces(geometry []byte) []hallPlace {
 		})
 	}
 	return out
+}
+
+// maxPlaceNameUnits is the length the plan cuts a zone name to (parseLayout in
+// plan-core.js: name.trim().slice(0, 40)).
+const maxPlaceNameUnits = 40
+
+// placeID is the name a place goes by everywhere: on its sign, in the "platz"
+// link, on vehicle labels and in the plan. The layout is stored as the frontend
+// sent it, with a name of any length, and the plan cuts it on reading; the server
+// cuts it the same way, or it would not know the place the plan links to.
+//
+// As in the plan (placeId in plan-core.js): trimmed first, then cut to 40
+// characters counted as code points, then trimmed again, so the identifier
+// never ends in a blank that a link or a typed value would lose.
+func placeID(name string) string {
+	name = strings.TrimFunc(name, jsSpace)
+	n := 0
+	for i := range name {
+		if n == maxPlaceNameUnits {
+			return strings.TrimFunc(name[:i], jsSpace)
+		}
+		n++
+	}
+	return name
+}
+
+// jsSpace reports what String.prototype.trim removes: unicode.IsSpace without
+// U+0085, with the byte order mark.
+func jsSpace(r rune) bool {
+	return r == 0xFEFF || (r != 0x85 && unicode.IsSpace(r))
 }
 
 // sortedPlaces is a copy ordered by name, for the sheet of signs. Matching a
@@ -154,12 +183,9 @@ func fmtMetres(v float64) string {
 	return strings.Replace(strconv.FormatFloat(math.Round(v*10)/10, 'f', 1, 64), ".", ",", 1)
 }
 
-// Limits of one sheet of place signs. Each card costs a QR image, and every
-// signed-in role may ask for the sheet.
-const (
-	maxPlaceNameRunes = 40
-	maxPlaceLabels    = 500
-)
+// maxPlaceLabels bounds one sheet of place signs. Each card costs a QR image, and
+// every signed-in role may ask for the sheet. The names are bounded by placeID.
+const maxPlaceLabels = 500
 
 // HallPlaceLabels serves printable signs for the numbered places of a hall, one
 // per place or only the one named by ?platz=: GET /api/halls/{id}/place-labels.
@@ -181,22 +207,21 @@ func (h *Handler) HallPlaceLabels(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "query failed", err)
 		return
 	}
-	only := strings.TrimSpace(r.URL.Query().Get("platz"))
+	// The plan sends the identifier as it is, which may end in a blank (placeID).
+	// A name typed by hand, or the full stored name of an over-long place, finds
+	// its place as well.
+	only := r.URL.Query().Get("platz")
+	onlyID := placeID(only)
 	var cards strings.Builder
 	n := 0
 	for _, p := range sortedPlaces(hallPlaces(geom)) {
-		if only != "" && p.Name != only {
-			continue
-		}
-		// The geometry belongs to the frontend and is not length-checked on save:
-		// a name too long for a sign, or one the QR cannot hold, costs its own
-		// card, not the sheet; the sheet itself stays bounded.
-		if utf8.RuneCountInString(p.Name) > maxPlaceNameRunes {
+		if onlyID != "" && p.Name != only && p.Name != onlyID {
 			continue
 		}
 		if n >= maxPlaceLabels {
 			break
 		}
+		// A name the QR cannot hold costs its own card, not the sheet.
 		qrURI, err := qrDataURI(h.placeLink(r, id, p.Name), 260)
 		if err != nil {
 			continue
