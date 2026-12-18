@@ -682,6 +682,10 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 type spotRequest struct {
 	Label    string          `json:"label"`
 	Geometry json.RawMessage `json:"geometry"`
+	// HallRev, when present, is the revision of the hall's layout the client
+	// checked the position against (the previous planner sends it). The write then
+	// runs under the hall lock and is refused when another layout stands by now.
+	HallRev *int `json:"hall_rev"`
 }
 
 // CreateSpot adds a Stellplatz to a hall (editor).
@@ -710,8 +714,34 @@ func (h *Handler) CreateSpot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
 		return
 	}
+	ctx := r.Context()
+	var q rowQuerier = h.Pool
+	var tx pgx.Tx
+	if req.HallRev != nil {
+		// With a layout revision the insert runs under the hall lock, so that no
+		// layout save slips in between the comparison and the write.
+		var err error
+		if tx, err = h.Pool.Begin(ctx); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not create spot")
+			return
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		rev, found, err := lockHallPlacements(ctx, tx, hallID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not create spot")
+			return
+		}
+		if !found {
+			writeError(w, http.StatusNotFound, "hall not found")
+			return
+		}
+		if layoutMoved(w, req.HallRev, rev) {
+			return
+		}
+		q = tx
+	}
 	var s models.Spot
-	err := h.Pool.QueryRow(r.Context(),
+	err := q.QueryRow(ctx,
 		`INSERT INTO spots (hall_id, label, geometry) VALUES ($1,$2,$3)
 		 RETURNING id, hall_id, label, geometry, created_at, updated_at`,
 		hallID, req.Label, geom,
@@ -727,6 +757,12 @@ func (h *Handler) CreateSpot(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusInternalServerError, "could not create spot")
 		return
+	}
+	if tx != nil {
+		if err := tx.Commit(ctx); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not create spot")
+			return
+		}
 	}
 	h.auditCreated(r, "spot", s.ID, "created spot "+s.Label,
 		map[string]any{"label": s.Label, "hall_id": s.HallID})
@@ -759,9 +795,36 @@ func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
 		return
 	}
+	ctx := r.Context()
+	var q rowQuerier = h.Pool
+	var tx pgx.Tx
+	if req.HallRev != nil {
+		// With a layout revision the write runs under the locks of a move (hall
+		// before spot), so that no layout save slips in between the comparison and
+		// the write.
+		var err error
+		if tx, err = h.Pool.Begin(ctx); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not update spot")
+			return
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		locked, err := lockSpotInHalls(ctx, tx, id, 0)
+		if errors.Is(err, errSpotGone) {
+			writeError(w, http.StatusNotFound, "spot not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not update spot")
+			return
+		}
+		if layoutMoved(w, req.HallRev, locked.ToRev) {
+			return
+		}
+		q = tx
+	}
 	var prevLabel string
 	var prevGeom []byte
-	err := h.Pool.QueryRow(r.Context(),
+	err := q.QueryRow(ctx,
 		`WITH prev AS (SELECT label, geometry FROM spots WHERE id=$3)
 		 UPDATE spots SET label=$1, geometry=$2, updated_at=now() WHERE id=$3
 		 RETURNING (SELECT label FROM prev), (SELECT geometry FROM prev)`,
@@ -777,6 +840,12 @@ func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusInternalServerError, "could not update spot")
 		return
+	}
+	if tx != nil {
+		if err := tx.Commit(ctx); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not update spot")
+			return
+		}
 	}
 	// Geometry is an opaque blob — record its state, not the payload (as for halls).
 	h.auditChange(r, "update", "spot", id, "updated spot "+req.Label, diffFields(
@@ -1176,6 +1245,9 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 			ID       int64           `json:"id"`
 			Geometry json.RawMessage `json:"geometry"`
 		} `json:"spots"`
+		// HallRev: der Grundriss-Stand, gegen den der Client die Positionen geprüft
+		// hat (optional). Weicht er vom Stand der Halle ab, wird nichts geschrieben.
+		HallRev *int `json:"hall_rev"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -1217,7 +1289,23 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 	}
 
 	var missing []int64
+	var hallRev int
 	txErr := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
+		if req.HallRev != nil {
+			// Halle zuerst sperren (vor den Plätzen, wie jeder Schreiber): solange
+			// die Sperre steht, kann kein Grundriss dazwischen gespeichert werden.
+			// Alle Plätze des Batches gehören zu dieser Halle (hall_id unten).
+			rev, found, err := lockHallPlacements(r.Context(), tx, hallID)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return errBatchSpotMissing
+			}
+			if hallRev = rev; rev != *req.HallRev {
+				return errBatchLayoutMoved
+			}
+		}
 		for _, u := range updates {
 			// hall_id in der WHERE-Klausel: der Batch darf nur Plätze SEINER Halle
 			// bewegen — eine fremde id ist "nicht gefunden", nicht "auch erledigt".
@@ -1246,6 +1334,9 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 			auditSnapshot(map[string]any{"spot_ids": ids, "count": len(updates)}))
 	})
 	switch {
+	case errors.Is(txErr, errBatchLayoutMoved):
+		layoutMoved(w, req.HallRev, hallRev)
+		return
 	case errors.Is(txErr, errBatchSpotMissing):
 		writeError(w, http.StatusNotFound, "spot not found in this hall")
 		return
@@ -1259,3 +1350,7 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 // errBatchSpotMissing bricht die Batch-Transaktion ab, wenn eine id nicht zur
 // Halle gehört — als Sentinel, damit der Handler 404 von echten Fehlern trennt.
 var errBatchSpotMissing = errors.New("spot not in hall")
+
+// errBatchLayoutMoved bricht die Batch-Transaktion ab, wenn der Client gegen
+// einen anderen Grundriss-Stand geprüft hat als den, der jetzt gilt.
+var errBatchLayoutMoved = errors.New("hall layout moved")

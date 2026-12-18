@@ -102,7 +102,7 @@ test('Platz vorschlagen: der Vorjahresplatz kommt zuerst, ein Tipp legt das GefÃ
   await expect(first).toHaveAccessibleName('Vorschlag 1 Ã¼bernehmen: Vorjahresplatz');
   await first.click();
   await expect.poll(() => calls).toEqual([
-    ['spot', { label: 'Wohnmobil Huber #2', geometry: { x: 7.5, y: 5, w: 6, h: 2.4, rot: 0, status: 'busy' } }],
+    ['spot', { label: 'Wohnmobil Huber #2', geometry: { x: 7.5, y: 5, w: 6, h: 2.4, rot: 0, status: 'busy' }, hall_rev: 0 }],
     ['vehicle', { vehicle_id: unassigned[0].id }]]);
   await expect(page.getByText('steht wieder auf dem Platz vom Vorjahr')).toBeVisible();
 });

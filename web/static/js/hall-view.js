@@ -670,6 +670,9 @@ export function mountHallView(page, ctx) {
             const made = [];
             let failed = 0, stopped = null;
             for (const { v, g } of plan) {
+                // Left in the middle of the run: the request under way may finish, no further one
+                // starts. What was placed shows in the plan when the hall is opened again.
+                if (!alive) return;
                 // The version in the answer names this very write; Undo deletes on that condition only.
                 try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' }, hall_rev: rev }); if (r && r.id) made.push({ id: r.id, v, version: r.version }); }
                 catch (err) {
@@ -696,18 +699,24 @@ export function mountHallView(page, ctx) {
                 + (!skipped ? '' : undo.length ? '. ' + skipped + ' davon ' + (skipped === 1 ? 'lässt' : 'lassen') + ' sich nicht zurücknehmen' : '. Zurücknehmen ist hier nicht möglich');
             if (undo.length) app.toastAction(done, 'Rückgängig', async () => {
                 let kept = skipped;
-                // Deletes without an answer: the server may have carried them out all the same.
+                // Deletes without an answer, or answered "no such spot": the server may have carried
+                // them out, or the vehicle was moved to another hall and its spot here went with it.
                 const open = [];
                 for (const u of undo) {
+                    // The app's toast outlives the view and cannot be taken down from here: once
+                    // the hall is left, its Undo does nothing, and a running one starts no further delete.
+                    if (!alive) return;
                     try { await delSpot(u.id, u.version, u.v.id); }
-                    catch (err) { if (!err || !err.status) open.push(u); else if (err.status !== 404) kept++; }
+                    catch (err) { if (!err || !err.status || err.status === 404) open.push(u); else kept++; }
                 }
-                // The reload tells what became of those: a spot that is gone was taken back.
+                // The reload tells what became of those: taken back is only a vehicle whose spot is
+                // gone and which is unplaced again. Anything else stays open.
                 const now = await refresh({ quiet: true });
                 if (!alive) return;
-                if (now) kept += open.filter((u) => vehOf(u.id)).length;
+                const back = (u) => now && !vehOf(u.id) && unplaced.some((v) => v.id === u.v.id);
+                const unsure = open.filter((u) => !back(u)).length;
                 if (kept) toast(cannot(kept), 'error');
-                if (!now && open.length) toast(open.length === 1 ? 'Bei 1 Gefährt ist offen, ob es zurückgenommen wurde – bitte im Plan prüfen' : 'Bei ' + open.length + ' Gefährten ist offen, ob sie zurückgenommen wurden – bitte im Plan prüfen', 'error');
+                if (unsure) toast(unsure === 1 ? 'Bei 1 Gefährt ist offen, ob es zurückgenommen wurde – bitte im Plan prüfen' : 'Bei ' + unsure + ' Gefährten ist offen, ob sie zurückgenommen wurden – bitte im Plan prüfen', 'error');
             }, 9000);
             else if (made.length) toast(done, skipped ? '' : 'success');
         } finally { busyAll = false; }

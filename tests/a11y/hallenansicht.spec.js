@@ -977,39 +977,102 @@ test('place all: a vehicle moved while the run was still going is refused on und
   await expect(page.locator('.pl-veh[data-spot="20"]')).toHaveCount(1);
 });
 
-for (const [what, reloads, text] of [
-  ['the reload shows the spot gone: taken back', true, null],
-  ['the reload fails too: the result is unknown', false, 'Bei 1 Gefährt ist offen, ob es zurückgenommen wurde – bitte im Plan prüfen'],
+// Zurückgenommen heißt: der Platz ist weg UND das Gefährt steht wieder unter „Nicht platziert“.
+// Ein Löschen ohne Antwort und eines mit 404 gehen beide durch diese Prüfung.
+const OPEN1 = 'Bei 1 Gefährt ist offen, ob es zurückgenommen wurde – bitte im Plan prüfen';
+for (const [what, status, gone, free, reloads, text, left] of [
+  ['without an answer, spot gone and vehicle unplaced again: taken back', 0, true, true, true, null, 2],
+  ['without an answer, the reload fails too: open', 0, true, true, false, OPEN1, 4],
+  ['without an answer, spot gone but the vehicle stands in another hall: open', 0, true, false, true, OPEN1, 2],
+  ['without an answer, the spot still stands: open, the delete may yet arrive', 0, false, false, true, OPEN1, 3],
+  ['answered 404, the vehicle unplaced again: taken back', 404, true, true, true, null, 2],
+  ['answered 404, the vehicle stands in another hall: open', 404, true, false, true, OPEN1, 2],
 ]) {
-  test('place all: an undo delete without an answer, ' + what, async ({ page }) => {
+  test('place all: an undo delete ' + what, async ({ page }) => {
     const w = world();
     w.unplaced.push(extra(4, 'Demo MG'));
     conditionalDelete(w, 20); conditionalDelete(w, 21);
-    // Der Server löscht, die Antwort kommt nicht an.
-    w.overrides['/spots/21'] = (route) => { w.writes.push(['lost']); w.spots = w.spots.filter((x) => x.id !== 21); w.failPlan = !reloads; return route.abort(); };
+    w.overrides['/spots/21'] = (route) => {
+      w.writes.push(['lost']);
+      if (gone) w.spots = w.spots.filter((x) => x.id !== 21);
+      if (free) w.unplaced.push(extra(4, 'Demo MG'));
+      w.failPlan = !reloads;
+      return status ? w.json(route, status, { error: 'spot not found' }) : route.abort();
+    };
     await open(page, w);
     await runAll(page, 2);
     await expect(page.locator('.pl-veh')).toHaveCount(4);
     await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
     await expect.poll(() => w.writes.filter((x) => x[0] === 'lost').length).toBe(1);
+    await expect(page.locator('.pl-veh')).toHaveCount(left);
     if (text) await expect(page.locator('.toast')).toContainText(text);
-    else await expect(page.locator('.pl-veh')).toHaveCount(2);
+    else {
+      // Nichts zu melden: die Ansicht zeigt das Gefährt wieder unter „Nicht platziert“.
+      await expect(page.locator('.hv-tab', { hasText: 'Nicht platziert' })).toContainText('1');
+      await page.evaluate(() => new Promise((r) => setTimeout(r, 300)));
+      await expect(page.locator('.toast').filter({ hasText: 'offen, ob' })).toHaveCount(0);
+    }
     await expect(page.locator('.toast').filter({ hasText: 'nicht zurückgenommen' })).toHaveCount(0);
   });
 }
 
-test('place all: an undo delete without an answer whose spot still stands counts as not taken back', async ({ page }) => {
+// Die Halle verlassen: die laufende Anfrage darf enden, eine weitere beginnt nicht.
+test('place all: leaving the hall during the run starts no further placement', async ({ page }) => {
+  const w = world();
+  w.unplaced.push(extra(4, 'Demo MG'), extra(5, 'Demo Mini'));
+  const place = w.overrides['/halls/1/placements'];
+  let go; const wait = new Promise((r) => { go = r; });
+  let n = 0;
+  w.overrides['/halls/1/placements'] = async (route) => { if (++n === 1) await wait; return place(route); };
+  await open(page, w);
+  await runAll(page, 3);
+  await expect.poll(() => n).toBe(1);
+  await page.evaluate(() => { location.hash = '#/persons'; });
+  await expect(page.locator('.hv')).toHaveCount(0);
+  go();
+  await expect.poll(() => w.writes.length).toBe(1);
+  await page.evaluate(() => new Promise((r) => setTimeout(r, 200)));
+  expect(w.writes.map((x) => x[0])).toEqual(['place']);
+  // In der verlassenen Ansicht wird nichts gemeldet und kein Rückgängig angeboten.
+  await expect(page.locator('.toast button', { hasText: 'Rückgängig' })).toHaveCount(0);
+});
+
+test('place all: undo pressed after the hall was left deletes nothing', async ({ page }) => {
   const w = world();
   w.unplaced.push(extra(4, 'Demo MG'));
-  conditionalDelete(w, 20);
-  // Die Anfrage erreicht den Server nicht.
-  w.overrides['/spots/21'] = (route) => route.abort();
+  conditionalDelete(w, 20); conditionalDelete(w, 21);
+  await open(page, w);
+  await runAll(page, 2);
+  await expect(page.locator('.toast')).toContainText('2 Gefährte eingestellt');
+  await page.evaluate(() => { location.hash = '#/persons'; });
+  await expect(page.locator('.hv')).toHaveCount(0);
+  // Der Hinweis gehört der App und steht noch da.
+  await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
+  await page.evaluate(() => new Promise((r) => setTimeout(r, 200)));
+  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([]);
+  expect(w.spots.map((x) => x.id)).toEqual([11, 12, 20, 21]);
+});
+
+test('place all: leaving the hall during undo starts no further delete', async ({ page }) => {
+  const w = world();
+  w.unplaced.push(extra(4, 'Demo MG'));
+  conditionalDelete(w, 20); conditionalDelete(w, 21);
+  const del = w.overrides['/spots/20'];
+  let go; const wait = new Promise((r) => { go = r; });
+  let n = 0;
+  w.overrides['/spots/20'] = async (route) => { n++; await wait; return del(route); };
   await open(page, w);
   await runAll(page, 2);
   await expect(page.locator('.pl-veh')).toHaveCount(4);
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
-  await expect(page.locator('.toast')).toContainText('1 Gefährt konnte nicht zurückgenommen werden');
-  await expect(page.locator('.pl-veh')).toHaveCount(3);
+  await expect.poll(() => n).toBe(1);
+  await page.evaluate(() => { location.hash = '#/persons'; });
+  await expect(page.locator('.hv')).toHaveCount(0);
+  go();
+  await expect.poll(() => w.writes.filter((x) => x[0] === 'DELETE').length).toBe(1);
+  await page.evaluate(() => new Promise((r) => setTimeout(r, 200)));
+  expect(w.writes.filter((x) => x[0] === 'DELETE').map((x) => x[1])).toEqual([20]);
+  expect(w.spots.map((x) => x.id)).toEqual([11, 12, 21]);
 });
 
 test('place all: a placement whose answer is lost stops the run and is never undo\'s to delete', async ({ page }) => {

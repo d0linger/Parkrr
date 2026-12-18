@@ -208,17 +208,18 @@ for (const inFlight of [false, true]) {
 // hängt daran nicht: der Grundriss geht dann gar nicht mit. Ist er aber geändert und der
 // Server lehnt ihn ab, hält das Speichern an, bis neu geladen wird.
 const VEH = '.gp-block.veh';
-async function openWithSaves(page, wallNodes, layoutStatus, hold) {
+async function openWithSaves(page, wallNodes, layoutStatus, hold, { rev, spotAnswer } = {}) {
   const saves = { layout: [], spot: [] };
+  const data = plan({ geometry: { walls: { ...walls, nodes: wallNodes } }, spots: [spot(1, 2, 2)] });
   await open(page, {
-    '/halls/1/plan': plan({ geometry: { walls: { ...walls, nodes: wallNodes } }, spots: [spot(1, 2, 2)] }),
+    '/halls/1/plan': rev == null ? data : { ...data, hall: { ...data.hall, rev } },
     '/halls/1': async route => {
       if (route.request().method() !== 'PUT') return json(basePlan.hall)(route);
       saves.layout.push(bodyOf(route));
       if (hold) await hold;
-      return layoutStatus === 409 ? json({ error: 'layout changed', rev: 7 }, 409)(route) : json({ rev: saves.layout.length })(route);
+      return layoutStatus === 409 ? json({ error: 'layout changed', rev: 7 }, 409)(route) : json({ rev: (rev || 0) + saves.layout.length })(route);
     },
-    '/spots/1': route => { saves.spot.push(bodyOf(route)); return json({ ok: true })(route); } });
+    '/spots/1': async route => { saves.spot.push(bodyOf(route)); return (spotAnswer ? await spotAnswer(saves.spot.length) : json({ ok: true }))(route); } });
   await settle(page, VEH);
   return saves;
 }
@@ -286,6 +287,61 @@ test('Planer: ein Konflikt am Grundriss hält auch das Speichern an, das währen
   await page.waitForTimeout(2500); // deutlich länger als die Entprellung (0,8 s)
   expect(saves.layout.length).toBe(1);
   expect(saves.spot, 'kein Platz nach dem Konflikt geschrieben').toEqual([]);
+  await expect(page.locator('.gp button', { hasText: '● Speichern' })).toBeVisible();
+});
+
+// Auch der einzelne Platz hängt am Grundriss: er trägt dessen Revision mit (hall_rev), und
+// der Server lehnt ihn ab, wenn inzwischen jemand den Grundriss geändert hat.
+const stale = json({ error: 'the hall layout was changed in the meantime', code: 'layout_changed', rev: 9 }, 409);
+const still = walls.nodes.map(n => ({ x: n.x + 0.7, y: n.y + 0.7 })); // so legt das Einpassen die Wände: nichts verschiebt sich
+
+test('Planer: der Platz trägt die Revision des Grundrisses mit', async ({ page }) => {
+  const saves = await openWithSaves(page, still, 200, null, { rev: 4 });
+  await dragVehicle(page, 90);
+  await expect.poll(() => saves.spot.length).toBe(1);
+  expect(saves.spot[0].hall_rev).toBe(4);
+  expect(saves.layout).toEqual([]);
+});
+
+test('Planer: nach dem eigenen Speichern des Grundrisses trägt der Platz dessen neue Revision', async ({ page }) => {
+  // Das Einpassen verschiebt den Grundriss: er geht zuerst hinaus, der Platz danach.
+  const saves = await openWithSaves(page, walls.nodes.map(n => ({ x: n.x + 0.2, y: n.y + 0.2 })), 200, null, { rev: 4 });
+  await dragVehicle(page, 90);
+  await expect.poll(() => saves.spot.length).toBe(1);
+  expect(saves.layout.map(b => b.rev)).toEqual([4]);
+  expect(saves.spot[0].hall_rev, 'die Revision aus der Antwort auf den Grundriss').toBe(5);
+  await expect(page.locator('.gp button', { hasText: '✓ Gespeichert' })).toBeVisible();
+});
+
+test('Planer: ein Platz gegen einen überholten Grundriss hält das Speichern an', async ({ page }) => {
+  const saves = await openWithSaves(page, still, 200, null, { rev: 4, spotAnswer: () => stale });
+  await dragVehicle(page, 90);
+  await expect.poll(() => saves.spot.length).toBe(1);
+  await expect(page.locator('#toast')).toContainText('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert');
+  await expect(page.locator('.gp button', { hasText: '● Speichern' })).toBeVisible();
+  // Eine weitere Verschiebung schreibt nichts mehr (Entprellung 0,8 s).
+  await dragVehicle(page, -60);
+  await page.waitForTimeout(2500);
+  expect(saves.spot.length).toBe(1);
+  expect(saves.layout).toEqual([]);
+});
+
+test('Planer: ein eingereihter Platz geht nach dem Konflikt nicht mehr hinaus', async ({ page }) => {
+  // Zweimal „Pufferzone“ kurz nacheinander: der zweite PUT wartet hinter dem ersten.
+  // Der erste bekommt den Konflikt; der zweite darf dann nicht mehr starten.
+  let release; const held = new Promise(resolve => { release = resolve; });
+  const saves = await openWithSaves(page, still, 200, null, { rev: 4, spotAnswer: async () => { await held; return stale; } });
+  await page.locator(VEH).evaluate(n => n.scrollIntoView({ block: 'center', inline: 'center' }));
+  await page.locator(VEH).click();
+  const toggle = page.locator('.gp button', { hasText: 'Pufferzone:' });
+  await toggle.click();
+  await expect.poll(() => saves.spot.length).toBe(1);
+  await toggle.click();
+  await expect(toggle).toContainText('Pufferzone: an');
+  release();
+  await expect(page.locator('#toast')).toContainText('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert');
+  await page.waitForTimeout(2500); // deutlich länger als die Entprellung (0,8 s)
+  expect(saves.spot.length, 'nur der erste PUT ging hinaus').toBe(1);
   await expect(page.locator('.gp button', { hasText: '● Speichern' })).toBeVisible();
 });
 
