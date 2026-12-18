@@ -9997,7 +9997,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 personId: s.person_id || null, personName: s.person_name || '',
                 L: s.length_m, W: s.width_m, H: s.height_m, t: s.weight_t, needsPower: !!s.needs_power, away: !!s.away,
                 plannerSymbol: s.planner_symbol || null, photoUrl: s.photo_id ? '/api/photos/' + s.photo_id : null,
-                x: num(g.x, 1), y: num(g.y, 1), w: num(g.w, s.length_m || catFoot(s.vehicle_type)[0]), h: num(g.h, s.width_m || catFoot(s.vehicle_type)[1]), rot: num(g.rot, 0), status: g.status || 'busy', noBuf: !!g.noBuf, _dirty: false }; }),
+                x: num(g.x, 1), y: num(g.y, 1), w: num(g.w, s.length_m || catFoot(s.vehicle_type)[0]), h: num(g.h, s.width_m || catFoot(s.vehicle_type)[1]), rot: num(g.rot, 0), status: g.status || 'busy', noBuf: !!g.noBuf, _dirty: false,
+                // Stand des Platzes am Server: jeder Schreibzugriff nennt ihn (expect_version).
+                _version: s.updated_at || undefined }; }),
             palette, plannerIcons,
             storedPark: (typeof geo.park === 'number' && Number.isFinite(geo.park)) ? geo.park : null, // Ausbauplan O1
             mode: 'manage', snap: true, gridStep: 0.5, autoSnap: true, calib: false, autoArea: true, ortho: false, zoom: 1, base: null, buffer: !!asObj(geo.settings).buffer, bufferM: savedBufferM(asObj(geo.settings).bufferM), allowBlocking: false,
@@ -10336,19 +10338,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         // short debounce, so nothing is lost on navigation. The Save button is a
         // manual "save now".
         // Die Schleife hat Grenzen: sie läuft nur, solange der Planer im Dokument hängt
-        // und jemand angemeldet ist; 401/403 halten sie an (saveHalted), Serverfehler
+        // und jemand angemeldet ist; eine Ablehnung hält sie an (halted), Serverfehler
         // verlängern den Abstand exponentiell (saveFails). Sonst feuerte ein
         // verwaister Planer nach Sitzungsablauf alle 800 ms weiter — und nach erneuter
         // Anmeldung überschrieb er neuere Arbeit mit seiner alten Geometrie.
-        let saveHalted = false, saveFails = 0, detached = false;
-        // Nach einem abgelehnten Schritt, dessen Stand nur der Server kennt (ein Platz ist
-        // inzwischen ein anderer, ein Wegräumen scheiterte), hebt erst das Neuladen das
-        // Anhalten auf, nicht „Speichern“: die geänderten Plätze rechnen mit dem alten Plan.
-        let mustReload = false;
+        // halted: die Meldung, mit der das Speichern angehalten wurde, sonst null.
+        let halted = null, saveFails = 0, detached = false;
         const saveDelay = () => Math.min(800 * 2 ** saveFails, 60000);
         function scheduleSave() {
             clearTimeout(saveTimer); saveTimer = null;
-            if (detached || saveHalted || !root.isConnected || !state.user) return;
+            if (detached || halted || !root.isConnected || !state.user) return;
             saveTimer = setTimeout(() => {
                 if (!root.isConnected) { detach(); return; }
                 saveTimer = null;
@@ -10370,13 +10369,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             window.removeEventListener('hashchange', leaveH);
             const pending = saveTimer != null;
             clearTimeout(saveTimer); saveTimer = null;
-            if (pending && P.dirty && saveFails === 0 && !saveHalted && state.user) doSaveGeom(true);
+            if (pending && P.dirty && saveFails === 0 && !halted && state.user) doSaveGeom(true);
         }
         const leaveH = () => { if (!root.isConnected) detach(); };
-        // Der Planer gehört nicht mehr zur Route (verlassen oder neu aufgebaut). Sammelläufe
-        // und „Rückgängig“ fragen das vor JEDEM Request, auch nach jedem Warten: sonst
-        // schrieben sie weiter in eine Halle, die niemand mehr vor sich hat. Das letzte
-        // Speichern in detach() fragt bewusst nicht.
+        // Der Planer gehört nicht mehr zur Route (verlassen oder neu aufgebaut): dann startet
+        // kein Schreibzugriff mehr, außer dem Speichern, das detach() noch anstößt.
         const plannerLeft = () => detached || !root.isConnected;
         window.addEventListener('hashchange', leaveH);
         function doUndo() { if (P.hpos <= 0) return; P.hpos--; restore(P.hist[P.hpos]); markDirty(); P.sel = null; hideLen(); draw(); toast('Rückgängig'); }
@@ -11755,95 +11752,79 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
 
         // ---- persistence ----
         const round2 = (v) => Math.round(v * 100) / 100;
+        // Alle Schreibzugriffe des Planers gehen nacheinander hinaus (write). Ein Request
+        // entsteht erst, wenn er an der Reihe ist: er nennt den Stand, auf dem er beruht
+        // (hall_rev, expect_version), auch den, den ein eigener Request davor eben
+        // zurückgemeldet hat. So überholt sich der Planer nicht selbst, und der Server
+        // lehnt nur ab, was eine andere Stelle inzwischen geändert hat.
+        // Eine Ablehnung (409, 401, 403) hält das Speichern an (halt): danach geht nichts
+        // mehr hinaus, auch kein „Speichern“ von Hand. Erst das Neuladen hebt das auf.
+        // afterLeave: auch nach dem Verlassen schicken; nur das Speichern, das detach()
+        // noch anstößt. layout: der Request ist das Speichern des Grundrisses.
+        const SKIPPED = new Error('Speichern ist angehalten, bitte neu laden.');
+        let writeQ = Promise.resolve();
+        function write(send, { afterLeave = false, layout = false } = {}) {
+            const run = writeQ.then(() => {
+                if (halted || (!afterLeave && plannerLeft())) throw SKIPPED;
+                return send().catch((err) => { if (refused(err)) halt(err, layout); throw err; });
+            });
+            writeQ = run.catch(() => {});
+            return run;
+        }
+        const refused = (err) => !!err && (err.status === 409 || err.status === 401 || err.status === 403);
+        const LAYOUT_CONFLICT = 'Der Grundriss wurde inzwischen von einer anderen Sitzung geändert. Seite neu laden, um den aktuellen Stand zu sehen; deine letzte Änderung am Grundriss ist nicht gespeichert.';
+        const PLAN_CHANGED = 'Der Plan wurde inzwischen an anderer Stelle geändert. Speichern ist angehalten, bitte neu laden.';
+        // Den 401 hat handle() schon in die Anmeldung überführt; ein 403 heißt „keine
+        // Berechtigung“, nicht „geändert“.
+        function halt(err, layout) {
+            if (halted) return;
+            clearTimeout(saveTimer); saveTimer = null;
+            if (err.status === 409) halted = layout || (err.data && err.data.code === 'layout_changed') ? LAYOUT_CONFLICT : PLAN_CHANGED;
+            else halted = 'Grundriss nicht gespeichert: ' + (err.message || 'keine Berechtigung');
+            if (err.status !== 401) toast(halted, 'error');
+        }
+        // Meldung für einen Schreibzugriff, den jemand angestoßen hat: nicht geschickt, weil
+        // angehalten, wiederholt die Meldung dazu; eine Ablehnung hat halt() schon gemeldet.
+        function writeFailed(err, msg) {
+            if (err === SKIPPED) { if (halted && !plannerLeft()) toast(halted, 'error'); }
+            else if (!refused(err)) toast(err.message || msg, 'error');
+        }
+        const geomOf = (b) => ({ x: round2(b.x), y: round2(b.y), w: round2(b.w), h: round2(b.h), rot: Math.round(b.rot || 0), status: b.status, noBuf: b.noBuf || undefined });
+        // Bedingungen eines Löschens: derselbe Stand, dasselbe Gefährt (oder keins).
+        const spotCond = (b) => '?' + (b._version ? 'expect_version=' + encodeURIComponent(b._version) + '&' : '') + (b.vehId ? 'vehicle_id=' + encodeURIComponent(b.vehId) : 'expect_empty=1');
         function persistSpot(b) {
-            // Payload is snapshotted NOW; writes for the same spot are chained on
-            // b._wq so rapid undo/redo can't land PUTs out of order (last call wins).
-            // Persist the SPOT's own unique label (hall-unique, uq_spots_hall_label), NOT the
-            // vehicle display label — two like-named vehicles must not collide on save.
-            const label = b.spotLabel || b.label, geometry = { x: round2(b.x), y: round2(b.y), w: round2(b.w), h: round2(b.h), rot: Math.round(b.rot || 0), status: b.status, noBuf: b.noBuf || undefined };
+            // Lage und Label gelten ab jetzt. Persist the SPOT's own unique label
+            // (hall-unique, uq_spots_hall_label), NOT the vehicle display label.
+            const label = b.spotLabel || b.label, geometry = geomOf(b);
             const ver = b._ver || 0;
-            b._wq = (b._wq || Promise.resolve())
-                // Geprüft wird erst, wenn der Schreibzugriff an der Reihe ist: ist das
-                // Speichern inzwischen angehalten (Konflikt am Grundriss, 401/403), geht
-                // auch ein schon eingereihter PUT nicht mehr hinaus. hall_rev ist der
-                // Stand des Grundrisses in diesem Moment, nach einem eigenen Speichern
-                // des Grundrisses also schon der neue.
-                .then(() => spotWrite(() => api.put('/spots/' + b._id, { label, geometry, hall_rev: P.rev }), true))
+            return write(() => api.put('/spots/' + b._id, { label, geometry, hall_rev: P.rev, expect_version: b._version }), { afterLeave: true })
                 // Nur zurücksetzen, wenn seit dem Schnappschuss keine neuere Änderung kam:
                 // sonst löschte ein spät fertiger PUT die Markierung einer Bewegung, die
                 // währenddessen passierte, und der Planer meldete "Gespeichert" (WEB-03).
-                .then(() => { if ((b._ver || 0) === ver) b._dirty = false; }, (err) => {
-                    b._dirty = true; P.dirty = true;
-                    // Übersprungen, nicht gescheitert: der Platz bleibt geändert, gemeldet
-                    // ist der Grund schon.
-                    if (err === SAVE_HALTED) { renderToolbar(); return; }
-                    spotErr = err; renderToolbar();
-                    if (err.status === 401 || err.status === 403) haltSave(err);
-                    else if (isLayoutConflict(err)) layoutConflict(err);
-                    else toast(err.message || 'Speichern fehlgeschlagen', 'error');
+                .then((res) => { if (res && res.version) b._version = res.version; if ((b._ver || 0) === ver) b._dirty = false; }, (err) => {
+                    b._dirty = true; P.dirty = true; renderToolbar();
+                    if (err === SKIPPED || refused(err)) return;
+                    spotErr = err; toast(err.message || 'Speichern fehlgeschlagen', 'error');
                 });
-            return b._wq;
         }
-        // Jeder Platz-Schreibzugriff trägt hall_rev, den Stand des Grundrisses, gegen den
-        // hier geprüft wurde. Damit der Planer sich nicht selbst überholt, wartet ein
-        // Platz-Schreibzugriff ein laufendes Speichern des Grundrisses ab (danach gilt
-        // dessen neue Revision), und das Speichern des Grundrisses wartet die laufenden
-        // Platz-Schreibzugriffe ab (spotBusy). stopHalted: nicht mehr starten, wenn das
-        // Speichern angehalten ist. stopLeft: nicht mehr starten, wenn der Planer
-        // verlassen ist. Beides gilt NACH dem Warten, unmittelbar vor dem Request.
-        const SAVE_HALTED = {}, PLANNER_LEFT = {};
-        const spotBusy = new Set();
-        let layoutBusy = null;
-        async function spotWrite(send, stopHalted, stopLeft) {
-            while (layoutBusy) await layoutBusy;
-            if (stopLeft && plannerLeft()) throw PLANNER_LEFT;
-            if (stopHalted && saveHalted) throw SAVE_HALTED;
-            // Wer auf die laufenden Schreibzugriffe wartet (das Speichern des Grundrisses),
-            // sieht einen Konflikt schon als Anhalten: das geschieht hier, bevor der
-            // Schreibzugriff als erledigt gilt, nicht erst beim Aufrufer.
-            const p = send();
-            const settled = p.then(() => {}, (e) => { if (isLayoutConflict(e)) haltSave(e); });
-            spotBusy.add(settled);
-            try { return await p; } finally { spotBusy.delete(settled); }
-        }
-        // 409 layout_changed: der Grundriss ist nicht mehr der, gegen den der Platz geprüft
-        // wurde. Wie der Konflikt beim Speichern des Grundrisses: anhalten, neu laden.
-        const LAYOUT_CONFLICT = 'Der Grundriss wurde inzwischen von einer anderen Sitzung geändert. Seite neu laden, um den aktuellen Stand zu sehen; deine letzte Änderung am Grundriss ist nicht gespeichert.';
-        const isLayoutConflict = (err) => !!err && err.status === 409 && !!err.data && err.data.code === 'layout_changed';
-        // Auch dieser Stand lässt sich nur durch Neuladen auflösen: „Speichern“ hebt das
-        // Anhalten nicht auf, es bekäme denselben Konflikt.
-        function layoutConflict(err) { mustReload = true; haltSave(err); toast(LAYOUT_CONFLICT, 'error'); }
-        // 409 changed auf ein bedingtes Löschen: auf dem Platz steht inzwischen ein anderes
-        // Gefährt, er wurde verschoben, oder ein „Kurz weg“ kehrt dorthin zurück.
-        const isSpotChanged = (err) => !!err && err.status === 409 && !!err.data && err.data.code === 'changed';
-        // Der bisherige Planer ist eine Ausweichansicht. Seine Abläufe aus mehreren Requests
-        // (Anlegen, dann Verknüpfen; Löschen, dann Batch) sind bewusst keine Transaktion:
-        // lehnt der Server einen Schritt ab, hält er das Speichern an und bittet um Neuladen.
-        // Er schreibt dann nichts mehr nach, außer diesem Wegräumen des eben angelegten,
-        // noch leeren Platzes, dessen Gefährt nicht verknüpft werden konnte. Gelöscht wird
-        // nur, solange er leer und der eben angelegte ist (expect_empty, expect_version).
-        // Sonst bleibt er am Server; welcher Stand dort gilt, zeigt erst das Neuladen.
-        async function dropUnlinkedSpot(spot) {
-            const ver = typeof spot.updated_at === 'string' && spot.updated_at ? '&expect_version=' + encodeURIComponent(spot.updated_at) : '';
-            try { await api.del('/spots/' + spot.id + '?expect_empty=1' + ver); }
-            catch (e) {
-                if (plannerLeft()) return;
-                const was = saveHalted;
-                mustReload = true; haltSave(e);
-                if (!was) toast(isSpotChanged(e) ? 'Ein Stellplatz wurde inzwischen geändert. Speichern ist angehalten, bitte neu laden.'
-                    : 'Ein nicht verknüpfter Stellplatz konnte nicht entfernt werden. Speichern ist angehalten, bitte neu laden.', 'error');
-            }
+        // Länge und Breite eines platzierten Gefährts schreiben auch seinen Platz: der Server
+        // rückt dessen Stand weiter. Nennt die Antwort den neuen nicht (spot_version), geht
+        // der nächste Schreibzugriff auf den Platz ohne Bedingung hinaus, statt am eigenen
+        // Stand zu scheitern.
+        function putDims(vehId, body) {
+            return write(() => api.put('/vehicles/' + vehId + '/dimensions', body)).then((res) => {
+                const sp = P.spots.find((s) => s.vehId === vehId);
+                if (sp) sp._version = (res && res.spot_version) || undefined;
+                return res;
+            });
         }
         // Persist a resized vehicle's footprint as its real Länge×Breite via the existing
-        // dimensions endpoint (chained on b._dq so rapid resizes can't land out of order).
+        // dimensions endpoint.
         function persistDims(b) {
             if (!b.vehId) return Promise.resolve();
             const body = { length_m: round2(b.w), width_m: round2(b.h), height_m: b.H == null ? null : b.H, weight_t: b.t == null ? null : b.t };
             const pl = P.palette.find((x) => x.id === b.vehId); if (pl) { pl.length_m = body.length_m; pl.width_m = body.width_m; }
-            b._dq = (b._dq || Promise.resolve())
-                .then(() => api.put('/vehicles/' + b.vehId + '/dimensions', body))
-                .then(() => {}, (err) => { toast(err.message || 'Maße speichern fehlgeschlagen', 'error'); });
-            return b._dq;
+            return putDims(b.vehId, body).then(() => {}, (err) => writeFailed(err, 'Maße speichern fehlgeschlagen'));
         }
         function currentWalls() {
             return { nodes: P.walls.nodes.map((n) => ({ x: round2(n.x), y: round2(n.y) })), edges: P.walls.edges.map((e) => ({ a: e.a, b: e.b, kind: e.kind, thick: round2(e.thick), ops: (e.ops && e.ops.length) ? e.ops.map((o) => ({ c: round2(o.c), w: round2(o.w), kind: o.kind, side: o.side, hinge: o.hinge, frame: o.frame })) : undefined })) };
@@ -11852,40 +11833,24 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         // Höchstens EIN Speichern gleichzeitig: überlappende PUTs konnten auf langsamer
         // Leitung in falscher Reihenfolge ankommen. Ein Aufruf währenddessen merkt sich
         // nur einen Nachlauf, der nach dem laufenden startet.
-        let saveBusy = false, saveTrail = null, spotErr = null;
+        // saveRun: das laufende Speichern, sonst null.
+        let saveRun = null, saveTrail = null, spotErr = null;
         // Der Grundriss geht nur mit, wenn er sich seit dem Laden oder dem letzten Speichern
         // geändert hat (layoutSaved): wer nur ein Gefährt verschiebt, hängt nicht an der
-        // Revision des Grundrisses. park zählt nicht mit, es folgt aus dem Rest. Ein Konflikt
-        // am Grundriss hält das Speichern an, auch für die Plätze: eine Verschiebung der
-        // Zeichenfläche markiert alle Plätze als geändert, sie überschrieben sonst, was eine
-        // andere Sitzung inzwischen gespeichert hat.
+        // Revision des Grundrisses. park zählt nicht mit, es folgt aus dem Rest.
         let layoutSaved = null;
         const layoutKey = (g) => JSON.stringify({ name: P.hallName, g: Object.assign({}, g, { park: undefined }) });
         async function doSaveGeom(silent) {
-            if (!silent) {
-                if (mustReload) { toast('Speichern ist angehalten, bis die Seite neu geladen ist.', 'error'); return; }
-                saveHalted = false; // manuelles "Speichern" versucht es erneut
-            }
-            // Angehalten schreibt kein stilles Speichern mehr, egal woher es kommt (Timer,
-            // Verlassen, Nachlauf): sonst gingen nach einem Konflikt noch Plätze hinaus.
-            else if (saveHalted) return;
-            if (saveBusy) { saveTrail = { silent: !!silent && (saveTrail ? saveTrail.silent : true) }; return; }
-            saveBusy = true;
+            // Angehalten: „Speichern“ von Hand wiederholt nur die Meldung.
+            if (halted) { if (!silent) toast(halted, 'error'); return; }
+            if (saveRun) { saveTrail = { silent: !!silent && (saveTrail ? saveTrail.silent : true) }; return; }
             let ok = false;
-            try { ok = await saveGeomOnce(silent); } finally { saveBusy = false; }
+            try { ok = await (saveRun = saveGeomOnce(silent)); } finally { saveRun = null; }
             const trail = saveTrail; saveTrail = null;
             // Nach einem Fehler übernimmt der (verzögerte) Wiederholversuch; ein
             // sofortiger Nachlauf würde die Wartezeit umgehen. Auch nach detach() läuft
             // der Nachlauf genau einmal: er trägt die letzte Änderung vor dem Verlassen.
-            if (ok && trail && P.dirty && !saveHalted && state.user) doSaveGeom(trail.silent);
-        }
-        // 401/403: Auto-Speichern anhalten statt endlos zu wiederholen. Den 401 hat
-        // handle() bereits in den Logout überführt; ein 403 ohne 2FA-Grund heißt
-        // "keine Berechtigung" — das muss man sehen, auch beim stillen Speichern.
-        function haltSave(err) {
-            if (saveHalted) return;
-            saveHalted = true; clearTimeout(saveTimer); saveTimer = null;
-            if (err.status === 403 && state.user) toast('Grundriss nicht gespeichert: ' + (err.message || 'keine Berechtigung'), 'error');
+            if (ok && trail && P.dirty && !halted && state.user) doSaveGeom(trail.silent);
         }
         async function saveGeomOnce(silent) {
             P.dirty = false; renderToolbar(); // optimistic; a change during the save re-flags it
@@ -11897,25 +11862,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             try {
                 // Den Grundriss schreiben nur Bearbeiter; der Hallendienst (Ausbau 35) platziert
                 // nur Gefährte. Bisher scheiterte sein Speichern hier mit 403, bevor ein Platz
-                // geschrieben war.
+                // geschrieben war. Die Plätze danach tragen die Revision aus seiner Antwort.
                 if (canManage()) {
                     const geometry = currentGeometry(), key = layoutKey(geometry);
                     if (key !== layoutSaved) {
-                        // Platz-Schreibzugriffe warten, bis die neue Revision da ist (spotWrite);
-                        // die schon laufenden gehen vorher zu Ende, sie tragen noch die alte.
-                        let release; layoutBusy = new Promise((r) => { release = r; });
-                        try {
-                            await Promise.allSettled([...spotBusy]);
-                            // Während des Wartens angehalten (ein Platz-Schreibzugriff wurde
-                            // abgelehnt): auch der Grundriss geht nicht mehr hinaus.
-                            if (saveHalted) { P.dirty = true; renderToolbar(); return false; }
-                            const saved = await api.put('/halls/' + P.hallId, { name: P.hallName, geometry, rev: P.rev }); if (saved && typeof saved.rev === 'number') P.rev = saved.rev;
-                        } catch (err) {
-                            // Anhalten, bevor die Wartenden weiterlaufen; gemeldet wird unten.
-                            if (err.status === 409) mustReload = true;
-                            if (err.status === 401 || err.status === 403 || err.status === 409) haltSave(err);
-                            throw err;
-                        } finally { layoutBusy = null; release(); }
+                        const saved = await write(() => api.put('/halls/' + P.hallId, { name: P.hallName, geometry, rev: P.rev }), { afterLeave: true, layout: true });
+                        if (saved && typeof saved.rev === 'number') P.rev = saved.rev;
                         P.storedPark = geometry.park;
                         layoutSaved = key; wrote = true;
                     }
@@ -11928,14 +11880,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                     if (!validVeh(b, b._id)) { b._invalid = true; heldInvalid++; continue; }
                     b._invalid = false;
                     await persistSpot(b);
-                    // Angehalten (etwa 409 layout_changed auf diesen Platz): die übrigen
-                    // Plätze gehen nicht mehr hinaus und bleiben geändert.
-                    if (saveHalted) break;
+                    if (halted) break;
                     wrote = true;
                 }
-                if (saveHalted) { P.dirty = true; renderToolbar(); return false; }
+                if (halted) { P.dirty = true; renderToolbar(); return false; }
                 // A failed spot write re-flags P.dirty (persistSpot); reschedule instead of
-                // falsely reporting success — with backoff, unless it halted the loop.
+                // falsely reporting success — with backoff.
                 if (spotErr) { saveFails = Math.min(saveFails + 1, 7); scheduleSave(); return false; }
                 saveFails = 0;
                 if (P.dirty) scheduleSave();
@@ -11944,14 +11894,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 return true;
             } catch (err) {
                 P.dirty = true; renderToolbar();
+                // Angehalten oder abgelehnt (halt() hat es gemeldet): kein neuer Versuch.
+                if (err === SKIPPED || refused(err)) return false;
                 // A 400 means the geometry is rejected as-is (almost always: too large — a
                 // heavy Bauplan underlay). Retrying can't help, so surface it even on the
                 // silent auto-save path and DON'T reschedule an endless failing loop.
                 if (err.status === 400) { toast('Grundriss zu groß zum Speichern — Bauplan verkleinern/entfernen', 'error'); return false; }
-                if (err.status === 401 || err.status === 403) { haltSave(err); return false; }
-                // 409: jemand anderes hat den Grundriss inzwischen gespeichert. Nicht darüber
-                // schreiben und nicht wiederholen; der Stand muss neu geladen werden.
-                if (err.status === 409) { layoutConflict(err); return false; }
                 if (!silent) toast(err.message || 'Speichern fehlgeschlagen', 'error');
                 // Server-/Netzfehler: exponentiell länger warten (0,8 s … 60 s).
                 saveFails = Math.min(saveFails + 1, 7);
@@ -11975,7 +11923,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 fields: vf.map(([n, lab, key]) => ({ name: n, label: lab, type: 'number', step: '0.1', value: veh[key] != null ? veh[key] : '' })),
                 save: async (f) => {
                     const body = {}; vf.forEach(([n]) => { const v = f[n]; body[n] = (v === '' || v == null) ? null : Number(v); });
-                    await api.put('/vehicles/' + veh.id + '/dimensions', body);
+                    await putDims(veh.id, body);
                     const sp = P.spots.find((s) => s.vehId === veh.id);
                     if (sp) {
                         sp.L = body.length_m; sp.W = body.width_m; sp.H = body.height_m; sp.t = body.weight_t;
@@ -12077,10 +12025,6 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             const scopeNote = includeUnassigned ? ' inkl. „Nicht platziert"' : ' (nur platzierte)';
             const msg = (spots.length + pals.length) + ' Gefährte anordnen' + scopeNote + ' (größte zuerst, mit Drehung, Abstand ' + pad.toFixed(2).replace('.', ',') + ' m' + routeNote + '). Was nicht kollisionsfrei passt, landet in „Nicht platziert".';
             if (!(await confirmDialog('Auto-Anordnen', msg, 'Anordnen'))) return;
-            if (plannerLeft()) return; // während der Frage weitergegangen: nichts anfassen
-            // Während die Frage offen war, kann das Speichern angehalten worden sein
-            // (Konflikt am Grundriss): dann ordnet nichts mehr gegen den alten Stand an.
-            if (saveHalted) { toast('Speichern ist angehalten. Seite neu laden, dann erneut anordnen.', 'error'); return; }
             // HARD obstacles (no-park): walls, columns/Stützen, Fahrstraße, Wartung, Notausgang AND every
             // door swing zone (Türanschlag). Only the Stellfläche (kind 'stell') is a parkable marking.
             // These are building infrastructure — allowBlocking only ever permits blocking another
@@ -12104,113 +12048,45 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             const res = PG.packRects(items.map((it) => ({ id: it.key, w: it.w, h: it.h })), baseObs, bb, P.floor, opts);
             const by = new Map(res.placements.map((p) => [p.id, p]));
 
-            let arranged = 0, staged = 0, unassigned = 0, errs = 0;
-            // persistSpot returns the spot's write-queue promise. Collect them: fire-and-forget
-            // let the run "finish" with its PUTs still in flight, which cleared arrangeBusy
-            // early (so a second Auto-Arrange could re-snapshot P.spots mid-write — exactly what
-            // the guard exists to prevent) and reported the summary before anything was saved.
-            const writes = [];
-            // Geometrie-Schreibzugriffe SAMMELN statt je Platz einen PUT zu feuern: der
-            // Batch-Endpunkt wendet alle in EINER Transaktion an (alles-oder-nichts).
-            // Fünfzig Gefährte hießen vorher fünfzig Requests, und ein Abbruch in der
-            // Mitte hinterließ eine halb angeordnete Halle (Hundert 74).
-            const batch = [];
-            // Lehnt der Server ein Löschen ab, weil der Platz inzwischen ein anderer ist, gilt
-            // die ganze Anordnung nicht mehr (sie rechnete ohne ihn): Speichern hält an.
-            let spotChanged = false;
+            // Die Anordnung geht als EIN Request hinaus (Hundert 74): der Server nimmt aus dem
+            // Plan, was keinen Platz fand, verschiebt den Rest und legt die neuen Plätze an,
+            // alles oder nichts, und jeden nur, solange er noch der ist, den der Planer kennt.
+            // Der Plan hier ändert sich erst mit der Antwort.
+            const moved = [], removed = [], placed = [];
             for (const it of items) {
-                // Angehalten mitten im Lauf (409 layout_changed, 401/403) oder Planer
-                // verlassen: kein weiterer Schreibzugriff, auch kein Löschen. Der Rest
-                // bleibt, wie er war.
-                if (saveHalted || plannerLeft()) { errs++; break; }
-                const pl = by.get(it.key);
-                if (it.spot) {
-                    const b = it.spot;
-                    if (pl && pl.ok) { b.x = pl.x; b.y = pl.y; b.rot = pl.rot; b._invalid = false; dirtySpot(b); batch.push(b); arranged++; }
-                    else { // no collision-free spot → delete the placement, vehicle returns to staging
-                        // Auch das Löschen hängt am Grundriss (hall_rev): es räumt Platz für eine
-                        // Anordnung, die der Server bei geändertem Grundriss ablehnt. Über
-                        // spotWrite, damit es ein laufendes Speichern des Grundrisses abwartet
-                        // und danach weder angehalten noch verlassen startet.
-                        // vehicle_id oder expect_empty: steht inzwischen ein anderes Gefährt auf
-                        // dem Platz, nimmt der Lauf nicht dieses aus dem Plan.
-                        try { await spotWrite(() => api.del('/spots/' + b._id + '?hall_rev=' + encodeURIComponent(P.rev) + (b.vehId ? '&vehicle_id=' + encodeURIComponent(b.vehId) : '&expect_empty=1')), true, true); P.spots = P.spots.filter((x) => x !== b);
-                            if (b.vehId) P.palette.push({ id: b.vehId, label: b.label, type: b.type, person_id: b.personId, person_name: b.personName, length_m: b.L, width_m: b.W, height_m: b.H, weight_t: b.t });
-                            unassigned++; }
-                        catch (e) {
-                            // Nicht geschickt oder wegen des Grundrisses abgelehnt: der Lauf endet
-                            // hier, vor jedem weiteren Request. Das Gefährt steht unverändert.
-                            if (e === SAVE_HALTED || e === PLANNER_LEFT) { errs++; break; }
-                            if (isLayoutConflict(e)) { errs++; layoutConflict(e); break; }
-                            // Der Platz bleibt (anderes Gefährt, verschoben oder ein „Kurz weg“
-                            // kehrt dorthin zurück), die übrigen waren aber ohne ihn gepackt:
-                            // der Lauf endet vor jedem weiteren Request, ohne Batch, und das
-                            // Speichern hält an. Was am Server gilt, zeigt das Neuladen.
-                            if (isSpotChanged(e)) { errs++; spotChanged = true; mustReload = true; haltSave(e); break; }
-                            // The delete failed, so this vehicle stays on the plan at its OLD position —
-                            // but the pack was computed WITHOUT it, so its neighbours may already have
-                            // been moved onto that space. Leaving it flagged valid would show an overlap
-                            // the feature promises never to produce, so mark it blocked (⚠ blockiert,
-                            // red outline) and let the user resolve it.
-                            b._invalid = true; dirtySpot(b); errs++;
-                        }
-                    }
-                } else if (pl && pl.ok) { // staging vehicle that fits → create its spot
-                    const p = it.pal;
-                    try {
-                        const spot = await spotWrite(() => api.post('/halls/' + P.hallId + '/spots', { label: (p.label + ' #' + p.id).slice(0, 90), geometry: { x: round2(pl.x), y: round2(pl.y), w: round2(it.f.w), h: round2(it.f.h), rot: pl.rot || 0, status: 'busy' }, hall_rev: P.rev }), true, true);
-                        // Inzwischen verlassen oder angehalten (die Antwort aufs Anlegen kam nach
-                        // einem Konflikt an anderer Stelle): nicht mehr verknüpfen, den eben
-                        // angelegten Platz aber wie bei einem Fehler wieder wegräumen. Das
-                        // Verknüpfen prüft den Grundriss am Server nicht, darum hier.
-                        try { await spotWrite(() => api.put('/spots/' + spot.id + '/vehicle', { vehicle_id: p.id }), true, true); }
-                        catch (linkErr) { await dropUnlinkedSpot(spot); throw linkErr; }
-                        P.spots.push({ _id: spot.id, kind: 'veh', label: p.label, spotLabel: spot.label, type: p.type || '', vehId: p.id, personId: p.person_id || null, personName: p.person_name || '', L: p.length_m, W: p.width_m, H: p.height_m, t: p.weight_t, x: pl.x, y: pl.y, w: it.f.w, h: it.f.h, rot: pl.rot || 0, status: 'busy', _dirty: false });
-                        P.palette = P.palette.filter((x) => x.id !== p.id); staged++;
-                    } catch (err) { // keep in staging on failure
-                        errs++;
-                        // Angehalten oder verlassen: der Lauf endet hier (einmal gezählt).
-                        if (err === SAVE_HALTED || err === PLANNER_LEFT) break;
-                        if (isLayoutConflict(err)) layoutConflict(err);
-                    }
-                } // else: staging vehicle with no room → stays in staging
-            }
-
-            if (batch.length && !spotChanged) {
-                try {
-                    const vers = batch.map((b) => b._ver || 0);
-                    await spotWrite(() => api.put('/halls/' + P.hallId + '/spots/geometry', {
-                        spots: batch.map((b) => ({ id: b._id, geometry: { x: round2(b.x), y: round2(b.y), w: round2(b.w), h: round2(b.h), rot: Math.round(b.rot || 0), status: b.status, noBuf: b.noBuf || undefined } })),
-                        hall_rev: P.rev,
-                    }), true, true);
-                    batch.forEach((b, i) => { if ((b._ver || 0) === vers[i]) b._dirty = false; });
-                } catch (err) {
-                    // Alles-oder-nichts: der Server hat NICHTS übernommen. Die Plätze bleiben
-                    // dirty, der Zustand auf dem Schirm ist der gewollte — erneut speichern
-                    // wiederholt genau diesen Batch.
-                    batch.forEach((b) => { b._dirty = true; });
-                    P.dirty = true; errs++;
-                    // Angehalten oder verlassen: gar nicht erst geschickt. Den Grund fürs
-                    // Anhalten hat der Benutzer schon, das Verlassen meldet der Lauf unten.
-                    if (err === SAVE_HALTED || err === PLANNER_LEFT) { /* bleibt geändert */ }
-                    else if (isLayoutConflict(err)) layoutConflict(err);
-                    else toast(err.message || 'Anordnung speichern fehlgeschlagen', 'error');
-                }
-            }
-            // Wait for every remaining PUT before the run reports done. allSettled, not all:
-            // persistSpot already handles its own rejection (it re-flags _dirty and toasts),
-            // so a failed write must not abort the remaining bookkeeping here.
-            await Promise.allSettled(writes);
-            // Verlassen mitten im Lauf: der Server hat nur einen Teil. Kein Zeichnen und kein
-            // Speichern mehr für einen Planer, der nicht mehr da ist, aber ein Hinweis.
-            if (plannerLeft()) { toast('Auto-Anordnen abgebrochen, weil die Ansicht verlassen wurde. Bitte den Plan prüfen.', 'warn'); return; }
+                const pl = by.get(it.key), fits = !!(pl && pl.ok);
+                if (it.spot && fits) moved.push({ b: it.spot, x: pl.x, y: pl.y, rot: pl.rot });
+                else if (it.spot) removed.push(it.spot); // no collision-free spot → vehicle returns to staging
+                else if (fits) placed.push({ p: it.pal, g: { x: round2(pl.x), y: round2(pl.y), w: round2(it.f.w), h: round2(it.f.h), rot: pl.rot || 0, status: 'busy' } });
+            } // a staging vehicle with no room stays in staging
+            let vers = [], ans = {};
+            try {
+                if (moved.length || removed.length || placed.length) ans = await write(() => {
+                    vers = moved.map((m) => [m.b._ver || 0, m.b.x, m.b.y, m.b.rot]);
+                    return api.put('/halls/' + P.hallId + '/spots/geometry', { hall_rev: P.rev,
+                        spots: moved.map((m) => ({ id: m.b._id, geometry: geomOf({ ...m.b, x: m.x, y: m.y, rot: m.rot }), expect_version: m.b._version })),
+                        remove: removed.map((b) => ({ id: b._id, vehicle_id: b.vehId || undefined, expect_empty: b.vehId ? undefined : true, expect_version: b._version })),
+                        place: placed.map((q) => ({ vehicle_id: q.p.id, geometry: q.g })) });
+                });
+            } catch (err) { writeFailed(err, 'Anordnung speichern fehlgeschlagen'); return; }
+            if (plannerLeft()) return;
+            const versions = (ans && ans.versions) || {};
+            moved.forEach((m, i) => {
+                const b = m.b, [ver, x, y, rot] = vers[i];
+                if (versions[b._id]) b._version = versions[b._id];
+                // Während des Requests von Hand verschoben: diese Lage gilt und geht mit dem
+                // nächsten Speichern hinaus. Jede Änderung währenddessen bleibt zu speichern.
+                if (b.x === x && b.y === y && b.rot === rot) { b.x = m.x; b.y = m.y; b.rot = m.rot; b._invalid = false; }
+                if ((b._ver || 0) === ver) b._dirty = false;
+            });
+            P.spots = P.spots.filter((x) => !removed.includes(x));
+            removed.forEach((b) => { if (b.vehId) P.palette.push(palOf(b)); if (P.sel === b._id) P.sel = null; });
+            ((ans && ans.placed) || []).forEach((r) => { const q = placed.find((x) => x.p.id === r.vehicle_id); if (q) addPlaced(q.p, r, q.g); });
             markDirty(); pushUndo(); draw(); renderRail();
-            if (spotChanged) { toast('Auto-Anordnen abgebrochen: ein Stellplatz wurde inzwischen geändert. Bitte neu laden.', 'error'); return; }
-            const parts = [(arranged + staged) + ' angeordnet'];
-            const inQueue = unassigned + (pals.length - staged);
+            const parts = [(moved.length + placed.length) + ' angeordnet'];
+            const inQueue = removed.length + (pals.length - placed.length);
             if (inQueue) parts.push(inQueue + ' → „Nicht platziert" (kein Platz)');
-            if (errs) parts.push(errs + ' Fehler');
-            toast(parts.join(' · ') + (pad > 0 ? ' · Abstand ' + pad.toFixed(2).replace('.', ',') + ' m' : ''), (inQueue || errs) ? 'warn' : 'ok');
+            toast(parts.join(' · ') + (pad > 0 ? ' · Abstand ' + pad.toFixed(2).replace('.', ',') + ' m' : ''), inQueue ? 'warn' : 'ok');
         }
         function renderManageRail() {
             rail.append(hallSwitchCard(false));
@@ -12291,7 +12167,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 fit.append(line('Gewicht ' + (b.t != null ? b.t.toFixed(2).replace('.', ',') : '?') + ' ≤ ' + P.load.toFixed(1) + ' t', weightOK(b)));
                 el0.append(fit);
                 // Per-vehicle buffer opt-out (only meaningful while global buffer is on).
-                el0.append(el('button', { class: 'btn btn-ghost btn-sm btn-block', style: 'margin:.15rem 0 .35rem' + (b.noBuf ? '' : ';border-color:var(--gpteal2);color:var(--gpteal2)'), onclick: () => { b.noBuf = !b.noBuf; dirtySpot(b); markDirty(); pushUndo(); if (!saveHalted) persistSpot(b); draw(); } }, el('span', {}, icon('shield', 15), b.noBuf ? ' Pufferzone: aus' : ' Pufferzone: an')));
+                el0.append(el('button', { class: 'btn btn-ghost btn-sm btn-block', style: 'margin:.15rem 0 .35rem' + (b.noBuf ? '' : ';border-color:var(--gpteal2);color:var(--gpteal2)'), onclick: () => { b.noBuf = !b.noBuf; dirtySpot(b); markDirty(); pushUndo(); persistSpot(b); draw(); } }, el('span', {}, icon('shield', 15), b.noBuf ? ' Pufferzone: aus' : ' Pufferzone: an')));
                 // Planer-Darstellung: Ladebedarf + Symbol pro Fahrzeug — direkt hier (im Sync
                 // mit dem Fahrzeug-Formular, da dieselben Fahrzeug-Spalten geschrieben werden).
                 if (b.vehId) {
@@ -12476,11 +12352,18 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         }
         function removeExcl(b) { P.excl = P.excl.filter((x) => x !== b); if (P.sel === b.id) P.sel = null; commitGeom('Fläche entfernt'); }
 
+        // Ein Gefährt aus dem Plan zurück nach „Nicht platziert“.
+        const palOf = (b) => ({ id: b.vehId, label: b.label, type: b.type, person_id: b.personId, person_name: b.personName, length_m: b.L, width_m: b.W, height_m: b.H, weight_t: b.t });
+        // Gelöscht wird nur, solange auf dem Platz noch steht, was der Planer zeigt.
+        async function dropSpot(b) {
+            await write(() => api.del('/spots/' + b._id + spotCond(b)));
+            P.spots = P.spots.filter((x) => x !== b);
+            if (b.vehId) P.palette.push(palOf(b));
+            if (P.sel === b._id) P.sel = null;
+        }
         async function removeSpot(b) {
-            try { await api.del('/spots/' + b._id); P.spots = P.spots.filter((x) => x !== b);
-                const pv = { id: b.vehId, label: b.label, type: b.type, person_id: b.personId, person_name: b.personName, length_m: b.L, width_m: b.W, height_m: b.H, weight_t: b.t };
-                if (b.vehId) P.palette.push(pv);
-                if (P.sel === b._id) P.sel = null; draw();
+            try { await dropSpot(b); draw();
+                const pv = palOf(b);
                 // „Entfernen“ fragte nicht nach und ließ sich nicht zurücknehmen. Rückgängig legt
                 // das Gefährt an dieselbe Stelle zurück (gleiche Lage, gleicher Status).
                 // b steht nicht mehr in P.spots: verschiebt „Passen“ inzwischen den Ursprung,
@@ -12495,7 +12378,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                     if (nb && b.status !== 'busy') { nb.status = b.status; dirtySpot(nb); markDirty(); draw(); }
                 }, 7000);
                 else toast('Platz entfernt'); }
-            catch (err) { toast(err.message || 'Entfernen fehlgeschlagen', 'error'); }
+            catch (err) { writeFailed(err, 'Entfernen fehlgeschlagen'); }
         }
 
         // ---- mode / maximize ----
@@ -12735,7 +12618,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 if (vehs.length) {
                     // Count failures and report the REAL result after the API calls — don't claim
                     // every vehicle was removed when some api.del() rejected.
-                    (async () => { let ok = 0, fail = 0; for (const v of vehs) { try { await api.del('/spots/' + v._id); P.spots = P.spots.filter((x) => x !== v); if (v.vehId) P.palette.push({ id: v.vehId, label: v.label, type: v.type, person_id: v.personId, person_name: v.personName, length_m: v.L, width_m: v.W, height_m: v.H, weight_t: v.t }); if (P.sel === v._id) P.sel = null; ok++; } catch (er) { fail++; } } draw(); toast(fail ? ok + ' entfernt · ' + fail + ' fehlgeschlagen' : ok + ' entfernt', fail ? 'warn' : 'ok'); })();
+                    // Angehalten oder abgelehnt: hier endet es, die Meldung dazu steht schon da.
+                    (async () => { let ok = 0, fail = 0; for (const v of vehs) { try { await dropSpot(v); ok++; } catch (er) { if (er === SKIPPED || refused(er)) { writeFailed(er); break; } fail++; } } draw(); if (!halted) toast(fail ? ok + ' entfernt · ' + fail + ' fehlgeschlagen' : ok + ' entfernt', fail ? 'warn' : 'ok'); })();
                 } else { draw(); toast(excls.length + ' entfernt', 'ok'); }
                 return;
             }
@@ -12935,37 +12819,31 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             const rot = pc.rot || 0, cand = { kind: 'veh', x: pc.x, y: pc.y, w: pc.w, h: pc.h, rot, noBuf: !!pc.noBuf };
             if (!inside(cand)) { toast('Außerhalb der Hallenfläche — bleibt in „Nicht platziert"', 'warn'); return false; }
             if (collide(cand, null)) { toast('Kein Platz frei hier — bleibt in „Nicht platziert“ · „Auto-Anordnen“ packt es automatisch', 'warn'); return false; }
+            // Ein laufendes und ein noch anstehendes Speichern gehen vorher hinaus: der Server
+            // prüft die Stelle gegen seine Plätze, die sollen die sein, die hier zu sehen sind.
+            if (saveRun) await saveRun;
+            if (P.dirty) await doSaveGeom(true);
             try {
-                const geom = { x: round2(pc.x), y: round2(pc.y), w: round2(pc.w), h: round2(pc.h), rot, status: 'busy', noBuf: pc.noBuf || undefined };
-                // Hall-unique persisted spot label (uq_spots_hall_label) — suffix the vehicle id
-                // so two like-named Gefährte don't collide; p.label stays the display label.
-                const spotLabel = (p.label + ' #' + p.id).slice(0, 90);
-                // Hat das Warten auf den Grundriss das Speichern angehalten oder ist der Planer
-                // inzwischen verlassen (etwa „Rückgängig“ kurz vor dem Weitergehen), geht
-                // nichts mehr hinaus.
-                const spot = await spotWrite(() => api.post('/halls/' + P.hallId + '/spots', { label: spotLabel, geometry: geom, hall_rev: P.rev }), true, true);
-                // Two-step: the placement footprint then its 1:1 vehicle link. If the
-                // link fails, roll the just-created spot back so no orphan lingers.
-                // Verlassen oder inzwischen angehalten zählt wie ein Fehler: nicht
-                // verknüpfen (das Verknüpfen prüft den Grundriss nicht), den Platz wegräumen.
-                try { await spotWrite(() => api.put('/spots/' + spot.id + '/vehicle', { vehicle_id: p.id }), true, true); }
-                catch (linkErr) { await dropUnlinkedSpot(spot); throw linkErr; }
-                P.spots.push({ _id: spot.id, kind: 'veh', label: p.label, spotLabel: spot.label || spotLabel, type: p.type || '', vehId: p.id, personId: p.person_id || null, personName: p.person_name || '', L: p.length_m, W: p.width_m, H: p.height_m, t: p.weight_t, needsPower: !!p.needs_power, x: pc.x, y: pc.y, w: pc.w, h: pc.h, rot, status: 'busy', noBuf: !!pc.noBuf, _dirty: false });
-                P.palette = P.palette.filter((x) => x.id !== p.id); P.sel = spot.id;
-                const nb = P.spots[P.spots.length - 1];
+                const g = { x: round2(pc.x), y: round2(pc.y), w: round2(pc.w), h: round2(pc.h), rot, status: 'busy', noBuf: pc.noBuf || undefined };
+                // Anlegen und Verknüpfen in einem Request; das Label wählt der Server.
+                const r = await write(() => api.post('/halls/' + P.hallId + '/placements', { vehicle_id: p.id, geometry: g, hall_rev: P.rev }));
+                const nb = addPlaced(p, r, g);
+                P.sel = nb._id;
                 if ((nb.H != null && nb.H > P.tor) || (nb.t != null && nb.t > P.load)) toast('⚠ ' + p.label + ' platziert · Höhe/Gewicht', 'warn'); else toast('✓ ' + p.label + ' platziert', 'ok');
                 if (armed && armed.p.id === p.id) armed = null;
                 draw();
                 return true;
-            } catch (err) { placeFailed(err, p); return false; }
+            } catch (err) { writeFailed(err, 'Platzieren fehlgeschlagen'); return false; }
         }
-        // SAVE_HALTED: nicht geschickt, die Meldung zum Konflikt steht schon da und bleibt.
-        function placeFailed(err, p) {
-            // Angehalten (auch durch ein gescheitertes Wegräumen): dessen Meldung bleibt stehen.
-            if (err === SAVE_HALTED || mustReload) return;
-            if (err === PLANNER_LEFT) toast((p.label || 'Gefährt') + ' wurde nicht platziert, weil die Ansicht verlassen wurde', 'warn');
-            else if (isLayoutConflict(err)) layoutConflict(err);
-            else toast(err.message || 'Platzieren fehlgeschlagen', 'error');
+        // Ein platziertes Gefährt aus „Nicht platziert“ in den Plan, wie der Server es angelegt
+        // hat (r: id, label, version).
+        function addPlaced(p, r, g) {
+            const sp = { _id: r.id, kind: 'veh', label: p.label, spotLabel: r.label, type: p.type || '', vehId: p.id, personId: p.person_id || null, personName: p.person_name || '',
+                L: p.length_m, W: p.width_m, H: p.height_m, t: p.weight_t, needsPower: !!p.needs_power,
+                x: g.x, y: g.y, w: g.w, h: g.h, rot: g.rot || 0, status: 'busy', noBuf: !!g.noBuf, _dirty: false, _version: r.version || undefined };
+            P.spots.push(sp);
+            P.palette = P.palette.filter((x) => x.id !== p.id);
+            return sp;
         }
         // Erster gültiger Platz für ein Gefährt dieser Größe, zeilenweise von links oben
         // im Raster der gewählten Schrittweite (½ m, wenn frei). Nur ein Vorschlag: der
@@ -13032,22 +12910,22 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             if (!sp || sp.vehId) { toast('Der Platz ist inzwischen belegt', 'warn'); return false; }
             try {
                 const geometry = { x: sg.x, y: sg.y, w: round2(sg.w), h: round2(sg.h), rot: sg.rot || 0, status: 'busy', noBuf: sp.noBuf || undefined };
-                await spotWrite(() => api.put('/spots/' + sp._id, { label: sp.spotLabel || sp.label, geometry, hall_rev: P.rev }), true, true);
-                // Inzwischen angehalten oder verlassen: nicht mehr verknüpfen. Die Maße des
-                // Platzes hier sind noch die alten (sie ändern sich erst unten), am Server
-                // steht schon der neue Zuschnitt: der Platz gilt als geändert, das nächste
-                // Speichern von Hand schreibt den alten Zuschnitt zurück.
-                try { await spotWrite(() => api.put('/spots/' + sp._id + '/vehicle', { vehicle_id: p.id }), true, true); }
-                catch (linkErr) { if (linkErr === SAVE_HALTED) { dirtySpot(sp); P.dirty = true; renderToolbar(); } throw linkErr; }
+                // Erst der Zuschnitt, dann das Verknüpfen, beide nur auf dem Stand, den der
+                // Planer kennt. Der Zuschnitt gilt hier, sobald der Server ihn hat: scheitert
+                // danach das Verknüpfen, steht hier wie dort der leere, zugeschnittene Platz.
+                const cut = await write(() => api.put('/spots/' + sp._id, { label: sp.spotLabel || sp.label, geometry, hall_rev: P.rev, expect_version: sp._version }));
+                Object.assign(sp, { x: geometry.x, y: geometry.y, w: sg.w, h: sg.h, rot: geometry.rot, status: 'busy' });
+                if (cut && cut.version) sp._version = cut.version;
+                const link = await write(() => api.put('/spots/' + sp._id + '/vehicle', { vehicle_id: p.id, hall_rev: P.rev, expect_version: sp._version, expect_empty: true }));
                 Object.assign(sp, { label: p.label, type: p.type || '', vehId: p.id, personId: p.person_id || null, personName: p.person_name || '',
-                    L: p.length_m, W: p.width_m, H: p.height_m, t: p.weight_t, needsPower: !!p.needs_power,
-                    x: geometry.x, y: geometry.y, w: sg.w, h: sg.h, rot: geometry.rot, status: 'busy', _dirty: false });
+                    L: p.length_m, W: p.width_m, H: p.height_m, t: p.weight_t, needsPower: !!p.needs_power, _dirty: false });
+                if (link && link.version) sp._version = link.version;
                 P.palette = P.palette.filter((x) => x.id !== p.id); P.sel = sp._id;
                 toast('✓ ' + p.label + (p.prev_from_copy ? ' steht wieder auf dem Platz vom Vorjahr' : ' steht wieder auf seinem bisherigen Platz'), 'ok');
                 if (armed && armed.p.id === p.id) armed = null;
                 draw();
                 return true;
-            } catch (err) { placeFailed(err, p); return false; }
+            } catch (err) { writeFailed(err, 'Platzieren fehlgeschlagen'); draw(); return false; }
         }
         function suggestFor(p) {
             const prev = prevSpotSuggestion(p);

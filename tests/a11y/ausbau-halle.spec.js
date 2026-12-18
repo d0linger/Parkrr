@@ -133,8 +133,7 @@ test('Planer: Platz vorschlagen legt das Gefährt mit Ladebedarf in die Stromzon
   await mockUI(page, { role: 'admin', overrides: { ...overrides,
     '/vehicles/unassigned': unassigned,
     '/halls/1/plan': { ...overrides['/halls/1/plan'], hall: { ...hall, geometry: { ...hall.geometry, excl: [zone] } } },
-    '/halls/1/spots': route => { posted = bodyOf(route); return json({ id: 50, label: posted.label }, 201)(route); },
-    '/spots/50/vehicle': json({ ok: true }) } });
+    '/halls/1/placements': route => { posted = bodyOf(route); return json({ id: 50, label: 'Demo #2', version: 'v50' }, 201)(route); } } });
   await open(page, 'hall/1');
   const pick = page.locator('.gp-vehc', { hasText: unassigned[0].label }).locator('.gp-vpick');
   await pick.press('Enter');

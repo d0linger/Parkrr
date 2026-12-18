@@ -90,8 +90,8 @@ test('Platz vorschlagen: der Vorjahresplatz kommt zuerst, ein Tipp legt das Gef�
   const unassigned = overrides['/vehicles/unassigned'].map((v, i) => i === 0 ? { ...v, prev_spot_id: 3, prev_hall_id: 1, prev_spot_label: 'Wohnmobil Huber #2', prev_from_copy: true } : v);
   await mockUI(page, { role: 'admin', overrides: { ...overrides,
     '/vehicles/unassigned': unassigned,
-    '/halls/1/plan': { ...plan, spots: [...plan.spots, { id: 3, label: 'Wohnmobil Huber #2', geometry: { x: 7.5, y: 5, w: 6, h: 2.4, rot: 0 } }] },
-    '/spots/3': route => { calls.push(['spot', bodyOf(route)]); return json({ id: 3 })(route); },
+    '/halls/1/plan': { ...plan, spots: [...plan.spots, { id: 3, label: 'Wohnmobil Huber #2', updated_at: 'v3', geometry: { x: 7.5, y: 5, w: 6, h: 2.4, rot: 0 } }] },
+    '/spots/3': route => { calls.push(['spot', bodyOf(route)]); return json({ id: 3, version: 'v3-zugeschnitten' })(route); },
     '/spots/3/vehicle': route => { calls.push(['vehicle', bodyOf(route)]); return json({ ok: true })(route); } } });
   await open(page, 'hall/1');
   const pick = page.locator('.gp-vehc', { hasText: unassigned[0].label }).locator('.gp-vpick');
@@ -102,8 +102,10 @@ test('Platz vorschlagen: der Vorjahresplatz kommt zuerst, ein Tipp legt das Gef�
   await expect(first).toHaveAccessibleName('Vorschlag 1 übernehmen: Vorjahresplatz');
   await first.click();
   await expect.poll(() => calls).toEqual([
-    ['spot', { label: 'Wohnmobil Huber #2', geometry: { x: 7.5, y: 5, w: 6, h: 2.4, rot: 0, status: 'busy' }, hall_rev: 0 }],
-    ['vehicle', { vehicle_id: unassigned[0].id }]]);
+    // Zuschnitt und Verknüpfen nennen den Stand, auf dem sie beruhen; das Verknüpfen den,
+    // den der Zuschnitt zurückgemeldet hat.
+    ['spot', { label: 'Wohnmobil Huber #2', geometry: { x: 7.5, y: 5, w: 6, h: 2.4, rot: 0, status: 'busy' }, hall_rev: 0, expect_version: 'v3' }],
+    ['vehicle', { vehicle_id: unassigned[0].id, hall_rev: 0, expect_version: 'v3-zugeschnitten', expect_empty: true }]]);
   await expect(page.getByText('steht wieder auf dem Platz vom Vorjahr')).toBeVisible();
 });
 

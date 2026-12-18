@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -122,11 +123,71 @@ func lockHallPlacements(ctx context.Context, tx pgx.Tx, hallID int64) (rev int, 
 // one that stands now: a wall published since may cut the position off. Without
 // hallRev (a client that does not send it) nothing is compared.
 func layoutMoved(w http.ResponseWriter, hallRev *int, rev int) bool {
-	if hallRev == nil || *hallRev == rev {
+	c := layoutConflict(hallRev, rev)
+	if c == nil {
 		return false
 	}
-	writeJSON(w, http.StatusConflict, map[string]any{"error": "the hall layout was changed in the meantime", "code": "layout_changed", "rev": rev})
+	c.write(w)
 	return true
+}
+
+// layoutConflict is layoutMoved for a step inside a larger write: nil when the
+// client named no revision or the one that stands.
+func layoutConflict(hallRev *int, rev int) *spotConflict {
+	if hallRev == nil || *hallRev == rev {
+		return nil
+	}
+	return &spotConflict{status: http.StatusConflict, code: "layout_changed", msg: "the hall layout was changed in the meantime", rev: &rev}
+}
+
+// spotConflict is a refused step of a spot write: a precondition the client
+// sent no longer holds, or the thing it names is gone. Steps that run inside a
+// larger transaction return it as their error, so the caller can roll back and
+// answer for the entry that failed (field and fieldID, e.g. "id" or
+// "vehicle_id").
+type spotConflict struct {
+	status  int
+	code    string // machine code; empty for a plain error answer
+	msg     string
+	rev     *int // the hall's layout revision, for layout_changed
+	field   string
+	fieldID int64
+}
+
+func (c *spotConflict) Error() string { return c.msg }
+
+// naming returns the conflict with the batch entry it belongs to.
+func (c *spotConflict) naming(field string, id int64) *spotConflict {
+	n := *c
+	n.field, n.fieldID = field, id
+	return &n
+}
+
+// write answers the conflict: {"error", "code"?, "rev"?, <field>?}.
+func (c *spotConflict) write(w http.ResponseWriter) {
+	body := map[string]any{"error": c.msg}
+	if c.code != "" {
+		body["code"] = c.code
+	}
+	if c.rev != nil {
+		body["rev"] = *c.rev
+	}
+	if c.field != "" {
+		body[c.field] = c.fieldID
+	}
+	writeJSON(w, c.status, body)
+}
+
+// changedConflict: the spot is no longer the one the client saw.
+func changedConflict(msg string) *spotConflict {
+	return &spotConflict{status: http.StatusConflict, code: "changed", msg: msg}
+}
+
+// versionMatches compares the version a client sent (the spot's updated_at as
+// the plan or its own last write gave it) with the stored one. Without a
+// version nothing is compared.
+func versionMatches(want *time.Time, got time.Time) bool {
+	return want == nil || want.Equal(got)
 }
 
 // footprintOccupied reports whether cand overlaps another spot of the hall.

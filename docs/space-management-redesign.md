@@ -875,3 +875,15 @@ Known limits, stated on the pull request:
 
 - Linking a vehicle to a freshly created spot in the previous planner does not name the layout revision; a layout published exactly between creating and linking is not noticed by that link. The new hall view places in one transaction.
 - Assigning a vehicle to an existing spot in the previous planner does not count as a change of that spot for the apply check. It matters only for a spot stored without its own size; both views store the size on every spot they create (the development database has none without).
+
+### 10.19 The previous planner on server-enforced writes (2026-12-18)
+
+The review rounds 6 to 13 patched the previous planner with client-side guards; each guard became the next finding. This is replaced by a rule the server enforces. Sections 10.13 to 10.18 describe the intermediate states; where they differ, this section applies.
+
+- **Every spot write names what it was based on.** Saving a position sends the spot's version (`expect_version`) and the layout revision (`hall_rev`); the server refuses a write over someone else's change with 409. Each answer returns the new version, which the planner uses for its next write. Saving a vehicle's dimensions returns the new version of its spot as well.
+- **Placing is one transaction.** Placing a vehicle from the list and the undo of "Entfernen" use the same placement request as the new hall view (create the spot and link the vehicle together, with layout and overlap check). Linking a vehicle to an existing spot names the spot's version and that it must be empty.
+- **Auto-arrange is one request.** Removals, moves and new placements go to the server together and are applied completely or not at all. The plan on screen changes from the server's answer.
+- **One client rule.** Any refused write (409, 401, 403) stops saving with one message; only a reload lifts it. Server errors and lost connections keep the existing retry with backoff.
+- The client-side machinery of the earlier rounds (rollback of a created spot, separate halt flags, waits and re-checks between requests, repairing positions after a refusal) is removed.
+
+Known limits (unchanged): unlinking a vehicle, vehicle edits other than dimensions, collection and the end of a pause do not advance a spot's version; occupant changes are guarded by naming the vehicle (`vehicle_id`) or an empty spot (`expect_empty`) instead.

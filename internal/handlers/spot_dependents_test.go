@@ -47,11 +47,13 @@ func TestVehicleDimensionsCountAsSpotChange(t *testing.T) {
 	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET spot_id=$1, length_m=2, width_m=2 WHERE id=$2`, spot, vid); err != nil {
 		t.Fatal(err)
 	}
-	dims := func(vehicle int64, body string) {
+	dims := func(vehicle int64, body string) string {
 		t.Helper()
-		if w := callJSONRaw(h, h.SetVehicleDimensions, http.MethodPut, "/api/vehicles/x/dimensions", strconv.FormatInt(vehicle, 10), body); w.Code != http.StatusOK {
+		w := callJSONRaw(h, h.SetVehicleDimensions, http.MethodPut, "/api/vehicles/x/dimensions", strconv.FormatInt(vehicle, 10), body)
+		if w.Code != http.StatusOK {
 			t.Fatalf("dimensions %s: %d %s", body, w.Code, w.Body.String())
 		}
+		return w.Body.String()
 	}
 	w := callJSONRaw(h, h.SaveHallDraft, http.MethodPut, "/api/halls/x/draft", id, `{"geometry":{"Wm":20},"base_rev":0}`)
 	if w.Code != http.StatusOK {
@@ -72,7 +74,12 @@ func TestVehicleDimensionsCountAsSpotChange(t *testing.T) {
 		t.Fatalf("spot version moved without a change of the footprint: %s, was %s", now, seen)
 	}
 	// 2 m werden 8 m: der geprüfte Umriss gilt nicht mehr.
-	dims(vid, `{"length_m":8,"width_m":2,"height_m":3,"weight_t":1}`)
+	grown := dims(vid, `{"length_m":8,"width_m":2,"height_m":3,"weight_t":1}`)
+	// Die Antwort nennt den neuen Stand des Platzes: wer ihn gleich wieder schreibt,
+	// braucht ihn für expect_version.
+	if want := spotVersion(t, h, hall, spot); !strings.Contains(grown, `"spot_version":"`+want+`"`) {
+		t.Fatalf("dimensions answer %s does not name the spot's new version %s", grown, want)
+	}
 	if w := apply(seen); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"spots_changed"`) {
 		t.Fatalf("apply after the vehicle grew: %d %s, want 409 spots_changed", w.Code, w.Body.String())
 	}

@@ -96,73 +96,13 @@ func (h *Handler) PlaceVehicle(w http.ResponseWriter, r *http.Request) {
 	if layoutMoved(w, req.HallRev, rev) {
 		return
 	}
-	var label, status, typ string
-	var archived bool
-	var spotID *int64
-	var length, width *float64
-	err = tx.QueryRow(ctx,
-		`SELECT COALESCE(NULLIF(v.label,''), NULLIF(v.license_plate,''), cat.name, 'Gefährt'), v.archived, v.spot_id, v.status,
-		        COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m), COALESCE(cat.name, '')
-		   FROM vehicles v LEFT JOIN categories cat ON cat.id = v.category_id
-		  WHERE v.id = $1 FOR UPDATE OF v`, req.VehicleID).Scan(&label, &archived, &spotID, &status, &length, &width, &typ)
+	placed, err := h.placeVehicleTx(ctx, tx, r, hallID, req.VehicleID, geom, "")
+	var refused *spotConflict
+	if errors.As(err, &refused) {
+		refused.write(w)
+		return
+	}
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "vehicle not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "could not place vehicle")
-		return
-	}
-	if archived {
-		writeConflict(w, "not_eligible", "an archived vehicle cannot be placed")
-		return
-	}
-	// The list of unplaced vehicles leaves these out, but the plan in the browser
-	// may be older than the collection.
-	if !placeableStatus(status) {
-		writeConflict(w, "not_eligible", "a collected or canceled vehicle cannot be placed")
-		return
-	}
-	if spotID != nil {
-		writeConflict(w, "already_placed", "this vehicle already stands on a spot")
-		return
-	}
-	if taken, err := footprintOccupied(ctx, tx, hallID, 0, spotFootprintOf(geom, length, width, typ)); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not place vehicle")
-		return
-	} else if taken {
-		writeConflict(w, "occupied", "another vehicle stands there by now")
-		return
-	}
-	spotLabel, err := freeSpotLabel(ctx, tx, hallID, spotLabelFor(label, req.VehicleID))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not place vehicle")
-		return
-	}
-	// version is the new spot's updated_at, as a move answers it: Undo of this
-	// placement sends it back, so it does not delete a spot moved since.
-	var newID int64
-	var version time.Time
-	err = tx.QueryRow(ctx,
-		`INSERT INTO spots (hall_id, label, geometry) VALUES ($1,$2,$3) RETURNING id, updated_at`,
-		hallID, spotLabel, geom).Scan(&newID, &version)
-	if err != nil {
-		switch {
-		case isForeignKeyViolation(err):
-			writeError(w, http.StatusNotFound, "hall not found")
-		case isUniqueViolation(err):
-			writeError(w, http.StatusConflict, "a spot with that label already exists in this hall")
-		default:
-			writeError(w, http.StatusInternalServerError, "could not place vehicle")
-		}
-		return
-	}
-	if _, err := tx.Exec(ctx, `UPDATE vehicles SET spot_id=$1, updated_at=now() WHERE id=$2`, newID, req.VehicleID); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not place vehicle")
-		return
-	}
-	if err := h.auditChangeTx(ctx, tx, r, "create", "spot", newID, "placed vehicle on spot "+spotLabel,
-		map[string]any{"hall_id": hallID, "vehicle_id": req.VehicleID, "label": spotLabel}); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not place vehicle")
 		return
 	}
@@ -170,7 +110,84 @@ func (h *Handler) PlaceVehicle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not place vehicle")
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"id": newID, "label": spotLabel, "hall_id": hallID, "version": version})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": placed.ID, "label": placed.Label, "hall_id": hallID, "version": placed.Version})
+}
+
+// placedVehicle is one placement as the answer names it. Version is the new
+// spot's updated_at, as a move answers it: Undo of the placement sends it back,
+// so it does not delete a spot moved since.
+type placedVehicle struct {
+	VehicleID int64     `json:"vehicle_id"`
+	ID        int64     `json:"id"`
+	Label     string    `json:"label"`
+	Version   time.Time `json:"version"`
+}
+
+// placeVehicleTx creates a spot with geom in the hall and links the vehicle to
+// it, with every check of a placement: the vehicle may stand in the plan, stands
+// nowhere yet, and the footprint overlaps no spot of the hall as this
+// transaction sees them. base is the spot's label before freeSpotLabel makes it
+// unique; empty means the vehicle's own (spotLabelFor). The caller holds the hall
+// lock (lockHallPlacements) and has checked the layout revision. A refusal is a
+// *spotConflict; nothing of it is written, but a database error may have aborted
+// the transaction.
+func (h *Handler) placeVehicleTx(ctx context.Context, tx pgx.Tx, r *http.Request, hallID, vehicleID int64, geom json.RawMessage, base string) (placedVehicle, error) {
+	p := placedVehicle{VehicleID: vehicleID}
+	var label, status, typ string
+	var archived bool
+	var spotID *int64
+	var length, width *float64
+	err := tx.QueryRow(ctx,
+		`SELECT COALESCE(NULLIF(v.label,''), NULLIF(v.license_plate,''), cat.name, 'Gefährt'), v.archived, v.spot_id, v.status,
+		        COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m), COALESCE(cat.name, '')
+		   FROM vehicles v LEFT JOIN categories cat ON cat.id = v.category_id
+		  WHERE v.id = $1 FOR UPDATE OF v`, vehicleID).Scan(&label, &archived, &spotID, &status, &length, &width, &typ)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return p, &spotConflict{status: http.StatusNotFound, msg: "vehicle not found"}
+	}
+	if err != nil {
+		return p, err
+	}
+	if archived {
+		return p, &spotConflict{status: http.StatusConflict, code: "not_eligible", msg: "an archived vehicle cannot be placed"}
+	}
+	// The list of unplaced vehicles leaves these out, but the plan in the browser
+	// may be older than the collection.
+	if !placeableStatus(status) {
+		return p, &spotConflict{status: http.StatusConflict, code: "not_eligible", msg: "a collected or canceled vehicle cannot be placed"}
+	}
+	if spotID != nil {
+		return p, &spotConflict{status: http.StatusConflict, code: "already_placed", msg: "this vehicle already stands on a spot"}
+	}
+	if taken, err := footprintOccupied(ctx, tx, hallID, 0, spotFootprintOf(geom, length, width, typ)); err != nil {
+		return p, err
+	} else if taken {
+		return p, &spotConflict{status: http.StatusConflict, code: "occupied", msg: "another vehicle stands there by now"}
+	}
+	if base == "" {
+		base = spotLabelFor(label, vehicleID)
+	}
+	if p.Label, err = freeSpotLabel(ctx, tx, hallID, base); err != nil {
+		return p, err
+	}
+	err = tx.QueryRow(ctx,
+		`INSERT INTO spots (hall_id, label, geometry) VALUES ($1,$2,$3) RETURNING id, updated_at`,
+		hallID, p.Label, geom).Scan(&p.ID, &p.Version)
+	switch {
+	case err == nil:
+	case isForeignKeyViolation(err):
+		return p, &spotConflict{status: http.StatusNotFound, msg: "hall not found"}
+	case isUniqueViolation(err):
+		return p, &spotConflict{status: http.StatusConflict, msg: "a spot with that label already exists in this hall"}
+	default:
+		return p, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE vehicles SET spot_id=$1, updated_at=now() WHERE id=$2`, p.ID, vehicleID); err != nil {
+		return p, err
+	}
+	err = h.auditChangeTx(ctx, tx, r, "create", "spot", p.ID, "placed vehicle on spot "+p.Label,
+		map[string]any{"hall_id": hallID, "vehicle_id": vehicleID, "label": p.Label})
+	return p, err
 }
 
 // spotExpect is the geometry a client believes a spot has. Undo of a move sends
@@ -355,7 +372,7 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if (req.Expect != nil && !req.Expect.matches(prevGeom)) ||
-		(req.ExpectVersion != nil && !req.ExpectVersion.Equal(locked.Version)) {
+		!versionMatches(req.ExpectVersion, locked.Version) {
 		writeConflict(w, "changed", "the spot was moved again in the meantime")
 		return
 	}

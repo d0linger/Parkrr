@@ -29,8 +29,7 @@ test('Planer: die Vorschläge stehen mit dem bereiten Gefährt da, ein Tipp legt
   const unassigned = overrides['/vehicles/unassigned'];
   let posted = null;
   await mockUI(page, { role: 'admin', overrides: { ...overrides,
-    '/halls/1/spots': route => { posted = bodyOf(route); return json({ id: 50, label: posted.label }, 201)(route); },
-    '/spots/50/vehicle': json({ ok: true }) } });
+    '/halls/1/placements': route => { posted = bodyOf(route); return json({ id: 50, label: 'Demo #2', version: 'v50' }, 201)(route); } } });
   await open(page, 'hall/1');
   await page.locator('.gp-vehc', { hasText: unassigned[0].label }).locator('.gp-vpick').click();
   // Kein Tipp auf „Platz vorschlagen“ dazwischen.

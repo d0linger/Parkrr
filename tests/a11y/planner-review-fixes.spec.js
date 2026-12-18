@@ -1,6 +1,7 @@
 // Funde aus der Durchsicht zum bisherigen Planer (und einer zur neuen Ansicht):
 // Pinch während einer Strukturbearbeitung, Abstand 0 m, Rückgängig nach „Entfernen“
-// (Ursprung verschoben, Gefährt ohne Puffer) und der Tipp in ein „Kurz weg“-Gefährt.
+// (Ursprung verschoben, Gefährt ohne Puffer), der Tipp in ein „Kurz weg“-Gefährt und die
+// Schreibzugriffe: jeder nennt seinen Stand, eine Ablehnung hält das Speichern an.
 // Alles gemockt, kein Backend.
 const { test: base, expect } = require('@playwright/test');
 const { mockUI, origin, classicHallView } = require('./helpers/ui-fixture');
@@ -24,8 +25,9 @@ const bodyOf = route => JSON.parse(route.request().postData() || '{}');
 const basePlan = overrides['/halls/1/plan'];
 // Der Plan der Fixture, mit anderer Geometrie und anderen Plätzen.
 const plan = ({ geometry = {}, spots = basePlan.spots } = {}) => ({ ...basePlan, hall: { ...basePlan.hall, geometry: { ...basePlan.hall.geometry, ...geometry } }, spots });
+// updated_at ist der Stand des Platzes, den jeder Schreibzugriff als expect_version nennt.
 const spot = (id, x, y, extra = {}) => ({ ...basePlan.spots[0], id, vehicle_id: id, vehicle_label: 'Demo Wohnmobil ' + id, person_id: id,
-  geometry: { x, y, w: 6, h: 2.4, ...extra } });
+  updated_at: 'v' + id, geometry: { x, y, w: 6, h: 2.4, ...extra } });
 async function open(page, data, { classic = true } = {}) {
   if (classic) await classicHallView(page);
   const requests = await mockUI(page, { role: 'admin', overrides: { ...overrides, ...data } });
@@ -227,18 +229,32 @@ async function openWithSaves(page, wallNodes, layoutStatus, hold, { rev, spotAns
 // des Fensters, weg von der Meldung am unteren Rand.
 async function dragVehicle(page, dx) {
   await settle(page, VEH);
-  await page.locator(VEH).evaluate(n => n.scrollIntoView({ block: 'center', inline: 'center' }));
-  const box = await page.locator(VEH).boundingBox(), x = box.x + box.width / 2, y = box.y + box.height / 2;
+  await page.locator(VEH).first().evaluate(n => n.scrollIntoView({ block: 'center', inline: 'center' }));
+  const box = await page.locator(VEH).first().boundingBox(), x = box.x + box.width / 2, y = box.y + box.height / 2;
   await page.mouse.move(x, y);
   await page.mouse.down();
   await page.mouse.move(x + dx / 2, y, { steps: 4 });
   await page.mouse.move(x + dx, y, { steps: 4 });
   await page.mouse.up();
 }
+const LAYOUT = 'Der Grundriss wurde inzwischen von einer anderen Sitzung geändert';
+const CHANGED_MSG = 'Der Plan wurde inzwischen an anderer Stelle geändert. Speichern ist angehalten, bitte neu laden.';
+const stale = json({ error: 'the hall layout was changed in the meantime', code: 'layout_changed', rev: 9 }, 409);
+const changed = json({ error: 'the spot was moved again in the meantime', code: 'changed' }, 409);
+const still = walls.nodes.map(n => ({ x: n.x + 0.7, y: n.y + 0.7 })); // so legt das Einpassen die Wände: nichts verschiebt sich
+// „Speichern“ von Hand hebt das Anhalten nicht auf: es wiederholt die Meldung, und es geht
+// nichts hinaus.
+async function saveByHand(page, message, sent) {
+  const before = sent();
+  await page.locator('.gp button', { hasText: '● Speichern' }).click();
+  await expect(page.locator('#toast')).toContainText(message);
+  await page.waitForTimeout(1200); // länger als die Entprellung (0,8 s)
+  expect(sent(), 'auch nach „Speichern“ kein Request').toEqual(before);
+}
 
 test('Planer: wer nur ein Gefährt verschiebt, schickt den Grundriss nicht mit', async ({ page }) => {
   // Die Wände liegen schon so, wie das Einpassen sie legt: beim Öffnen verschiebt sich nichts.
-  const saves = await openWithSaves(page, walls.nodes.map(n => ({ x: n.x + 0.7, y: n.y + 0.7 })), 200);
+  const saves = await openWithSaves(page, still, 200);
   await dragVehicle(page, 90);
   await expect.poll(() => saves.spot.length).toBe(1);
   expect(saves.spot[0].geometry.x, 'das Gefährt steht weiter rechts').toBeGreaterThan(2);
@@ -253,20 +269,14 @@ test('Planer: ein Konflikt am Grundriss hält das Speichern an, kein Platz wird 
   const saves = await openWithSaves(page, walls.nodes.map(n => ({ x: n.x + 0.2, y: n.y + 0.2 })), 409);
   await dragVehicle(page, 90);
   await expect.poll(() => saves.layout.length).toBe(1);
-  await expect(page.locator('#toast')).toContainText('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert');
+  await expect(page.locator('#toast')).toContainText(LAYOUT);
   await expect(page.locator('.gp button', { hasText: '● Speichern' })).toBeVisible();
   // Eine weitere Verschiebung löst kein Speichern mehr aus, weder Grundriss noch Platz.
-  // Gewartet wird deutlich länger als die Entprellung (0,8 s).
   await dragVehicle(page, -60);
-  await page.waitForTimeout(2500);
+  await page.waitForTimeout(2500); // deutlich länger als die Entprellung (0,8 s)
   expect(saves.layout.length).toBe(1);
   expect(saves.spot, 'kein Platz über den Stand der anderen Sitzung geschrieben').toEqual([]);
-  // Auch „Speichern“ von Hand schickt nichts mehr: erst das Neuladen hebt das Anhalten auf.
-  await page.locator('.gp button', { hasText: '● Speichern' }).click();
-  await expect(page.locator('#toast')).toContainText('Speichern ist angehalten, bis die Seite neu geladen ist.');
-  await page.waitForTimeout(1200);
-  expect(saves.layout.length).toBe(1);
-  expect(saves.spot).toEqual([]);
+  await saveByHand(page, LAYOUT, () => [saves.layout.length, saves.spot.length]);
 });
 
 // Der Konflikt kommt, während schon die nächste Änderung auf ihr Speichern wartet: die
@@ -282,23 +292,24 @@ test('Planer: ein Konflikt am Grundriss hält auch das Speichern an, das währen
   await page.keyboard.press('Control+z');
   await expect(page.locator('#toast')).toContainText('Rückgängig');
   release();
-  await expect(page.locator('#toast')).toContainText('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert');
+  await expect(page.locator('#toast')).toContainText(LAYOUT);
   await page.waitForTimeout(2500); // deutlich länger als die Entprellung (0,8 s)
   expect(saves.layout.length).toBe(1);
   expect(saves.spot, 'kein Platz nach dem Konflikt geschrieben').toEqual([]);
   await expect(page.locator('.gp button', { hasText: '● Speichern' })).toBeVisible();
 });
 
-// Auch der einzelne Platz hängt am Grundriss: er trägt dessen Revision mit (hall_rev), und
-// der Server lehnt ihn ab, wenn inzwischen jemand den Grundriss geändert hat.
-const stale = json({ error: 'the hall layout was changed in the meantime', code: 'layout_changed', rev: 9 }, 409);
-const still = walls.nodes.map(n => ({ x: n.x + 0.7, y: n.y + 0.7 })); // so legt das Einpassen die Wände: nichts verschiebt sich
-
-test('Planer: der Platz trägt die Revision des Grundrisses mit', async ({ page }) => {
-  const saves = await openWithSaves(page, still, 200, null, { rev: 4 });
+// Jeder Platz nennt, worauf er beruht: die Revision des Grundrisses (hall_rev) und den
+// Stand des Platzes (expect_version), wie der Plan ihn geladen oder der letzte eigene
+// Schreibzugriff ihn zurückgemeldet hat.
+test('Planer: der Platz trägt die Revision des Grundrisses und seinen Stand mit', async ({ page }) => {
+  const saves = await openWithSaves(page, still, 200, null, { rev: 4, spotAnswer: n => json({ ok: true, version: 'v1-' + n }) });
   await dragVehicle(page, 90);
   await expect.poll(() => saves.spot.length).toBe(1);
-  expect(saves.spot[0].hall_rev).toBe(4);
+  expect(saves.spot[0]).toMatchObject({ hall_rev: 4, expect_version: 'v1' });
+  await dragVehicle(page, -60);
+  await expect.poll(() => saves.spot.length).toBe(2);
+  expect(saves.spot[1].expect_version, 'der Stand aus der Antwort davor').toBe('v1-1');
   expect(saves.layout).toEqual([]);
 });
 
@@ -312,18 +323,22 @@ test('Planer: nach dem eigenen Speichern des Grundrisses trägt der Platz dessen
   await expect(page.locator('.gp button', { hasText: '✓ Gespeichert' })).toBeVisible();
 });
 
-test('Planer: ein Platz gegen einen überholten Grundriss hält das Speichern an', async ({ page }) => {
-  const saves = await openWithSaves(page, still, 200, null, { rev: 4, spotAnswer: () => stale });
-  await dragVehicle(page, 90);
-  await expect.poll(() => saves.spot.length).toBe(1);
-  await expect(page.locator('#toast')).toContainText('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert');
-  await expect(page.locator('.gp button', { hasText: '● Speichern' })).toBeVisible();
-  // Eine weitere Verschiebung schreibt nichts mehr (Entprellung 0,8 s).
-  await dragVehicle(page, -60);
-  await page.waitForTimeout(2500);
-  expect(saves.spot.length).toBe(1);
-  expect(saves.layout).toEqual([]);
-});
+// Lehnt der Server einen Platz ab, gleich mit welchem Grund, hält das Speichern an: eine
+// Meldung je Grund, kein weiterer Request, „Speichern“ wiederholt nur die Meldung.
+for (const [name, answer, message] of [['ein überholter Grundriss', stale, LAYOUT], ['ein inzwischen geänderter Platz', changed, CHANGED_MSG]]) {
+  test('Planer: ' + name + ' hält das Speichern an, bis neu geladen ist', async ({ page }) => {
+    const saves = await openWithSaves(page, still, 200, null, { rev: 4, spotAnswer: () => answer });
+    await dragVehicle(page, 90);
+    await expect.poll(() => saves.spot.length).toBe(1);
+    await expect(page.locator('#toast')).toContainText(message);
+    await expect(page.locator('.gp button', { hasText: '● Speichern' })).toBeVisible();
+    await dragVehicle(page, -60);
+    await page.waitForTimeout(2500); // deutlich länger als die Entprellung (0,8 s)
+    expect(saves.spot.length).toBe(1);
+    expect(saves.layout).toEqual([]);
+    await saveByHand(page, message, () => [saves.layout.length, saves.spot.length]);
+  });
+}
 
 test('Planer: ein eingereihter Platz geht nach dem Konflikt nicht mehr hinaus', async ({ page }) => {
   // Zweimal „Pufferzone“ kurz nacheinander: der zweite PUT wartet hinter dem ersten.
@@ -338,7 +353,7 @@ test('Planer: ein eingereihter Platz geht nach dem Konflikt nicht mehr hinaus', 
   await toggle.click();
   await expect(toggle).toContainText('Pufferzone: an');
   release();
-  await expect(page.locator('#toast')).toContainText('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert');
+  await expect(page.locator('#toast')).toContainText(LAYOUT);
   await page.waitForTimeout(2500); // deutlich länger als die Entprellung (0,8 s)
   expect(saves.spot.length, 'nur der erste PUT ging hinaus').toBe(1);
   await expect(page.locator('.gp button', { hasText: '● Speichern' })).toBeVisible();
@@ -385,49 +400,53 @@ async function removeFirst(page) {
   await page.getByRole('button', { name: 'Entfernen', exact: true }).click();
   await expect(page.locator('#toast')).toContainText('aus dem Plan entfernt');
 }
+// Einzelnes Platzieren (auch „Rückgängig“ nach „Entfernen“) ist ein Request: der Server legt
+// den Platz an und verknüpft das Gefährt, das Label wählt er selbst.
+const placements = (into) => route => { into.push(bodyOf(route)); return json({ id: 50, label: 'Demo #1', hall_id: 1, version: 'v50' }, 201)(route); };
 
 test('Planer: Rückgängig nach „Entfernen“ trifft dieselbe Stelle, auch wenn „Passen“ den Ursprung verschoben hat', async ({ page }) => {
-  let posted = null;
+  const posted = [], deleted = [];
   await open(page, {
     '/halls/1/plan': plan({ spots: [spot(1, 1, 1), spot(2, 2, 4)] }),
-    '/spots/1': json({ ok: true }),
-    '/halls/1/spots': route => { posted = bodyOf(route); return json({ id: 50, label: posted.label }, 201)(route); },
-    '/spots/50/vehicle': json({ ok: true }) });
+    '/spots/1': route => { deleted.push(route.request().method() + ' ' + new URL(route.request().url()).search); return json({ ok: true })(route); },
+    '/halls/1/placements': placements(posted) });
   await removeFirst(page);
+  // Gelöscht wird nur, solange auf dem Platz noch steht, was der Planer zeigt.
+  expect(deleted).toEqual(['DELETE ?expect_version=v1&vehicle_id=1']);
   // Ohne Wände richtet sich „Passen“ nach dem verbliebenen Gefährt (2 | 4) und rückt es
   // auf 0,4 m an den Rand: alles wandert um −1,6 | −3,6, auch die gemerkte Stelle.
   await page.locator('[title^="Einpassen"]').first().click();
   await page.locator('#toast').getByRole('button', { name: 'Rückgängig' }).click();
-  await expect.poll(() => posted).not.toBeNull();
-  expect([posted.geometry.x, posted.geometry.y]).toEqual([-0.6, -2.6]);
+  await expect.poll(() => posted.length).toBe(1);
+  expect([posted[0].geometry.x, posted[0].geometry.y]).toEqual([-0.6, -2.6]);
 });
 
 test('Planer: Rückgängig legt ein Gefährt ohne Puffer wieder dicht neben das andere', async ({ page }) => {
-  let posted = null;
+  const posted = [];
   // 0,3 m Abstand bei 1 m Puffer: gültig nur, weil Gefährt 1 keinen Puffer hat.
   await open(page, {
     '/halls/1/plan': plan({ geometry: { settings: { buffer: true, bufferM: 1 } }, spots: [spot(1, 1, 1, { noBuf: true }), spot(2, 7.3, 1)] }),
     '/spots/1': json({ ok: true }),
-    '/halls/1/spots': route => { posted = bodyOf(route); return json({ id: 50, label: posted.label }, 201)(route); },
-    '/spots/50/vehicle': json({ ok: true }) });
+    '/halls/1/placements': placements(posted) });
   await removeFirst(page);
   await page.locator('#toast').getByRole('button', { name: 'Rückgängig' }).click();
-  await expect.poll(() => posted).not.toBeNull();
-  expect(posted.geometry).toMatchObject({ x: 1, y: 1, noBuf: true });
+  await expect.poll(() => posted.length).toBe(1);
+  expect(posted[0], 'Gefährt, Lage und Revision, kein Label').toEqual({ vehicle_id: 1, geometry: { x: 1, y: 1, w: 6, h: 2.4, rot: 0, status: 'busy', noBuf: true }, hall_rev: 0 });
   await expect(page.locator('.gp-block.veh')).toHaveCount(2);
+  await expect(page.locator('.gp-block.veh[data-id="50"]')).toHaveCount(1);
 });
 
 test('Planer: Rückgängig lehnt eine Stelle weiter ab, an der inzwischen ein anderes Gefährt steht', async ({ page }) => {
-  let posted = null;
+  const posted = [];
   await open(page, {
     '/halls/1/plan': plan({ spots: [spot(1, 1, 1, { noBuf: true }), spot(2, 6, 2)] }),
     '/spots/1': json({ ok: true }),
-    '/halls/1/spots': route => { posted = bodyOf(route); return json({ id: 50, label: posted.label }, 201)(route); } });
+    '/halls/1/placements': placements(posted) });
   // Gefährt 2 überlappt Gefährt 1 schon beim Laden: die echte Überlappung zählt auch ohne Puffer.
   await removeFirst(page);
   await page.locator('#toast').getByRole('button', { name: 'Rückgängig' }).click();
   await expect(page.locator('#toast')).toContainText('Kein Platz frei');
-  expect(posted).toBeNull();
+  expect(posted).toEqual([]);
 });
 
 test('Hallenansicht: ein Tipp mitten in ein „Kurz weg“-Gefährt wählt es aus', async ({ page }) => {
@@ -459,274 +478,171 @@ test('Platz-Link: zeigt die neue Ansicht, ohne die gewählte bisherige Ansicht z
   expect(await stored()).toBe('neu');
 });
 
-// Auto-Anordnen und „Rückgängig“ gehören zur Route: wer den Planer verlässt, löst
-// keinen weiteren Request mehr aus. Das Löschen des Auto-Anordnens hängt am Grundriss
-// wie die übrigen Schreibzugriffe (hall_rev).
-// Gefährte 1 und 2 sind länger als die Halle (14 m): für sie gibt es keinen Platz,
-// Auto-Anordnen nimmt sie aus dem Plan. Gefährt 3 passt und wird nur verschoben.
-// puts sammelt, was die PUTs auf einzelne Plätze schreiben (Pfad und Lage).
-async function openArrange(page, answerDelete, before, { spots, puts } = {}) {
-  const calls = [];
-  const note = (answer) => async route => {
-    const u = new URL(route.request().url());
-    calls.push(route.request().method() + ' ' + u.pathname.slice(4) + u.search);
-    if (puts && route.request().method() === 'PUT' && bodyOf(route).geometry) { const g = bodyOf(route).geometry; puts.push(u.pathname.slice(4) + ' ' + [g.x, g.y, g.rot].join('|')); }
-    return (await answer(route))(route);
+// Auto-Anordnen geht als EIN Request hinaus: der Server nimmt aus dem Plan, was keinen
+// Platz fand, verschiebt den Rest und legt die passenden „Nicht platzierten“ an, alles
+// oder nichts, jeden Eintrag nur auf dem Stand, den der Planer kennt.
+// Gefährte 1 und 2 sind länger als die Halle (14 m): für sie gibt es keinen Platz.
+// Gefährt 3 passt und wird nur verschoben.
+async function openArrange(page, answer, { scope = 'Platzierte anordnen', spots } = {}) {
+  const calls = [], bodies = {};
+  const note = (handler) => async route => {
+    const u = new URL(route.request().url()), key = route.request().method() + ' ' + u.pathname.slice(4) + u.search;
+    calls.push(key);
+    if (route.request().postData()) (bodies[key] = bodies[key] || []).push(bodyOf(route));
+    return (await handler(route))(route);
   };
-  // Gefährt 3 zuerst: es ist schon umgestellt, wenn das erste Löschen beantwortet wird.
   const base = plan({ spots: spots || [spot(3, 1, 6), spot(1, 0, 0, { w: 20 }), spot(2, 0, 3, { w: 20 })] });
   await open(page, {
     '/halls/1/plan': { ...base, hall: { ...base.hall, rev: 4 } },
-    '/spots/1': note(answerDelete), '/spots/2': note(() => json({ ok: true })),
-    '/spots/3': note(() => json({ ok: true })),
-    '/halls/1/spots/geometry': note(() => json({ ok: true })) });
-  if (before) await before();
-  await page.locator('button', { hasText: 'Platzierte anordnen' }).click();
+    '/spots/1': note(() => json({ ok: true })), '/spots/2': note(() => json({ ok: true })), '/spots/3': note(() => json({ ok: true })),
+    '/halls/1/placements': note(() => json({ id: 99 }, 201)),
+    '/halls/1/spots/geometry': note(answer) });
+  await page.locator('button', { hasText: scope }).click();
   await page.locator('#confirm-ok').click();
-  return calls;
+  return { calls, bodies };
 }
-
-test('Planer: wer während des Auto-Anordnens weitergeht, löst keinen weiteren Request aus', async ({ page }) => {
-  let release; const held = new Promise(resolve => { release = resolve; });
-  const calls = await openArrange(page, async () => { await held; return json({ ok: true }); });
-  await expect.poll(() => calls.length).toBe(1);
-  await page.evaluate(() => { location.hash = '#/persons'; });
-  await expect(page.locator('.gp')).toHaveCount(0);
-  release();
-  await expect(page.locator('#toast')).toContainText('Auto-Anordnen abgebrochen');
-  await page.waitForTimeout(400);
-  expect(calls, 'weder das zweite Löschen noch der Batch').toEqual(['DELETE /spots/1?hall_rev=4&vehicle_id=1']);
-});
-
-test('Planer: das Löschen beim Auto-Anordnen trägt die Revision, ein überholter Grundriss beendet den Lauf', async ({ page }) => {
-  const calls = await openArrange(page, () => stale);
-  await expect(page.locator('#toast')).toContainText('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert');
-  await page.waitForTimeout(400);
-  expect(calls, 'nur das erste Löschen, mit hall_rev').toEqual(['DELETE /spots/1?hall_rev=4&vehicle_id=1']);
-  await expect(page.locator('.gp-block.veh'), 'kein Gefährt wurde aus dem Plan genommen').toHaveCount(3);
-});
-
-// Bleibt der Platz, weil er inzwischen ein anderer ist (anderes Gefährt, ein „Kurz weg“
-// kehrt dorthin zurück), war der Rest ohne ihn gepackt: kein Batch, und das Speichern
-// hält an. Der Planer schreibt nichts zurück; was am Server gilt, zeigt das Neuladen.
-const changed = json({ error: 'a paused vehicle returns to this spot', code: 'changed' }, 409);
-test('Planer: lehnt der Server das Löschen beim Auto-Anordnen als geändert ab, endet der Lauf ohne Batch und hält an', async ({ page }) => {
-  const puts = [];
-  const calls = await openArrange(page, () => changed, undefined, { puts });
-  await expect(page.locator('#toast')).toContainText('Auto-Anordnen abgebrochen: ein Stellplatz wurde inzwischen geändert. Bitte neu laden.');
-  // Länger als die Entprellung des Speicherns: es geht nichts mehr hinaus.
-  await page.waitForTimeout(1500);
-  expect(calls, 'kein zweites Löschen, kein Batch, kein Zurückschreiben').toEqual(['DELETE /spots/1?hall_rev=4&vehicle_id=1']);
-  expect(puts, 'keine Lage wird geschrieben').toEqual([]);
-  await expect(page.locator('.gp-block.veh'), 'kein Gefährt wurde aus dem Plan genommen').toHaveCount(3);
-  // Auch „Speichern“ hebt das Anhalten nicht auf: erst das Neuladen.
-  await page.locator('.gp-tbtn', { hasText: 'Speichern' }).click();
-  await expect(page.locator('#toast')).toContainText('Speichern ist angehalten, bis die Seite neu geladen ist.');
-  await page.waitForTimeout(600);
-  expect(calls, 'auch nach „Speichern“ kein Request').toEqual(['DELETE /spots/1?hall_rev=4&vehicle_id=1']);
-});
-
-// Ein Auto-Speichern während des Laufs (hier ausgelöst über den Status von Gefährt 3)
-// legt den schon verschobenen Platz an der neuen Stelle ab. Lehnt der Server danach das
-// Löschen ab, schreibt der Planer nichts nach: das Speichern hält an.
-test('Planer: nach der Ablehnung beim Auto-Anordnen geht auch nach einem Zwischenspeichern nichts mehr hinaus', async ({ page }) => {
-  let release; const held = new Promise(resolve => { release = resolve; });
-  const puts = [];
-  // Die beiden zu langen Gefährte stehen unten, damit die neue Stelle von Gefährt 3
-  // (oben links) gültig ist und das Auto-Speichern sie wirklich schreibt.
-  const spots = [spot(3, 7, 1), spot(1, 0, 6.5, { w: 20 }), spot(2, 0, 9.5, { w: 20 })];
-  const calls = await openArrange(page, async () => { await held; return changed; }, async () => {
-    await page.locator('.gp-block.veh[data-id="3"]').click();
-  }, { spots, puts });
-  await expect.poll(() => calls.length).toBe(1);
-  await page.locator('.gp-segd button').nth(1).click();
-  await expect.poll(() => puts.length, 'das Auto-Speichern schreibt die neue Stelle').toBe(1);
-  release();
-  await expect(page.locator('#toast')).toContainText('Auto-Anordnen abgebrochen: ein Stellplatz wurde inzwischen geändert. Bitte neu laden.');
-  await page.waitForTimeout(1500);
-  expect(puts.length, 'kein weiteres Speichern nach dem Anhalten').toBe(1);
-  expect(calls.filter(c => c.includes('geometry')), 'kein Batch').toEqual([]);
-});
-
-test('Planer: ein Platzieren, das hinter einem abgelehnten Grundriss wartet, geht nicht mehr hinaus', async ({ page }) => {
-  // Das Einpassen verschiebt den Grundriss: nach dem Ziehen geht er zuerst hinaus und
-  // bleibt hier hängen. „Rückgängig“ nach „Entfernen“ wartet dahinter.
-  let release; const held = new Promise(resolve => { release = resolve; });
-  let posted = 0;
-  const saves = { layout: 0 };
-  const data = plan({ geometry: { walls: { ...walls, nodes: walls.nodes.map(n => ({ x: n.x + 0.2, y: n.y + 0.2 })) } }, spots: [spot(1, 2, 2)] });
-  await open(page, {
-    '/halls/1/plan': { ...data, hall: { ...data.hall, rev: 4 } },
-    '/halls/1': async route => {
-      if (route.request().method() !== 'PUT') return json(basePlan.hall)(route);
-      saves.layout++; await held;
-      return json({ error: 'layout changed', rev: 7 }, 409)(route);
-    },
-    '/spots/1': json({ ok: true }),
-    '/halls/1/spots': route => { posted++; return json({ id: 50, label: 'x' }, 201)(route); },
-    '/spots/50/vehicle': json({ ok: true }) });
-  await dragVehicle(page, 90);
-  await expect.poll(() => saves.layout).toBe(1);
-  await page.getByRole('button', { name: 'Entfernen', exact: true }).click();
-  await expect(page.locator('#toast')).toContainText('aus dem Plan entfernt');
-  await page.locator('#toast').getByRole('button', { name: 'Rückgängig' }).click();
-  await page.waitForTimeout(300);
-  expect(posted, 'wartet auf den Grundriss').toBe(0);
-  release();
-  await expect(page.locator('#toast')).toContainText('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert');
-  await page.waitForTimeout(400);
-  expect(posted, 'nach dem Konflikt nicht mehr geschickt').toBe(0);
-  await expect(page.locator('#toast'), 'die Meldung zum Konflikt bleibt stehen').toContainText('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert');
-});
-
-// Das Verknüpfen von Platz und Gefährt prüft den Grundriss am Server nicht. Hält ein
-// Konflikt an anderer Stelle das Speichern an, während das Anlegen (oder der neue
-// Zuschnitt) noch unterwegs ist, geht das Verknüpfen danach nicht mehr hinaus; ein eben
-// angelegter Platz wird wieder weggeräumt.
-const CONFLICT = 'Der Grundriss wurde inzwischen von einer anderen Sitzung geändert';
-function linkCalls(held, more = {}) {
-  const calls = [];
-  const note = (answer, wait) => async route => {
-    const u = new URL(route.request().url());
-    calls.push(route.request().method() + ' ' + u.pathname.slice(4) + u.search);
-    if (wait) await wait;
-    return answer(route);
-  };
-  return { calls, data: {
-    '/spots/1': note(stale),
-    '/halls/1/spots': note(json({ id: 50, label: 'x' }, 201), held),
-    '/spots/50': note(json({ ok: true })),
-    '/spots/50/vehicle': note(json({ ok: true })),
-    '/halls/1/spots/geometry': note(json({ ok: true })),
-    ...Object.fromEntries(Object.entries(more).map(([path, [answer, wait]]) => [path, note(answer, wait)])) } };
-}
-// „Pufferzone“ am Gefährt 1 schreibt dessen Platz; der Server lehnt ihn als überholt ab.
-async function selectFirst(page) {
-  const veh = page.locator('.gp-block.veh[data-id="1"]');
+const BATCH = 'PUT /halls/1/spots/geometry';
+// „Pufferzone“ an Gefährt 3: ein einzelner Schreibzugriff auf seinen Platz.
+async function toggleBuffer(page, id) {
+  const veh = page.locator('.gp-block.veh[data-id="' + id + '"]');
   await veh.evaluate(n => n.scrollIntoView({ block: 'center', inline: 'center' }));
   await veh.click();
-  await expect(page.locator('.gp button', { hasText: 'Pufferzone:' })).toBeVisible();
-}
-async function haltByBuffer(page, calls, selected = false) {
-  if (!selected) await selectFirst(page);
   await page.locator('.gp button', { hasText: 'Pufferzone:' }).click();
-  await expect.poll(() => calls.filter(c => c === 'PUT /spots/1').length).toBe(1);
-  await expect(page.locator('#toast')).toContainText(CONFLICT);
 }
 
-test('Planer: hält ein Konflikt das Speichern an, während ein Platz angelegt wird, wird nicht verknüpft und der Platz weggeräumt', async ({ page }) => {
-  let release; const held = new Promise(resolve => { release = resolve; });
-  const { calls, data } = linkCalls(held, { '/spots/2': [json({ ok: true })] });
-  await open(page, { '/halls/1/plan': plan({ spots: [spot(1, 1, 1), spot(2, 1, 5)] }), ...data });
-  await page.locator('.gp-block.veh[data-id="2"]').click();
-  await page.getByRole('button', { name: 'Entfernen', exact: true }).click();
-  await expect(page.locator('#toast')).toContainText('aus dem Plan entfernt');
-  await page.locator('#toast').getByRole('button', { name: 'Rückgängig' }).click();
-  await expect.poll(() => calls.includes('POST /halls/1/spots')).toBe(true);
-  await haltByBuffer(page, calls);
-  release();
-  await expect.poll(() => calls.includes('DELETE /spots/50?expect_empty=1')).toBe(true);
-  await page.waitForTimeout(400);
-  expect(calls.filter(c => c.startsWith('PUT /spots/50')), 'kein Verknüpfen nach dem Konflikt').toEqual([]);
-  await expect(page.locator('.gp-block.veh'), 'das Gefährt steht nicht im Plan').toHaveCount(1);
-  await expect(page.locator('#toast'), 'die Meldung zum Konflikt bleibt stehen').toContainText(CONFLICT);
+test('Planer: Auto-Anordnen schickt Entfernen und Verschieben in einem Request und übernimmt die Stände der Antwort', async ({ page }) => {
+  const { calls, bodies } = await openArrange(page, () => json({ updated: 1, removed: 2, placed: [], versions: { 3: 'v3-neu' } }));
+  await expect(page.locator('#toast')).toContainText('1 angeordnet');
+  expect(calls).toEqual([BATCH]);
+  const sent = bodies[BATCH][0];
+  expect(sent.hall_rev).toBe(4);
+  expect(sent.remove).toEqual([{ id: 1, vehicle_id: 1, expect_version: 'v1' }, { id: 2, vehicle_id: 2, expect_version: 'v2' }]);
+  expect(sent.spots).toEqual([{ id: 3, geometry: expect.objectContaining({ w: 6, h: 2.4 }), expect_version: 'v3' }]);
+  expect(sent.place).toEqual([]);
+  await expect(page.locator('.gp-block.veh'), 'die beiden zu langen sind aus dem Plan').toHaveCount(1);
+  // Der nächste Schreibzugriff auf Gefährt 3 nennt den Stand aus der Antwort.
+  await toggleBuffer(page, 3);
+  await expect.poll(() => (bodies['PUT /spots/3'] || []).map(b => b.expect_version)).toEqual(['v3-neu']);
 });
 
-test('Planer: hält ein Konflikt das Speichern beim Auto-Anordnen an, wird der angelegte Platz weggeräumt und der Lauf endet', async ({ page }) => {
-  let release; const held = new Promise(resolve => { release = resolve; });
-  const { calls, data } = linkCalls(held);
-  const base = plan({ spots: [spot(1, 1, 1)] });
-  await open(page, { '/halls/1/plan': { ...base, hall: { ...base.hall, rev: 4 } }, ...data });
-  await page.locator('button', { hasText: '+ „Nicht platzierte"' }).click();
-  await page.locator('#confirm-ok').click();
-  await expect.poll(() => calls.includes('POST /halls/1/spots')).toBe(true);
-  await haltByBuffer(page, calls);
-  release();
-  await expect.poll(() => calls.includes('DELETE /spots/50?expect_empty=1')).toBe(true);
-  await page.waitForTimeout(400);
-  expect(calls, 'ein Anlegen, kein Verknüpfen, kein Batch').toEqual(['POST /halls/1/spots', 'PUT /spots/1', 'DELETE /spots/50?expect_empty=1']);
-  await expect(page.locator('.gp-block.veh')).toHaveCount(1);
+test('Planer: Auto-Anordnen legt „Nicht platzierte“ im selben Request an, ohne Label', async ({ page }) => {
+  const { calls, bodies } = await openArrange(page, route => {
+    const sent = bodyOf(route);
+    return json({ updated: 0, removed: 0, placed: sent.place.map((p, i) => ({ vehicle_id: p.vehicle_id, id: 60 + i, label: 'P' + i, version: 'p' + i })), versions: {} });
+  }, { scope: '+ „Nicht platzierte"', spots: [] });
+  await expect(page.locator('#toast')).toContainText('angeordnet');
+  expect(calls).toEqual([BATCH]);
+  const sent = bodies[BATCH][0];
+  expect(sent.spots).toEqual([]);
+  expect(sent.remove).toEqual([]);
+  expect(sent.place.length).toBeGreaterThan(0);
+  for (const p of sent.place) expect(Object.keys(p).sort()).toEqual(['geometry', 'vehicle_id']);
+  await expect(page.locator('.gp-block.veh')).toHaveCount(sent.place.length);
+  await expect(page.locator('.gp-block.veh[data-id="60"]')).toHaveCount(1);
 });
 
-test('Planer: hält ein Konflikt das Speichern an, während der bisherige Platz zugeschnitten wird, wird nicht verknüpft', async ({ page }) => {
-  let release; const held = new Promise(resolve => { release = resolve; });
-  const { calls, data } = linkCalls(null, { '/spots/3': [json({ id: 3 }), held], '/spots/3/vehicle': [json({ ok: true })] });
+// Lehnt der Server die Anordnung ab, hat er nichts davon übernommen: der Plan bleibt, wie er
+// war, das Speichern hält an, und danach geht nichts mehr hinaus.
+for (const [name, answer, message] of [['einen geänderten Platz', changed, CHANGED_MSG], ['einen überholten Grundriss', stale, LAYOUT]]) {
+  test('Planer: lehnt der Server die Anordnung wegen ' + name + ' ab, bleibt der Plan und das Speichern hält an', async ({ page }) => {
+    const { calls } = await openArrange(page, () => answer);
+    await expect(page.locator('#toast')).toContainText(message);
+    await expect(page.locator('.gp-block.veh'), 'kein Gefährt wurde aus dem Plan genommen').toHaveCount(3);
+    await toggleBuffer(page, 3);
+    await page.waitForTimeout(1500); // länger als die Entprellung (0,8 s)
+    expect(calls, 'nach der Ablehnung kein Request mehr').toEqual([BATCH]);
+    await saveByHand(page, message, () => calls.length);
+  });
+}
+
+// Ein Server- oder Netzfehler ist keine Ablehnung: der Plan bleibt, und das Speichern läuft
+// weiter.
+test('Planer: scheitert die Anordnung am Server, bleibt der Plan und das Speichern läuft weiter', async ({ page }) => {
+  const { calls } = await openArrange(page, () => json({ error: 'boom' }, 500));
+  await expect(page.locator('#toast')).toContainText('boom');
+  await expect(page.locator('.gp-block.veh')).toHaveCount(3);
+  await toggleBuffer(page, 3);
+  await expect.poll(() => calls).toContain('PUT /spots/3');
+});
+
+// Das Platzieren wartet auf ein laufendes Speichern des Grundrisses: gelingt es, trägt das
+// Platzieren dessen neue Revision; lehnt der Server es ab oder ist der Planer inzwischen
+// verlassen, geht das Platzieren nicht mehr hinaus.
+for (const [name, layoutStatus, leave] of [['trägt dessen neue Revision', 200, false], ['geht nach dem Konflikt nicht mehr hinaus', 409, false], ['geht nach dem Verlassen nicht mehr hinaus', 200, true]]) {
+  test('Planer: ein Platzieren hinter dem Speichern des Grundrisses ' + name, async ({ page }) => {
+    let release; const held = new Promise(resolve => { release = resolve; });
+    const posted = [], layout = [];
+    // Das Einpassen verschiebt den Grundriss: nach dem Ziehen geht er zuerst hinaus.
+    const data = plan({ geometry: { walls: { ...walls, nodes: walls.nodes.map(n => ({ x: n.x + 0.2, y: n.y + 0.2 })) } }, spots: [spot(1, 2, 2), spot(2, 2, 5.5)] });
+    await open(page, {
+      '/halls/1/plan': { ...data, hall: { ...data.hall, rev: 4 } },
+      '/halls/1': async route => {
+        if (route.request().method() !== 'PUT') return json(basePlan.hall)(route);
+        layout.push(bodyOf(route)); await held;
+        return (layoutStatus === 409 ? json({ error: 'layout changed', rev: 7 }, 409) : json({ rev: 5 }))(route);
+      },
+      '/spots/1': json({ ok: true }), '/spots/2': json({ ok: true }),
+      '/halls/1/placements': placements(posted) });
+    await page.locator('.gp-block.veh[data-id="2"]').click();
+    await page.getByRole('button', { name: 'Entfernen', exact: true }).click();
+    await expect(page.locator('#toast')).toContainText('aus dem Plan entfernt');
+    await dragVehicle(page, 90);
+    await expect.poll(() => layout.length).toBe(1);
+    await page.locator('#toast').getByRole('button', { name: 'Rückgängig' }).click();
+    await page.waitForTimeout(300);
+    expect(posted, 'wartet auf den Grundriss').toEqual([]);
+    if (leave) {
+      await page.evaluate(() => { location.hash = '#/persons'; });
+      await expect(page.locator('.gp')).toHaveCount(0);
+    }
+    release();
+    if (layoutStatus === 200 && !leave) {
+      await expect.poll(() => posted.length).toBe(1);
+      expect(posted[0].hall_rev, 'die Revision aus der Antwort auf den Grundriss').toBe(5);
+      return;
+    }
+    if (!leave) await expect(page.locator('#toast')).toContainText(LAYOUT);
+    await page.waitForTimeout(500);
+    expect(posted, 'nicht mehr geschickt').toEqual([]);
+  });
+}
+
+// Platzieren auf den bisherigen Platz: erst der Zuschnitt, dann das Verknüpfen, beide auf
+// dem Stand, den der Planer kennt. Lehnt der Server das Verknüpfen ab, hält das Speichern an.
+test('Planer: lehnt der Server das Verknüpfen auf dem bisherigen Platz ab, hält das Speichern an', async ({ page }) => {
+  const calls = [];
+  const note = (answer) => route => { calls.push([route.request().method() + ' ' + new URL(route.request().url()).pathname.slice(4), bodyOf(route)]); return answer(route); };
   const unassigned = overrides['/vehicles/unassigned'].map((v, i) => i === 0 ? { ...v, prev_spot_id: 3, prev_hall_id: 1, prev_from_copy: true } : v);
-  await open(page, { '/vehicles/unassigned': unassigned, ...data,
-    '/halls/1/plan': plan({ spots: [spot(1, 1, 1), { id: 3, label: 'Leerer Platz #3', geometry: { x: 7.5, y: 5, w: 6, h: 2.4, rot: 0 } }] }) });
-  // Erst Gefährt 1 wählen: ist ein Gefährt bereit, legt ein Tipp auf den Plan es ab.
-  await selectFirst(page);
+  await open(page, { '/vehicles/unassigned': unassigned,
+    '/halls/1/plan': plan({ spots: [spot(1, 1, 1), { id: 3, label: 'Leerer Platz #3', updated_at: 'v3', geometry: { x: 7.5, y: 5, w: 6, h: 2.4, rot: 0 } }] }),
+    '/spots/1': note(json({ ok: true })), '/spots/3': note(json({ id: 3, version: 'v3-zugeschnitten' })), '/spots/3/vehicle': note(changed) });
   await page.locator('.gp-vehc', { hasText: unassigned[0].label }).locator('.gp-vpick').click();
   await page.getByRole('button', { name: /^Vorschlag 1 übernehmen: Vorjahresplatz/ }).click();
-  await expect.poll(() => calls.includes('PUT /spots/3')).toBe(true);
-  await haltByBuffer(page, calls, true);
-  release();
-  await page.waitForTimeout(500);
-  expect(calls, 'nur der Zuschnitt und der abgelehnte Platz').toEqual(['PUT /spots/3', 'PUT /spots/1']);
+  await expect(page.locator('#toast')).toContainText(CHANGED_MSG);
+  expect(calls.map(c => c[0])).toEqual(['PUT /spots/3', 'PUT /spots/3/vehicle']);
+  expect(calls[0][1]).toMatchObject({ hall_rev: 0, expect_version: 'v3' });
+  expect(calls[1][1]).toEqual({ vehicle_id: unassigned[0].id, hall_rev: 0, expect_version: 'v3-zugeschnitten', expect_empty: true });
   await expect(page.locator('.gp-vehc', { hasText: unassigned[0].label }), 'das Gefährt bleibt in „Nicht platziert“').toHaveCount(1);
-  await expect(page.locator('#toast')).toContainText(CONFLICT);
-});
-
-// Das Wegräumen nennt den Stand, mit dem das Anlegen geantwortet hat (expect_version):
-// einen Platz, den inzwischen jemand verschoben hat, löscht der Server damit nicht.
-test('Planer: das Wegräumen trägt die Version des eben angelegten Platzes', async ({ page }) => {
-  let release; const held = new Promise(resolve => { release = resolve; });
-  const { calls, data } = linkCalls(held, { '/spots/2': [json({ ok: true })],
-    '/halls/1/spots': [json({ id: 50, label: 'x', updated_at: '2026-12-17T10:00:00.123456+01:00' }, 201), held] });
-  await open(page, { '/halls/1/plan': plan({ spots: [spot(1, 1, 1), spot(2, 1, 5)] }), ...data });
-  await page.locator('.gp-block.veh[data-id="2"]').click();
-  await page.getByRole('button', { name: 'Entfernen', exact: true }).click();
-  await expect(page.locator('#toast')).toContainText('aus dem Plan entfernt');
-  await page.locator('#toast').getByRole('button', { name: 'Rückgängig' }).click();
-  await expect.poll(() => calls.includes('POST /halls/1/spots')).toBe(true);
-  await haltByBuffer(page, calls);
-  release();
-  await expect.poll(() => calls.filter(c => c.startsWith('DELETE /spots/50'))).toEqual(['DELETE /spots/50?expect_empty=1&expect_version=2026-12-17T10%3A00%3A00.123456%2B01%3A00']);
-});
-
-// Das Wegräumen löscht nur einen leeren Platz (expect_empty). Hat ihn inzwischen jemand
-// belegt oder hängt ein „Kurz weg“ an ihm, bleibt er am Server. Der Planer erfindet ihn
-// nicht im Plan nach (seine Lage kennt nur der Server), er hält das Speichern an.
-test('Planer: ein Platz, den das Wegräumen nicht löschen darf, hält das Speichern an', async ({ page }) => {
-  let release; const held = new Promise(resolve => { release = resolve; });
-  const { calls, data } = linkCalls(held, { '/spots/2': [json({ ok: true })], '/spots/50': [changed] });
-  await open(page, { '/halls/1/plan': plan({ spots: [spot(1, 1, 1), spot(2, 1, 5)] }), ...data });
-  await page.locator('.gp-block.veh[data-id="2"]').click();
-  await page.getByRole('button', { name: 'Entfernen', exact: true }).click();
-  await expect(page.locator('#toast')).toContainText('aus dem Plan entfernt');
-  await page.locator('#toast').getByRole('button', { name: 'Rückgängig' }).click();
-  await expect.poll(() => calls.includes('POST /halls/1/spots')).toBe(true);
-  await haltByBuffer(page, calls);
-  release();
-  await expect.poll(() => calls.includes('DELETE /spots/50?expect_empty=1')).toBe(true);
-  await expect(page.locator('.gp-block.veh[data-id="50"]'), 'kein erfundener Platz im Plan').toHaveCount(0);
-  expect(calls.filter(c => c.startsWith('PUT /spots/50')), 'kein Verknüpfen').toEqual([]);
-});
-
-// Scheitert das Wegräumen eines eben angelegten Platzes aus einem anderen Grund, bleibt
-// er leer am Server stehen: auch dann hält das Speichern an, bis neu geladen wird.
-test('Planer: ein gescheitertes Wegräumen hält das Speichern an und sagt es', async ({ page }) => {
-  const { calls, data } = linkCalls(null, {
-    '/spots/2': [json({ ok: true })],
-    '/spots/50/vehicle': [json({ error: 'boom' }, 500)],
-    '/spots/50': [json({ error: 'boom' }, 500)],
-    '/spots/1': [json({ ok: true })] });
-  await open(page, { '/halls/1/plan': plan({ spots: [spot(1, 1, 1), spot(2, 1, 5)] }), ...data });
-  await page.locator('.gp-block.veh[data-id="2"]').click();
-  await page.getByRole('button', { name: 'Entfernen', exact: true }).click();
-  await expect(page.locator('#toast')).toContainText('aus dem Plan entfernt');
-  await page.locator('#toast').getByRole('button', { name: 'Rückgängig' }).click();
-  await expect(page.locator('#toast')).toContainText('Ein nicht verknüpfter Stellplatz konnte nicht entfernt werden');
-  // Danach geht kein Platz mehr hinaus, auch nicht über „Pufferzone“: der Schalter
-  // wechselt (die Änderung ist da), geschrieben wird sie nicht.
-  await selectFirst(page);
-  const toggle = page.locator('.gp button', { hasText: 'Pufferzone:' });
-  const was = await toggle.textContent();
-  await toggle.click();
-  await expect(toggle).not.toHaveText(was);
+  await page.keyboard.press('Escape'); // das bereite Gefährt abwählen, sonst legte der Tipp es ab
+  await toggleBuffer(page, 1);
   await page.waitForTimeout(1500); // länger als die Entprellung (0,8 s)
-  expect(calls.filter(c => c === 'PUT /spots/1'), 'angehalten').toEqual([]);
-  await page.locator('.gp button', { hasText: '● Speichern' }).click();
-  await expect(page.locator('#toast')).toContainText('Speichern ist angehalten, bis die Seite neu geladen ist.');
-  expect(calls.filter(c => c === 'PUT /spots/1'), 'auch nach „Speichern“ nicht').toEqual([]);
+  expect(calls.length, 'danach kein Request mehr').toBe(2);
+});
+
+test('Planer: lehnt der Server ein Platzieren ab, bleibt das Gefährt in „Nicht platziert“ und das Speichern hält an', async ({ page }) => {
+  const posted = [];
+  const unassigned = overrides['/vehicles/unassigned'];
+  const puts = [];
+  await open(page, {
+    '/spots/1': route => { puts.push(bodyOf(route)); return json({ ok: true })(route); },
+    '/halls/1/placements': route => { posted.push(bodyOf(route)); return json({ error: 'another vehicle stands there by now', code: 'occupied' }, 409)(route); } });
+  await page.locator('.gp-vehc', { hasText: unassigned[0].label }).locator('.gp-vpick').click();
+  await page.getByRole('button', { name: /^Vorschlag 1 übernehmen/ }).click();
+  await expect(page.locator('#toast')).toContainText(CHANGED_MSG);
+  expect(posted.length).toBe(1);
+  await expect(page.locator('.gp-vehc', { hasText: unassigned[0].label })).toHaveCount(1);
+  await page.keyboard.press('Escape'); // das bereite Gefährt abwählen, sonst legte der Tipp es ab
+  await toggleBuffer(page, 1);
+  await page.waitForTimeout(1500); // länger als die Entprellung (0,8 s)
+  expect(puts, 'danach kein Request mehr').toEqual([]);
 });
