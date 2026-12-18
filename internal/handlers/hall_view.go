@@ -292,6 +292,21 @@ func occupantMatches(wantVehicle *int64, wantEmpty bool, got *int64) bool {
 	return wantVehicle == nil || (got != nil && *got == *wantVehicle)
 }
 
+// pauseHoldsSpot reports whether a running "Kurz weg" gave this spot up and
+// still names it as the place its vehicle returns to (vehicle_pauses.prev_spot_id).
+// Deleting the spot clears that reference (ON DELETE SET NULL), and "Ist zurück"
+// could no longer put the vehicle back. exceptVehicle leaves out that vehicle's
+// own pause. The caller holds the spot FOR UPDATE, which a new reference to it
+// waits for.
+func pauseHoldsSpot(ctx context.Context, tx pgx.Tx, spotID int64, exceptVehicle *int64) (bool, error) {
+	var held bool
+	err := tx.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM vehicle_pauses
+		  WHERE prev_spot_id=$1 AND NOT ended AND ($2::bigint IS NULL OR vehicle_id <> $2))`,
+		spotID, exceptVehicle).Scan(&held)
+	return held, err
+}
+
 // errHallGone: the target hall of a move does not exist.
 var errHallGone = errors.New("hall gone")
 
@@ -300,7 +315,8 @@ var errHallGone = errors.New("hall gone")
 // Within the hall only the geometry changes. Into another hall the placement
 // becomes a NEW spot there and the old one is removed, so the occupancy history
 // (a trigger on vehicles.spot_id) closes the stay in the old hall and opens one
-// in the new hall instead of rewriting the past.
+// in the new hall instead of rewriting the past. The old spot stays, empty, while
+// the running pause of another vehicle names it as the place to return to.
 func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 	spotID, ok := pathID(r)
 	if !ok {
@@ -415,9 +431,18 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if _, err := tx.Exec(ctx, `DELETE FROM spots WHERE id=$1`, spotID); err != nil {
+		// A vehicle that is "kurz weg" gave this spot up and comes back to it: the
+		// spot was only lent to the one moving on.
+		held, err := pauseHoldsSpot(ctx, tx, spotID, vehicleID)
+		if err != nil {
 			writeError(w, http.StatusInternalServerError, "could not move spot")
 			return
+		}
+		if !held {
+			if _, err := tx.Exec(ctx, `DELETE FROM spots WHERE id=$1`, spotID); err != nil {
+				writeError(w, http.StatusInternalServerError, "could not move spot")
+				return
+			}
 		}
 		changes = diffFields(map[string]any{"hall_id": fromHall, "spot_id": spotID, "label": label},
 			map[string]any{"hall_id": toHall, "spot_id": resultID, "label": newLabel})

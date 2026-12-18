@@ -952,6 +952,15 @@ func (h *Handler) deleteSpotIfUnchanged(w http.ResponseWriter, r *http.Request, 
 	if layoutMoved(w, expect.HallRev, locked.ToRev) {
 		return
 	}
+	// A vehicle that is "kurz weg" returns to this spot. Version and occupant do
+	// not show that, and the delete would clear the pause's reference to it.
+	if held, err := pauseHoldsSpot(ctx, tx, id, nil); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not delete spot")
+		return
+	} else if held {
+		writeConflict(w, "changed", "a paused vehicle returns to this spot")
+		return
+	}
 	if _, err := tx.Exec(ctx, `DELETE FROM spots WHERE id=$1`, id); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not delete spot")
 		return
@@ -970,7 +979,8 @@ func (h *Handler) deleteSpotIfUnchanged(w http.ResponseWriter, r *http.Request, 
 
 // DeleteSpot removes a spot; a vehicle standing on it is freed (SET NULL).
 // With preconditions in the query (spotDeleteExpect) it answers 409 "changed"
-// and deletes nothing when the spot is no longer the one the client saw, and
+// and deletes nothing when the spot is no longer the one the client saw or a
+// running pause names it as the place its vehicle returns to, and
 // 409 "layout_changed" when the hall's layout is not the one it named.
 func (h *Handler) DeleteSpot(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
@@ -1198,7 +1208,21 @@ func dimInRange(v *float64, max float64) bool {
 	return v == nil || (*v >= 0 && *v <= max)
 }
 
+// errVehicleMovedOn: the vehicle changed its spot or its size between the unlocked
+// read and the lock in SetVehicleDimensions; the write starts over.
+var errVehicleMovedOn = errors.New("vehicle changed while its dimensions were set")
+
+func sameDim(a, b *float64) bool {
+	return (a == nil) == (b == nil) && (a == nil || *a == *b)
+}
+
 // SetVehicleDimensions updates a Gefährt's length/width/height/weight (editor).
+//
+// Length and width are the footprint of a spot whose geometry carries no size of
+// its own, so changing them counts as a write of the spot the vehicle stands on:
+// the spot's updated_at moves with it. A move with expect_version and a layout
+// publication with spots_seen then notice it, and the publication, which holds
+// the hall's spots FOR SHARE, keeps this write out until it is committed.
 func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
@@ -1216,21 +1240,41 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	err := pgx.BeginFunc(ctx, h.Pool, func(tx pgx.Tx) error {
+	write := func(tx pgx.Tx) error {
+		// The spot is locked before the vehicle, as a move and the delete of a spot
+		// lock them. Which spot that is, is read without a lock and checked again
+		// once the vehicle row is locked.
+		var spotID, pSpot *int64
+		var l0, w0 *float64
+		if err := tx.QueryRow(ctx, `SELECT spot_id, length_m, width_m FROM vehicles WHERE id=$1`, id).Scan(&spotID, &l0, &w0); err != nil {
+			return err
+		}
+		if spotID != nil && !(sameDim(l0, req.LengthM) && sameDim(w0, req.WidthM)) {
+			if _, err := tx.Exec(ctx, `UPDATE spots SET updated_at=now() WHERE id=$1`, *spotID); err != nil {
+				return err
+			}
+		}
 		var pL, pW, pH, pT *float64
 		err := tx.QueryRow(ctx,
-			`WITH prev AS (SELECT id, length_m, width_m, height_m, weight_t FROM vehicles WHERE id=$5 FOR UPDATE)
+			`WITH prev AS (SELECT id, spot_id, length_m, width_m, height_m, weight_t FROM vehicles WHERE id=$5 FOR UPDATE)
 			 UPDATE vehicles v SET length_m=$1, width_m=$2, height_m=$3, weight_t=$4, updated_at=now()
-			 FROM prev WHERE v.id=prev.id RETURNING prev.length_m, prev.width_m, prev.height_m, prev.weight_t`,
-			req.LengthM, req.WidthM, req.HeightM, req.WeightT, id).Scan(&pL, &pW, &pH, &pT)
+			 FROM prev WHERE v.id=prev.id RETURNING prev.spot_id, prev.length_m, prev.width_m, prev.height_m, prev.weight_t`,
+			req.LengthM, req.WidthM, req.HeightM, req.WeightT, id).Scan(&pSpot, &pL, &pW, &pH, &pT)
 		if err != nil {
 			return err
+		}
+		if (pSpot == nil) != (spotID == nil) || (pSpot != nil && *pSpot != *spotID) || !sameDim(pL, l0) || !sameDim(pW, w0) {
+			return errVehicleMovedOn
 		}
 		return h.auditChangeTx(ctx, tx, r, "update", "vehicle", id, "updated dimensions", diffFields(
 			map[string]any{"length_m": pL, "width_m": pW, "height_m": pH, "weight_t": pT},
 			map[string]any{"length_m": req.LengthM, "width_m": req.WidthM,
 				"height_m": req.HeightM, "weight_t": req.WeightT}))
-	})
+	}
+	err := pgx.BeginFunc(ctx, h.Pool, write)
+	for try := 0; errors.Is(err, errVehicleMovedOn) && try < 2; try++ {
+		err = pgx.BeginFunc(ctx, h.Pool, write)
+	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "vehicle not found")

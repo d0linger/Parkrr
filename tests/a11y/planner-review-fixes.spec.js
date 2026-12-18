@@ -528,3 +528,90 @@ test('Planer: ein Platzieren, das hinter einem abgelehnten Grundriss wartet, geh
   expect(posted, 'nach dem Konflikt nicht mehr geschickt').toBe(0);
   await expect(page.locator('#toast'), 'die Meldung zum Konflikt bleibt stehen').toContainText('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert');
 });
+
+// Das Verknüpfen von Platz und Gefährt prüft den Grundriss am Server nicht. Hält ein
+// Konflikt an anderer Stelle das Speichern an, während das Anlegen (oder der neue
+// Zuschnitt) noch unterwegs ist, geht das Verknüpfen danach nicht mehr hinaus; ein eben
+// angelegter Platz wird wieder weggeräumt.
+const CONFLICT = 'Der Grundriss wurde inzwischen von einer anderen Sitzung geändert';
+function linkCalls(held, more = {}) {
+  const calls = [];
+  const note = (answer, wait) => async route => {
+    calls.push(route.request().method() + ' ' + new URL(route.request().url()).pathname.slice(4));
+    if (wait) await wait;
+    return answer(route);
+  };
+  return { calls, data: {
+    '/spots/1': note(stale),
+    '/halls/1/spots': note(json({ id: 50, label: 'x' }, 201), held),
+    '/spots/50': note(json({ ok: true })),
+    '/spots/50/vehicle': note(json({ ok: true })),
+    '/halls/1/spots/geometry': note(json({ ok: true })),
+    ...Object.fromEntries(Object.entries(more).map(([path, [answer, wait]]) => [path, note(answer, wait)])) } };
+}
+// „Pufferzone“ am Gefährt 1 schreibt dessen Platz; der Server lehnt ihn als überholt ab.
+async function selectFirst(page) {
+  const veh = page.locator('.gp-block.veh[data-id="1"]');
+  await veh.evaluate(n => n.scrollIntoView({ block: 'center', inline: 'center' }));
+  await veh.click();
+  await expect(page.locator('.gp button', { hasText: 'Pufferzone:' })).toBeVisible();
+}
+async function haltByBuffer(page, calls, selected = false) {
+  if (!selected) await selectFirst(page);
+  await page.locator('.gp button', { hasText: 'Pufferzone:' }).click();
+  await expect.poll(() => calls.filter(c => c === 'PUT /spots/1').length).toBe(1);
+  await expect(page.locator('#toast')).toContainText(CONFLICT);
+}
+
+test('Planer: hält ein Konflikt das Speichern an, während ein Platz angelegt wird, wird nicht verknüpft und der Platz weggeräumt', async ({ page }) => {
+  let release; const held = new Promise(resolve => { release = resolve; });
+  const { calls, data } = linkCalls(held, { '/spots/2': [json({ ok: true })] });
+  await open(page, { '/halls/1/plan': plan({ spots: [spot(1, 1, 1), spot(2, 1, 5)] }), ...data });
+  await page.locator('.gp-block.veh[data-id="2"]').click();
+  await page.getByRole('button', { name: 'Entfernen', exact: true }).click();
+  await expect(page.locator('#toast')).toContainText('aus dem Plan entfernt');
+  await page.locator('#toast').getByRole('button', { name: 'Rückgängig' }).click();
+  await expect.poll(() => calls.includes('POST /halls/1/spots')).toBe(true);
+  await haltByBuffer(page, calls);
+  release();
+  await expect.poll(() => calls.includes('DELETE /spots/50')).toBe(true);
+  await page.waitForTimeout(400);
+  expect(calls.filter(c => c.startsWith('PUT /spots/50')), 'kein Verknüpfen nach dem Konflikt').toEqual([]);
+  await expect(page.locator('.gp-block.veh'), 'das Gefährt steht nicht im Plan').toHaveCount(1);
+  await expect(page.locator('#toast'), 'die Meldung zum Konflikt bleibt stehen').toContainText(CONFLICT);
+});
+
+test('Planer: hält ein Konflikt das Speichern beim Auto-Anordnen an, wird der angelegte Platz weggeräumt und der Lauf endet', async ({ page }) => {
+  let release; const held = new Promise(resolve => { release = resolve; });
+  const { calls, data } = linkCalls(held);
+  const base = plan({ spots: [spot(1, 1, 1)] });
+  await open(page, { '/halls/1/plan': { ...base, hall: { ...base.hall, rev: 4 } }, ...data });
+  await page.locator('button', { hasText: '+ „Nicht platzierte"' }).click();
+  await page.locator('#confirm-ok').click();
+  await expect.poll(() => calls.includes('POST /halls/1/spots')).toBe(true);
+  await haltByBuffer(page, calls);
+  release();
+  await expect.poll(() => calls.includes('DELETE /spots/50')).toBe(true);
+  await page.waitForTimeout(400);
+  expect(calls, 'ein Anlegen, kein Verknüpfen, kein Batch').toEqual(['POST /halls/1/spots', 'PUT /spots/1', 'DELETE /spots/50']);
+  await expect(page.locator('.gp-block.veh')).toHaveCount(1);
+});
+
+test('Planer: hält ein Konflikt das Speichern an, während der bisherige Platz zugeschnitten wird, wird nicht verknüpft', async ({ page }) => {
+  let release; const held = new Promise(resolve => { release = resolve; });
+  const { calls, data } = linkCalls(null, { '/spots/3': [json({ id: 3 }), held], '/spots/3/vehicle': [json({ ok: true })] });
+  const unassigned = overrides['/vehicles/unassigned'].map((v, i) => i === 0 ? { ...v, prev_spot_id: 3, prev_hall_id: 1, prev_from_copy: true } : v);
+  await open(page, { '/vehicles/unassigned': unassigned, ...data,
+    '/halls/1/plan': plan({ spots: [spot(1, 1, 1), { id: 3, label: 'Leerer Platz #3', geometry: { x: 7.5, y: 5, w: 6, h: 2.4, rot: 0 } }] }) });
+  // Erst Gefährt 1 wählen: ist ein Gefährt bereit, legt ein Tipp auf den Plan es ab.
+  await selectFirst(page);
+  await page.locator('.gp-vehc', { hasText: unassigned[0].label }).locator('.gp-vpick').click();
+  await page.getByRole('button', { name: /^Vorschlag 1 übernehmen: Vorjahresplatz/ }).click();
+  await expect.poll(() => calls.includes('PUT /spots/3')).toBe(true);
+  await haltByBuffer(page, calls, true);
+  release();
+  await page.waitForTimeout(500);
+  expect(calls, 'nur der Zuschnitt und der abgelehnte Platz').toEqual(['PUT /spots/3', 'PUT /spots/1']);
+  await expect(page.locator('.gp-vehc', { hasText: unassigned[0].label }), 'das Gefährt bleibt in „Nicht platziert“').toHaveCount(1);
+  await expect(page.locator('#toast')).toContainText(CONFLICT);
+});

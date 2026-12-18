@@ -842,3 +842,14 @@ Known limits, stated on the pull request:
 
 - **Apply is tied to the positions that were reviewed.** "Übernehmen" reads the vehicle positions again before it shows its review, and the request names every spot with its version. If a vehicle was placed, moved or removed since, the server publishes nothing and the review is shown again from the new positions. The review counts every spot, occupied or empty, so a change of the vehicle on an unchanged spot does not alter it and is not part of the comparison.
 - **Previous planner.** Auto-arrange and the undo of a removal start no further request once the planner is left or saving is halted; the deletes of auto-arrange name the layout revision and are refused against a republished layout.
+
+### 10.15 Changes after the eighth review of the pull request (2026-12-18)
+
+- **Vehicle dimensions.** Changing a vehicle's length or width counts as a change of the spot it stands on, so "Übernehmen" asks for a new review and a move worked out with the old size is refused once.
+- **"Kurz weg".** A spot that a paused vehicle returns to is kept: moving another vehicle from it to a different hall leaves the spot in place, and the hall view cannot delete it while the pause runs.
+- **Previous planner.** A vehicle is not linked to a spot once saving is halted; a spot created for it is removed again.
+
+Known limits, stated on the pull request:
+
+- A spot stored without its own width and length takes its size from the vehicle. Editing a tariff's default size, or giving a vehicle another tariff, does not count as a change of such a spot for the apply check. Both views store the size with the spot when they place a vehicle, so this concerns spots written through the API directly.
+- The previous planner's auto-arrange removes vehicles that do not fit and then saves the new positions as separate steps, as before this change. If the layout is republished exactly between the two, the removal stays and the rest is refused; the planner halts and asks for a reload.

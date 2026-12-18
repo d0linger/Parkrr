@@ -12110,13 +12110,20 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                     const p = it.pal;
                     try {
                         const spot = await spotWrite(() => api.post('/halls/' + P.hallId + '/spots', { label: (p.label + ' #' + p.id).slice(0, 90), geometry: { x: round2(pl.x), y: round2(pl.y), w: round2(it.f.w), h: round2(it.f.h), rot: pl.rot || 0, status: 'busy' }, hall_rev: P.rev }), true, true);
-                        // Inzwischen verlassen: nicht mehr verknüpfen, den eben angelegten Platz
-                        // aber wie bei einem Fehler wieder wegräumen.
-                        try { if (plannerLeft()) throw PLANNER_LEFT; await api.put('/spots/' + spot.id + '/vehicle', { vehicle_id: p.id }); }
+                        // Inzwischen verlassen oder angehalten (die Antwort aufs Anlegen kam nach
+                        // einem Konflikt an anderer Stelle): nicht mehr verknüpfen, den eben
+                        // angelegten Platz aber wie bei einem Fehler wieder wegräumen. Das
+                        // Verknüpfen prüft den Grundriss am Server nicht, darum hier.
+                        try { await spotWrite(() => api.put('/spots/' + spot.id + '/vehicle', { vehicle_id: p.id }), true, true); }
                         catch (linkErr) { try { await api.del('/spots/' + spot.id); } catch (e2) { /* best effort */ } throw linkErr; }
                         P.spots.push({ _id: spot.id, kind: 'veh', label: p.label, spotLabel: spot.label, type: p.type || '', vehId: p.id, personId: p.person_id || null, personName: p.person_name || '', L: p.length_m, W: p.width_m, H: p.height_m, t: p.weight_t, x: pl.x, y: pl.y, w: it.f.w, h: it.f.h, rot: pl.rot || 0, status: 'busy', _dirty: false });
                         P.palette = P.palette.filter((x) => x.id !== p.id); staged++;
-                    } catch (err) { errs++; if (isLayoutConflict(err)) layoutConflict(err); } // keep in staging on failure
+                    } catch (err) { // keep in staging on failure
+                        errs++;
+                        // Angehalten oder verlassen: der Lauf endet hier (einmal gezählt).
+                        if (err === SAVE_HALTED || err === PLANNER_LEFT) break;
+                        if (isLayoutConflict(err)) layoutConflict(err);
+                    }
                 } // else: staging vehicle with no room → stays in staging
             }
 
@@ -12889,8 +12896,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 const spot = await spotWrite(() => api.post('/halls/' + P.hallId + '/spots', { label: spotLabel, geometry: geom, hall_rev: P.rev }), true, true);
                 // Two-step: the placement footprint then its 1:1 vehicle link. If the
                 // link fails, roll the just-created spot back so no orphan lingers.
-                // Verlassen zählt wie ein Fehler: nicht verknüpfen, den Platz wegräumen.
-                try { if (plannerLeft()) throw PLANNER_LEFT; await api.put('/spots/' + spot.id + '/vehicle', { vehicle_id: p.id }); }
+                // Verlassen oder inzwischen angehalten zählt wie ein Fehler: nicht
+                // verknüpfen (das Verknüpfen prüft den Grundriss nicht), den Platz wegräumen.
+                try { await spotWrite(() => api.put('/spots/' + spot.id + '/vehicle', { vehicle_id: p.id }), true, true); }
                 catch (linkErr) { try { await api.del('/spots/' + spot.id); } catch (e2) { /* best effort */ } throw linkErr; }
                 P.spots.push({ _id: spot.id, kind: 'veh', label: p.label, spotLabel: spot.label || spotLabel, type: p.type || '', vehId: p.id, personId: p.person_id || null, personName: p.person_name || '', L: p.length_m, W: p.width_m, H: p.height_m, t: p.weight_t, needsPower: !!p.needs_power, x: pc.x, y: pc.y, w: pc.w, h: pc.h, rot, status: 'busy', noBuf: !!pc.noBuf, _dirty: false });
                 P.palette = P.palette.filter((x) => x.id !== p.id); P.sel = spot.id;
@@ -12974,7 +12982,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             try {
                 const geometry = { x: sg.x, y: sg.y, w: round2(sg.w), h: round2(sg.h), rot: sg.rot || 0, status: 'busy', noBuf: sp.noBuf || undefined };
                 await spotWrite(() => api.put('/spots/' + sp._id, { label: sp.spotLabel || sp.label, geometry, hall_rev: P.rev }), true, true);
-                await api.put('/spots/' + sp._id + '/vehicle', { vehicle_id: p.id });
+                // Inzwischen angehalten oder verlassen: nicht mehr verknüpfen. Die Maße des
+                // Platzes hier sind noch die alten (sie ändern sich erst unten), am Server
+                // steht schon der neue Zuschnitt: der Platz gilt als geändert, das nächste
+                // Speichern von Hand schreibt den alten Zuschnitt zurück.
+                try { await spotWrite(() => api.put('/spots/' + sp._id + '/vehicle', { vehicle_id: p.id }), true, true); }
+                catch (linkErr) { if (linkErr === SAVE_HALTED) { dirtySpot(sp); P.dirty = true; renderToolbar(); } throw linkErr; }
                 Object.assign(sp, { label: p.label, type: p.type || '', vehId: p.id, personId: p.person_id || null, personName: p.person_name || '',
                     L: p.length_m, W: p.width_m, H: p.height_m, t: p.weight_t, needsPower: !!p.needs_power,
                     x: geometry.x, y: geometry.y, w: sg.w, h: sg.h, rot: geometry.rot, status: 'busy', _dirty: false });
