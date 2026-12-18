@@ -15,8 +15,22 @@ func TestPlaceNameFor(t *testing.T) {
 		{"kind":"stell","x":20,"y":0,"w":6,"h":3},
 		{"kind":"lane","name":"Gasse","x":0,"y":5,"w":20,"h":2}]}`)
 	got := hallPlaces(hall)
-	if len(got) != 2 || got[0].Name != "A2" || got[1].Name != "A10" {
-		t.Fatalf("places: %+v, want A2 then A10", got)
+	if len(got) != 2 || got[0].Name != "A10" || got[1].Name != "A2" {
+		t.Fatalf("places: %+v, want A10 then A2 as in the layout", got)
+	}
+	if got := sortedPlaces(got); got[0].Name != "A2" || got[1].Name != "A10" {
+		t.Fatalf("sorted places: %+v, want A2 then A10", got)
+	}
+	// Where two places overlap, the plan takes the first of the layout, not the
+	// first by name.
+	overlap := []byte(`{"excl":[
+		{"kind":"stell","name":"B2","x":0,"y":0,"w":6,"h":3},
+		{"kind":"stell","name":"A2","x":3,"y":0,"w":6,"h":3}]}`)
+	if got := placeNameFor(overlap, []byte(`{"x":3,"y":0.5,"w":2,"h":2}`)); got != "B2" {
+		t.Errorf("place in an overlap: %q, want B2 (first in the layout)", got)
+	}
+	if got := placeNameFor(overlap, []byte(`{"x":7,"y":0.5,"w":1,"h":2}`)); got != "A2" {
+		t.Errorf("place outside the overlap: %q, want A2", got)
 	}
 	cases := map[string]string{
 		`{"x":0.5,"y":0.5,"w":5,"h":2,"rot":0}`: "A10",
@@ -66,8 +80,12 @@ func TestHallPlaceLabels(t *testing.T) {
 	if strings.Index(body, "Platz B1") > strings.Index(body, "Platz B2") {
 		t.Error("signs are not sorted by place name")
 	}
-	if w := get(hall, "?platz=B2"); w.Code != http.StatusOK || strings.Count(w.Body.String(), `class="label"`) != 1 {
+	w = get(hall, "?platz=B2")
+	if w.Code != http.StatusOK || strings.Count(w.Body.String(), `class="label"`) != 1 {
 		t.Fatalf("one sign: %d", w.Code)
+	}
+	if one := w.Body.String(); !strings.Contains(one, "Platz B2") || strings.Contains(one, "Platz B1") {
+		t.Fatal("the single sign is not the one for B2")
 	}
 	if c := get(hall, "?platz=Z9").Code; c != http.StatusNotFound {
 		t.Fatalf("unknown place: %d, want 404", c)

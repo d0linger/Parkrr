@@ -4029,7 +4029,7 @@ div.hv-row{cursor:default}
 .pl-veh-body{fill:color-mix(in srgb,var(--primary) 24%,var(--bg-elev));stroke:var(--primary);stroke-width:1.5}
 .pl-veh.st-resv .pl-veh-body{fill:color-mix(in srgb,var(--warning) 24%,var(--bg-elev));stroke:var(--warning)}
 .pl-veh.st-move .pl-veh-body{fill:color-mix(in srgb,var(--accent) 24%,var(--bg-elev));stroke:var(--accent)}
-.pl-veh.is-away .pl-veh-body{fill:none;stroke-dasharray:6 4}
+.pl-veh.is-away .pl-veh-body{fill:transparent;stroke-dasharray:6 4}
 .pl-veh.is-away .pl-veh-icon{opacity:.35}
 .pl-veh.ov-ok .pl-veh-body{fill:color-mix(in srgb,var(--success) 28%,var(--bg-elev));stroke:var(--success)}
 .pl-veh.ov-miss .pl-veh-body{fill:color-mix(in srgb,var(--danger) 28%,var(--bg-elev));stroke:var(--danger)}

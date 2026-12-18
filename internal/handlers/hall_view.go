@@ -3,11 +3,14 @@ package handlers
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/preining/parkrr/internal/models"
 )
 
 // Hallenansicht and layout editor: placing and moving a Gefährt as ONE
@@ -33,8 +36,21 @@ func spotLabelFor(label string, vehicleID int64) string {
 	return string(r) + " #" + strconv.FormatInt(vehicleID, 10)
 }
 
+// writeConflict answers 409 with a machine code next to the message. The
+// Hallenansicht maps the code to its own text and reloads the plan.
+func writeConflict(w http.ResponseWriter, code, msg string) {
+	writeJSON(w, http.StatusConflict, map[string]any{"error": msg, "code": code})
+}
+
+// placeableStatus: a Gefährt that is stored or reserved may stand in the plan.
+// A collected one stays unarchived while it is unpaid, but it is gone from the hall.
+func placeableStatus(status string) bool {
+	return status == models.StatusStored || status == models.StatusReserved
+}
+
 // PlaceVehicle puts an unplaced Gefährt on a hall floor: POST /api/halls/{id}/placements.
-// It refuses an archived vehicle and one that already stands somewhere.
+// It refuses a vehicle that is archived, collected or cancelled, one that already
+// stands somewhere, and a footprint that overlaps another spot of the hall.
 func (h *Handler) PlaceVehicle(w http.ResponseWriter, r *http.Request) {
 	hallID, ok := pathID(r)
 	if !ok {
@@ -63,13 +79,23 @@ func (h *Handler) PlaceVehicle(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var label string
+	// Hall first, then the vehicle: MoveSpot takes the hall before any vehicle too.
+	if found, err := lockHallPlacements(ctx, tx, hallID); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not place vehicle")
+		return
+	} else if !found {
+		writeError(w, http.StatusNotFound, "hall not found")
+		return
+	}
+	var label, status, typ string
 	var archived bool
 	var spotID *int64
+	var length, width *float64
 	err = tx.QueryRow(ctx,
-		`SELECT COALESCE(NULLIF(v.label,''), NULLIF(v.license_plate,''), cat.name, 'Gefährt'), v.archived, v.spot_id
+		`SELECT COALESCE(NULLIF(v.label,''), NULLIF(v.license_plate,''), cat.name, 'Gefährt'), v.archived, v.spot_id, v.status,
+		        COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m), COALESCE(cat.name, '')
 		   FROM vehicles v LEFT JOIN categories cat ON cat.id = v.category_id
-		  WHERE v.id = $1 FOR UPDATE OF v`, req.VehicleID).Scan(&label, &archived, &spotID)
+		  WHERE v.id = $1 FOR UPDATE OF v`, req.VehicleID).Scan(&label, &archived, &spotID, &status, &length, &width, &typ)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "vehicle not found")
@@ -79,14 +105,31 @@ func (h *Handler) PlaceVehicle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if archived {
-		writeError(w, http.StatusConflict, "an archived vehicle cannot be placed")
+		writeConflict(w, "not_eligible", "an archived vehicle cannot be placed")
+		return
+	}
+	// The list of unplaced vehicles leaves these out, but the plan in the browser
+	// may be older than the collection.
+	if !placeableStatus(status) {
+		writeConflict(w, "not_eligible", "a collected or canceled vehicle cannot be placed")
 		return
 	}
 	if spotID != nil {
 		writeError(w, http.StatusConflict, "this vehicle already stands on a spot")
 		return
 	}
-	spotLabel := spotLabelFor(label, req.VehicleID)
+	if taken, err := footprintOccupied(ctx, tx, hallID, 0, spotFootprintOf(geom, length, width, typ)); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not place vehicle")
+		return
+	} else if taken {
+		writeConflict(w, "occupied", "another vehicle stands there by now")
+		return
+	}
+	spotLabel, err := freeSpotLabel(ctx, tx, hallID, spotLabelFor(label, req.VehicleID))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not place vehicle")
+		return
+	}
 	var newID int64
 	err = tx.QueryRow(ctx,
 		`INSERT INTO spots (hall_id, label, geometry) VALUES ($1,$2,$3) RETURNING id`,
@@ -118,9 +161,35 @@ func (h *Handler) PlaceVehicle(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"id": newID, "label": spotLabel, "hall_id": hallID})
 }
 
+// spotExpect is the geometry a client believes a spot has. Undo of a move sends
+// what that move wrote, so it reverses only that move.
+type spotExpect struct {
+	X   *float64 `json:"x"`
+	Y   *float64 `json:"y"`
+	W   *float64 `json:"w"`
+	H   *float64 `json:"h"`
+	Rot *float64 `json:"rot"`
+}
+
+// matches compares the fields the client named with the stored geometry. A
+// stored rotation that is missing counts as 0, as the plan draws it.
+func (e spotExpect) matches(geometry []byte) bool {
+	var g map[string]json.RawMessage
+	if json.Unmarshal(geometry, &g) != nil {
+		g = nil
+	}
+	same := func(want *float64, key string, missing float64) bool {
+		return want == nil || math.Abs(jsNum(g[key], missing)-*want) < 1e-6
+	}
+	nan := math.NaN()
+	return same(e.X, "x", nan) && same(e.Y, "y", nan) && same(e.W, "w", nan) && same(e.H, "h", nan) && same(e.Rot, "rot", 0)
+}
+
 type moveRequest struct {
 	HallID   int64           `json:"hall_id"`
 	Geometry json.RawMessage `json:"geometry"`
+	// Expect, when present, makes the move conditional on the spot's stored geometry.
+	Expect *spotExpect `json:"expect"`
 }
 
 // MoveSpot changes where a placement stands: POST /api/spots/{id}/move.
@@ -155,7 +224,8 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 
 	var fromHall int64
 	var label string
-	if err := tx.QueryRow(ctx, `SELECT hall_id, label FROM spots WHERE id=$1 FOR UPDATE`, spotID).Scan(&fromHall, &label); err != nil {
+	var prevGeom []byte
+	if err := tx.QueryRow(ctx, `SELECT hall_id, label, geometry FROM spots WHERE id=$1 FOR UPDATE`, spotID).Scan(&fromHall, &label, &prevGeom); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "spot not found")
 			return
@@ -163,24 +233,61 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not move spot")
 		return
 	}
+	if req.Expect != nil && !req.Expect.matches(prevGeom) {
+		writeConflict(w, "changed", "the spot was moved again in the meantime")
+		return
+	}
 	toHall := req.HallID
 	if toHall <= 0 {
 		toHall = fromHall
 	}
+	if found, err := lockHallPlacements(ctx, tx, toHall); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not move spot")
+		return
+	} else if !found {
+		writeError(w, http.StatusNotFound, "hall not found")
+		return
+	}
+	// The vehicle on the spot: its size stands in for a geometry without one, and
+	// a move into another hall takes it along.
+	var vehicleID *int64
+	var length, width *float64
+	var typ string
+	err = tx.QueryRow(ctx,
+		`SELECT v.id, COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m), COALESCE(cat.name, '')
+		   FROM vehicles v LEFT JOIN categories cat ON cat.id = v.category_id
+		  WHERE v.spot_id=$1 FOR UPDATE OF v`, spotID).Scan(&vehicleID, &length, &width, &typ)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusInternalServerError, "could not move spot")
+		return
+	}
+	before := spotFootprintOf(prevGeom, length, width, typ)
+	after := spotFootprintOf(geom, length, width, typ)
+	if taken, err := footprintOccupied(ctx, tx, toHall, spotID, after); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not move spot")
+		return
+	} else if taken {
+		writeConflict(w, "occupied", "another vehicle stands there by now")
+		return
+	}
 	resultID := spotID
+	var changes map[string]any
 	if toHall == fromHall {
 		if _, err := tx.Exec(ctx, `UPDATE spots SET geometry=$1, updated_at=now() WHERE id=$2`, geom, spotID); err != nil {
 			writeError(w, http.StatusInternalServerError, "could not move spot")
 			return
 		}
+		// Hall and spot stay the same; what changed is where the spot stands.
+		changes = diffFields(map[string]any{"geometry": before.brief()}, map[string]any{"geometry": after.brief()})
 	} else {
-		var vehicleID *int64
-		if err := tx.QueryRow(ctx, `SELECT id FROM vehicles WHERE spot_id=$1 FOR UPDATE`, spotID).Scan(&vehicleID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		// A freed spot of an earlier stay may still carry this label in the target hall.
+		newLabel, err := freeSpotLabel(ctx, tx, toHall, label)
+		if err != nil {
 			writeError(w, http.StatusInternalServerError, "could not move spot")
 			return
 		}
-		err := tx.QueryRow(ctx,
-			`INSERT INTO spots (hall_id, label, geometry) VALUES ($1,$2,$3) RETURNING id`, toHall, label, geom).Scan(&resultID)
+		err = tx.QueryRow(ctx,
+			`INSERT INTO spots (hall_id, label, geometry) VALUES ($1,$2,$3) RETURNING id`, toHall, newLabel, geom).Scan(&resultID)
 		if err != nil {
 			switch {
 			case isForeignKeyViolation(err):
@@ -204,9 +311,10 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "could not move spot")
 			return
 		}
+		changes = diffFields(map[string]any{"hall_id": fromHall, "spot_id": spotID, "label": label},
+			map[string]any{"hall_id": toHall, "spot_id": resultID, "label": newLabel})
 	}
-	if err := h.auditChangeTx(ctx, tx, r, "update", "spot", resultID, "moved spot "+label,
-		diffFields(map[string]any{"hall_id": fromHall, "spot_id": spotID}, map[string]any{"hall_id": toHall, "spot_id": resultID})); err != nil {
+	if err := h.auditChangeTx(ctx, tx, r, "update", "spot", resultID, "moved spot "+label, changes); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not move spot")
 		return
 	}
@@ -275,11 +383,38 @@ type draftRequest struct {
 	// Take: replace a draft another user holds. Without it that draft is kept and
 	// the request answered with 409.
 	Take bool `json:"take"`
+	// SeenAt goes with Take: the "at" of the foreign draft the user was shown when
+	// they confirmed the takeover. A draft saved after that is not replaced.
+	SeenAt *time.Time `json:"seen_at"`
+}
+
+// storedDraft is what a hall row says about its draft, read under the row lock.
+type storedDraft struct {
+	Has    bool
+	By     *int64
+	ByName string
+	At     *time.Time
+}
+
+// foreignTo reports whether the draft belongs to somebody other than the actor.
+func (d storedDraft) foreignTo(actorID int64) bool {
+	return d.Has && d.By != nil && *d.By != actorID
+}
+
+// writeDraftConflict answers 409 and names the draft that stands in the way, so
+// the editor can show whose it is and offer the takeover of exactly that one.
+func writeDraftConflict(w http.ResponseWriter, code, msg string, d storedDraft) {
+	body := map[string]any{"error": msg, "code": code, "by_name": d.ByName}
+	if d.At != nil {
+		body["at"] = *d.At
+	}
+	writeJSON(w, http.StatusConflict, body)
 }
 
 // SaveHallDraft stores the editor's working copy: PUT /api/halls/{id}/draft.
 // It never touches the live geometry. The draft belongs to whoever started it;
-// another user gets 409 and the holder's name unless they explicitly take over.
+// another user gets 409 and the holder's name unless they explicitly take over,
+// and a takeover replaces only the draft that user was shown.
 func (h *Handler) SaveHallDraft(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
@@ -304,10 +439,9 @@ func (h *Handler) SaveHallDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	var holder *int64
-	var holderName string
-	var has bool
-	err = tx.QueryRow(ctx, `SELECT draft_geometry IS NOT NULL, draft_by, draft_by_name FROM halls WHERE id=$1 FOR UPDATE`, id).Scan(&has, &holder, &holderName)
+	var cur storedDraft
+	err = tx.QueryRow(ctx, `SELECT draft_geometry IS NOT NULL, draft_by, draft_by_name, draft_at FROM halls WHERE id=$1 FOR UPDATE`, id).
+		Scan(&cur.Has, &cur.By, &cur.ByName, &cur.At)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "hall not found")
@@ -316,26 +450,33 @@ func (h *Handler) SaveHallDraft(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not save draft")
 		return
 	}
-	foreign := has && holder != nil && *holder != actorID
+	foreign := cur.foreignTo(actorID)
 	if foreign && !req.Take {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "another user holds the draft of this hall", "by_name": holderName})
+		writeDraftConflict(w, "draft_foreign", "another user holds the draft of this hall", cur)
+		return
+	}
+	// The takeover was confirmed for one particular draft. If its holder saved
+	// again since, or yet another user holds it now, the confirmation is stale.
+	if foreign && (req.SeenAt == nil || cur.At == nil || !cur.At.Equal(*req.SeenAt)) {
+		writeDraftConflict(w, "draft_changed", "the draft was changed after the takeover was confirmed", cur)
 		return
 	}
 	// base_rev names the live layout the editor had loaded when it wrote this. An
 	// editor that stays open keeps sending the revision it started from; one that
 	// was reopened after the live layout changed asked its user first.
-	if _, err := tx.Exec(ctx,
+	var at time.Time
+	if err := tx.QueryRow(ctx,
 		`UPDATE halls SET draft_geometry=$1, draft_by=$2, draft_by_name=$3, draft_at=now(), draft_base_rev=$4
-		  WHERE id=$5`, geom, actorID, actorName, req.BaseRev, id); err != nil {
+		  WHERE id=$5 RETURNING draft_at`, geom, actorID, actorName, req.BaseRev, id).Scan(&at); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not save draft")
 		return
 	}
 	// Only the start and a takeover are worth a trail entry; the autosaves in
 	// between change nothing anyone else sees.
-	if !has || foreign {
+	if !cur.Has || foreign {
 		summary := "started layout draft"
 		if foreign {
-			summary = "took over layout draft from " + holderName
+			summary = "took over layout draft from " + cur.ByName
 		}
 		if err := h.auditChangeTx(ctx, tx, r, "update", "hall", id, summary, map[string]any{"base_rev": req.BaseRev}); err != nil {
 			writeError(w, http.StatusInternalServerError, "could not save draft")
@@ -346,21 +487,29 @@ func (h *Handler) SaveHallDraft(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not save draft")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "at": at})
 }
 
 // DiscardHallDraft throws the draft away: DELETE /api/halls/{id}/draft.
+// Only the holder's own draft: one that another user took over in the meantime
+// stays, and the request is answered with 409.
 func (h *Handler) DiscardHallDraft(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
-	var had bool
-	err := h.Pool.QueryRow(r.Context(),
-		`WITH prev AS (SELECT draft_geometry IS NOT NULL AS had FROM halls WHERE id=$1)
-		 UPDATE halls SET draft_geometry=NULL, draft_by=NULL, draft_by_name='', draft_at=NULL, draft_base_rev=NULL
-		  WHERE id=$1 RETURNING (SELECT had FROM prev)`, id).Scan(&had)
+	actorID, _ := actorFrom(r)
+	ctx := r.Context()
+	tx, err := h.Pool.Begin(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not discard draft")
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var cur storedDraft
+	err = tx.QueryRow(ctx, `SELECT draft_geometry IS NOT NULL, draft_by, draft_by_name, draft_at FROM halls WHERE id=$1 FOR UPDATE`, id).
+		Scan(&cur.Has, &cur.By, &cur.ByName, &cur.At)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "hall not found")
@@ -369,8 +518,27 @@ func (h *Handler) DiscardHallDraft(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not discard draft")
 		return
 	}
-	if had {
-		h.auditChange(r, "update", "hall", id, "discarded layout draft", nil)
+	if cur.foreignTo(actorID) {
+		writeDraftConflict(w, "draft_foreign", "another user holds the draft of this hall", cur)
+		return
+	}
+	if cur.Has {
+		if _, err := tx.Exec(ctx,
+			`UPDATE halls SET draft_geometry=NULL, draft_by=NULL, draft_by_name='', draft_at=NULL, draft_base_rev=NULL
+			  WHERE id=$1`, id); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not discard draft")
+			return
+		}
+		// In the same transaction as the removal: a discarded draft without its
+		// trail entry could not be explained afterwards.
+		if err := h.auditChangeTx(ctx, tx, r, "update", "hall", id, "discarded layout draft", nil); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not discard draft")
+			return
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not discard draft")
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -385,6 +553,8 @@ type applyDraftRequest struct {
 // ApplyHallDraft publishes the draft as the live layout: POST /api/halls/{id}/draft/apply.
 // rev must be the live revision the editor last saw; otherwise the layout changed
 // in the meantime and the request is answered with 409 and the current revision.
+// A stored draft that another user holds by now is neither published over nor
+// cleared: 409 as well.
 func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
@@ -397,10 +567,14 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	geom, ok := normalizeGeometry(req.Geometry)
-	if !ok || string(geom) == "{}" {
+	// A layout is a JSON object with something in it, however it is spelled:
+	// "{ }" is as empty as "{}" and would publish a hall without a floor.
+	var layout map[string]json.RawMessage
+	if !ok || json.Unmarshal(geom, &layout) != nil || len(layout) == 0 {
 		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
 		return
 	}
+	actorID, _ := actorFrom(r)
 	ctx := r.Context()
 	tx, err := h.Pool.Begin(ctx)
 	if err != nil {
@@ -411,7 +585,10 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 	var rev int
 	var name string
 	var prevGeom []byte
-	if err := tx.QueryRow(ctx, `SELECT rev, name, geometry FROM halls WHERE id=$1 FOR UPDATE`, id).Scan(&rev, &name, &prevGeom); err != nil {
+	var cur storedDraft
+	if err := tx.QueryRow(ctx,
+		`SELECT rev, name, geometry, draft_geometry IS NOT NULL, draft_by, draft_by_name, draft_at
+		   FROM halls WHERE id=$1 FOR UPDATE`, id).Scan(&rev, &name, &prevGeom, &cur.Has, &cur.By, &cur.ByName, &cur.At); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "hall not found")
 			return
@@ -419,14 +596,25 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not apply draft")
 		return
 	}
+	if cur.foreignTo(actorID) {
+		writeDraftConflict(w, "draft_foreign", "another user holds the draft of this hall", cur)
+		return
+	}
 	if rev != req.Rev {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "the hall layout was changed in the meantime", "rev": rev})
 		return
 	}
-	if _, err := tx.Exec(ctx,
-		`UPDATE halls SET geometry=$1, rev=rev+1, updated_at=now(),
+	// geometry.park is not part of what the editor edits: the classic planner
+	// derives it and stores it without a new revision (SetHallParkArea). The
+	// editor's snapshot may carry an older value or none, so the stored one stays.
+	var newGeom []byte
+	if err := tx.QueryRow(ctx,
+		`UPDATE halls SET geometry = CASE WHEN jsonb_typeof(geometry->'park') = 'number'
+		                                 THEN jsonb_set($1::jsonb, '{park}', geometry->'park')
+		                                 ELSE $1::jsonb END,
+		        rev=rev+1, updated_at=now(),
 		        draft_geometry=NULL, draft_by=NULL, draft_by_name='', draft_at=NULL, draft_base_rev=NULL
-		  WHERE id=$2`, geom, id); err != nil {
+		  WHERE id=$2 RETURNING geometry`, geom, id).Scan(&newGeom); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not apply draft")
 		return
 	}
@@ -435,7 +623,7 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 		Rev         int    `json:"rev"`
 	}
 	if err := h.auditChangeTx(ctx, tx, r, "update", "hall", id, "applied layout draft to hall "+name,
-		diffFields(hallAudit{FloorPlanOf: blobState(prevGeom), Rev: rev}, hallAudit{FloorPlanOf: blobState(geom), Rev: rev + 1})); err != nil {
+		diffFields(hallAudit{FloorPlanOf: blobState(prevGeom), Rev: rev}, hallAudit{FloorPlanOf: blobState(newGeom), Rev: rev + 1})); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not apply draft")
 		return
 	}

@@ -267,7 +267,13 @@ func (h *Handler) CreateHall(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, hl)
 }
 
-// UpdateHall edits a hall's name, floor geometry and order (editor).
+// UpdateHall edits a hall's floor geometry and order (editor).
+//
+// A request that carries rev is a layout save of the planner or the Hallenansicht.
+// It leaves the name alone: the client sends the name it loaded, and a rename by
+// another session does not advance rev, so writing that name would undo the
+// rename. Renaming is RenameHall. Only a request without rev (a browser tab that
+// still runs an older script) also writes the name, as before.
 func (h *Handler) UpdateHall(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
@@ -280,13 +286,15 @@ func (h *Handler) UpdateHall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Name = trim(req.Name)
-	if req.Name == "" {
-		writeError(w, http.StatusBadRequest, "name is required")
-		return
-	}
-	if !validNameLength(req.Name) {
-		writeError(w, http.StatusBadRequest, "name is too long")
-		return
+	if req.Rev == nil {
+		if req.Name == "" {
+			writeError(w, http.StatusBadRequest, "name is required")
+			return
+		}
+		if !validNameLength(req.Name) {
+			writeError(w, http.StatusBadRequest, "name is too long")
+			return
+		}
 	}
 	geom, ok := normalizeGeometry(req.Geometry)
 	if !ok {
@@ -294,16 +302,17 @@ func (h *Handler) UpdateHall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// `prev` returns the pre-update values atomically with the write (see UpdateGarage).
-	var prevName string
+	var prevName, newName string
 	var prevSort int
 	var prevGeom []byte
 	var newRev int
 	err := h.Pool.QueryRow(r.Context(),
 		`WITH prev AS (SELECT name, sort_order, geometry FROM halls WHERE id=$4)
-		 UPDATE halls SET name=$1, geometry=$2, sort_order=$3, rev=rev+1, updated_at=now()
+		 UPDATE halls SET name=CASE WHEN $5::int IS NULL THEN $1 ELSE name END,
+		        geometry=$2, sort_order=$3, rev=rev+1, updated_at=now()
 		  WHERE id=$4 AND ($5::int IS NULL OR rev=$5)
-		 RETURNING (SELECT name FROM prev), (SELECT sort_order FROM prev), (SELECT geometry FROM prev), rev`,
-		req.Name, geom, req.SortOrder, id, req.Rev).Scan(&prevName, &prevSort, &prevGeom, &newRev)
+		 RETURNING (SELECT name FROM prev), (SELECT sort_order FROM prev), (SELECT geometry FROM prev), rev, name`,
+		req.Name, geom, req.SortOrder, id, req.Rev).Scan(&prevName, &prevSort, &prevGeom, &newRev, &newName)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			// Either the hall is gone or another session saved first.
@@ -331,8 +340,8 @@ func (h *Handler) UpdateHall(w http.ResponseWriter, r *http.Request) {
 	}
 	changes := diffFields(
 		hallAudit{Name: prevName, SortOrder: prevSort, FloorPlanOf: blobState(prevGeom)},
-		hallAudit{Name: req.Name, SortOrder: req.SortOrder, FloorPlanOf: blobState(geom)})
-	h.auditChange(r, "update", "hall", id, "updated hall "+req.Name, changes)
+		hallAudit{Name: newName, SortOrder: req.SortOrder, FloorPlanOf: blobState(geom)})
+	h.auditChange(r, "update", "hall", id, "updated hall "+newName, changes)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "rev": newRev})
 }
 
@@ -747,8 +756,11 @@ func (h *Handler) UnassignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 // carries the physical dimensions so the planner can draw the footprint and run
 // its fit checks the moment a Gefährt is dragged onto the floor.
 type unassignedVehicle struct {
-	ID         int64    `json:"id"`
-	Label      string   `json:"label"`
+	ID    int64  `json:"id"`
+	Label string `json:"label"`
+	// Plate on its own: Label is the plate only when the Gefährt has no name, and
+	// the search of the Hallenansicht promises to find a Kennzeichen either way.
+	Plate      string   `json:"plate"`
 	Type       string   `json:"type"`
 	PersonID   *int64   `json:"person_id,omitempty"`
 	PersonName string   `json:"person_name"`
@@ -769,11 +781,15 @@ type unassignedVehicle struct {
 }
 
 // ListUnassignedVehicles returns active Gefährte that stand on no spot yet — the
-// candidates for the "nicht platziert" palette, with dimensions.
+// candidates for the "nicht platziert" palette, with dimensions. Only stored and
+// reserved ones: a collected Gefährt loses its spot and stays unarchived while it
+// is unpaid, but it has left the hall and must not be offered for placing
+// (PlaceVehicle refuses it as well).
 func (h *Handler) ListUnassignedVehicles(w http.ResponseWriter, r *http.Request) {
 	rows, err := h.Pool.Query(r.Context(),
 		`SELECT v.id,
 		        COALESCE(NULLIF(v.label,''), NULLIF(v.license_plate,''), cat.name, 'Gefährt'),
+		        COALESCE(v.license_plate, ''),
 		        COALESCE(cat.name, ''),
 		        v.person_id, trim(p.first_name || ' ' || p.last_name),
 		        COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m),
@@ -790,8 +806,9 @@ func (h *Handler) ListUnassignedVehicles(w http.ResponseWriter, r *http.Request)
 		         WHERE soh.vehicle_id = v.id OR soh.vehicle_id = v.copied_from
 		         ORDER BY soh.started_at DESC, soh.id DESC
 		         LIMIT 1) prev ON true
-		  WHERE v.spot_id IS NULL AND NOT v.archived
-		  ORDER BY lower(COALESCE(NULLIF(v.label,''), NULLIF(v.license_plate,''), cat.name, 'Gefährt'))`)
+		  WHERE v.spot_id IS NULL AND NOT v.archived AND v.status IN ($1, $2)
+		  ORDER BY lower(COALESCE(NULLIF(v.label,''), NULLIF(v.license_plate,''), cat.name, 'Gefährt'))`,
+		models.StatusStored, models.StatusReserved)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
@@ -800,7 +817,7 @@ func (h *Handler) ListUnassignedVehicles(w http.ResponseWriter, r *http.Request)
 	out := []unassignedVehicle{}
 	for rows.Next() {
 		var uv unassignedVehicle
-		if err := rows.Scan(&uv.ID, &uv.Label, &uv.Type, &uv.PersonID, &uv.PersonName,
+		if err := rows.Scan(&uv.ID, &uv.Label, &uv.Plate, &uv.Type, &uv.PersonID, &uv.PersonName,
 			&uv.LengthM, &uv.WidthM, &uv.HeightM, &uv.WeightT, &uv.NeedsPower, &uv.EndDate,
 			&uv.PrevSpotID, &uv.PrevHallID, &uv.PrevSpotLabel, &uv.PrevFromCopy); err != nil {
 			writeError(w, http.StatusInternalServerError, "scan failed")

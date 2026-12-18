@@ -770,3 +770,23 @@ Phases 0 to 4 and a reduced phase 6 are implemented on branch `feat/hallenansich
 - "Bisherige Ansicht" stores the choice `alt` in this browser (`localStorage` key `parkrr-hall-ui`); "Neue Ansicht" stores `neu`. Nothing is stored on the server.
 - Functions that exist only in the previous planner (building-plan underlay, DXF import, templates, export, auto-arrange of placed vehicles) are reached through "Bisherige Ansicht".
 - The browser tests of the previous planner select it explicitly (`classicHallView` in `tests/a11y/helpers/ui-fixture.js`, `?ansicht=alt` in `planner.spec.js`). When the planner is removed, these tests go with it.
+
+### 10.7 Rolling back to the release before this one
+
+The alternate view ("Bisherige Ansicht") inside this release is the supported way back: it keeps place names, zone ids and hall settings, and its saves advance the hall revision.
+
+Going back to the previous *release* on the same database works (migration 098 only adds columns), with two limits:
+
+- **Layout saves by the previous release drop what it does not know.** A hall saved there loses place names, zone ids and the spacing settings. Vehicle labels then show the old spot label again, and printed place signs no longer find their place.
+- **The previous release does not advance the hall revision.** A draft left over from this release would later be offered without the "layout has changed" warning. Discard open drafts before rolling back, or discard them after returning to this release.
+
+Placed vehicles are not affected either way.
+
+### 10.8 Changes after the first review of the pull request (2026-12-18)
+
+- **Two people at once.** Placing or moving a vehicle is refused if another vehicle stands there by now; undoing a move is refused if the vehicle was moved again. In both cases the plan reloads. A draft that another editor took over can no longer be applied or discarded from an older tab, and taking over names the draft that was shown.
+- **Editor saving.** One save path: applying, discarding and leaving wait for a save in flight; a failed discard or apply keeps the pending change and keeps saving. Editing starts only after the draft is loaded.
+- **Editor geometry.** Openings in one wall cannot overlap; "An Wände anpassen" refuses two separate outlines.
+- **Automatic placement.** Numbered places are checked for a way to the lane like free positions. Collected vehicles are no longer offered for placing.
+- **Smaller points.** Search finds unplaced vehicles by plate; changing "Abstand" no longer rewrites the layout; a layout save no longer undoes a rename; a re-placed vehicle gets a free label; moves within a hall record old and new position in the audit trail; wall types set in the previous planner survive a save in the new editor.
+- **Previous planner.** A second finger ends a wall, opening or zone drag; a saved spacing of 0 m stays 0 m; undo after "Entfernen" restores the right position and the no-spacing mark.

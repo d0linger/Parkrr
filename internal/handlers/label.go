@@ -152,6 +152,7 @@ func (h *Handler) HallLabels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rows.Close()
+	places := hallPlaces(hallGeom)
 	var cards strings.Builder
 	n := 0
 	for rows.Next() {
@@ -162,7 +163,7 @@ func (h *Handler) HallLabels(w http.ResponseWriter, r *http.Request) {
 			serverError(w, r, "scan failed", err)
 			return
 		}
-		if name := placeNameFor(hallGeom, spotGeom); name != "" {
+		if name := placeNameIn(places, spotGeom); name != "" {
 			spot = name
 		}
 		qrURI, err := qrDataURI(h.vehicleLink(r, vid), 260)

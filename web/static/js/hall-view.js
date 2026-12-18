@@ -7,7 +7,7 @@
 
 import {
     parseHall, layoutBounds, checkPlacement, wallBodies, places, placeOf, fitInZone, suggest, occupancy,
-    inPower, hasPowerZones, heightOK, weightOK, centre, pointInBlock, quad, Camera, bindPointer, createRenderer, svgEl, r2, fmtM, STATUS, layoutOut,
+    inPower, hasPowerZones, heightOK, weightOK, centre, pointInBlock, quad, Camera, bindPointer, createRenderer, svgEl, r2, fmtM, STATUS, layoutWithSettings,
     exitContext, canExit, routeBlocks, magnet,
 } from './plan-core.js';
 // Sets window.PG: packing, way-out check and scored suggestions, shared with the previous planner.
@@ -21,6 +21,13 @@ let incoming = null;
 const NARROW = 900;
 const isNarrow = () => window.innerWidth < NARROW;
 const DAY = 86400000;
+// What the server answers when the plan changed under a write (409 with a code).
+const CONFLICT = {
+    occupied: 'Dort steht inzwischen ein anderes Gefährt',
+    not_eligible: 'Dieses Gefährt kann nicht mehr eingestellt werden',
+    changed: 'Das Gefährt wurde inzwischen erneut umgesetzt',
+};
+const conflictText = (err) => (err && err.status === 409 && err.data && CONFLICT[err.data.code]) || null;
 
 export function mountHallView(page, ctx) {
     const { app, hallId } = ctx;
@@ -30,6 +37,7 @@ export function mountHallView(page, ctx) {
     let m = null, unplaced = [], halls = ctx.halls || [];
     let sel = mem.sel || null, mode = null, q = '', tab = mem.tab || 'plan', overlay = mem.overlay || 'belegung';
     let conflicts = new Map(), placeHi = null, stale = null, alive = true, firstFit = true, wallsC = null, busyAll = false;
+    let loadSeq = 0, latest = null;
 
     // ---------- skeleton ----------
     page.innerHTML = '';
@@ -161,14 +169,20 @@ export function mountHallView(page, ctx) {
         R.draw(m);
         paint();
     }
-    async function refresh({ quiet = false } = {}) {
+    // Only the newest reload counts: an older one that answers late (started before a
+    // write, say) must neither put the old plan back nor report a failure. Its caller
+    // gets the outcome of the newest instead.
+    function refresh(opts) { const seq = ++loadSeq, p = load(seq, opts); latest = p; return p; }
+    async function load(seq, { quiet = false } = {}) {
         try {
             const [data, free] = await Promise.all([api.get('/halls/' + hallId + '/plan'), api.get('/vehicles/unassigned')]);
             if (!alive) return false;
+            if (seq !== loadSeq) return latest;
             apply(data, free);
             return true;
         } catch (err) {
             if (!alive) return false;
+            if (seq !== loadSeq) return latest;
             if (err && err.status === 401) return false;
             stale = stale || new Date();
             paintOffline();
@@ -187,7 +201,11 @@ export function mountHallView(page, ctx) {
     async function act(fn, okText) {
         try { const res = await fn(); if (okText) toast(okText, 'success'); await refresh({ quiet: true }); return res === undefined ? true : res; }
         catch (err) {
-            if (err && err.status === 409) { toast((err.message || 'Inzwischen geändert') + ' – Plan neu geladen', 'error'); await refresh({ quiet: true }); }
+            if (err && err.status === 409) {
+                // Said after the reload, so the sentence is true: a failed reload leaves the old plan up.
+                const fresh = await refresh({ quiet: true });
+                if (alive) toast((conflictText(err) || err.message || 'Inzwischen geändert') + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
+            }
             else toast(err.message || 'Das hat nicht geklappt', 'error');
             return false;
         }
@@ -292,7 +310,7 @@ export function mountHallView(page, ctx) {
                     el('span', { class: 'hv-row-badges' }, ...badges)));
             }
         } else if (tab === 'frei') {
-            const rows = unplaced.filter((v) => !t || [v.label, v.person_name, v.type].some((x) => x && x.toLowerCase().includes(t)));
+            const rows = unplaced.filter((v) => !t || [v.label, v.plate, v.person_name, v.type].some((x) => x && x.toLowerCase().includes(t)));
             if (!rows.length) empty(t ? 'Kein nicht platziertes Gefährt passt zu „' + q.trim() + '“.' : 'Alle Gefährte haben einen Stellplatz.');
             if (canAct && !t && unplaced.length > 1) list.append(el('button', { type: 'button', class: 'btn btn-sm hv-all', title: 'Stellt alle nicht platzierten Gefährte so ein, dass jedes einen Weg zur Fahrstraße behält. Bereits platzierte bleiben stehen.', onclick: placeAll }, 'Alle automatisch einstellen'));
             for (const v of rows) {
@@ -554,7 +572,9 @@ export function mountHallView(page, ctx) {
             const s = md.spot, before = { x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot, status: s.status, noBuf: s.noBuf || undefined };
             leave();
             const ok = await act(() => api.post('/spots/' + s.id + '/move', { geometry: { ...geom, status: s.status, noBuf: s.noBuf || undefined } }));
-            if (ok) app.toastAction(s.label + ' umgesetzt', 'Rückgängig', () => act(() => api.post('/spots/' + s.id + '/move', { geometry: before })));
+            // Undo takes back this move only: `expect` is where it put the vehicle. If someone
+            // moved it again since, the server refuses and the plan is reloaded.
+            if (ok) app.toastAction(s.label + ' umgesetzt', 'Rückgängig', () => act(() => api.post('/spots/' + s.id + '/move', { geometry: before, expect: geom })));
         } else {
             const s = md.spot;
             leave(); incoming = null;
@@ -566,7 +586,9 @@ export function mountHallView(page, ctx) {
     // ---------- alle einstellen ----------
     // Places every unplaced vehicle at once: free numbered places first, then the packer
     // of the previous planner, which keeps a way out for every vehicle, the ones already
-    // standing included. Vehicles already on the plan are not moved.
+    // standing included. A numbered place is taken under the same rule: not without a way
+    // out, and not if it shuts in a vehicle that can leave. Vehicles already on the plan
+    // are not moved.
     async function placeAll() {
         const PG = window.PG;
         if (!PG || busyAll || mode || !unplaced.length) return;
@@ -575,11 +597,14 @@ export function mountHallView(page, ctx) {
             const walls = wallsC, cx = exitContext(PG, m, walls), pad = m.settings.buffer ? m.settings.bufferM : 0.3;
             const rect = (s) => ({ x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot || 0 });
             const sim = { ...m, spots: m.spots.slice() }, plan = [];
-            const take = (v, g) => { plan.push({ v, g }); sim.spots.push({ id: 'new' + v.id, label: v.label, ...g }); };
+            const without = (s) => sim.spots.filter((o) => o !== s);
+            const free = cx.on ? sim.spots.filter((s) => canExit(cx, s, without(s))) : [];
+            const wayOut = (g) => !cx.on || (canExit(cx, g, sim.spots) && free.every((s) => canExit(cx, s, without(s).concat([g]))));
+            const take = (v, g) => { const s = { id: 'new' + v.id, label: v.label, ...g }; plan.push({ v, g }); sim.spots.push(s); if (cx.on) free.push(s); };
             let rest = unplaced.map((v) => ({ v, f: footOf(v) }));
             for (const p of places(m).list) {
                 if (p.spots.length) continue;
-                const i = rest.findIndex((it) => { const f = fitInZone(p.zone, it.f.w, it.f.h); return f.fits && checkPlacement(sim, { x: f.x, y: f.y, w: f.w, h: f.h, rot: f.rot }, null, walls).ok; });
+                const i = rest.findIndex((it) => { const f = fitInZone(p.zone, it.f.w, it.f.h), g = { x: f.x, y: f.y, w: f.w, h: f.h, rot: f.rot }; return f.fits && checkPlacement(sim, g, null, walls).ok && wayOut(g); });
                 if (i < 0) continue;
                 const it = rest.splice(i, 1)[0], f = fitInZone(p.zone, it.f.w, it.f.h);
                 take(it.v, { x: f.x, y: f.y, w: r2(f.w), h: r2(f.h), rot: f.rot });
@@ -604,13 +629,20 @@ export function mountHallView(page, ctx) {
                 + ' Bereits platzierte Gefährte bleiben stehen.' + (n < all ? ' Die übrigen bleiben unter „Nicht platziert“.' : '');
             if (!(await app.confirmDialog('Alle automatisch einstellen', msg, 'Einstellen'))) return;
             const made = [];
-            let failed = 0;
+            let failed = 0, stopped = null;
             for (const { v, g } of plan) {
                 try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' } }); if (r && r.id) made.push(r.id); }
-                catch (err) { failed++; }
+                catch (err) {
+                    // The plan is no longer the one this run was worked out for: the rest of it is void.
+                    stopped = conflictText(err);
+                    if (stopped) break;
+                    failed++;
+                }
             }
-            await refresh({ quiet: true });
+            const fresh = await refresh({ quiet: true });
+            if (!alive) return;
             tab = 'plan'; paintTabs(); paintList();
+            if (stopped) toast(stopped + '. ' + made.length + ' von ' + n + (n === 1 ? ' Gefährt' : ' Gefährten') + ' eingestellt' + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
             if (failed) toast(failed + (failed === 1 ? ' Gefährt konnte' : ' Gefährte konnten') + ' nicht gespeichert werden', 'error');
             if (made.length) app.toastAction(made.length + (made.length === 1 ? ' Gefährt eingestellt' : ' Gefährte eingestellt'), 'Rückgängig', async () => {
                 for (const id of made) { try { await api.del('/spots/' + id); } catch (err) { /* already gone */ } }
@@ -669,8 +701,9 @@ export function mountHallView(page, ctx) {
                 { name: 'bufferM', label: 'Abstand (m)', type: 'number', step: '0.1', min: 0, max: 5, value: st.bufferM },
             ],
             save: async (d) => {
-                const next = { ...m, settings: { ...st, buffer: !!d.buffer, bufferM: Math.max(0, Math.min(5, Number(d.bufferM) || 0)) } };
-                await api.put('/halls/' + hallId, { name: m.name, geometry: layoutOut(next), sort_order: (halls.find((h) => h.id === hallId) || {}).sort_order || 0, rev: m.rev });
+                // Only the two settings change; the floor plan goes back as it is stored.
+                const geometry = layoutWithSettings(m, { buffer: !!d.buffer, bufferM: Math.max(0, Math.min(5, Number(d.bufferM) || 0)) });
+                await api.put('/halls/' + hallId, { name: m.name, geometry, sort_order: (halls.find((h) => h.id === hallId) || {}).sort_order || 0, rev: m.rev });
             },
         });
         refresh({ quiet: true });
@@ -680,7 +713,7 @@ export function mountHallView(page, ctx) {
     // Reads the QR of a vehicle label or a place sign with the device camera. Only
     // routes of this app are followed (vehicles/<id>, hall/<id>), whatever host the
     // code names; anything else is refused.
-    let stopScan = null;
+    let stopScan = null, scanWait = false;
     function openScanned(text) {
         let u;
         try { u = new URL(text); } catch (e) { return false; }
@@ -697,20 +730,26 @@ export function mountHallView(page, ctx) {
         if (mh) {
             const name = new URLSearchParams(mh[2] || '').get('platz');
             if (Number(mh[1]) === hallId && name && showPlace(name, true)) return true;
-            app.navigate('hall/' + mh[1] + (name ? '?platz=' + encodeURIComponent(name) : ''));
+            // A place sign asks for this view; the choice of another tab must not send it to the previous planner.
+            app.navigate('hall/' + mh[1] + (name ? '?ansicht=neu&platz=' + encodeURIComponent(name) : ''));
             return true;
         }
         return false;
     }
     async function scan() {
-        if (stopScan) return;
+        if (stopScan || scanWait) return;
         if (!('BarcodeDetector' in window) || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
             toast('Dieser Browser kann im Programm nicht scannen. Die Kamera-App des Telefons öffnet die QR-Codes der Etiketten und Platzschilder genauso.', '');
             return;
         }
         let stream;
+        scanWait = true;
         try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false }); }
-        catch (err) { toast(err && err.name === 'NotAllowedError' ? 'Die Kamera ist für diese Seite nicht freigegeben.' : 'Keine Kamera gefunden.', 'error'); return; }
+        catch (err) { if (alive) toast(err && err.name === 'NotAllowedError' ? 'Die Kamera ist für diese Seite nicht freigegeben.' : 'Keine Kamera gefunden.', 'error'); return; }
+        finally { scanWait = false; }
+        // The permission may be answered after the view was left: its cleanup has run, so
+        // nobody would ever switch this camera off.
+        if (!alive) { stream.getTracks().forEach((t) => t.stop()); return; }
         const video = el('video', { class: 'hv-scan-video', playsinline: '', 'aria-label': 'Kamerabild' });
         video.muted = true; video.srcObject = stream;
         const msg = el('p', { class: 'hv-note', role: 'status' }, 'QR-Code eines Etiketts oder Platzschilds vor die Kamera halten.');
@@ -752,7 +791,8 @@ export function mountHallView(page, ctx) {
         else if (e.key === '-') cam.zoomAt(cam.vw / 2, cam.vh / 2, 1 / 1.3);
         else if (e.key === '0') fit();
         else if (mode && (e.key === 'r' || e.key === 'R')) setCand({ ...mode.cand, rot: ((mode.cand.rot || 0) + (e.shiftKey ? 15 : 90)) % 360 });
-        else if (mode && e.key === 'Enter') confirmMode();
+        // Enter on a button or link belongs to that control ("Abbrechen" must cancel).
+        else if (mode && e.key === 'Enter') { if (!(e.target && e.target.closest && e.target.closest('button, a[href], summary, [role="button"], [contenteditable]'))) confirmMode(); }
         else if (mode && e.key.startsWith('Arrow')) { e.preventDefault(); const st = e.shiftKey ? 0.5 : 0.1, d = { ArrowLeft: [-st, 0], ArrowRight: [st, 0], ArrowUp: [0, -st], ArrowDown: [0, st] }[e.key]; setCand({ ...mode.cand, x: r2(mode.cand.x + d[0]), y: r2(mode.cand.y + d[1]) }); }
     };
     document.addEventListener('keydown', onKey);

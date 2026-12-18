@@ -9965,6 +9965,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         const geo = asObj(data.hall.geometry);
         const Wm = num(geo.Wm, 14), Hm = num(geo.Hm, 9);
         let floor = Array.isArray(geo.floor) && geo.floor.length >= 3 ? geo.floor.map((p) => [num(p[0], 0), num(p[1], 0)]) : gpShape(geo.shape || 'rect', Wm, Hm);
+        // Ein gespeicherter Abstand von 0 m ist gültig (die neue Ansicht erlaubt ihn) und
+        // darf nicht zu 1 m werden; nur ein fehlender oder unbrauchbarer Wert fällt auf 1 m.
+        const savedBufferM = (v) => { const n = (v == null || v === '') ? NaN : Number(v); return Number.isFinite(n) && n >= 0 ? Math.min(5, n) : 1; };
         const P = {
             hallId: id, garageId: data.hall.garage_id, hallName: data.hall.name, garageName: data.garage_name, halls,
             floor, Wm, Hm, tor: num(geo.tor, 3), load: num(geo.load, 5), shape: geo.shape || 'rect',
@@ -9981,7 +9984,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 x: num(g.x, 1), y: num(g.y, 1), w: num(g.w, s.length_m || catFoot(s.vehicle_type)[0]), h: num(g.h, s.width_m || catFoot(s.vehicle_type)[1]), rot: num(g.rot, 0), status: g.status || 'busy', noBuf: !!g.noBuf, _dirty: false }; }),
             palette, plannerIcons,
             storedPark: (typeof geo.park === 'number' && Number.isFinite(geo.park)) ? geo.park : null, // Ausbauplan O1
-            mode: 'manage', snap: true, gridStep: 0.5, autoSnap: true, calib: false, autoArea: true, ortho: false, zoom: 1, base: null, buffer: !!asObj(geo.settings).buffer, bufferM: num(asObj(geo.settings).bufferM, 1) || 1, allowBlocking: false,
+            mode: 'manage', snap: true, gridStep: 0.5, autoSnap: true, calib: false, autoArea: true, ortho: false, zoom: 1, base: null, buffer: !!asObj(geo.settings).buffer, bufferM: savedBufferM(asObj(geo.settings).bufferM), allowBlocking: false,
             // Stand und Felder der neuen Hallenansicht: unverändert zurückschreiben.
             rev: num(data.hall.rev, 0), geoSettings: geo.settings, geoV: geo.v, roomSel: null, wallRef: (geo.wallRef === 'inner' || geo.wallRef === 'outer') ? geo.wallRef : 'axis', sel: null,
             tool: null, chain: null, preview: null, structSel: null, // wall draw/edit state
@@ -10092,6 +10095,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         planEl.append(armPrev);
         let armed = null; // { p, x, y, w, h } — Gefährt aus "Nicht platziert", wartet auf den Ablageort
         let nodeDrag = null, opDrag = null, zoneDrag = null, zoneDraw = null;
+        // Summe aller Ursprungsverschiebungen (shiftWorld, refit). Wer sich eine Lage merkt,
+        // die nicht mehr in P.spots steht (Rückgängig nach „Entfernen“), rechnet sie damit um.
+        let originX = 0, originY = 0;
         // FE4 — multi-select of the CURRENT subsystem's objects only: zones in the Garagenmanager
         // (plan), vehicles in the Stellplatzsystem (manage) — mirroring interactive(b). selSet holds
         // their ids; a marquee drag on empty floor fills it; group move/delete act on it.
@@ -10269,16 +10275,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         }
         // After a free floor edit, re-home the polygon into [0,Wm]×[0,Hm]: shift any
         // negative coords to origin and grow Wm/Hm to fit, so enlarging an edge works.
-        function refit() { let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity; P.floor.forEach(([x, y]) => { minX = Math.min(minX, x); minY = Math.min(minY, y); maxX = Math.max(maxX, x); maxY = Math.max(maxY, y); }); const dx = minX < 0 ? -minX : 0, dy = minY < 0 ? -minY : 0; if (dx || dy) { P.floor = P.floor.map(([x, y]) => [x + dx, y + dy]); P.excl.forEach((e) => { e.x += dx; e.y += dy; }); P.spots.forEach((s) => { s.x += dx; s.y += dy; dirtySpot(s); }); maxX += dx; maxY += dy; } P.Wm = Math.max(6, Math.ceil(maxX - 1e-6)); P.Hm = Math.max(5, Math.ceil(maxY - 1e-6)); clampAll(); }
+        function refit() { let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity; P.floor.forEach(([x, y]) => { minX = Math.min(minX, x); minY = Math.min(minY, y); maxX = Math.max(maxX, x); maxY = Math.max(maxY, y); }); const dx = minX < 0 ? -minX : 0, dy = minY < 0 ? -minY : 0; if (dx || dy) { originX += dx; originY += dy; P.floor = P.floor.map(([x, y]) => [x + dx, y + dy]); P.excl.forEach((e) => { e.x += dx; e.y += dy; }); P.spots.forEach((s) => { s.x += dx; s.y += dy; dirtySpot(s); }); maxX += dx; maxY += dy; } P.Wm = Math.max(6, Math.ceil(maxX - 1e-6)); P.Hm = Math.max(5, Math.ceil(maxY - 1e-6)); clampAll(); }
 
         // ---- undo/redo (index-based history over hall geometry + placement
         // geometry, not existence). The current state always lives at hist[hpos];
         // pushUndo() records the state AFTER a mutation, undo/redo step the pointer. ----
-        const snapshot = () => JSON.stringify({ floor: P.floor, Wm: P.Wm, Hm: P.Hm, tor: P.tor, load: P.load, shape: P.shape, excl: P.excl, walls: P.walls, spots: P.spots.map((s) => ({ _id: s._id, x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot, status: s.status, noBuf: !!s.noBuf })) });
+        const snapshot = () => JSON.stringify({ ox: originX, oy: originY, floor: P.floor, Wm: P.Wm, Hm: P.Hm, tor: P.tor, load: P.load, shape: P.shape, excl: P.excl, walls: P.walls, spots: P.spots.map((s) => ({ _id: s._id, x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot, status: s.status, noBuf: !!s.noBuf })) });
         // restore reverts local state; a spot is flagged _dirty ONLY when a value
         // actually changed, so undo/redo can re-persist exactly those to the server.
         function restore(js) {
-            const st = JSON.parse(js); P.floor = st.floor; P.Wm = st.Wm; P.Hm = st.Hm; P.tor = st.tor; P.load = st.load; P.shape = st.shape; P.excl = st.excl; if (st.walls) P.walls = st.walls; P.structSel = null;
+            const st = JSON.parse(js); if (Number.isFinite(st.ox) && Number.isFinite(st.oy)) { originX = st.ox; originY = st.oy; } P.floor = st.floor; P.Wm = st.Wm; P.Hm = st.Hm; P.tor = st.tor; P.load = st.load; P.shape = st.shape; P.excl = st.excl; if (st.walls) P.walls = st.walls; P.structSel = null;
             st.spots.forEach((g) => { const s = P.spots.find((x) => x._id === g._id); if (!s) return;
                 if (s.x !== g.x || s.y !== g.y || s.w !== g.w || s.h !== g.h || s.rot !== g.rot || s.status !== g.status || !!s.noBuf !== !!g.noBuf) { s.x = g.x; s.y = g.y; s.w = g.w; s.h = g.h; s.rot = g.rot; s.status = g.status; s.noBuf = !!g.noBuf; dirtySpot(s); } });
             // Undo/Redo tauscht P.excl, P.walls und P.floor KOMPLETT aus — also genau
@@ -10686,6 +10692,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 if (d.mode === 'move') { if (d.group) d.group.forEach((m) => { m.b.x = m.ox; m.b.y = m.oy; }); else { d.b.x = d.ox; d.b.y = d.oy; } }
                 else if (d.mode === 'rotate') d.b.rot = d.orot;
                 else if (d.mode === 'resize') { d.b.x = d.o0.x; d.b.y = d.o0.y; d.b.w = d.o0.w; d.b.h = d.o0.h; }
+                draw();
+            }
+            // Auch eine Strukturbearbeitung im Planmodus endet hier, und zwar auf dem Stand
+            // vor dem Griff: ihr pointerup wird gleich verschluckt, sonst zöge die nächste
+            // Bewegung die alte Ecke weiter und das Loslassen speicherte sie.
+            if (nodeDrag || opDrag || zoneDrag || zoneDraw) {
+                if (nodeDrag && nodeDrag.moved) { const n = P.walls.nodes[nodeDrag.ni]; if (n) { n.x = nodeDrag.ox; n.y = nodeDrag.oy; } _encKey = null; }
+                if (opDrag && opDrag.moved) { const o = ((P.walls.edges[opDrag.ei] || {}).ops || [])[opDrag.oi]; if (o) { o.c = opDrag.c0; o.w = opDrag.w0; } }
+                if (zoneDrag && zoneDrag.moved) { const b = P.excl.find((x) => x.id === zoneDrag.id); if (b) Object.assign(b, zoneDrag.o0); }
+                nodeDrag = null; opDrag = null; zoneDrag = null; zoneDraw = null; P.guide = null;
                 draw();
             }
         }
@@ -11171,6 +11187,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         // Infinite-canvas support: shift ALL geometry (walls/zones/spots/floor/plan) by dx,dy.
         function shiftWorld(dx, dy) {
             if (!dx && !dy) return;
+            originX += dx; originY += dy;
             P.walls.nodes.forEach((n) => { n.x = round2(n.x + dx); n.y = round2(n.y + dy); });
             P.excl.forEach((e) => { e.x += dx; e.y += dy; });
             P.spots.forEach((s) => { s.x += dx; s.y += dy; dirtySpot(s); });
@@ -12286,11 +12303,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 if (P.sel === b._id) P.sel = null; draw();
                 // „Entfernen“ fragte nicht nach und ließ sich nicht zurücknehmen. Rückgängig legt
                 // das Gefährt an dieselbe Stelle zurück (gleiche Lage, gleicher Status).
+                // b steht nicht mehr in P.spots: verschiebt „Passen“ inzwischen den Ursprung,
+                // wandert seine Lage nicht mit. Der Abstand zum Ursprung von jetzt gleicht das aus.
+                // noBuf geht schon in die Prüfung ein, sonst wiese der Puffer eine Lage ab, die
+                // vorher gültig war (echte Überlappung wird weiter abgelehnt).
+                const o0x = originX, o0y = originY;
                 if (b.vehId) toastAction((b.label || 'Gefährt') + ' aus dem Plan entfernt', 'Rückgängig', async () => {
                     if (!root.isConnected) return;
-                    const ok = await placeFromPalette(pv, { x: b.x, y: b.y, w: b.w, h: b.h, rot: b.rot || 0 });
+                    const ok = await placeFromPalette(pv, { x: round2(b.x + originX - o0x), y: round2(b.y + originY - o0y), w: b.w, h: b.h, rot: b.rot || 0, noBuf: !!b.noBuf });
                     const nb = ok && P.spots.find((x) => x.vehId === b.vehId);
-                    if (nb && (b.status !== 'busy' || b.noBuf)) { nb.status = b.status; nb.noBuf = b.noBuf; dirtySpot(nb); markDirty(); draw(); }
+                    if (nb && b.status !== 'busy') { nb.status = b.status; dirtySpot(nb); markDirty(); draw(); }
                 }, 7000);
                 else toast('Platz entfernt'); }
             catch (err) { toast(err.message || 'Entfernen fehlgeschlagen', 'error'); }
@@ -12495,16 +12517,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             const R = 12 / P.CELL, cap = () => { try { drawOverlay.setPointerCapture(ev.pointerId); } catch (er) { /* ignore */ } };
             P.roomSel = null; // any click clears the room badge (empty-room click re-shows it below)
             // resize handle of the already-selected opening wins
-            if (P.structSel && P.structSel.type === 'opening') { const h = openingHandleAt(p, P.structSel.ei, P.structSel.oi, R); if (h) { opDrag = { ei: P.structSel.ei, oi: P.structSel.oi, mode: 'resize', end: h, moved: false }; cap(); return; } }
+            if (P.structSel && P.structSel.type === 'opening') { const h = openingHandleAt(p, P.structSel.ei, P.structSel.oi, R); if (h) { const o = P.walls.edges[P.structSel.ei].ops[P.structSel.oi]; opDrag = { ei: P.structSel.ei, oi: P.structSel.oi, mode: 'resize', end: h, c0: o.c, w0: o.w, moved: false }; cap(); return; } }
             // opening body → select + move along the wall
             const op = openingAt(p, R);
-            if (op) { const e = P.walls.edges[op.ei], v = edgeVec(e), o = e.ops[op.oi], t = ((p.x - v.a.x) * v.dx + (p.y - v.a.y) * v.dy) / (v.len * v.len); P.structSel = { type: 'opening', ei: op.ei, oi: op.oi }; P.sel = null; opDrag = { ei: op.ei, oi: op.oi, mode: 'move', grab: t - o.c, moved: false }; cap(); draw(); return; }
+            if (op) { const e = P.walls.edges[op.ei], v = edgeVec(e), o = e.ops[op.oi], t = ((p.x - v.a.x) * v.dx + (p.y - v.a.y) * v.dy) / (v.len * v.len); P.structSel = { type: 'opening', ei: op.ei, oi: op.oi }; P.sel = null; opDrag = { ei: op.ei, oi: op.oi, mode: 'move', grab: t - o.c, c0: o.c, w0: o.w, moved: false }; cap(); draw(); return; }
             const ni = nodeJointAt(p, R);
-            if (ni >= 0) { P.structSel = { type: 'node', idx: ni }; P.sel = null; nodeDrag = { ni, moved: false, gx: P.walls.nodes[ni].x - p.x, gy: P.walls.nodes[ni].y - p.y }; cap(); draw(); return; }
+            if (ni >= 0) { P.structSel = { type: 'node', idx: ni }; P.sel = null; nodeDrag = { ni, moved: false, ox: P.walls.nodes[ni].x, oy: P.walls.nodes[ni].y, gx: P.walls.nodes[ni].x - p.x, gy: P.walls.nodes[ni].y - p.y }; cap(); draw(); return; }
             const e = edgeAt(p, R);
             if (e) { P.structSel = { type: 'edge', idx: e.i }; P.sel = null; draw(); return; }
             // rotate knob of the currently-selected zone (matches the layer's .gp-rot at top:-22px)
-            if (P.sel != null) { const b = P.excl.find((x) => x.id === P.sel); if (b) { const rad = (b.rot || 0) * Math.PI / 180, off = b.h / 2 + 22 / P.CELL, cx = b.x + b.w / 2, cy = b.y + b.h / 2, kx = cx + Math.sin(rad) * off, ky = cy - Math.cos(rad) * off; if (Math.hypot(p.x - kx, p.y - ky) < R + 4 / P.CELL) { zoneDrag = { id: b.id, mode: 'rotate', cx, cy, moved: false }; cap(); return; } } }
+            if (P.sel != null) { const b = P.excl.find((x) => x.id === P.sel); if (b) { const rad = (b.rot || 0) * Math.PI / 180, off = b.h / 2 + 22 / P.CELL, cx = b.x + b.w / 2, cy = b.y + b.h / 2, kx = cx + Math.sin(rad) * off, ky = cy - Math.cos(rad) * off; if (Math.hypot(p.x - kx, p.y - ky) < R + 4 / P.CELL) { zoneDrag = { id: b.id, mode: 'rotate', cx, cy, o0: { x: b.x, y: b.y, w: b.w, h: b.h, rot: b.rot || 0 }, moved: false }; cap(); return; } } }
             // zones (excl rectangles): corner OR edge-midpoint handle → resize. Handles are only DRAWN
             // on the SELECTED zone, so only hit-test that one (like the rotate knob above) — else a click
             // near an UNSELECTED zone's invisible handle would grab the wrong block. The geometric test
@@ -12515,7 +12537,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 for (let c = 0; c < 4; c++) if (Math.hypot(cs[c][0] - p.x, cs[c][1] - p.y) < R) { startRz(dirs[c]); return; }
                 for (let c = 0; c < 4; c++) { const mx = (cs[c][0] + cs[(c + 1) % 4][0]) / 2, my = (cs[c][1] + cs[(c + 1) % 4][1]) / 2; if (Math.hypot(mx - p.x, my - p.y) < R) { startRz(edirs[c]); return; } }
             }
-            for (let i = P.excl.length - 1; i >= 0; i--) { const b = P.excl[i]; if (pointInBlock(b, p)) { P.sel = b.id; P.structSel = null; zoneDrag = { id: b.id, mode: 'move', gx: p.x - b.x, gy: p.y - b.y, moved: false }; cap(); draw(); return; } }
+            for (let i = P.excl.length - 1; i >= 0; i--) { const b = P.excl[i]; if (pointInBlock(b, p)) { P.sel = b.id; P.structSel = null; zoneDrag = { id: b.id, mode: 'move', gx: p.x - b.x, gy: p.y - b.y, o0: { x: b.x, y: b.y, w: b.w, h: b.h, rot: b.rot || 0 }, moved: false }; cap(); draw(); return; } }
             // empty click → deselect only (NEVER delete); on an enclosed room, show its m²
             P.structSel = null; P.sel = null; showRoom(p); draw();
         }
@@ -12730,11 +12752,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         // Gemeinsamer Ablageweg für Ziehen und Tippen. Ungültig heißt: nichts wird
         // gespeichert, das Gefährt bleibt in „Nicht platziert“ (wie bisher).
         async function placeFromPalette(p, pc) {
-            const rot = pc.rot || 0, cand = { kind: 'veh', x: pc.x, y: pc.y, w: pc.w, h: pc.h, rot };
+            const rot = pc.rot || 0, cand = { kind: 'veh', x: pc.x, y: pc.y, w: pc.w, h: pc.h, rot, noBuf: !!pc.noBuf };
             if (!inside(cand)) { toast('Außerhalb der Hallenfläche — bleibt in „Nicht platziert"', 'warn'); return false; }
             if (collide(cand, null)) { toast('Kein Platz frei hier — bleibt in „Nicht platziert“ · „Auto-Anordnen“ packt es automatisch', 'warn'); return false; }
             try {
-                const geom = { x: round2(pc.x), y: round2(pc.y), w: round2(pc.w), h: round2(pc.h), rot, status: 'busy' };
+                const geom = { x: round2(pc.x), y: round2(pc.y), w: round2(pc.w), h: round2(pc.h), rot, status: 'busy', noBuf: pc.noBuf || undefined };
                 // Hall-unique persisted spot label (uq_spots_hall_label) — suffix the vehicle id
                 // so two like-named Gefährte don't collide; p.label stays the display label.
                 const spotLabel = (p.label + ' #' + p.id).slice(0, 90);
@@ -12743,7 +12765,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 // link fails, roll the just-created spot back so no orphan lingers.
                 try { await api.put('/spots/' + spot.id + '/vehicle', { vehicle_id: p.id }); }
                 catch (linkErr) { try { await api.del('/spots/' + spot.id); } catch (e2) { /* best effort */ } throw linkErr; }
-                P.spots.push({ _id: spot.id, kind: 'veh', label: p.label, spotLabel: spot.label || spotLabel, type: p.type || '', vehId: p.id, personId: p.person_id || null, personName: p.person_name || '', L: p.length_m, W: p.width_m, H: p.height_m, t: p.weight_t, needsPower: !!p.needs_power, x: pc.x, y: pc.y, w: pc.w, h: pc.h, rot, status: 'busy', _dirty: false });
+                P.spots.push({ _id: spot.id, kind: 'veh', label: p.label, spotLabel: spot.label || spotLabel, type: p.type || '', vehId: p.id, personId: p.person_id || null, personName: p.person_name || '', L: p.length_m, W: p.width_m, H: p.height_m, t: p.weight_t, needsPower: !!p.needs_power, x: pc.x, y: pc.y, w: pc.w, h: pc.h, rot, status: 'busy', noBuf: !!pc.noBuf, _dirty: false });
                 P.palette = P.palette.filter((x) => x.id !== p.id); P.sel = spot.id;
                 const nb = P.spots[P.spots.length - 1];
                 if ((nb.H != null && nb.H > P.tor) || (nb.t != null && nb.t > P.load)) toast('⚠ ' + p.label + ' platziert · Höhe/Gewicht', 'warn'); else toast('✓ ' + p.label + ' platziert', 'ok');

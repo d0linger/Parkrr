@@ -1,0 +1,166 @@
+package handlers
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"math"
+	"strconv"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// Physical overlap of placements, checked on the server when the Hallenansicht
+// places or moves a Gefährt. The browser runs the same test on the plan it has
+// loaded (checkPlacement in plan-core.js); two operators on the same plan each
+// pass it, so the write repeats it against what is stored now.
+//
+// Only vehicle against vehicle is tested here. Floor outline, walls, blocking
+// areas and the spacing buffer stay with the browser: they belong to the layout,
+// which this write does not change.
+
+// footprint is a placement as the plan draws it: the box x, y, w, h (meters, not
+// rotated) turned by rot degrees about its center.
+type footprint struct {
+	X, Y, W, H, Rot float64
+}
+
+// spotFootprintOf reads a spot geometry the way parseHall in plan-core.js does:
+// a missing position is 1/1, a missing size is the vehicle's length and width or
+// the default of its type, a missing rotation is 0.
+func spotFootprintOf(geometry []byte, length, width *float64, typ string) footprint {
+	var g map[string]json.RawMessage
+	if json.Unmarshal(geometry, &g) != nil {
+		g = nil
+	}
+	foot := catFoot(typ)
+	lw, ww := foot[0], foot[1]
+	if length != nil && *length != 0 {
+		lw = *length
+	}
+	if width != nil && *width != 0 {
+		ww = *width
+	}
+	return footprint{
+		X: jsNum(g["x"], 1), Y: jsNum(g["y"], 1),
+		W: jsNum(g["w"], lw), H: jsNum(g["h"], ww),
+		Rot: jsNum(g["rot"], 0),
+	}
+}
+
+// quad returns the four corners (quad in plan-core.js).
+func (f footprint) quad() [4][2]float64 {
+	cx, cy := f.X+f.W/2, f.Y+f.H/2
+	r := f.Rot * math.Pi / 180
+	cos, sin := math.Cos(r), math.Sin(r)
+	pts := [4][2]float64{{f.X, f.Y}, {f.X + f.W, f.Y}, {f.X + f.W, f.Y + f.H}, {f.X, f.Y + f.H}}
+	for i, p := range pts {
+		dx, dy := p[0]-cx, p[1]-cy
+		pts[i] = [2]float64{cx + dx*cos - dy*sin, cy + dx*sin + dy*cos}
+	}
+	return pts
+}
+
+// overlapTolerance: two footprints overlap only when they reach more than 1 cm
+// into each other, so vehicles standing flush pass (eps of quadsOverlap in
+// plan-core.js).
+const overlapTolerance = 0.01
+
+// footprintsOverlap is the separating-axis test for two rotated rectangles.
+func footprintsOverlap(a, b footprint) bool {
+	qa, qb := a.quad(), b.quad()
+	for _, q := range [2][4][2]float64{qa, qb} {
+		for i := range q {
+			p, n := q[i], q[(i+1)%4]
+			nx, ny := -(n[1] - p[1]), n[0]-p[0]
+			minA, maxA := project(qa, nx, ny)
+			minB, maxB := project(qb, nx, ny)
+			l := math.Hypot(nx, ny)
+			if l == 0 {
+				l = 1
+			}
+			if maxA-minB <= overlapTolerance*l || maxB-minA <= overlapTolerance*l {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func project(q [4][2]float64, nx, ny float64) (lo, hi float64) {
+	lo, hi = math.Inf(1), math.Inf(-1)
+	for _, p := range q {
+		d := p[0]*nx + p[1]*ny
+		lo, hi = math.Min(lo, d), math.Max(hi, d)
+	}
+	return lo, hi
+}
+
+// brief is the footprint as one short text for the audit trail.
+func (f footprint) brief() string {
+	n := func(v float64) string { return strconv.FormatFloat(math.Round(v*100)/100, 'f', -1, 64) }
+	return "x " + n(f.X) + " · y " + n(f.Y) + " · " + n(f.W) + " × " + n(f.H) + " m · " + n(f.Rot) + "°"
+}
+
+// lockHallPlacements takes the lock that serializes placing and moving in one
+// hall, so that the overlap test and the write see the same spots. NO KEY UPDATE:
+// inserting a spot (a foreign-key check on the hall row) is not held up by it.
+// Reports false when the hall does not exist.
+func lockHallPlacements(ctx context.Context, tx pgx.Tx, hallID int64) (bool, error) {
+	ct, err := tx.Exec(ctx, `SELECT 1 FROM halls WHERE id=$1 FOR NO KEY UPDATE`, hallID)
+	if err != nil {
+		return false, err
+	}
+	return ct.RowsAffected() > 0, nil
+}
+
+// footprintOccupied reports whether cand overlaps another spot of the hall.
+// selfSpot (0 for a new placement) is the spot being moved and is not compared
+// with itself. A spot without a vehicle counts too: the plan shows it and the
+// browser tests against it.
+func footprintOccupied(ctx context.Context, tx pgx.Tx, hallID, selfSpot int64, cand footprint) (bool, error) {
+	rows, err := tx.Query(ctx,
+		`SELECT s.geometry,
+		        COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m),
+		        COALESCE(cat.name, '')
+		   FROM spots s
+		   LEFT JOIN vehicles   v   ON v.spot_id = s.id
+		   LEFT JOIN categories cat ON cat.id = v.category_id
+		  WHERE s.hall_id = $1 AND s.id <> $2`, hallID, selfSpot)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var geom []byte
+		var length, width *float64
+		var typ string
+		if err := rows.Scan(&geom, &length, &width, &typ); err != nil {
+			return false, err
+		}
+		if footprintsOverlap(cand, spotFootprintOf(geom, length, width, typ)) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+// freeSpotLabel returns base, or base with a counter when a spot of the hall
+// already carries it. Collecting a Gefährt frees its spot but leaves the spot in
+// the plan; placing the same Gefährt again must not fail on that spot's label
+// (uq_spots_hall_label, case-insensitive). Call it under lockHallPlacements.
+func freeSpotLabel(ctx context.Context, tx pgx.Tx, hallID int64, base string) (string, error) {
+	var label string
+	err := tx.QueryRow(ctx,
+		`SELECT c.label
+		   FROM (SELECT $2::text AS label, 1 AS n
+		         UNION ALL
+		         SELECT $2::text || ' (' || g || ')', g FROM generate_series(2, 500) g) c
+		  WHERE NOT EXISTS (SELECT 1 FROM spots s WHERE s.hall_id = $1 AND lower(s.label) = lower(c.label))
+		  ORDER BY c.n LIMIT 1`, hallID, base).Scan(&label)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Every candidate is taken: the insert then answers with the label conflict.
+		return base, nil
+	}
+	return label, err
+}

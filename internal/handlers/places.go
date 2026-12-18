@@ -18,15 +18,16 @@ import (
 
 // A numbered place is a Stellplatz zone of the hall layout that carries a name
 // (geometry.excl[] with kind "stell" and "name"). Places are optional per hall:
-// a vehicle stands on the place its centre lies in, or on none.
+// a vehicle stands on the place its center lies in, or on none.
 
 type hallPlace struct {
 	Name          string
 	X, Y, W, H, R float64
 }
 
-// hallPlaces reads the named places out of a hall geometry. Anything it does not
-// understand is skipped: the geometry belongs to the frontend.
+// hallPlaces reads the named places out of a hall geometry, in the order of the
+// layout. Anything it does not understand is skipped: the geometry belongs to the
+// frontend.
 func hallPlaces(geometry []byte) []hallPlace {
 	var g struct {
 		Excl []struct {
@@ -50,11 +51,19 @@ func hallPlaces(geometry []byte) []hallPlace {
 		}
 		out = append(out, hallPlace{Name: name, X: e.X, Y: e.Y, W: e.W, H: e.H, R: e.Rot})
 	}
+	return out
+}
+
+// sortedPlaces is a copy ordered by name, for the sheet of signs. Matching a
+// vehicle to its place must not use it: where two places overlap, the plan takes
+// the first one of the layout.
+func sortedPlaces(places []hallPlace) []hallPlace {
+	out := append([]hallPlace(nil), places...)
 	sort.SliceStable(out, func(i, j int) bool { return naturalLess(out[i].Name, out[j].Name) })
 	return out
 }
 
-// contains reports whether the point lies in the place (a rectangle turned about its centre).
+// contains reports whether the point lies in the place (a rectangle turned about its center).
 func (p hallPlace) contains(x, y float64) bool {
 	cx, cy := p.X+p.W/2, p.Y+p.H/2
 	r := -p.R * math.Pi / 180
@@ -67,7 +76,12 @@ func (p hallPlace) contains(x, y float64) bool {
 // placeNameFor is the name of the place a spot stands on, or "" when the hall has
 // no places or the spot stands outside all of them.
 func placeNameFor(hallGeometry, spotGeometry []byte) string {
-	places := hallPlaces(hallGeometry)
+	return placeNameIn(hallPlaces(hallGeometry), spotGeometry)
+}
+
+// placeNameIn is placeNameFor for places already read (in layout order), so a
+// sheet with many vehicles parses the hall once.
+func placeNameIn(places []hallPlace, spotGeometry []byte) string {
 	if len(places) == 0 {
 		return ""
 	}
@@ -162,7 +176,7 @@ func (h *Handler) HallPlaceLabels(w http.ResponseWriter, r *http.Request) {
 	only := strings.TrimSpace(r.URL.Query().Get("platz"))
 	var cards strings.Builder
 	n := 0
-	for _, p := range hallPlaces(geom) {
+	for _, p := range sortedPlaces(hallPlaces(geom)) {
 		if only != "" && p.Name != only {
 			continue
 		}

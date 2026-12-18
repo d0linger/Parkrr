@@ -90,6 +90,32 @@ func TestUpdateHallChecksRevision(t *testing.T) {
 	if c := callJSONRaw(h, h.UpdateHall, http.MethodPut, "/api/halls/x", strconv.FormatInt(hall+100000, 10), `{"name":"x","geometry":{},"rev":0}`).Code; c != http.StatusNotFound {
 		t.Fatalf("unknown hall: %d, want 404", c)
 	}
+	// Umbenennen erhöht den Zähler nicht. Ein Grundriss-Speichern mit dem alten Namen
+	// darf die Umbenennung deshalb nicht zurückdrehen; es braucht auch keinen Namen.
+	if c := callJSONRaw(h, h.RenameHall, http.MethodPut, "/api/halls/x/name", id, `{"name":"Umbenannt"}`).Code; c != http.StatusOK {
+		t.Fatalf("rename: %d", c)
+	}
+	for _, body := range []string{`{"name":"Rev","geometry":{"Wm":14},"rev":2}`, `{"geometry":{"Wm":15},"rev":3}`} {
+		if c := put(body); c != http.StatusOK {
+			t.Fatalf("layout save %s: %d", body, c)
+		}
+	}
+	var name string
+	_ = h.Pool.QueryRow(context.Background(), `SELECT name, (geometry->>'Wm')::int FROM halls WHERE id=$1`, hall).Scan(&name, &wm)
+	if name != "Umbenannt" || wm != 15 {
+		t.Fatalf("after layout saves: name %q, Wm %d; want Umbenannt and 15", name, wm)
+	}
+	// Ohne Zähler (altes Skript) schreibt die Anfrage den Namen wie bisher.
+	if c := put(`{"name":"Alt","geometry":{"Wm":16}}`); c != http.StatusOK {
+		t.Fatalf("save without rev: %d", c)
+	}
+	_ = h.Pool.QueryRow(context.Background(), `SELECT name FROM halls WHERE id=$1`, hall).Scan(&name)
+	if name != "Alt" {
+		t.Fatalf("save without rev: name %q, want Alt", name)
+	}
+	if c := put(`{"geometry":{"Wm":17}}`); c != http.StatusBadRequest {
+		t.Fatalf("save without rev and name: %d, want 400", c)
+	}
 }
 
 // Einstellen legt Stellplatz und Zuordnung in einem Schritt an; Umsetzen in eine andere
@@ -212,8 +238,44 @@ func TestHallDraftLifecycle(t *testing.T) {
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "anna") {
 		t.Fatalf("foreign draft: %d %s", w.Code, w.Body.String())
 	}
-	if c := call(h.SaveHallDraft, http.MethodPut, `{"geometry":{"Wm":30},"base_rev":0,"take":true}`).Code; c != http.StatusOK {
-		t.Fatalf("takeover: %d", c)
+	if !strings.Contains(w.Body.String(), `"code":"draft_foreign"`) || !strings.Contains(w.Body.String(), `"at":"`) {
+		t.Fatalf("foreign draft answer lacks code or at: %s", w.Body.String())
+	}
+	seen := draftAt(t, h, id)
+	// Übernehmen gilt für den Entwurf, der gezeigt wurde: ohne dessen Zeitpunkt oder
+	// mit einem älteren bleibt der Entwurf stehen.
+	for _, body := range []string{
+		`{"geometry":{"Wm":30},"base_rev":0,"take":true}`,
+		`{"geometry":{"Wm":30},"base_rev":0,"take":true,"seen_at":"2001-01-01T00:00:00Z"}`,
+	} {
+		w = call(h.SaveHallDraft, http.MethodPut, body)
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"draft_changed"`) || !strings.Contains(w.Body.String(), "anna") {
+			t.Fatalf("stale takeover %s: %d %s", body, w.Code, w.Body.String())
+		}
+	}
+	_ = h.Pool.QueryRow(ctx, `SELECT (draft_geometry->>'Wm')::int FROM halls WHERE id=$1`, hall).Scan(&draft)
+	if draft != 21 {
+		t.Fatalf("a refused takeover changed the draft: Wm %d", draft)
+	}
+	// Vor dem Übernehmen oder Verwerfen gehört der Entwurf noch anna: beides bleibt aus.
+	w = callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/api/halls/x/draft/apply", id, `{"geometry":{"Wm":31},"rev":0}`)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"draft_foreign"`) {
+		t.Fatalf("apply over a foreign draft: %d %s", w.Code, w.Body.String())
+	}
+	w = call(h.DiscardHallDraft, http.MethodDelete, "")
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"draft_foreign"`) || !strings.Contains(w.Body.String(), "anna") {
+		t.Fatalf("discard of a foreign draft: %d %s", w.Code, w.Body.String())
+	}
+	_ = h.Pool.QueryRow(ctx, `SELECT (geometry->>'Wm')::int, (draft_geometry->>'Wm')::int FROM halls WHERE id=$1`, hall).Scan(&live, &draft)
+	if live != 10 || draft != 21 || hallRev(t, h, hall) != 0 {
+		t.Fatalf("foreign draft touched: live %d draft %d rev %d", live, draft, hallRev(t, h, hall))
+	}
+	w = call(h.SaveHallDraft, http.MethodPut, `{"geometry":{"Wm":30},"base_rev":0,"take":true,"seen_at":"`+seen+`"}`)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"at":"`) {
+		t.Fatalf("takeover: %d %s", w.Code, w.Body.String())
+	}
+	if got := draftAt(t, h, id); got == seen || !strings.Contains(w.Body.String(), `"at":"`+got+`"`) {
+		t.Fatalf("takeover answered %s, draft now at %s (before %s)", w.Body.String(), got, seen)
 	}
 	// Der Grundriss ändert sich inzwischen: Übernehmen mit altem Stand scheitert.
 	if _, err := h.Pool.Exec(ctx, `UPDATE halls SET rev=rev+1 WHERE id=$1`, hall); err != nil {
@@ -232,12 +294,24 @@ func TestHallDraftLifecycle(t *testing.T) {
 	if live != 31 || hasDraft || hallRev(t, h, hall) != 2 {
 		t.Fatalf("after apply: live %d, draft %v, rev %d", live, hasDraft, hallRev(t, h, hall))
 	}
-	if c := callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/api/halls/x/draft/apply", id, `{"geometry":{},"rev":2}`).Code; c != http.StatusBadRequest {
-		t.Fatalf("empty layout: %d, want 400", c)
+	for _, body := range []string{`{"geometry":{},"rev":2}`, `{"geometry":{ },"rev":2}`, "{\"geometry\":{\n\t},\"rev\":2}", `{"geometry":[1],"rev":2}`, `{"rev":2}`} {
+		if c := callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/api/halls/x/draft/apply", id, body).Code; c != http.StatusBadRequest {
+			t.Fatalf("empty layout %s: %d, want 400", body, c)
+		}
 	}
-	_ = call(h.SaveHallDraft, http.MethodPut, `{"geometry":{"Wm":40},"base_rev":2}`)
+	if hallRev(t, h, hall) != 2 {
+		t.Fatalf("an empty layout was published: rev %d", hallRev(t, h, hall))
+	}
+	if c := call(h.SaveHallDraft, http.MethodPut, `{"geometry":{"Wm":40},"base_rev":2}`).Code; c != http.StatusOK {
+		t.Fatalf("save draft before discard: %d", c)
+	}
 	if c := call(h.DiscardHallDraft, http.MethodDelete, "").Code; c != http.StatusOK {
 		t.Fatalf("discard: %d", c)
+	}
+	var discards int
+	_ = h.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE entity='hall' AND entity_id=$1 AND summary='discarded layout draft'`, hall).Scan(&discards)
+	if discards != 1 {
+		t.Fatalf("discard audited %d times, want once", discards)
 	}
 	if w := call(h.GetHallDraft, http.MethodGet, ""); !strings.Contains(w.Body.String(), `"geometry":null`) {
 		t.Fatalf("draft after discard: %s", w.Body.String())
@@ -247,5 +321,294 @@ func TestHallDraftLifecycle(t *testing.T) {
 	w = callJSONRaw(h, h.GetHallPlan, http.MethodGet, "/api/halls/x/plan", id, "")
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"rev":2`) || !strings.Contains(w.Body.String(), `"base_rev":2`) {
 		t.Fatalf("plan: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func draftAt(t *testing.T, h *Handler, id string) string {
+	t.Helper()
+	w := callJSONRaw(h, h.GetHallDraft, http.MethodGet, "/api/halls/x/draft", id, "")
+	var res struct {
+		Draft struct {
+			At string `json:"at"`
+		} `json:"draft"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || res.Draft.At == "" {
+		t.Fatalf("draft.at missing: %s", w.Body.String())
+	}
+	return res.Draft.At
+}
+
+// Die nutzbare Fläche (geometry.park) trägt der bisherige Planer ein, ohne den Zähler
+// zu erhöhen. Übernehmen schreibt sie nicht aus dem älteren Stand des Editors zurück.
+func TestApplyHallDraftKeepsParkArea(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	garage, _ := testGarage(t, h)
+	hall := testHall(t, h, garage, "Fläche", `{"Wm":10}`)
+	id := strconv.FormatInt(hall, 10)
+	if c := callJSONRaw(h, h.SetHallParkArea, http.MethodPut, "/api/halls/x/park-area", id, `{"park_m2":80}`).Code; c != http.StatusOK {
+		t.Fatalf("park area: %d", c)
+	}
+	// Der Editor hat vor der Flächenmeldung geladen: sein Stand kennt park nicht.
+	if w := callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/api/halls/x/draft/apply", id, `{"geometry":{"Wm":12},"rev":0}`); w.Code != http.StatusOK {
+		t.Fatalf("apply: %d %s", w.Code, w.Body.String())
+	}
+	var wm int
+	var park *float64
+	_ = h.Pool.QueryRow(ctx, `SELECT (geometry->>'Wm')::int, (geometry->>'park')::float8 FROM halls WHERE id=$1`, hall).Scan(&wm, &park)
+	if wm != 12 || park == nil || *park != 80 {
+		t.Fatalf("after apply: Wm %d, park %v; want 12 and 80", wm, park)
+	}
+	// Ein älterer Wert im Stand des Editors ersetzt den gespeicherten ebenso wenig.
+	if w := callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/api/halls/x/draft/apply", id, `{"geometry":{"Wm":13,"park":5},"rev":1}`); w.Code != http.StatusOK {
+		t.Fatalf("second apply: %d %s", w.Code, w.Body.String())
+	}
+	_ = h.Pool.QueryRow(ctx, `SELECT (geometry->>'Wm')::int, (geometry->>'park')::float8 FROM halls WHERE id=$1`, hall).Scan(&wm, &park)
+	if wm != 13 || park == nil || *park != 80 {
+		t.Fatalf("after second apply: Wm %d, park %v; want 13 and 80", wm, park)
+	}
+}
+
+// Zwei Bediener mit demselben Plan: der zweite, der dieselbe Fläche belegen will,
+// bekommt 409 "occupied". Bündig nebeneinander geht, ein Platz ohne Gefährt zählt mit.
+func TestPlacementChecksOccupiedSpace(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	garage, _ := testGarage(t, h)
+	hall := testHall(t, h, garage, "Belegt", `{}`)
+	other := testHall(t, h, garage, "Nebenan", `{}`)
+	_, v1, _ := seasonFixture(t, h, "")
+	_, v2, _ := seasonFixture(t, h, "")
+	_, v3, _ := seasonFixture(t, h, "")
+	place := func(hall, vehicle int64, geom string) *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/api/halls/x/placements", strconv.FormatInt(hall, 10),
+			`{"vehicle_id":`+strconv.FormatInt(vehicle, 10)+`,"geometry":`+geom+`}`)
+	}
+	move := func(spot int64, body string) *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.MoveSpot, http.MethodPost, "/api/spots/x/move", strconv.FormatInt(spot, 10), body)
+	}
+	spotOf := func(w *httptest.ResponseRecorder) int64 {
+		t.Helper()
+		var res struct {
+			ID int64 `json:"id"`
+		}
+		if w.Code >= 300 || json.Unmarshal(w.Body.Bytes(), &res) != nil || res.ID == 0 {
+			t.Fatalf("no spot: %d %s", w.Code, w.Body.String())
+		}
+		return res.ID
+	}
+	occupied := func(what string, w *httptest.ResponseRecorder) {
+		t.Helper()
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"occupied"`) {
+			t.Fatalf("%s: %d %s, want 409 occupied", what, w.Code, w.Body.String())
+		}
+	}
+	s1 := spotOf(place(hall, v1, `{"x":1,"y":1,"w":5,"h":2,"rot":0}`))
+	occupied("same space", place(hall, v2, `{"x":3,"y":2,"w":5,"h":2,"rot":0}`))
+	var n int
+	_ = h.Pool.QueryRow(ctx, `SELECT count(*) FROM spots WHERE hall_id=$1`, hall).Scan(&n)
+	if n != 1 {
+		t.Fatalf("a refused placement left %d spots, want 1", n)
+	}
+	// Bündig daneben, und in einer anderen Halle an derselben Stelle.
+	s2 := spotOf(place(hall, v2, `{"x":1,"y":3,"w":5,"h":2,"rot":0}`))
+	s3 := spotOf(place(other, v3, `{"x":1,"y":1,"w":5,"h":2,"rot":0}`))
+	// Umsetzen: auf den Nachbarn nicht, um sich selbst herum schon.
+	occupied("move onto the neighbor", move(s2, `{"geometry":{"x":1,"y":2,"w":5,"h":2,"rot":0}}`))
+	occupied("move turned into the neighbor", move(s2, `{"geometry":{"x":1,"y":4,"w":5,"h":2,"rot":90}}`))
+	if w := move(s2, `{"geometry":{"x":1.5,"y":3.2,"w":5,"h":2,"rot":0}}`); w.Code != http.StatusOK {
+		t.Fatalf("move over its own old position: %d %s", w.Code, w.Body.String())
+	}
+	occupied("move into the other hall", move(s3, `{"hall_id":`+strconv.FormatInt(hall, 10)+`,"geometry":{"x":2,"y":1,"w":5,"h":2,"rot":0}}`))
+	var stillThere int
+	_ = h.Pool.QueryRow(ctx, `SELECT count(*) FROM spots WHERE id=$1 AND hall_id=$2`, s3, other).Scan(&stillThere)
+	if stillThere != 1 {
+		t.Fatal("a refused move into another hall removed the spot")
+	}
+	// Ein Platz ohne Gefährt steht im Plan und zählt mit, auch ohne eigene Maße.
+	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET spot_id=NULL WHERE id=$1`, v1); err != nil {
+		t.Fatal(err)
+	}
+	occupied("space of an empty spot", place(hall, v1, `{"x":2,"y":1,"w":5,"h":2,"rot":0}`))
+	_ = s1
+	if c := move(s3, `{"hall_id":`+strconv.FormatInt(hall+1000000, 10)+`,"geometry":{"x":20,"y":20,"w":5,"h":2,"rot":0}}`).Code; c != http.StatusNotFound {
+		t.Fatalf("move into an unknown hall: %d, want 404", c)
+	}
+	if c := place(hall+1000000, v1, `{"x":20,"y":20,"w":5,"h":2,"rot":0}`).Code; c != http.StatusNotFound {
+		t.Fatalf("placement in an unknown hall: %d, want 404", c)
+	}
+}
+
+// Rückgängig eines Umsetzens nennt die Lage, die das Umsetzen geschrieben hat. Hat
+// inzwischen jemand anders umgesetzt, bleibt dessen Lage stehen. Das Protokoll nennt
+// bei einem Umsetzen in der Halle die Lage vorher und nachher.
+func TestMoveSpotExpectAndAudit(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	garage, _ := testGarage(t, h)
+	hall := testHall(t, h, garage, "Zurück", `{}`)
+	_, vid, _ := seasonFixture(t, h, "")
+	w := callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/api/halls/x/placements", strconv.FormatInt(hall, 10),
+		`{"vehicle_id":`+strconv.FormatInt(vid, 10)+`,"geometry":{"x":1,"y":1,"w":5,"h":2,"rot":0}}`)
+	var res struct {
+		ID int64 `json:"id"`
+	}
+	if w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &res) != nil {
+		t.Fatalf("place: %d %s", w.Code, w.Body.String())
+	}
+	move := func(body string) *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.MoveSpot, http.MethodPost, "/api/spots/x/move", strconv.FormatInt(res.ID, 10), body)
+	}
+	// A setzt nach B um, ein anderer nach C.
+	if c := move(`{"geometry":{"x":10,"y":1,"w":5,"h":2,"rot":90}}`).Code; c != http.StatusOK {
+		t.Fatalf("move to B: %d", c)
+	}
+	var changes string
+	_ = h.Pool.QueryRow(ctx, `SELECT changes::text FROM audit_log WHERE entity='spot' AND entity_id=$1 AND action='update' ORDER BY id DESC LIMIT 1`, res.ID).Scan(&changes)
+	for _, want := range []string{`"geometry"`, "x 1 · y 1 · 5 × 2 m · 0°", "x 10 · y 1 · 5 × 2 m · 90°"} {
+		if !strings.Contains(changes, want) {
+			t.Fatalf("audit of a move within the hall lacks %q: %s", want, changes)
+		}
+	}
+	if c := move(`{"geometry":{"x":20,"y":1,"w":5,"h":2,"rot":0}}`).Code; c != http.StatusOK {
+		t.Fatalf("move to C: %d", c)
+	}
+	w = move(`{"geometry":{"x":1,"y":1,"w":5,"h":2,"rot":0},"expect":{"x":10,"y":1,"w":5,"h":2,"rot":90}}`)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"changed"`) {
+		t.Fatalf("undo of a superseded move: %d %s, want 409 changed", w.Code, w.Body.String())
+	}
+	var x float64
+	_ = h.Pool.QueryRow(ctx, `SELECT (geometry->>'x')::float FROM spots WHERE id=$1`, res.ID).Scan(&x)
+	if x != 20 {
+		t.Fatalf("refused undo moved the spot: x %v, want 20", x)
+	}
+	if w := move(`{"geometry":{"x":1,"y":1,"w":5,"h":2,"rot":0},"expect":{"x":20,"y":1,"w":5,"h":2,"rot":0}}`); w.Code != http.StatusOK {
+		t.Fatalf("undo of the latest move: %d %s", w.Code, w.Body.String())
+	}
+	_ = h.Pool.QueryRow(ctx, `SELECT (geometry->>'x')::float FROM spots WHERE id=$1`, res.ID).Scan(&x)
+	if x != 1 {
+		t.Fatalf("x after undo: %v, want 1", x)
+	}
+}
+
+// Ein abgeholtes Gefährt bleibt bis zur Zahlung unarchiviert, steht aber nicht mehr
+// in der Halle: es fehlt in der Liste der nicht platzierten und lässt sich nicht
+// einstellen. Wieder eingelagert geht es erneut, obwohl sein alter Platz mit
+// demselben Namen noch im Plan liegt.
+func TestCollectedVehicleIsNotPlaceable(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	garage, _ := testGarage(t, h)
+	hall := testHall(t, h, garage, "Abgeholt", `{}`)
+	_, vid, _ := seasonFixture(t, h, "")
+	place := func(geom string) *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/api/halls/x/placements", strconv.FormatInt(hall, 10),
+			`{"vehicle_id":`+strconv.FormatInt(vid, 10)+`,"geometry":`+geom+`}`)
+	}
+	listed := func() *unassignedVehicle {
+		t.Helper()
+		w := callJSONRaw(h, h.ListUnassignedVehicles, http.MethodGet, "/api/vehicles/unassigned", "", "")
+		var out []unassignedVehicle
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unassigned: %d %s", w.Code, w.Body.String())
+		}
+		for i := range out {
+			if out[i].ID == vid {
+				return &out[i]
+			}
+		}
+		return nil
+	}
+	var plate string
+	_ = h.Pool.QueryRow(ctx, `SELECT license_plate FROM vehicles WHERE id=$1`, vid).Scan(&plate)
+	// Das Gefährt hat einen Namen: das Kennzeichen steht trotzdem in der Liste.
+	if u := listed(); u == nil || plate == "" || u.Plate != plate || u.Label == plate {
+		t.Fatalf("unplaced vehicle: %+v, want plate %q next to its label", u, plate)
+	}
+	first := place(`{"x":1,"y":1,"w":5,"h":2,"rot":0}`)
+	if first.Code != http.StatusCreated {
+		t.Fatalf("place: %d %s", first.Code, first.Body.String())
+	}
+	// Abholen gibt den Platz frei und lässt ihn im Plan.
+	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET status='collected', spot_id=NULL WHERE id=$1`, vid); err != nil {
+		t.Fatal(err)
+	}
+	if u := listed(); u != nil {
+		t.Fatalf("a collected vehicle is offered for placing: %+v", u)
+	}
+	w := place(`{"x":10,"y":1,"w":5,"h":2,"rot":0}`)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"not_eligible"`) {
+		t.Fatalf("collected vehicle: %d %s, want 409 not_eligible", w.Code, w.Body.String())
+	}
+	for _, status := range []string{"reserved", "stored"} {
+		if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET status=$2, spot_id=NULL WHERE id=$1`, vid, status); err != nil {
+			t.Fatal(err)
+		}
+		if u := listed(); u == nil {
+			t.Fatalf("a %s vehicle is missing from the unplaced list", status)
+		}
+	}
+	// Derselbe Name wie der freie alte Platz: der neue Platz bekommt einen eigenen.
+	w = place(`{"x":10,"y":1,"w":5,"h":2,"rot":0}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("placing again next to the freed spot: %d %s", w.Code, w.Body.String())
+	}
+	var a, b struct {
+		ID    int64  `json:"id"`
+		Label string `json:"label"`
+	}
+	_ = json.Unmarshal(first.Body.Bytes(), &a)
+	_ = json.Unmarshal(w.Body.Bytes(), &b)
+	if a.Label == "" || b.Label != a.Label+" (2)" {
+		t.Fatalf("labels %q and %q, want the second with a counter", a.Label, b.Label)
+	}
+	var spots int
+	_ = h.Pool.QueryRow(ctx, `SELECT count(*) FROM spots WHERE hall_id=$1`, hall).Scan(&spots)
+	if spots != 2 {
+		t.Fatalf("%d spots, want the freed one and the new one", spots)
+	}
+	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET spot_id=NULL, archived=true WHERE id=$1`, vid); err != nil {
+		t.Fatal(err)
+	}
+	w = place(`{"x":20,"y":1,"w":5,"h":2,"rot":0}`)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"not_eligible"`) {
+		t.Fatalf("archived vehicle: %d %s, want 409 not_eligible", w.Code, w.Body.String())
+	}
+}
+
+// Die Prüfung läuft in der Schreibtransaktion unter der Hallensperre: von zwei
+// gleichzeitigen Einstellungen auf dieselbe Fläche gelingt genau eine.
+func TestConcurrentPlacementsOnSameSpace(t *testing.T) {
+	h := testHandler(t)
+	garage, _ := testGarage(t, h)
+	hall := testHall(t, h, garage, "Gleichzeitig", `{}`)
+	const n = 6
+	vehicles := make([]int64, n)
+	for i := range vehicles {
+		_, vehicles[i], _ = seasonFixture(t, h, "")
+	}
+	codes := make(chan int, n)
+	start := make(chan struct{})
+	for _, vid := range vehicles {
+		go func() {
+			<-start
+			codes <- callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/api/halls/x/placements", strconv.FormatInt(hall, 10),
+				`{"vehicle_id":`+strconv.FormatInt(vid, 10)+`,"geometry":{"x":1,"y":1,"w":5,"h":2,"rot":0}}`).Code
+		}()
+	}
+	close(start)
+	placed, refused := 0, 0
+	for range vehicles {
+		switch c := <-codes; c {
+		case http.StatusCreated:
+			placed++
+		case http.StatusConflict:
+			refused++
+		default:
+			t.Errorf("unexpected status %d", c)
+		}
+	}
+	if placed != 1 || refused != n-1 {
+		t.Fatalf("%d placed, %d refused; want 1 and %d", placed, refused, n-1)
 	}
 }

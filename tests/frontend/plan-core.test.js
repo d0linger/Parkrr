@@ -71,3 +71,43 @@ test('magnet: flush to a neighbour and to the floor edge, with the minimum dista
   const g = magnet(buf, { x: 8.15, y: 1.2, w: 4, h: 1.8, rot: 0 }, null, null, 0.4);
   assert.ok(Math.abs(g.dx + 0.15) < 1e-9, JSON.stringify(g));
 });
+
+test('suggestions: a numbered place without a way out is not suggested, a manual check still allows it', async () => {
+  const { parseLayout, suggest, checkPlacement } = await core();
+  // Ein nummerierter Platz genau in der Tasche: das Gefährt passt hinein, kommt aber nicht heraus.
+  const pocket = (settings) => { const g = geometry(settings); g.excl.push({ kind: 'stell', x: 0, y: 0, w: 5, h: 3, rot: 0, zid: 'zp1', name: 'P1' }); return g; };
+  const m = { ...parseLayout(pocket()), spots: spots() };
+  const got = suggest(m, 4, 1.8, { limit: 4, PG });
+  assert.ok(got.length > 0);
+  assert.deepEqual(got.filter((s) => s.place === 'P1' || inPocket(s)), []);
+  // Von Hand bleibt der Platz wählbar: die Prüfung der Stelle kennt keinen Weg hinaus.
+  assert.equal(checkPlacement(m, { x: 0.5, y: 0.6, w: 4, h: 1.8, rot: 0 }).ok, true);
+  // Gegenprobe: ist Zuparken erlaubt, steht der Platz an erster Stelle.
+  const loose = { ...parseLayout(pocket({ allowBlocking: true })), spots: spots() };
+  assert.equal(suggest(loose, 4, 1.8, { limit: 4, PG })[0].place, 'P1');
+  // Ein Platz an der Fahrstraße wird weiter vorgeschlagen.
+  const g2 = geometry(); g2.excl.push({ kind: 'stell', x: 10, y: 7.5, w: 5, h: 3, rot: 0, zid: 'zp2', name: 'P2' });
+  assert.equal(suggest({ ...parseLayout(g2), spots: spots() }, 4, 1.8, { limit: 4, PG })[0].place, 'P2');
+});
+
+test('layout: wall blocks typed by the previous planner keep their type, settings are saved without rewriting the plan', async () => {
+  const { parseLayout, layoutOut, layoutWithSettings, checkPlacement } = await core();
+  const g = geometry({ buffer: false, bufferM: 1, extra: 'x' });
+  g.excl.push({ kind: 'wall_fire', x: 10, y: 0, w: 5, h: 0.3, rot: 0, label: 'Brandwand', mat: 'stahlbeton', note: 'F90' });
+  const m = { ...parseLayout(g), spots: [] };
+  // In dieser Ansicht ein gewöhnlicher, sperrender Wandblock …
+  assert.equal(m.zones[1].kind, 'wall');
+  assert.equal(checkPlacement(m, { x: 10, y: 0, w: 4, h: 1.8, rot: 0 }).why, 'zone');
+  // … der beim Speichern seine Art behält, solange er ein Wandblock bleibt.
+  const out = layoutOut(m).excl[1];
+  assert.equal(out.kind, 'wall_fire');
+  assert.equal(out.label, 'Brandwand');
+  assert.equal(parseLayout(layoutOut(m)).zones[1].src.kind, 'wall_fire');
+  m.zones[1].kind = 'column';
+  assert.equal(layoutOut(m).excl[1].kind, 'column');
+  // Nur die Einstellungen ändern sich; jedes gespeicherte Feld bleibt, auch ein unbekanntes.
+  const s = layoutWithSettings(m, { buffer: true, bufferM: 0.5 });
+  assert.deepEqual(s.excl, g.excl);
+  assert.deepEqual(s.settings, { buffer: true, bufferM: 0.5, extra: 'x' });
+  assert.deepEqual({ ...s, settings: null }, { ...g, settings: null });
+});

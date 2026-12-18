@@ -136,13 +136,19 @@ export function parseLayout(geometry) {
         tor: num(geo.tor, 3), load: num(geo.load, 5),
         wallRef: geo.wallRef === 'inner' || geo.wallRef === 'outer' ? geo.wallRef : 'axis',
         walls: parseWalls(geo.walls),
-        zones: (Array.isArray(geo.excl) ? geo.excl : []).filter((e) => e && typeof e === 'object').map((e) => ({
-            id: typeof e.zid === 'string' && e.zid && !seen.has(e.zid) ? (seen.add(e.zid), e.zid) : newId(),
-            kind: ZONES[e.kind] ? e.kind : 'wall',
-            x: num(e.x, 0), y: num(e.y, 0), w: Math.max(0.05, num(e.w, 1)), h: Math.max(0.05, num(e.h, 1)), rot: num(e.rot, 0),
-            name: typeof e.name === 'string' ? e.name.trim().slice(0, 40) : '',
-            mat: e.mat || undefined,
-        })),
+        zones: (Array.isArray(geo.excl) ? geo.excl : []).filter((e) => e && typeof e === 'object').map((e) => {
+            const z = {
+                id: typeof e.zid === 'string' && e.zid && !seen.has(e.zid) ? (seen.add(e.zid), e.zid) : newId(),
+                kind: ZONES[e.kind] ? e.kind : 'wall',
+                x: num(e.x, 0), y: num(e.y, 0), w: Math.max(0.05, num(e.w, 1)), h: Math.max(0.05, num(e.h, 1)), rot: num(e.rot, 0),
+                name: typeof e.name === 'string' ? e.name.trim().slice(0, 40) : '',
+                mat: e.mat || undefined,
+            };
+            // A block the previous planner typed as Brandwand, Außenwand … is a plain wall
+            // block here. Its type is kept and written back as long as it stays one.
+            if (!ZONES[e.kind] && WALLS[e.kind]) z.src = { kind: e.kind, label: typeof e.label === 'string' && e.label ? e.label : WALLS[e.kind].label };
+            return z;
+        }),
         underlay: geo.plan && typeof geo.plan === 'object' ? geo.plan : null,
         settings: {
             buffer: !!set.buffer, bufferM: Math.max(0, Math.min(5, num(set.bufferM, 1))),
@@ -162,7 +168,8 @@ export function layoutOut(m) {
     out.tor = m.tor; out.load = m.load;
     if (m.wallRef !== 'axis') out.wallRef = m.wallRef; else delete out.wallRef;
     out.excl = m.zones.map((z) => {
-        const e = { kind: z.kind, x: r2(z.x), y: r2(z.y), w: r2(z.w), h: r2(z.h), rot: Math.round(z.rot || 0), label: zoneDef(z.kind).label, zid: z.id };
+        const src = z.kind === 'wall' && z.src ? z.src : null;
+        const e = { kind: src ? src.kind : z.kind, x: r2(z.x), y: r2(z.y), w: r2(z.w), h: r2(z.h), rot: Math.round(z.rot || 0), label: src ? src.label : zoneDef(z.kind).label, zid: z.id };
         if (z.mat) e.mat = z.mat;
         if (z.name) e.name = z.name;
         return e;
@@ -177,6 +184,11 @@ export function layoutOut(m) {
     out.settings = { ...obj(m.raw.settings), buffer: m.settings.buffer, bufferM: m.settings.bufferM, allowBlocking: m.settings.allowBlocking };
     out.v = 2;
     return out;
+}
+// The stored geometry with only settings changed: everything else goes back exactly as
+// it came, fields this view does not know included.
+export function layoutWithSettings(m, patch) {
+    return { ...m.raw, settings: { ...obj(m.raw.settings), ...patch } };
 }
 
 // GET /halls/{id}/plan -> full model (layout + placements).
@@ -367,24 +379,31 @@ export function magnet(m, cand, selfId, walls, reach) {
 export function suggest(m, L, W, { limit = 4, needsPower = false, selfId = null, PG = null, urgency = 0 } = {}) {
     const walls = wallBodies(m), out = [];
     const pl = places(m);
+    const cx = PG ? exitContext(PG, m, walls) : null, others = m.spots.filter((s) => s.id !== selfId);
+    // A suggestion needs a way out and must not park anyone in who can drive out today.
+    // That holds for a numbered place as for the open floor.
+    const without = (s) => others.filter((o) => o !== s);
+    let free = null;
+    const exitOK = cx && cx.on ? (c) => {
+        if (!canExit(cx, c, others)) return false;
+        if (!free) free = others.filter((s) => canExit(cx, s, without(s)));
+        return free.every((s) => canExit(cx, s, without(s).concat([c])));
+    } : null;
     for (const p of pl.list) {
         if (p.spots.some((s) => s.id !== selfId)) continue;
         const f = fitInZone(p.zone, L, W);
         if (!f.fits) continue;
         const cand = { x: f.x, y: f.y, w: f.w, h: f.h, rot: f.rot };
         if (!checkPlacement(m, cand, selfId, walls).ok) continue;
+        if (exitOK && !exitOK(cand)) continue;
         out.push({ ...cand, place: p.name, power: inPower(m, cand) });
     }
     if (out.length < limit && PG) {
-        const cx = exitContext(PG, m, walls), others = m.spots.filter((s) => s.id !== selfId);
         const taken = out.map((f) => quad(f));
-        // A suggestion must not park anyone in who can drive out today.
-        const without = (s) => others.filter((o) => o !== s);
-        const free = cx.on ? others.filter((s) => canExit(cx, s, without(s))) : [];
         const found = PG.suggestPlacements({ w: L, h: W }, {
             bounds: cx.bounds, step: 0.5,
             valid: (c) => checkPlacement(m, c, selfId, walls).ok && !taken.some((t) => quadsOverlap(t, quad(c))),
-            exitOK: cx.on ? (c) => canExit(cx, c, others) && free.every((s) => canExit(cx, s, without(s).concat([c]))) : null,
+            exitOK,
             needsPower, powerZones: m.zones.filter((z) => z.kind === 'power'), gates: cx.targets, urgency, limit: limit - out.length,
         });
         out.push(...found.map((f) => ({ x: f.x, y: f.y, w: f.w, h: f.h, rot: f.rot, place: null, power: inPower(m, f), reasons: f.reasons || [] })));
@@ -512,7 +531,16 @@ export function bindPointer(svg, cam, hooks = {}) {
         if (!pts.has(e.pointerId)) return;
         pts.delete(e.pointerId);
         try { svg.releasePointerCapture(e.pointerId); } catch (err) { /* ignore */ }
-        if (pinch) { if (pts.size < 2) pinch = null; if (!pts.size) start = null; return; }
+        if (pinch) {
+            if (pts.size < 2) {
+                pinch = null;
+                // The finger that stays goes on moving the view. `moved` stays set, so it
+                // can neither tap nor pick up an object.
+                if (pts.size === 1 && start) { panning = true; svg.classList.add('is-panning'); }
+            }
+            if (!pts.size) start = null;
+            return;
+        }
         if (!start) return;
         const cancelled = e.type === 'pointercancel';
         if (drag) { if (cancelled && drag.cancel) drag.cancel(); else drag.end(e, world(e)); }
@@ -551,8 +579,10 @@ const ptsAttr = (q) => q.map(([x, y]) => r2(x) + ',' + r2(y)).join(' ');
 // in an unscaled group and keep a constant size. opts:
 //   vehIcon(spot) -> image URL or null      labelMode() -> 'name' | 'place' | 'none'
 //   editor: true  draws wall nodes and dimension labels
+let rendererSeq = 0;
 export function createRenderer(svg, cam, opts = {}) {
-    const uid = 'pl' + Math.random().toString(36).slice(2, 8);
+    // Prefix of the pattern ids: unique per page is all they need, so a counter does it.
+    const uid = 'pl' + (++rendererSeq) + '-';
     svg.classList.add('pl-svg');
     const defs = svgEl('defs', {},
         svgEl('pattern', { id: uid + 'g', width: 1, height: 1, patternUnits: 'userSpaceOnUse' }, svgEl('path', { d: 'M1 0H0V1', class: 'pl-gridline' })),
