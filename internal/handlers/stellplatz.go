@@ -427,8 +427,11 @@ func (h *Handler) UpdateHallSettings(w http.ResponseWriter, r *http.Request) {
 	var name string
 	var isObject bool
 	var prevSettings []byte
+	// An empty list or null is the layout of a hall from before layouts were
+	// objects. The plan draws it as the default hall and offers the dialog, so it
+	// counts as {} here.
 	err = tx.QueryRow(ctx,
-		`SELECT rev, name, jsonb_typeof(geometry) = 'object',
+		`SELECT rev, name, jsonb_typeof(geometry) = 'object' OR geometry IN ('[]'::jsonb, 'null'::jsonb),
 		        CASE WHEN jsonb_typeof(geometry->'settings') = 'object' THEN geometry->'settings' ELSE '{}'::jsonb END
 		   FROM halls WHERE id=$1 FOR UPDATE`, id).Scan(&rev, &name, &isObject, &prevSettings)
 	if err != nil {
@@ -447,12 +450,25 @@ func (h *Handler) UpdateHallSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "the hall has no layout to carry settings")
 		return
 	}
-	var newSettings []byte
+	var newSettings, merged []byte
 	if err := tx.QueryRow(ctx,
-		`UPDATE halls SET geometry = jsonb_set(geometry, '{settings}', $1::jsonb || $2::jsonb),
+		`UPDATE halls SET geometry = jsonb_set(CASE WHEN jsonb_typeof(geometry) = 'object' THEN geometry ELSE '{}'::jsonb END,
+		                                       '{settings}', $1::jsonb || $2::jsonb),
 		        rev=rev+1, updated_at=now()
-		  WHERE id=$3 RETURNING geometry->'settings'`, prevSettings, patch, id).Scan(&newSettings); err != nil {
+		  WHERE id=$3 RETURNING geometry->'settings', geometry`, prevSettings, patch, id).Scan(&newSettings, &merged); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not update hall")
+		return
+	}
+	// The cap of a layout save holds for the merged layout too. It is measured as a
+	// save measures it, without the blanks the database prints between the parts.
+	// Returning here rolls the write back: no new revision, no trail entry.
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, merged); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not update hall")
+		return
+	}
+	if compact.Len() > maxGeometryLen {
+		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
 		return
 	}
 	// Only the two keys of the dialog go into the trail, before and after.

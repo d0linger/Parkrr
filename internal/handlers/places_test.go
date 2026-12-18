@@ -61,9 +61,36 @@ func TestPlaceNameFor(t *testing.T) {
 		{"kind":"wall","x":"links","y":0,"w":1,"h":1},
 		{"kind":"stell","name":"A1","x":0,"y":0,"w":6,"h":3},
 		"kein Objekt",
+		{"kind":"stell","name":7,"x":0,"y":0,"w":6,"h":3},
 		{"kind":"stell","name":"A2","x":10,"y":0,"w":"breit","h":3}]}`)
-	if got := hallPlaces(mixed); len(got) != 1 || got[0].Name != "A1" {
-		t.Errorf("places next to an unreadable entry: %+v, want only A1", got)
+	if got := hallPlaces(mixed); len(got) != 2 || got[0].Name != "A1" || got[1].Name != "A2" {
+		t.Errorf("places next to an unreadable entry: %+v, want A1 and A2", got)
+	}
+	// A place gets the position and size the plan draws it with (parseLayout in
+	// plan-core.js): 0 for a missing or unreadable x, y or rot, 1 m for a missing
+	// or unreadable w or h, null counts as 0, and no side is under 5 cm.
+	defaults := hallPlaces([]byte(`{"excl":[
+		{"kind":"stell","name":"D1","x":4,"y":2,"h":3},
+		{"kind":"stell","name":"D2"},
+		{"kind":"stell","name":"D3","x":"links","y":null,"w":"breit","h":null,"rot":"quer"},
+		{"kind":"stell","name":"D4","x":1,"y":1,"w":0,"h":-2}]}`))
+	want := []hallPlace{
+		{Name: "D1", X: 4, Y: 2, W: 1, H: 3},
+		{Name: "D2", W: 1, H: 1},
+		{Name: "D3", W: 1, H: 0.05},
+		{Name: "D4", X: 1, Y: 1, W: 0.05, H: 0.05},
+	}
+	if len(defaults) != len(want) {
+		t.Fatalf("places with defaults: %+v, want %+v", defaults, want)
+	}
+	for i := range want {
+		if defaults[i] != want[i] {
+			t.Errorf("place %s: %+v, want %+v", want[i].Name, defaults[i], want[i])
+		}
+	}
+	// The vehicle in the middle of a place without a width stands on it.
+	if got := placeNameFor([]byte(`{"excl":[{"kind":"stell","name":"D1","x":4,"y":2,"h":3}]}`), []byte(`{"x":4.25,"y":3,"w":0.5,"h":1}`), nil, nil, ""); got != "D1" {
+		t.Errorf("spot on a place without a width: %q, want D1", got)
 	}
 	for _, c := range [][2]string{{"A2", "A10"}, {"A9", "B1"}, {"7", "12"}, {"a1", "A2"}} {
 		if !naturalLess(c[0], c[1]) || naturalLess(c[1], c[0]) {
@@ -119,6 +146,11 @@ func TestHallPlaceLabels(t *testing.T) {
 		{"kind":"stell","name":"C1","x":8,"y":0,"w":6,"h":3}]}`)
 	if w := get(long, ""); w.Code != http.StatusOK || strings.Count(w.Body.String(), `class="label"`) != 1 {
 		t.Fatalf("over-long name: %d, %d cards, want 200 and 1", w.Code, strings.Count(w.Body.String(), `class="label"`))
+	}
+	// A place stored without a width is drawn 1 m wide and offered a sign by the plan.
+	narrow := testHall(t, h, garage, "Ohne Breite", `{"excl":[{"kind":"stell","name":"A1","x":0,"y":0,"h":3}]}`)
+	if w := get(narrow, "?platz=A1"); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "3,0 × 1,0 m") {
+		t.Fatalf("sign of a place without a width: %d, want 200 with 3,0 × 1,0 m", w.Code)
 	}
 	empty := testHall(t, h, garage, "Leer", `{}`)
 	if c := get(empty, "").Code; c != http.StatusNotFound {

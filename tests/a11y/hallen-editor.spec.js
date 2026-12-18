@@ -62,9 +62,10 @@ function world({ draft = null, rev = 3 } = {}) {
       const b = route.request().postDataJSON();
       w.applied.push(b); w.log.push('apply');
       if (w.holdApply) await w.holdApply;
+      // Wie am Server: erst der Stand des Entwurfs, dann die Revision des Grundrisses.
       let r = (w.apply && w.apply(w.applied.length))
-        || (w.applyStatus === 200 ? null : [409, { error: 'the hall layout was changed in the meantime', rev: rev + 1 }])
-        || check(b.seen_at, false);
+        || check(b.seen_at, false)
+        || (w.applyStatus === 200 && b.rev === w.hall.rev ? null : [409, { error: 'the hall layout was changed in the meantime', rev: w.hall.rev }]);
       if (!r) { w.draft = null; w.hall = { ...w.hall, rev: w.hall.rev + 1, geometry: b.geometry }; r = [200, { status: 'ok', rev: w.hall.rev }]; }
       return json(route, r[0], r[1]);
     },
@@ -592,12 +593,15 @@ test('the apply dialog stays while apply is pending and nothing can be edited be
 
 test('a stale revision does not claim a saved draft when the draft is gone', async ({ page }) => {
   const w = world();
-  // In einem anderen Fenster wurde der Entwurf übernommen: Er ist weg, der Grundriss neuer.
-  w.apply = () => { w.draft = null; return [409, { error: 'the hall layout was changed in the meantime', rev: 4 }]; };
   await open(page, w);
   await ready(page);
   await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
   await saved(page);
+  // Der Grundriss wurde anderswo geändert, der Entwurf liegt beim Übernehmen noch da.
+  // Verworfen wird er erst danach, bevor der Editor nachfragt, ob es ihn noch gibt.
+  w.hall = { ...w.hall, rev: 4 };
+  const reads = w.gets;
+  w.get = (n) => { if (n > reads) w.draft = null; return null; };
   await page.locator('.he-apply').click();
   const alert = page.locator('.he-dialog [role="alert"]');
   await page.locator('.he-dialog .he-apply-ok').click();
@@ -605,6 +609,187 @@ test('a stale revision does not claim a saved draft when the draft is gone', asy
   await expect(alert).toContainText('nicht mehr so vorhanden');
   await expect(alert).not.toContainText('ist gespeichert');
   await expect(alert).not.toContainText('Öffne den Editor neu');
+  expect(w.applied).toHaveLength(1);
+  expect(w.gets).toBe(reads + 1);
+});
+
+test('a draft applied in another window: reloading starts over on the new layout and can apply again', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  await ready(page);
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  // Ein anderes Fenster hat denselben Entwurf übernommen: Er ist weg, der Grundriss neuer.
+  const live = { ...w.hall.geometry, excl: [...w.hall.geometry.excl, { kind: 'power', x: 10, y: 1, w: 4, h: 3, rot: 0, zid: 'zp', label: 'Strom' }] };
+  w.draft = null; w.hall = { ...w.hall, rev: 4, geometry: live };
+  await page.locator('.he-apply').click();
+  await page.locator('.he-dialog .he-apply-ok').click();
+  // Der Server prüft zuerst den Stand des Entwurfs: draft_changed ohne Zeit.
+  const dlg = page.locator('.he-changed');
+  await expect(dlg).toContainText('gibt es nicht mehr');
+  await expect(page.locator('.he-dialog:not(.he-changed)')).toHaveCount(0);
+  expect(w.applied).toHaveLength(1);
+  expect(w.applied[0]).toMatchObject({ rev: 3, seen_at: '2026-12-18T10:00:01Z' });
+  await dlg.locator('.he-ch-reload').click();
+  // Neu geladen wird auch der gültige Grundriss, nicht nur der Entwurf.
+  await ready(page);
+  await expect(page.locator('#toast')).toContainText('Der Editor zeigt jetzt den aktuellen Stand');
+  await expect(page.locator('.pl-zone')).toHaveCount(2);
+  await expect(page.locator('.he-reload')).toBeHidden();
+  await zone(page, 'Wartung', [9, 8.5], [13, 11]);
+  await saved(page);
+  expect(w.drafts[1]).toMatchObject({ base_rev: 4, seen_at: null });
+  expect(kinds(w.drafts[1])).toEqual(['stell', 'power', 'maint']);
+  await page.locator('.he-apply').click();
+  await page.locator('.he-dialog .he-apply-ok').click();
+  await expect(page.locator('.hv')).toBeVisible();
+  expect(w.applied[1]).toMatchObject({ rev: 4, seen_at: '2026-12-18T10:00:02Z' });
+  expect(w.hall.rev).toBe(5);
+});
+
+test('reloading a changed draft stays closed when the live layout cannot be read', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  await ready(page);
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  w.draft = null;
+  let down = true;
+  const plan = w.overrides['/halls/1/plan'];
+  await page.route('**/api/halls/1/plan', (route) => (down ? route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"could not load plan"}' }) : plan(route)));
+  await page.locator('.he-discard').click();
+  await page.locator('#confirm-ok').click();
+  await page.locator('.he-changed .he-ch-reload').click();
+  await expect(page.locator('.he-status')).toHaveText('Grundriss konnte nicht geladen werden');
+  await expect(page.locator('.he')).toHaveAttribute('aria-busy', 'true');
+  await expect(page.locator('.he-body')).toHaveAttribute('inert', '');
+  down = false;
+  await page.locator('.he-reload').click();
+  await ready(page);
+  await expect(page.locator('.pl-zone')).toHaveCount(1);
+});
+
+test('declining an outdated draft that cannot be discarded keeps the editor closed and offers to try again', async ({ page }) => {
+  const draftGeom = { Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 4.2, load: 5, excl: [] };
+  const w = world({ draft: { geometry: draftGeom, draft: { by_id: 1, by_name: 'Demo', at: '2026-12-09T08:00:00Z', base_rev: 2 }, rev: 3 } });
+  w.del = (n) => (n === 1 ? [500, { error: 'could not discard draft' }] : null);
+  await open(page, w);
+  const confirm = page.locator('#confirm');
+  await expect(confirm).toContainText('Grundriss inzwischen geändert');
+  await page.locator('#confirm-cancel').click();
+  await expect(page.locator('#toast')).toContainText('Der Entwurf wurde nicht verworfen');
+  await expect(page.locator('.he-status')).toHaveText('Entwurf konnte nicht verworfen werden');
+  // Der Entwurf liegt noch am Server: nichts ist bedienbar, auch „Entwurf verwerfen“ nicht.
+  await expect(page.locator('.he')).toHaveAttribute('aria-busy', 'true');
+  await expect(page.locator('.he-body')).toHaveAttribute('inert', '');
+  await expect(page.locator('.he-discard')).toBeDisabled();
+  expect(w.dels).toEqual(['2026-12-09T08:00:00Z']);
+  const retry = page.locator('.he-reload');
+  await expect(retry).toHaveText('Erneut versuchen');
+  await retry.click();
+  // Die Entscheidung steht noch aus: dieselbe Frage, diesmal geht das Verwerfen durch.
+  await expect(confirm).toContainText('Grundriss inzwischen geändert');
+  await page.locator('#confirm-cancel').click();
+  await ready(page);
+  expect(w.deleted).toBe(2);
+  expect(w.draft).toBe(null);
+  await expect(page.locator('.he-insp .he-num').first()).toHaveValue('3');
+  expect(w.drafts).toHaveLength(0);
+});
+
+test('declining an outdated draft that was changed meanwhile loads the current draft instead', async ({ page }) => {
+  const geom = (tor) => ({ Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor, load: 5, excl: [] });
+  const w = world({ draft: { geometry: geom(4.2), draft: { by_id: 1, by_name: 'Demo', at: '2026-12-09T08:00:00Z', base_rev: 2 }, rev: 3 } });
+  await open(page, w);
+  const confirm = page.locator('#confirm');
+  await expect(confirm).toContainText('Grundriss inzwischen geändert');
+  // Während der Frage speichert ein zweites Fenster einen Entwurf auf dem gültigen Stand.
+  w.draft = { geometry: geom(4.8), draft: { by_id: 1, by_name: 'Demo', at: '2026-12-09T08:09:00Z', base_rev: 3 }, rev: 3 };
+  await page.locator('#confirm-cancel').click();
+  await loaded(page);
+  await expect(page.locator('.he-status')).toHaveText('Entwurf geladen');
+  await expect(page.locator('.he-insp .he-num').first()).toHaveValue('4.8');
+  // Der Versuch nannte den alten Stand und wurde abgelehnt; gelöscht ist nichts.
+  expect(w.dels).toEqual(['2026-12-09T08:00:00Z']);
+  expect(w.draft.geometry.tor).toBe(4.8);
+  const tor = page.locator('.he-insp .he-num').first();
+  await tor.fill('5'); await tor.press('Tab');
+  await expect.poll(() => w.drafts.length).toBe(1);
+  expect(w.drafts[0]).toMatchObject({ seen_at: '2026-12-09T08:09:00Z', take: false });
+});
+
+// Ein Editor, dessen letzte Speicherung beim Verlassen scheitert; danach liegt ein
+// anderer Entwurf am Server (zweites Fenster desselben Benutzers), und der Editor
+// wird wieder geöffnet.
+async function strandedOverNewer(page) {
+  const w = world();
+  let down = false;
+  w.put = () => (down ? [500, { error: 'could not save draft' }] : null);
+  await open(page, w);
+  await ready(page);
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  down = true;
+  await drag(page, [9, 8.5], [13, 11]);
+  await expect(page.locator('.pl-zone')).toHaveCount(3);
+  await page.getByRole('button', { name: '‹ Zur Halle' }).click();
+  await expect(page.locator('.hv')).toBeVisible();
+  await expect(page.locator('#toast')).toContainText('Die letzte Änderung am Entwurf ist nicht gespeichert');
+  down = false;
+  const other = { ...w.hall.geometry, excl: [{ kind: 'power', x: 2, y: 2, w: 4, h: 3, rot: 0, zid: 'zp', label: 'Strom' }] };
+  w.draft = { geometry: other, draft: { by_id: 1, by_name: 'Demo', at: '2026-12-18T11:00:00Z', base_rev: 3 }, rev: 3 };
+  await page.evaluate(() => { location.hash = '#/hall/1?grundriss=1'; });
+  const dlg = page.locator('.he-newer');
+  await expect(dlg).toContainText('Es gibt einen neueren Entwurf');
+  await expect(dlg).toContainText('ersetzt er den neueren Entwurf vollständig');
+  // Die gewöhnliche Frage kommt nicht, und bis zur Antwort wird nichts geschrieben.
+  await expect(page.locator('#confirm')).not.toBeVisible();
+  await expect(page.locator('.he')).toHaveAttribute('aria-busy', 'true');
+  await expect(page.locator('.pl-zone')).toHaveCount(1);
+  return { w, dlg, other, n: w.drafts.length };
+}
+
+test('recovered work over a newer draft: keeping the newer draft writes nothing', async ({ page }) => {
+  const { w, dlg, other, n } = await strandedOverNewer(page);
+  await dlg.locator('.he-nw-stored').click();
+  await loaded(page);
+  await expect(page.locator('.he-status')).toHaveText('Entwurf geladen');
+  await expect(page.locator('.pl-zone')).toHaveCount(1);
+  await page.waitForTimeout(1500);
+  expect(w.drafts).toHaveLength(n);
+  expect(w.draft.geometry).toEqual(other);
+  // Entschieden: Die Frage kommt nicht wieder.
+  await page.getByRole('button', { name: '‹ Zur Halle' }).click();
+  await expect(page.locator('.hv')).toBeVisible();
+  await page.evaluate(() => { location.hash = '#/hall/1?grundriss=1'; });
+  await loaded(page);
+  await expect(dlg).toHaveCount(0);
+});
+
+test('recovered work over a newer draft: restoring replaces it only on that choice; Esc decides later', async ({ page }) => {
+  const { w, dlg, n } = await strandedOverNewer(page);
+  // Esc: der neuere Entwurf bleibt, der eigene Stand auch; beim nächsten Öffnen wieder gefragt.
+  await page.keyboard.press('Escape');
+  await loaded(page);
+  await expect(page.locator('.pl-zone')).toHaveCount(1);
+  await page.waitForTimeout(1500);
+  expect(w.drafts).toHaveLength(n);
+  await page.getByRole('button', { name: '‹ Zur Halle' }).click();
+  await expect(page.locator('.hv')).toBeVisible();
+  await page.evaluate(() => { location.hash = '#/hall/1?grundriss=1'; });
+  await expect(dlg).toContainText('Es gibt einen neueren Entwurf');
+  await dlg.locator('.he-nw-mine').click();
+  await loaded(page);
+  await expect(page.locator('.pl-zone')).toHaveCount(3);
+  await expect.poll(() => w.drafts.length).toBe(n + 1);
+  expect(kinds(w.drafts[n])).toEqual(['stell', 'lane', 'lane']);
+  expect(w.drafts[n]).toMatchObject({ seen_at: '2026-12-18T11:00:00Z', take: false });
+  await saved(page);
+  // Rückgängig führt zum neueren Entwurf zurück.
+  await page.keyboard.press('Control+z');
+  await expect(page.locator('.pl-zone')).toHaveCount(1);
+  await expect.poll(() => w.drafts.length).toBe(n + 2);
+  expect(kinds(w.drafts[n + 1])).toEqual(['power']);
 });
 
 test('discard does not need the pending change saved: it waits for the write in flight and deletes', async ({ page }) => {

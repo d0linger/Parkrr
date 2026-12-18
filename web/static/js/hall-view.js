@@ -25,7 +25,8 @@ const DAY = 86400000;
 const CONFLICT = {
     occupied: 'Dort steht inzwischen ein anderes Gefährt',
     not_eligible: 'Dieses Gefährt kann nicht mehr eingestellt werden',
-    changed: 'Das Gefährt wurde inzwischen erneut umgesetzt',
+    changed: 'Der Stellplatz wurde inzwischen geändert',
+    layout_changed: 'Der Grundriss wurde inzwischen geändert',
     already_placed: 'Dieses Gefährt steht inzwischen schon im Plan',
 };
 const conflictText = (err) => (err && err.status === 409 && err.data && CONFLICT[err.data.code]) || null;
@@ -565,24 +566,31 @@ export function mountHallView(page, ctx) {
         if (!mode || !modeCheck().ok) return;
         const md = mode, c = md.cand;
         const geom = { x: r2(c.x), y: r2(c.y), w: r2(c.w), h: r2(c.h), rot: Math.round(c.rot || 0) };
+        // The layout the position was just checked against: the server refuses the write if this
+        // hall's layout is another one by now. For a vehicle from another hall that is this hall.
+        const rev = m.rev;
+        // What a move rests on: the spot as it was when the move began (`md.spot` is not replaced
+        // by a reload) and the vehicle standing on it. Changed since, the server refuses.
+        const held = (s) => ({ expect_version: s.version || undefined, vehicle_id: s.vehId || undefined });
         if (md.type === 'place') {
             leave();
-            const res = await act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: md.veh.id, geometry: { ...geom, status: 'busy' } }), md.veh.label + ' steht im Plan');
+            const res = await act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: md.veh.id, geometry: { ...geom, status: 'busy' }, hall_rev: rev }), md.veh.label + ' steht im Plan');
             if (res && res.id) { tab = 'plan'; paintTabs(); paintList(); select(res.id); }
         } else if (md.type === 'move') {
             const s = md.spot, before = { x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot, status: s.status, noBuf: s.noBuf || undefined };
             leave();
-            const res = await act(() => api.post('/spots/' + s.id + '/move', { geometry: { ...geom, status: s.status, noBuf: s.noBuf || undefined } }));
+            const res = await act(() => api.post('/spots/' + s.id + '/move', { geometry: { ...geom, status: s.status, noBuf: s.noBuf || undefined }, ...held(s), hall_rev: rev }));
             // Undo takes back this move only. The version the move answered with names this very
             // write, so a vehicle moved away and back again is noticed too; an answer without one
             // falls back to `expect`, where the move put the vehicle. If someone moved it again
             // since, the server refuses and the plan is reloaded.
+            // The place it goes back to was valid in the layout of the move, hence that revision.
             const mine = res && res.version != null ? { expect_version: res.version } : { expect: geom };
-            if (res) app.toastAction(s.label + ' umgesetzt', 'Rückgängig', () => act(() => api.post('/spots/' + s.id + '/move', { geometry: before, ...mine })));
+            if (res) app.toastAction(s.label + ' umgesetzt', 'Rückgängig', () => act(() => api.post('/spots/' + s.id + '/move', { geometry: before, ...mine, vehicle_id: s.vehId || undefined, hall_rev: rev })));
         } else {
             const s = md.spot;
             leave(); incoming = null;
-            const res = await act(() => api.post('/spots/' + md.spotId + '/move', { hall_id: hallId, geometry: { ...geom, status: s.status, noBuf: s.noBuf || undefined } }), s.label + ' steht jetzt in ' + m.name);
+            const res = await act(() => api.post('/spots/' + md.spotId + '/move', { hall_id: hallId, geometry: { ...geom, status: s.status, noBuf: s.noBuf || undefined }, ...held(s), hall_rev: rev }), s.label + ' steht jetzt in ' + m.name);
             if (res && res.id) select(res.id);
         }
     }
@@ -599,6 +607,10 @@ export function mountHallView(page, ctx) {
         busyAll = true;
         try {
             const walls = wallsC, cx = exitContext(PG, m, walls), pad = m.settings.buffer ? m.settings.bufferM : 0.3;
+            // The layout this run is worked out for. The plan may be reloaded while the question
+            // is open; the positions stay those of this revision, and the server refuses them
+            // if the layout is another one by then.
+            const rev = m.rev;
             const rect = (s) => ({ x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot || 0 });
             const sim = { ...m, spots: m.spots.slice() }, plan = [];
             const without = (s) => sim.spots.filter((o) => o !== s);
@@ -638,7 +650,7 @@ export function mountHallView(page, ctx) {
             const made = [];
             let failed = 0, stopped = null;
             for (const { v, g } of plan) {
-                try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' } }); if (r && r.id) made.push(r.id); }
+                try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' }, hall_rev: rev }); if (r && r.id) made.push(r.id); }
                 catch (err) {
                     // Any conflict means the plan is no longer the one this run was worked out for:
                     // the rest of it is void. The code only chooses the words.
@@ -662,10 +674,10 @@ export function mountHallView(page, ctx) {
     const spotGeom = (s, patch = {}) => { const g = { x: r2(s.x), y: r2(s.y), w: r2(s.w), h: r2(s.h), rot: Math.round(s.rot || 0), status: s.status, noBuf: s.noBuf || undefined, ...patch }; if (!g.noBuf) delete g.noBuf; return g; };
     const saveSpot = (s, patch) => act(() => api.put('/spots/' + s.id, { label: s.spotLabel || s.label, geometry: spotGeom(s, patch) }));
     async function removeSpot(s) {
-        const geom = spotGeom(s);
+        const geom = spotGeom(s), rev = m.rev;
         const ok = await act(() => api.del('/spots/' + s.id));
         if (!ok) return;
-        if (s.vehId) app.toastAction(s.label + ' aus dem Plan genommen', 'Rückgängig', () => act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: s.vehId, geometry: geom })), 7000);
+        if (s.vehId) app.toastAction(s.label + ' aus dem Plan genommen', 'Rückgängig', () => act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: s.vehId, geometry: geom, hall_rev: rev })), 7000);
         else toast('Stellplatz entfernt', 'success');
     }
     async function handover(s) { await app.handoverForm(s.vehId, { person_id: s.personId }, { rerender: false }); refresh({ quiet: true }); }
@@ -700,7 +712,9 @@ export function mountHallView(page, ctx) {
         app.navigate('hall/' + target + '?ansicht=neu');
     }
     async function hallSettings() {
-        const st = m.settings;
+        // The revision the form's values come from. The plan may be reloaded while the form is
+        // open; with the newer revision the server would take the old values for current ones.
+        const st = m.settings, rev = m.rev;
         await app.formModal({
             title: 'Abstand zwischen Gefährten', submitLabel: 'Speichern',
             fields: [
@@ -710,7 +724,12 @@ export function mountHallView(page, ctx) {
             save: async (d) => {
                 // Only the two settings go to the server, which merges them into the stored plan:
                 // a copy of the plan from here could put back something changed since it was loaded.
-                await api.put('/halls/' + hallId + '/settings', { settings: { buffer: !!d.buffer, bufferM: Math.max(0, Math.min(5, Number(d.bufferM) || 0)) }, rev: m.rev });
+                try { await api.put('/halls/' + hallId + '/settings', { settings: { buffer: !!d.buffer, bufferM: Math.max(0, Math.min(5, Number(d.bufferM) || 0)) }, rev }); }
+                catch (err) {
+                    // Trying again from this form cannot work: it keeps the revision it opened with.
+                    if (err && err.status === 409) throw new Error(CONFLICT.layout_changed + '. Bitte abbrechen und neu öffnen.');
+                    throw err;
+                }
             },
         });
         refresh({ quiet: true });

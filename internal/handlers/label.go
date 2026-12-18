@@ -136,9 +136,19 @@ func (h *Handler) HallLabels(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
+	// Layout and spots come from one snapshot. Read one after the other, a layout
+	// published in between and a move after it could match a spot's new position
+	// against the old places and print a place the vehicle never stood on.
+	ctx := r.Context()
+	tx, err := h.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		serverError(w, r, "query failed", err)
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
 	var hallName string
 	var hallGeom []byte
-	if err := h.Pool.QueryRow(r.Context(), `SELECT name, geometry FROM halls WHERE id=$1`, id).Scan(&hallName, &hallGeom); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT name, geometry FROM halls WHERE id=$1`, id).Scan(&hallName, &hallGeom); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "hall not found")
 			return
@@ -146,7 +156,7 @@ func (h *Handler) HallLabels(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "query failed", err)
 		return
 	}
-	rows, err := h.Pool.Query(r.Context(),
+	rows, err := tx.Query(ctx,
 		`SELECT v.id, v.label, v.license_plate, trim(p.first_name || ' ' || p.last_name), s.label, s.geometry,
 		        COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m), COALESCE(cat.name, '')
 		   FROM vehicles v

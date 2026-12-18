@@ -104,6 +104,16 @@ test('suggestions: a numbered place without a way out is not suggested, a manual
   assert.equal(suggest({ ...parseLayout(g2), spots: spots() }, 4, 1.8, { limit: 4, PG })[0].place, 'P2');
 });
 
+test('plan: a spot keeps its version exactly as the server sent it', async () => {
+  const { parseHall } = await core();
+  const at = '2026-12-10T12:00:00.123456Z';
+  const m = parseHall({ hall: { id: 1, geometry: geometry(), rev: 4 }, spots: [{ id: 1, label: 'A', geometry: { x: 5, y: 0, w: 2, h: 5 }, updated_at: at }, { id: 2, label: 'B', geometry: {} }] });
+  // Mikrosekunden bleiben: der Server vergleicht die Version auf den Zeitpunkt genau.
+  assert.equal(m.spots[0].version, at);
+  assert.equal(m.spots[1].version, null);
+  assert.equal(m.rev, 4);
+});
+
 test('layout: wall blocks typed by the previous planner keep their type', async () => {
   const { parseLayout, layoutOut, checkPlacement } = await core();
   const g = geometry({ buffer: false, bufferM: 1, extra: 'x' });

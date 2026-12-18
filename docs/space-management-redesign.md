@@ -802,3 +802,10 @@ Placed vehicles are not affected either way.
 - **Locks.** Hall before spot everywhere in the new requests, so a move and a hall deletion cannot block each other.
 
 Known limit, kept on purpose: the "space still free" check on the server covers the new view's requests only. The previous planner saves as before (its own client-side validation, its group moves and auto-arrange go out as several requests, and its overlap tolerance is 2 cm instead of 1 cm), so a previous-planner save and a new-view placement made at the same moment by two people can still end overlapping. The overlap is visible on the plan and either view can move the vehicle. This goes away with the previous planner.
+
+### 10.10 Changes after the third review of the pull request (2026-12-18)
+
+- **Moves and placements name what they were computed against.** Every move sends the version of the spot and the vehicle the operator saw; every placement and move sends the layout revision. If the spot was moved, its vehicle replaced, or the layout republished in the meantime, the request is refused and the plan reloads.
+- **Editor recovery.** "Entwurf neu laden" also reloads the valid layout when it changed; a discard that fails is reported before the editor opens; an unsaved state kept from a failed last save does not replace a newer draft without asking.
+- **Previous planner.** Moving a vehicle no longer sends the layout along, and a layout conflict no longer stops vehicle positions from being saved (this dependency came in with the revision check of this pull request).
+- **Signs and labels** use the same defaults as the plan for a numbered place without a stored size, and read layout and spots from one snapshot. "Abstand" works on halls with an empty legacy layout.

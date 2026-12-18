@@ -931,15 +931,34 @@ func TestLayoutSaveDoesNotAuditConcurrentRename(t *testing.T) {
 	if _, err := tx.Exec(ctx, `UPDATE halls SET name='Nachher' WHERE id=$1`, hall); err != nil {
 		t.Fatal(err)
 	}
+	var renamer int
+	if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&renamer); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan int, 1)
 	go func() {
 		done <- callJSONRaw(h, h.UpdateHall, http.MethodPut, "/api/halls/x", id, `{"name":"Vorher","geometry":{"Wm":11},"rev":0}`).Code
 	}()
-	// Das Speichern hat seine Anweisung begonnen und wartet auf die Zeile.
-	select {
-	case c := <-done:
-		t.Fatalf("layout save did not wait for the row: %d", c)
-	case <-time.After(400 * time.Millisecond):
+	// Erst wenn das Speichern seine Anweisung begonnen hat und auf die Zeile der
+	// Umbenennung wartet, wird diese abgeschlossen. Eine zweite Verbindung sieht das
+	// nach: Abwarten allein zeigte nur, dass die Anfrage noch nicht fertig ist, und
+	// ein Speichern, das noch gar nicht begonnen hat, läse den neuen Namen sowieso.
+	blocked := false
+	for deadline := time.Now().Add(15 * time.Second); !blocked && time.Now().Before(deadline); {
+		select {
+		case c := <-done:
+			t.Fatalf("layout save did not wait for the row: %d", c)
+		case <-time.After(20 * time.Millisecond):
+		}
+		if err := h.Pool.QueryRow(ctx,
+			`SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+			                WHERE $1 = ANY(pg_blocking_pids(pid)) AND wait_event_type = 'Lock' AND query LIKE '%UPDATE halls SET%')`,
+			renamer).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !blocked {
+		t.Fatal("the layout save never came to wait for the row lock of the rename")
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
@@ -988,5 +1007,290 @@ func TestVehicleLabelsUseFootprintFallback(t *testing.T) {
 	}
 	if body := callJSONRaw(h, h.VehicleLabel, http.MethodGet, "/api/vehicles/x/label", strconv.FormatInt(vid, 10), "").Body.String(); !strings.Contains(body, "intern-77") {
 		t.Error("outside every place the label must keep the internal spot label")
+	}
+}
+
+// Umsetzen prüft, was die Ansicht vom Platz weiß: den Stand, den der Plan geliefert
+// hat, auch beim ersten Umsetzen und in eine andere Halle, und das Gefährt, das
+// auf dem Platz steht. Ein anderes Gefährt auf dem Platz ändert dessen Stand nicht.
+func TestMoveSpotPreconditions(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	garage, _ := testGarage(t, h)
+	hall := testHall(t, h, garage, "Vorbedingung", `{}`)
+	other := testHall(t, h, garage, "Vorbedingung 2", `{}`)
+	_, vidA, _ := seasonFixture(t, h, "")
+	_, vidB, _ := seasonFixture(t, h, "")
+	spot := testSpot(t, h, hall, "P1", `{"x":1,"y":1,"w":5,"h":2,"rot":0}`)
+	far := testSpot(t, h, hall, "P2", `{"x":1,"y":20,"w":5,"h":2,"rot":0}`)
+	assign := func(spotID, vehicle int64) {
+		t.Helper()
+		if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET spot_id=NULL WHERE spot_id=$1`, spotID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET spot_id=$1 WHERE id=$2`, spotID, vehicle); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assign(spot, vidA)
+	assign(far, vidB)
+	// Der Stand eines Platzes, Zeichen für Zeichen wie ihn der Plan liefert.
+	planVersion := func(hallID, spotID int64) string {
+		t.Helper()
+		var plan struct {
+			Spots []struct {
+				ID        int64  `json:"id"`
+				UpdatedAt string `json:"updated_at"`
+			} `json:"spots"`
+		}
+		w := callJSONRaw(h, h.GetHallPlan, http.MethodGet, "/api/halls/x/plan", strconv.FormatInt(hallID, 10), "")
+		if err := json.Unmarshal(w.Body.Bytes(), &plan); err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range plan.Spots {
+			if s.ID == spotID && s.UpdatedAt != "" {
+				return s.UpdatedAt
+			}
+		}
+		t.Fatalf("plan of hall %d does not carry spot %d with updated_at", hallID, spotID)
+		return ""
+	}
+	type moved struct {
+		ID      int64  `json:"id"`
+		Version string `json:"version"`
+	}
+	move := func(spotID int64, body string) (*httptest.ResponseRecorder, moved) {
+		w := callJSONRaw(h, h.MoveSpot, http.MethodPost, "/api/spots/x/move", strconv.FormatInt(spotID, 10), body)
+		var res moved
+		_ = json.Unmarshal(w.Body.Bytes(), &res)
+		return w, res
+	}
+	changed := func(what string, w *httptest.ResponseRecorder) {
+		t.Helper()
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"changed"`) {
+			t.Fatalf("%s: %d %s, want 409 changed", what, w.Code, w.Body.String())
+		}
+	}
+	a, b := strconv.FormatInt(vidA, 10), strconv.FormatInt(vidB, 10)
+	// Erstes Umsetzen: ein anderer hat den Platz versetzt, seit der Plan geladen wurde.
+	seen := planVersion(hall, spot)
+	if w, _ := move(spot, `{"geometry":{"x":10,"y":1,"w":5,"h":2,"rot":0}}`); w.Code != http.StatusOK {
+		t.Fatalf("foreign move: %d", w.Code)
+	}
+	first := `{"geometry":{"x":30,"y":1,"w":5,"h":2,"rot":0},"vehicle_id":` + a + `,"expect_version":"`
+	w, _ := move(spot, first+seen+`"}`)
+	changed("first move of a spot that was moved since the plan loaded", w)
+	var x float64
+	_ = h.Pool.QueryRow(ctx, `SELECT (geometry->>'x')::float FROM spots WHERE id=$1`, spot).Scan(&x)
+	if x != 10 {
+		t.Fatalf("refused first move wrote the spot: x %v, want 10", x)
+	}
+	// Mit dem Stand des neu geladenen Plans geht es.
+	w, mine := move(spot, first+planVersion(hall, spot)+`"}`)
+	if w.Code != http.StatusOK || mine.Version == "" {
+		t.Fatalf("first move with the plan's version: %d %s", w.Code, w.Body.String())
+	}
+	if got := planVersion(hall, spot); got != mine.Version {
+		t.Fatalf("plan carries %q, the move answered %q: not the same text", got, mine.Version)
+	}
+	// Inzwischen steht ein anderes Gefährt auf dem Platz: das schreibt nur die
+	// Gefährte, der Stand des Platzes bleibt.
+	assign(spot, vidB)
+	if got := planVersion(hall, spot); got != mine.Version {
+		t.Fatalf("assigning a vehicle changed the spot version: %q, was %q", got, mine.Version)
+	}
+	undo := `{"geometry":{"x":10,"y":1,"w":5,"h":2,"rot":0},"expect_version":"` + mine.Version + `","vehicle_id":`
+	w, _ = move(spot, undo+a+`}`)
+	changed("undo after another vehicle took the spot", w)
+	// Auch ein geräumter Platz ist nicht mehr der, den die Ansicht zeigte.
+	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET spot_id=NULL WHERE spot_id=$1`, spot); err != nil {
+		t.Fatal(err)
+	}
+	w, _ = move(spot, undo+a+`}`)
+	changed("undo of a spot nobody stands on any more", w)
+	_ = h.Pool.QueryRow(ctx, `SELECT (geometry->>'x')::float FROM spots WHERE id=$1`, spot).Scan(&x)
+	if x != 30 {
+		t.Fatalf("refused undo wrote the spot: x %v, want 30", x)
+	}
+	// Steht das Gefährt wieder dort und ist der Platz unverändert, geht das Undo.
+	assign(spot, vidA)
+	if w, _ := move(spot, undo+a+`}`); w.Code != http.StatusOK {
+		t.Fatalf("undo with the same vehicle and version: %d %s", w.Code, w.Body.String())
+	}
+	// Ohne die Felder gilt keine Vorbedingung (bisherige Ansicht).
+	if w, _ := move(spot, `{"geometry":{"x":12,"y":1,"w":5,"h":2,"rot":0}}`); w.Code != http.StatusOK {
+		t.Fatalf("move without preconditions: %d", w.Code)
+	}
+	// In eine andere Halle: derselbe Stand, dasselbe Gefährt.
+	cross := `{"hall_id":` + strconv.FormatInt(other, 10) + `,"geometry":{"x":1,"y":1,"w":5,"h":2,"rot":0},"vehicle_id":`
+	seen = planVersion(hall, spot)
+	if w, _ := move(spot, `{"geometry":{"x":14,"y":1,"w":5,"h":2,"rot":0}}`); w.Code != http.StatusOK {
+		t.Fatalf("foreign move: %d", w.Code)
+	}
+	w, _ = move(spot, cross+a+`,"expect_version":"`+seen+`"}`)
+	changed("move into another hall of a spot that was moved since", w)
+	w, _ = move(spot, cross+b+`,"expect_version":"`+planVersion(hall, spot)+`"}`)
+	changed("move into another hall with the wrong vehicle", w)
+	var n int
+	_ = h.Pool.QueryRow(ctx, `SELECT count(*) FROM spots WHERE hall_id=$1`, other).Scan(&n)
+	if n != 0 {
+		t.Fatalf("refused moves left %d spots in the other hall", n)
+	}
+	w, crossed := move(spot, cross+a+`,"expect_version":"`+planVersion(hall, spot)+`"}`)
+	if w.Code != http.StatusOK || crossed.ID == spot {
+		t.Fatalf("move into another hall with the plan's version: %d %s", w.Code, w.Body.String())
+	}
+	if got := planVersion(other, crossed.ID); got != crossed.Version {
+		t.Fatalf("plan of the other hall carries %q, the move answered %q", got, crossed.Version)
+	}
+}
+
+// Platzieren und Umsetzen nennen den Grundriss-Stand, gegen den die Position
+// berechnet wurde. Ist inzwischen ein anderer Grundriss veröffentlicht, wird nichts
+// geschrieben; beim Umsetzen in eine andere Halle zählt der Stand der Zielhalle.
+func TestPlacementChecksLayoutRevision(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	garage, _ := testGarage(t, h)
+	hall := testHall(t, h, garage, "Stand", `{"Wm":20}`)
+	other := testHall(t, h, garage, "Stand 2", `{"Wm":20}`)
+	_, vidA, _ := seasonFixture(t, h, "")
+	_, vidB, _ := seasonFixture(t, h, "")
+	id, otherID := strconv.FormatInt(hall, 10), strconv.FormatInt(other, 10)
+	place := func(hallID string, vehicle int64, x int, rev string) *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/api/halls/x/placements", hallID,
+			`{"vehicle_id":`+strconv.FormatInt(vehicle, 10)+`,"geometry":{"x":`+strconv.Itoa(x)+`,"y":1,"w":2,"h":5,"rot":0}`+rev+`}`)
+	}
+	move := func(spotID int64, body string) *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.MoveSpot, http.MethodPost, "/api/spots/x/move", strconv.FormatInt(spotID, 10), body)
+	}
+	stale := func(what string, w *httptest.ResponseRecorder) {
+		t.Helper()
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"layout_changed"`) {
+			t.Fatalf("%s: %d %s, want 409 layout_changed", what, w.Code, w.Body.String())
+		}
+	}
+	spots := func(hallID int64) (n int) {
+		t.Helper()
+		if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM spots WHERE hall_id=$1`, hallID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	var res struct {
+		ID int64 `json:"id"`
+	}
+	w := place(id, vidA, 1, `,"hall_rev":0`)
+	if w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &res) != nil {
+		t.Fatalf("place against the current layout: %d %s", w.Code, w.Body.String())
+	}
+	spot := res.ID
+	// Ein anderer veröffentlicht einen neuen Grundriss.
+	if c := callJSONRaw(h, h.UpdateHall, http.MethodPut, "/api/halls/x", id, `{"name":"Stand","geometry":{"Wm":21},"rev":0}`).Code; c != http.StatusOK {
+		t.Fatalf("layout save: %d", c)
+	}
+	stale("place against the previous layout", place(id, vidB, 10, `,"hall_rev":0`))
+	if spots(hall) != 1 {
+		t.Fatalf("a refused placement left a spot: %d spots", spots(hall))
+	}
+	stale("move against the previous layout", move(spot, `{"geometry":{"x":10,"y":1,"w":2,"h":5,"rot":0},"hall_rev":0}`))
+	var x float64
+	_ = h.Pool.QueryRow(ctx, `SELECT (geometry->>'x')::float FROM spots WHERE id=$1`, spot).Scan(&x)
+	if x != 1 {
+		t.Fatalf("refused move wrote the spot: x %v, want 1", x)
+	}
+	if w := move(spot, `{"geometry":{"x":10,"y":1,"w":2,"h":5,"rot":0},"hall_rev":1}`); w.Code != http.StatusOK {
+		t.Fatalf("move against the current layout: %d %s", w.Code, w.Body.String())
+	}
+	// Ohne hall_rev wird nichts verglichen (bisherige Ansicht).
+	if w := place(id, vidB, 15, ``); w.Code != http.StatusCreated {
+		t.Fatalf("place without hall_rev: %d %s", w.Code, w.Body.String())
+	}
+	// In die andere Halle zählt deren Stand (0), nicht der der Herkunft (1).
+	cross := `{"hall_id":` + otherID + `,"geometry":{"x":1,"y":1,"w":2,"h":5,"rot":0},"hall_rev":`
+	stale("move into another hall with the source hall's revision", move(spot, cross+`1}`))
+	if spots(other) != 0 {
+		t.Fatalf("a refused move left a spot in the other hall: %d", spots(other))
+	}
+	if w := move(spot, cross+`0}`); w.Code != http.StatusOK {
+		t.Fatalf("move into another hall with its revision: %d %s", w.Code, w.Body.String())
+	}
+	if spots(other) != 1 {
+		t.Fatalf("spots in the other hall: %d, want 1", spots(other))
+	}
+}
+
+// Abstand auf einer Halle mit leerem Alt-Grundriss ([] oder null): der Plan
+// zeichnet sie als Standardhalle und bietet den Dialog an.
+func TestUpdateHallSettingsLegacyLayout(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	garage, _ := testGarage(t, h)
+	put := func(hallID int64, body string) *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.UpdateHallSettings, http.MethodPut, "/api/halls/x/settings", strconv.FormatInt(hallID, 10), body)
+	}
+	for name, stored := range map[string]string{"Alt Liste": `[]`, "Alt null": `null`} {
+		hall := testHall(t, h, garage, name, stored)
+		if w := put(hall, `{"settings":{"buffer":true,"bufferM":0.4},"rev":0}`); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"rev":1`) {
+			t.Fatalf("%s: %d %s, want 200 and rev 1", stored, w.Code, w.Body.String())
+		}
+		var geom string
+		_ = h.Pool.QueryRow(ctx, `SELECT geometry::text FROM halls WHERE id=$1`, hall).Scan(&geom)
+		var got map[string]map[string]any
+		if err := json.Unmarshal([]byte(geom), &got); err != nil || len(got) != 1 || got["settings"]["buffer"] != true || got["settings"]["bufferM"] != 0.4 {
+			t.Fatalf("%s became %s, want only the settings", stored, geom)
+		}
+	}
+	// Eine Liste mit Inhalt ist kein leerer Alt-Grundriss.
+	list := testHall(t, h, garage, "Alt voll", `[1]`)
+	if c := put(list, `{"settings":{"buffer":true},"rev":0}`).Code; c != http.StatusBadRequest {
+		t.Fatalf("non-empty list: %d, want 400", c)
+	}
+	if hallRev(t, h, list) != 0 {
+		t.Fatal("a refused request advanced rev")
+	}
+}
+
+// Die Größengrenze eines Grundrisses gilt auch für das Ergebnis des Abstand-Dialogs.
+func TestUpdateHallSettingsSizeCap(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	garage, _ := testGarage(t, h)
+	put := func(hallID int64, body string) *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.UpdateHallSettings, http.MethodPut, "/api/halls/x/settings", strconv.FormatInt(hallID, 10), body)
+	}
+	// {"pad":"…"} mit genau maxGeometryLen Bytes: das Speichern nimmt es noch an.
+	padded := func(room int) string {
+		return `{"pad":"` + strings.Repeat("x", maxGeometryLen-len(`{"pad":""}`)-room) + `"}`
+	}
+	full := testHall(t, h, garage, "Voll", `{}`)
+	fullID := strconv.FormatInt(full, 10)
+	if c := callJSONRaw(h, h.UpdateHall, http.MethodPut, "/api/halls/x", fullID, `{"name":"Voll","geometry":`+padded(0)+`,"rev":0}`).Code; c != http.StatusOK {
+		t.Fatalf("layout at the cap: %d", c)
+	}
+	audits := func(hallID int64) (n int) {
+		t.Helper()
+		if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE entity='hall' AND entity_id=$1`, hallID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := audits(full)
+	if w := put(full, `{"settings":{"buffer":true},"rev":1}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("patch that grows the layout over the cap: %d %s, want 400", w.Code, w.Body.String())
+	}
+	var hasSettings bool
+	_ = h.Pool.QueryRow(ctx, `SELECT geometry ? 'settings' FROM halls WHERE id=$1`, full).Scan(&hasSettings)
+	if hasSettings || hallRev(t, h, full) != 1 || audits(full) != before {
+		t.Fatalf("refused patch left traces: settings %v, rev %d, audit entries %d (were %d)", hasSettings, hallRev(t, h, full), audits(full), before)
+	}
+	// Bleibt das Ergebnis unter der Grenze, geht derselbe Patch durch. Die Datenbank
+	// gibt den Grundriss mit Leerzeichen aus; die zählen nicht mit.
+	room := testHall(t, h, garage, "Fast voll", padded(len(`,"settings":{"buffer":true}`)))
+	if w := put(room, `{"settings":{"buffer":true},"rev":0}`); w.Code != http.StatusOK {
+		t.Fatalf("patch that stays within the cap: %d %s", w.Code, w.Body.String())
+	}
+	if hallRev(t, h, room) != 1 {
+		t.Fatalf("rev %d, want 1", hallRev(t, h, room))
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"net/http"
 	"strconv"
 
 	"github.com/jackc/pgx/v5"
@@ -105,13 +106,27 @@ func (f footprint) brief() string {
 // lockHallPlacements takes the lock that serializes placing and moving in one
 // hall, so that the overlap test and the write see the same spots. NO KEY UPDATE:
 // inserting a spot (a foreign-key check on the hall row) is not held up by it.
-// Reports false when the hall does not exist.
-func lockHallPlacements(ctx context.Context, tx pgx.Tx, hallID int64) (bool, error) {
-	ct, err := tx.Exec(ctx, `SELECT 1 FROM halls WHERE id=$1 FOR NO KEY UPDATE`, hallID)
-	if err != nil {
-		return false, err
+// It returns the revision of the hall's layout, which cannot change while the
+// lock is held: every layout write updates the hall row. Reports false when the
+// hall does not exist.
+func lockHallPlacements(ctx context.Context, tx pgx.Tx, hallID int64) (rev int, found bool, err error) {
+	err = tx.QueryRow(ctx, `SELECT rev FROM halls WHERE id=$1 FOR NO KEY UPDATE`, hallID).Scan(&rev)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
 	}
-	return ct.RowsAffected() > 0, nil
+	return rev, err == nil, err
+}
+
+// layoutMoved answers 409 layout_changed and reports true when the client
+// computed its position against another revision of the hall's layout than the
+// one that stands now: a wall published since may cut the position off. Without
+// hallRev (a client that does not send it) nothing is compared.
+func layoutMoved(w http.ResponseWriter, hallRev *int, rev int) bool {
+	if hallRev == nil || *hallRev == rev {
+		return false
+	}
+	writeJSON(w, http.StatusConflict, map[string]any{"error": "the hall layout was changed in the meantime", "code": "layout_changed", "rev": rev})
+	return true
 }
 
 // footprintOccupied reports whether cand overlaps another spot of the hall.

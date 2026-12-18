@@ -25,6 +25,9 @@ import (
 type placementRequest struct {
 	VehicleID int64           `json:"vehicle_id"`
 	Geometry  json.RawMessage `json:"geometry"`
+	// HallRev, when present, is the revision of the hall's layout the position was
+	// computed against; the placement is refused when the layout is another by now.
+	HallRev *int `json:"hall_rev"`
 }
 
 // spotLabelFor is the hall-unique label of a placement: the vehicle's display
@@ -81,11 +84,16 @@ func (h *Handler) PlaceVehicle(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// Hall first, then the vehicle: MoveSpot takes the hall before any vehicle too.
-	if found, err := lockHallPlacements(ctx, tx, hallID); err != nil {
+	rev, found, err := lockHallPlacements(ctx, tx, hallID)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not place vehicle")
 		return
-	} else if !found {
+	}
+	if !found {
 		writeError(w, http.StatusNotFound, "hall not found")
+		return
+	}
+	if layoutMoved(w, req.HallRev, rev) {
 		return
 	}
 	var label, status, typ string
@@ -195,11 +203,29 @@ type moveRequest struct {
 	// write: the "version" a move answered with. Unlike Expect it also notices a
 	// spot that was moved away and back to the same coordinates.
 	ExpectVersion *time.Time `json:"expect_version"`
+	// VehicleID, when present, is the vehicle the client believes stands on the
+	// spot. Assigning another vehicle to a spot writes the vehicle, not the spot,
+	// so the version alone does not notice it.
+	VehicleID *int64 `json:"vehicle_id"`
+	// HallRev, when present, is the layout revision of the target hall the new
+	// position was computed against.
+	HallRev *int `json:"hall_rev"`
 }
 
 // errSpotGone: the spot vanished, or stands in another hall, between reading its
 // hall and locking it.
 var errSpotGone = errors.New("spot gone")
+
+// lockedSpot is a spot as a move finds it once its halls and the spot itself are
+// locked: the hall it stands in, the hall it goes to (the same one for a move
+// within the hall) with that hall's layout revision, and the spot's last write.
+type lockedSpot struct {
+	FromHall, ToHall int64
+	ToRev            int
+	Label            string
+	Geometry         []byte
+	Version          time.Time
+}
 
 // lockSpotInHalls takes the locks of a move in the order every writer uses: the
 // hall rows first (two of them in id order for a move into another hall), then
@@ -207,44 +233,47 @@ var errSpotGone = errors.New("spot gone")
 // spots; taking the spot first could deadlock with that. toHall <= 0 means the
 // spot's own hall. The spot's hall is read without a lock to know which hall to
 // lock, and checked again once the spot is locked.
-func lockSpotInHalls(ctx context.Context, tx pgx.Tx, spotID, toHall int64) (fromHall, target int64, label string, geometry []byte, version time.Time, err error) {
-	if err = tx.QueryRow(ctx, `SELECT hall_id FROM spots WHERE id=$1`, spotID).Scan(&fromHall); err != nil {
+func lockSpotInHalls(ctx context.Context, tx pgx.Tx, spotID, toHall int64) (lockedSpot, error) {
+	var s lockedSpot
+	if err := tx.QueryRow(ctx, `SELECT hall_id FROM spots WHERE id=$1`, spotID).Scan(&s.FromHall); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			err = errSpotGone
 		}
-		return
+		return s, err
 	}
-	target = toHall
-	if target <= 0 {
-		target = fromHall
+	s.ToHall = toHall
+	if s.ToHall <= 0 {
+		s.ToHall = s.FromHall
 	}
-	halls := []int64{fromHall}
-	if target < fromHall {
-		halls = []int64{target, fromHall}
-	} else if target > fromHall {
-		halls = []int64{fromHall, target}
+	halls := []int64{s.FromHall}
+	if s.ToHall < s.FromHall {
+		halls = []int64{s.ToHall, s.FromHall}
+	} else if s.ToHall > s.FromHall {
+		halls = []int64{s.FromHall, s.ToHall}
 	}
 	for _, hallID := range halls {
-		var found bool
-		if found, err = lockHallPlacements(ctx, tx, hallID); err != nil {
-			return
+		rev, found, err := lockHallPlacements(ctx, tx, hallID)
+		if err != nil {
+			return s, err
 		}
 		if !found {
 			// Without its hall the spot is gone as well (cascade).
-			err = errHallGone
-			if hallID == fromHall {
-				err = errSpotGone
+			if hallID == s.FromHall {
+				return s, errSpotGone
 			}
-			return
+			return s, errHallGone
+		}
+		if hallID == s.ToHall {
+			s.ToRev = rev
 		}
 	}
 	var hallNow int64
-	err = tx.QueryRow(ctx, `SELECT hall_id, label, geometry, updated_at FROM spots WHERE id=$1 FOR UPDATE`, spotID).
-		Scan(&hallNow, &label, &geometry, &version)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && hallNow != fromHall) {
+	err := tx.QueryRow(ctx, `SELECT hall_id, label, geometry, updated_at FROM spots WHERE id=$1 FOR UPDATE`, spotID).
+		Scan(&hallNow, &s.Label, &s.Geometry, &s.Version)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && hallNow != s.FromHall) {
 		err = errSpotGone
 	}
-	return
+	return s, err
 }
 
 // errHallGone: the target hall of a move does not exist.
@@ -280,7 +309,8 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	fromHall, toHall, label, prevGeom, prevVersion, err := lockSpotInHalls(ctx, tx, spotID, req.HallID)
+	locked, err := lockSpotInHalls(ctx, tx, spotID, req.HallID)
+	fromHall, toHall, label, prevGeom := locked.FromHall, locked.ToHall, locked.Label, locked.Geometry
 	switch {
 	case errors.Is(err, errSpotGone):
 		writeError(w, http.StatusNotFound, "spot not found")
@@ -293,7 +323,7 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if (req.Expect != nil && !req.Expect.matches(prevGeom)) ||
-		(req.ExpectVersion != nil && !req.ExpectVersion.Equal(prevVersion)) {
+		(req.ExpectVersion != nil && !req.ExpectVersion.Equal(locked.Version)) {
 		writeConflict(w, "changed", "the spot was moved again in the meantime")
 		return
 	}
@@ -308,6 +338,15 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 		  WHERE v.spot_id=$1 FOR UPDATE OF v`, spotID).Scan(&vehicleID, &length, &width, &typ)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusInternalServerError, "could not move spot")
+		return
+	}
+	// Another vehicle, or none, stands here by now: the client would move something
+	// it never showed. The spot's version stays the same through that.
+	if req.VehicleID != nil && (vehicleID == nil || *vehicleID != *req.VehicleID) {
+		writeConflict(w, "changed", "another vehicle stands on the spot by now")
+		return
+	}
+	if layoutMoved(w, req.HallRev, locked.ToRev) {
 		return
 	}
 	before := spotFootprintOf(prevGeom, length, width, typ)

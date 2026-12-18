@@ -26,9 +26,12 @@ type hallPlace struct {
 }
 
 // hallPlaces reads the named places out of a hall geometry, in the order of the
-// layout. Anything it does not understand is skipped: the geometry belongs to the
-// frontend. Each entry is decoded on its own, so one it cannot read (a wall with
-// a text where a number belongs) does not take the places next to it along.
+// layout. The geometry belongs to the frontend, so a place gets the position and
+// size the plan draws it with (parseLayout in plan-core.js): a missing or
+// unreadable x, y or rot is 0, a missing or unreadable w or h is 1 m, and no side
+// is shorter than 5 cm. Otherwise the plan would offer a sign for a place the
+// server does not know. Each entry is decoded on its own, so one that is no
+// object does not take the places next to it along.
 func hallPlaces(geometry []byte) []hallPlace {
 	var g struct {
 		Excl []json.RawMessage `json:"excl"`
@@ -38,23 +41,24 @@ func hallPlaces(geometry []byte) []hallPlace {
 	}
 	var out []hallPlace
 	for _, raw := range g.Excl {
-		var e struct {
-			Kind string  `json:"kind"`
-			Name string  `json:"name"`
-			X    float64 `json:"x"`
-			Y    float64 `json:"y"`
-			W    float64 `json:"w"`
-			H    float64 `json:"h"`
-			Rot  float64 `json:"rot"`
-		}
+		var e map[string]json.RawMessage
 		if json.Unmarshal(raw, &e) != nil {
 			continue
 		}
-		name := strings.TrimSpace(e.Name)
-		if e.Kind != "stell" || name == "" || e.W <= 0 || e.H <= 0 {
+		// A kind or name that is no text is none, as in the plan.
+		var kind, name string
+		if json.Unmarshal(e["kind"], &kind) != nil || kind != "stell" || json.Unmarshal(e["name"], &name) != nil {
 			continue
 		}
-		out = append(out, hallPlace{Name: name, X: e.X, Y: e.Y, W: e.W, H: e.H, R: e.Rot})
+		if name = strings.TrimSpace(name); name == "" {
+			continue
+		}
+		out = append(out, hallPlace{
+			Name: name,
+			X:    jsNum(e["x"], 0), Y: jsNum(e["y"], 0),
+			W: math.Max(0.05, jsNum(e["w"], 1)), H: math.Max(0.05, jsNum(e["h"], 1)),
+			R: jsNum(e["rot"], 0),
+		})
 	}
 	return out
 }

@@ -20,7 +20,9 @@ const geometry = () => ({
     { kind: 'stell', x: 9, y: 8, w: 7, h: 3, rot: 0, label: 'Stellplatz', zid: 'za2', name: 'A2' },
   ],
 });
-const spot = (id, vid, label, x, y, extra = {}) => ({ id, hall_id: 1, label: label + ' #' + vid, geometry: { x, y, w: 6, h: 2.2, rot: 0, status: 'busy' },
+// Der Stand eines Platzes, wie der Server ihn nennt: mit Mikrosekunden, die ein Date verlöre.
+const V0 = '2026-12-01T08:00:00.123456Z';
+const spot = (id, vid, label, x, y, extra = {}) => ({ id, hall_id: 1, label: label + ' #' + vid, geometry: { x, y, w: 6, h: 2.2, rot: 0, status: 'busy' }, updated_at: V0,
   vehicle_id: vid, vehicle_label: label, vehicle_type: 'Wohnwagen', person_id: vid, person_name: 'Demo Person ' + vid, length_m: 6, width_m: 2.2, height_m: 2.6,
   needs_power: false, vehicle_status: 'stored', start_date: '2026-10-01', ...extra });
 function world() {
@@ -137,11 +139,12 @@ test('move: a suggestion is one tap, an invalid position cannot be confirmed, un
   await expect(page.locator('.hv-mode-why')).toHaveText('Platz A2');
   await page.locator('.hv-mode-ok').click();
   await expect.poll(() => w.writes.length).toBe(1);
-  expect(w.writes[0]).toEqual(['move', 11, { geometry: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0, status: 'busy' } }]);
+  // Der Zug nennt den Stand des Platzes, das Gefährt darauf und den Grundriss, für den er gilt.
+  expect(w.writes[0]).toEqual(['move', 11, { geometry: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect_version: V0, vehicle_id: 1, hall_rev: 3 }]);
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
   await expect.poll(() => w.writes.length).toBe(2);
   // Rückgängig nennt die Stelle, an die der Zug das Gefährt gebracht hat.
-  expect(w.writes[1][2]).toEqual({ geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0 } });
+  expect(w.writes[1][2]).toEqual({ geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0 }, vehicle_id: 1, hall_rev: 3 });
 });
 
 test('move: undo names the version the move answered with, when the server sends one', async ({ page }) => {
@@ -160,8 +163,10 @@ test('move: undo names the version the move answered with, when the server sends
   await expect.poll(() => w.writes.length).toBe(1);
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
   await expect.poll(() => w.writes.length).toBe(2);
-  // Die Version ersetzt die Stelle: `expect` geht dann nicht mit.
-  expect(w.writes[1][2]).toEqual({ geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect_version: '2026-12-10T12:00:00.123456Z' });
+  // Die Version ersetzt die Stelle: `expect` geht dann nicht mit. Es ist die des eigenen Zugs,
+  // nicht mehr die aus dem Plan.
+  expect(w.writes[0][2].expect_version).toBe(V0);
+  expect(w.writes[1][2]).toEqual({ geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect_version: '2026-12-10T12:00:00.123456Z', vehicle_id: 1, hall_rev: 3 });
 });
 
 test('move: undo is refused when the vehicle was moved again, and the plan is reloaded', async ({ page }) => {
@@ -176,8 +181,71 @@ test('move: undo is refused when the vehicle was moved again, and the plan is re
   w.undoChanged = true;
   w.spots[0].geometry = { x: 12, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' };
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
-  await expect(page.locator('.toast')).toContainText('Das Gefährt wurde inzwischen erneut umgesetzt – Plan neu geladen');
+  await expect(page.locator('.toast')).toContainText('Der Stellplatz wurde inzwischen geändert – Plan neu geladen');
   await expect(page.locator('.pl-veh[data-spot="11"]')).toHaveAttribute('transform', 'translate(15 2.1) rotate(0)');
+});
+
+test('move: a spot changed since the move began is refused, and the plan is reloaded', async ({ page }) => {
+  const w = world();
+  // Der Server nimmt den Zug nur an, wenn Stand und Gefährt noch die genannten sind.
+  w.overrides['/spots/11/move'] = (route) => {
+    const b = route.request().postDataJSON(); w.writes.push(['move', 11, b]);
+    if (b.expect_version !== w.spots[0].updated_at || b.vehicle_id !== w.spots[0].vehicle_id) return w.json(route, 409, { error: 'the spot was changed in the meantime', code: 'changed' });
+    w.spots[0].geometry = b.geometry; return w.json(route, 200, { id: 11, hall_id: 1, version: '2026-12-10T12:00:00.5Z' });
+  };
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-act-move').click();
+  await page.locator('.hv-sugg-btn').first().click();
+  await expect(page.locator('.hv-mode-why')).toHaveText('Platz A2');
+  // Jemand anderes setzt das Gefährt um, während hier noch gewählt wird.
+  w.spots[0].geometry = { x: 12, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' };
+  w.spots[0].updated_at = '2026-12-10T11:59:00.654321Z';
+  await page.locator('.hv-mode-ok').click();
+  await expect(page.locator('.toast')).toContainText('Der Stellplatz wurde inzwischen geändert – Plan neu geladen');
+  expect(w.writes).toEqual([['move', 11, { geometry: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect_version: V0, vehicle_id: 1, hall_rev: 3 }]]);
+  // Der Plan zeigt, wohin der andere es gestellt hat; zurückzunehmen gibt es nichts.
+  await expect(page.locator('.pl-veh[data-spot="11"]')).toHaveAttribute('transform', 'translate(15 2.1) rotate(0)');
+  await expect(page.locator('.toast button', { hasText: 'Rückgängig' })).toHaveCount(0);
+});
+
+test('move: a reload during the move does not replace the stand the move began with', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-act-move').click();
+  await page.locator('.hv-sugg-btn').first().click();
+  await expect(page.locator('.hv-mode-why')).toHaveText('Platz A2');
+  // Der Platz wurde inzwischen geändert, und der Plan lädt neu, solange die Wahl offen ist.
+  w.spots[0].updated_at = '2026-12-10T11:59:00.654321Z';
+  w.spots[1].geometry = { ...w.spots[1].geometry, y: 8.6 };
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.locator('.pl-veh[data-spot="12"]')).toHaveAttribute('transform', 'translate(4.5 9.7) rotate(0)');
+  await page.locator('.hv-mode-ok').click();
+  await expect.poll(() => w.writes.length).toBe(1);
+  expect(w.writes[0][2].expect_version).toBe(V0);
+});
+
+test('move into another hall: names the stand of the spot it leaves and the layout of the hall it enters', async ({ page }) => {
+  const w = world();
+  w.overrides['/halls/2/plan'] = (route) => w.json(route, 200, { hall: { id: 2, garage_id: 1, name: 'Halle Süd', geometry: geometry(), sort_order: 1, rev: 7 }, garage_name: 'Demo-Garage', spots: w.south || [] });
+  w.overrides['/spots/11/move'] = (route) => {
+    const b = route.request().postDataJSON(); w.writes.push(['move', 11, b]);
+    w.spots = w.spots.filter((s) => s.id !== 11);
+    w.south = [{ ...spot(40, 1, 'Demo Hobby', 0, 0), hall_id: 2, geometry: b.geometry }];
+    return w.json(route, 200, { id: 40, hall_id: 2, version: '2026-12-10T12:00:00.5Z' });
+  };
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-detail button', { hasText: 'In andere Halle' }).click();
+  await page.locator('dialog[open]').first().getByRole('button', { name: 'Halle öffnen' }).click();
+  await expect(page.locator('.hv-detail h3')).toHaveText('Demo Hobby hierher umsetzen');
+  await page.locator('.hv-sugg-btn').first().click();
+  await expect(page.locator('.hv-mode-ok')).toBeEnabled();
+  await page.locator('.hv-mode-ok').click();
+  await expect.poll(() => w.writes.length).toBe(1);
+  expect(w.writes[0][2]).toMatchObject({ hall_id: 2, expect_version: V0, vehicle_id: 1, hall_rev: 7 });
+  await expect(page.locator('.pl-veh[data-spot="40"]')).toHaveCount(1);
 });
 
 test('reload: an older answer that arrives late does not replace the newer plan', async ({ page }) => {
@@ -213,6 +281,27 @@ test('place: a spot taken in the meantime is refused in German and the plan is r
   await page.locator('.hv-mode-ok').click();
   await expect(page.locator('.toast')).toContainText('Dort steht inzwischen ein anderes Gefährt – Plan neu geladen');
   await expect(page.locator('.pl-veh')).toHaveCount(3);
+  await expect(page.locator('.hv-tab', { hasText: 'Nicht platziert' })).toContainText('1');
+});
+
+test('place: a layout changed in the meantime is refused in German and the plan is reloaded', async ({ page }) => {
+  const w = world();
+  w.overrides['/halls/1/placements'] = (route) => {
+    const b = route.request().postDataJSON(); w.writes.push(['place', b]);
+    if (b.hall_rev !== w.hall.rev) return w.json(route, 409, { error: 'the hall layout was changed in the meantime', code: 'layout_changed' });
+    return w.json(route, 500, { error: 'unexpected' });
+  };
+  await open(page, w);
+  await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+  await page.locator('.hv-row', { hasText: 'Demo Käfer' }).click();
+  await expect(page.locator('.hv-mode-ok')).toBeEnabled();
+  // Ein anderer veröffentlicht inzwischen einen neuen Grundriss mit einem Platz mehr.
+  w.hall.rev = 4;
+  w.hall.geometry.excl.push({ kind: 'stell', x: 12, y: 1, w: 7, h: 3, rot: 0, label: 'Stellplatz', zid: 'zb1', name: 'B1' });
+  await page.locator('.hv-mode-ok').click();
+  await expect(page.locator('.toast')).toContainText('Der Grundriss wurde inzwischen geändert – Plan neu geladen');
+  expect(w.writes.length).toBe(1);
+  expect(w.writes[0][1].hall_rev).toBe(3);
   await expect(page.locator('.hv-tab', { hasText: 'Nicht platziert' })).toContainText('1');
 });
 
@@ -268,7 +357,7 @@ test('place: an unplaced vehicle goes onto the plan with one request', async ({ 
   await page.locator('.hv-mode-ok').click();
   await expect.poll(() => w.writes.length).toBe(1);
   expect(w.writes[0][0]).toBe('place');
-  expect(w.writes[0][1]).toMatchObject({ vehicle_id: 3, geometry: { w: 4.2, h: 1.7, status: 'busy' } });
+  expect(w.writes[0][1]).toMatchObject({ vehicle_id: 3, geometry: { w: 4.2, h: 1.7, status: 'busy' }, hall_rev: 3 });
   await expect(page.locator('.pl-veh')).toHaveCount(3);
   await expect(page.locator('.hv-detail h3')).toHaveText('Demo Käfer');
 });
@@ -281,7 +370,7 @@ test('remove: one tap with undo, which places the vehicle where it stood', async
   await expect(page.locator('.pl-veh')).toHaveCount(1);
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
   await expect.poll(() => w.writes.some((x) => x[0] === 'place')).toBe(true);
-  expect(w.writes.find((x) => x[0] === 'place')[1]).toMatchObject({ vehicle_id: 1, geometry: { x: 1, y: 1, w: 6, h: 2.2 } });
+  expect(w.writes.find((x) => x[0] === 'place')[1]).toMatchObject({ vehicle_id: 1, geometry: { x: 1, y: 1, w: 6, h: 2.2 }, hall_rev: 3 });
 });
 
 test('a reader sees the plan but no action that writes', async ({ page }) => {
@@ -426,7 +515,7 @@ test('rotation handle: dragging it turns the vehicle in 15° steps and the angle
   await expect(page.locator('.hv-mode-why')).toHaveText('Freie Fläche · 15°');
   await page.locator('.hv-mode-ok').click();
   await expect.poll(() => w.writes.length).toBe(1);
-  expect(w.writes[0]).toEqual(['move', 11, { geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 15, status: 'busy' } }]);
+  expect(w.writes[0]).toEqual(['move', 11, { geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 15, status: 'busy' }, expect_version: V0, vehicle_id: 1, hall_rev: 3 }]);
 });
 
 test('snap: dropped near a corner the vehicle lands flush on both edges', async ({ page }) => {
@@ -551,6 +640,31 @@ for (const [what, body, text] of [
   });
 }
 
+test('place all: positions worked out for an older layout are refused, and the run stops', async ({ page }) => {
+  const w = world();
+  w.unplaced.push({ id: 4, label: 'Demo MG', type: 'PKW', person_id: 4, person_name: 'Demo Person 4', length_m: 4, width_m: 1.6, needs_power: false, end_date: null });
+  w.overrides['/halls/1/placements'] = (route) => {
+    const b = route.request().postDataJSON(); w.writes.push(['place', b]);
+    if (b.hall_rev !== w.hall.rev) return w.json(route, 409, { error: 'the hall layout was changed in the meantime', code: 'layout_changed' });
+    return w.json(route, 500, { error: 'unexpected' });
+  };
+  await open(page, w);
+  await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+  await page.locator('.hv-all').click();
+  const dlg = page.locator('dialog[open]').first();
+  await expect(dlg).toContainText('Alle 2 Gefährte passen in die Halle.');
+  // Solange die Frage offen ist, wird ein neuer Grundriss veröffentlicht und der Plan lädt neu:
+  // die Stellen bleiben die des alten.
+  w.hall.rev = 4;
+  w.spots[1].geometry = { ...w.spots[1].geometry, y: 8.6 };
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.locator('.pl-veh[data-spot="12"]')).toHaveAttribute('transform', 'translate(4.5 9.7) rotate(0)');
+  await dlg.getByRole('button', { name: 'Einstellen' }).click();
+  await expect(page.locator('.toast').filter({ hasText: 'von 2' })).toContainText('Der Grundriss wurde inzwischen geändert. 0 von 2 Gefährten eingestellt – Plan neu geladen');
+  expect(w.writes.length).toBe(1);
+  expect(w.writes[0][1].hall_rev).toBe(3);
+});
+
 test('place all: a numbered place close to the lane but behind a wall is left free', async ({ page }) => {
   const w = world();
   // Platz C1 endet 0,35 m vor der Fahrstraße (y 5), dazwischen steht eine Wand über die ganze Breite.
@@ -589,6 +703,31 @@ test('Abstand: only the two settings go to the server, with the revision; the pl
   expect(sent[0]).toEqual(['PUT', { settings: { buffer: true, bufferM: 0.5 }, rev: 3 }]);
   await expect(page.locator('dialog[open]')).toHaveCount(0);
   expect(writesOf(requests)).toEqual(['PUT /halls/1/settings']);
+});
+
+test('Abstand: the form sends the revision it opened with, also after the plan was reloaded under it', async ({ page }) => {
+  const w = world();
+  const sent = [];
+  w.overrides['/halls/1/settings'] = (route) => {
+    const b = route.request().postDataJSON(); sent.push(b);
+    if (b.rev !== w.hall.rev) return w.json(route, 409, { error: 'the hall layout was changed in the meantime', rev: w.hall.rev });
+    return w.json(route, 200, { status: 'ok', rev: w.hall.rev + 1 });
+  };
+  await open(page, w);
+  await page.locator('.hv-head button', { hasText: 'Abstand' }).click();
+  const dlg = page.locator('dialog[open]').first();
+  await expect(dlg.getByLabel('Abstand (m)')).toBeVisible();
+  // Ein anderer ändert den Abstand; der Plan dahinter lädt neu, das Formular zeigt noch die alten Werte.
+  w.hall.rev = 4;
+  w.hall.geometry.settings = { buffer: true, bufferM: 1 };
+  w.spots[1].geometry = { ...w.spots[1].geometry, y: 8.6 };
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.locator('.pl-veh[data-spot="12"]')).toHaveAttribute('transform', 'translate(4.5 9.7) rotate(0)');
+  await dlg.getByLabel('Abstand (m)').fill('0.5');
+  await dlg.getByRole('button', { name: 'Speichern' }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0].rev).toBe(3);
+  await expect(dlg.locator('.form-error')).toHaveText('Der Grundriss wurde inzwischen geändert. Bitte abbrechen und neu öffnen.');
 });
 
 test('touch: after a pinch the finger that stays goes on moving the view', async ({ page }) => {

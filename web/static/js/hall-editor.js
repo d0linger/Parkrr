@@ -56,10 +56,11 @@ export function mountHallEditor(page, ctx) {
     // every write, so the server refuses a window that is behind. take: the next
     // write takes over a foreign draft. lockErr: the refusal that locked the
     // editor. stale: locked because the draft was changed elsewhere; frozen until
-    // it is loaded again. loadErr: the draft could not be read. opClash: openings
-    // that overlap in the last accepted state (an old layout may bring some along).
+    // it is loaded again. loadErr: why the editor could not start (the status
+    // text), '' when it did. opClash: openings that overlap in the last accepted
+    // state (an old layout may bring some along).
     let writing = null, busy = false, take = false, seenAt = null, lockErr = null, opClash = 0;
-    let op = null, opEnd = null, discarding = false, stale = false, loadErr = false, loading = false;
+    let op = null, opEnd = null, discarding = false, stale = false, loadErr = '', loading = false;
     let chain = null, hoverPt = null, preview = null, measure = null, guides = [];
 
     // ---------- skeleton ----------
@@ -241,16 +242,16 @@ export function mountHallEditor(page, ctx) {
     const delPath = () => draftPath() + (seenAt ? '?seen_at=' + encodeURIComponent(seenAt) : '');
     const changed = () => hist.length && hist[hpos] !== liveGeom;
     function paintStatus() {
-        status.textContent = loadErr ? 'Entwurf konnte nicht geladen werden'
+        status.textContent = loadErr ? loadErr
             : stale ? 'Entwurf gesperrt: an anderer Stelle geändert'
                 : locked ? 'Entwurf gesperrt: von jemand anderem übernommen'
                     : writing ? 'Entwurf wird gespeichert …'
                         : dirty ? 'Entwurf nicht gespeichert'
                             : savedAt ? 'Entwurf gespeichert ' + savedAt.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) + ' Uhr'
                                 : hasDraft ? 'Entwurf geladen' : 'Noch keine Änderung';
-        status.classList.toggle('bad', loadErr || locked || (dirty && !writing));
+        status.classList.toggle('bad', !!loadErr || locked || (dirty && !writing));
         reloadBtn.hidden = !(loadErr || stale); reloadBtn.disabled = loading || busy;
-        reloadBtn.textContent = stale ? 'Entwurf neu laden' : 'Erneut versuchen';
+        reloadBtn.textContent = stale && !loadErr ? 'Entwurf neu laden' : 'Erneut versuchen';
         const frozen = busy || stale;
         undoBtn.disabled = frozen || hpos <= 0; redoBtn.disabled = frozen || hpos >= hist.length - 1;
         applyBtn.disabled = !ready || busy || locked || !changed();
@@ -829,10 +830,11 @@ export function mountHallEditor(page, ctx) {
     }
     const LOST = 'Die letzte Änderung am Entwurf ist nicht gespeichert. Öffne den Editor dieser Halle wieder, dann kannst du sie wiederherstellen.';
     // The editor is gone and its last state is not on the server: keep it for the
-    // next editor of this hall. True when there was something to keep.
+    // next editor of this hall, with the stored draft it was based on (at). True
+    // when there was something to keep.
     function strand() {
         if (!dirty || !hist.length) return false;
-        unsaved.set(hallId, { snap: hist[hpos], user: ctx.user && ctx.user.id, rev: liveRev });
+        unsaved.set(hallId, { snap: hist[hpos], user: ctx.user && ctx.user.id, rev: liveRev, at: seenAt });
         return true;
     }
     // Someone else holds the draft now, so nothing was written. The user decides:
@@ -908,6 +910,28 @@ export function mountHallEditor(page, ctx) {
         if (pick === 'leave') app.openView(hallId);
         else if (pick === 'reload') reload();
     }
+    // The state kept from the last visit (strand) was based on another stored draft
+    // than the one there is now. Restoring it replaces that one as a whole, so it
+    // is asked by name: 'mine', 'stored', or (Esc) null to decide another time.
+    function askNewer(info) {
+        return new Promise((resolve) => {
+            const who = ctx.user && info.by_id === ctx.user.id ? '' : info.by_name || '';
+            const since = info.at ? new Date(info.at).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' }) : '';
+            const dlg = el('dialog', { class: 'he-dialog he-newer', 'aria-labelledby': 'he-nw-title' });
+            const done = (v) => { if (dlg.open) dlg.close(); dlg.remove(); resolve(v); };
+            dlg.append(
+                el('h3', { id: 'he-nw-title' }, 'Es gibt einen neueren Entwurf'),
+                el('p', {}, 'Als du den Editor zuletzt verlassen hast, ließ sich dein Stand nicht speichern. Inzwischen wurde ein anderer Entwurf gespeichert' + (who ? ' (von ' + who + (since ? ', ' + since : '') + ')' : since ? ' (' + since + ')' : '') + '.'),
+                el('p', {}, 'Stellst du deinen Stand wieder her, ersetzt er den neueren Entwurf vollständig. Behältst du den neueren Entwurf, geht dein nicht gespeicherter Stand verloren.'),
+                el('div', { class: 'he-dlg-acts' },
+                    el('button', { type: 'button', class: 'btn btn-ghost he-nw-mine', onclick: () => done('mine') }, 'Meinen Stand wiederherstellen'),
+                    el('button', { type: 'button', class: 'btn btn-primary he-nw-stored', onclick: () => done('stored') }, 'Neueren Entwurf behalten')));
+            dlg.addEventListener('cancel', () => { dlg.remove(); resolve(null); });
+            root.append(dlg);
+            dlg.showModal();
+        });
+    }
+    const sameAt = (a, b) => (a || null) === (b || null) || (!!a && !!b && Date.parse(a) === Date.parse(b));
 
     // ---------- keyboard ----------
     const onKey = (e) => {
@@ -972,31 +996,43 @@ export function mountHallEditor(page, ctx) {
         // An editor of this hall that was just left may still be saving its last
         // change, or its Apply or Discard has no answer yet.
         const before = leaving.get(hallId);
-        if (before) {
-            await before;
-            if (!alive) return;
-            // An Apply that went through then has replaced the layout this editor was
-            // opened with: start over on the current one instead of on a stale revision.
+        if (before) { await before; if (!alive) return; }
+        if (before || mode) {
+            // An Apply that went through (from the editor just left, or in another
+            // window: that is one way a draft changes elsewhere) has replaced the
+            // layout this editor was opened with: start over on the current one
+            // instead of on a stale revision, which could never be applied.
             try {
                 const now = await api.get('/halls/' + hallId + '/plan');
                 if (!alive) return;
-                if (now && now.hall && now.hall.rev !== liveRev) { teardown(); mountHallEditor(page, { ...ctx, data: now }); return; }
-            } catch (err) { /* the draft load below reports a server that does not answer */ }
+                if (now && now.hall && now.hall.rev !== liveRev) {
+                    teardown();
+                    if (mode) toast('Der gültige Grundriss wurde inzwischen geändert. Der Editor zeigt jetzt den aktuellen Stand.', '');
+                    mountHallEditor(page, { ...ctx, data: now });
+                    return;
+                }
+            } catch (err) {
+                if (!alive) return;
+                // Loading again must not end on a layout that may be outdated. On the
+                // first load the plan was read a moment ago; there the draft load
+                // below reports a server that does not answer.
+                if (mode) { loadErr = 'Grundriss konnte nicht geladen werden'; paintStatus(); toast((err && err.message) || loadErr, 'error'); return; }
+            }
         }
         if (!alive) return;
-        let draft = null;
+        let draft = null, stored = null;
         try { draft = await api.get(draftPath()); } catch (err) {
             if (!alive) return;
             // Without the stored draft nothing may be edited: the first save would
             // replace it with the live layout. 404 is a hall without one.
             if (!err || err.status !== 404) {
-                loadErr = true; setReady(false); paintStatus();
-                toast((err && err.message) || 'Entwurf konnte nicht geladen werden', 'error');
+                loadErr = 'Entwurf konnte nicht geladen werden'; setReady(false); paintStatus();
+                toast((err && err.message) || loadErr, 'error');
                 return;
             }
         }
         if (!alive) return;
-        loadErr = false;
+        loadErr = '';
         if (mode) { Object.assign(m, parseLayout(JSON.parse(liveGeom))); sel = null; chain = null; preview = null; take = false; seenAt = null; dirty = false; hasDraft = false; savedAt = null; locked = false; lockErr = null; stale = false; }
         if (draft && draft.geometry) {
             const info = draft.draft || {}, mine = ctx.user && info.by_id === ctx.user.id;
@@ -1015,9 +1051,22 @@ export function mountHallEditor(page, ctx) {
                 use = await app.confirmDialog('Grundriss inzwischen geändert', 'Der gültige Grundriss wurde geändert, nachdem dieser Entwurf begonnen wurde. Arbeitest du am Entwurf weiter, ersetzt er beim Übernehmen auch diese Änderung. Sonst wird der Entwurf verworfen und du beginnst mit dem gültigen Stand.', 'Am Entwurf weiterarbeiten');
                 if (!alive) return;
                 // A foreign draft cannot be deleted; the first save takes it over instead.
-                if (!use && mine) { try { await api.del(delPath()); seenAt = null; } catch (err) { /* stays; the next save replaces it */ } }
+                if (!use && mine) {
+                    try { await api.del(delPath()); seenAt = null; } catch (err) {
+                        if (!alive) return;
+                        // Changed or taken over since it was read: show what is stored now.
+                        if (err && err.status === 409) return load('changed');
+                        // Still stored. Opening on the live layout would hide it (and it
+                        // would be back on the next visit), so the editor stays closed
+                        // and the button next to the status loads and asks again.
+                        loadErr = 'Entwurf konnte nicht verworfen werden'; paintStatus();
+                        toast('Der Entwurf wurde nicht verworfen. ' + ((err && err.message) || ''), 'error');
+                        return;
+                    }
+                }
             }
             if (use) { Object.assign(m, parseLayout(draft.geometry)); hasDraft = true; if (take || info.base_rev !== liveRev) dirty = true; }
+            if (seenAt) stored = info;
         }
         hist = [snapshot()]; hpos = 0; opClash = opClashes();
         redraw(); paintStatus();
@@ -1033,15 +1082,23 @@ export function mountHallEditor(page, ctx) {
         }
         // What an editor of this hall could not save when it was left (strand). It
         // comes back as an unsaved change on top of the stored draft: autosave stores
-        // it, undo returns to the draft. Only for the user who made it.
+        // it, undo returns to the draft. Only for the user who made it. It is a whole
+        // layout, so over a stored draft it was not based on (saved since, here or
+        // by someone else) it would replace that work: then the choice is spelled out.
         const kept = unsaved.get(hallId);
         if (kept && !locked) {
+            let drop = true;
             if (kept.user === (ctx.user && ctx.user.id) && kept.snap !== hist[0]) {
-                const yes = await app.confirmDialog('Nicht gespeicherte Änderung wiederherstellen?', 'Als du den Editor zuletzt verlassen hast, ließ sich die letzte Änderung nicht speichern. Sie ist in diesem Fenster noch vorhanden und wird jetzt erneut gespeichert. Sonst geht sie verloren.' + (kept.rev !== liveRev ? ' Der gültige Grundriss wurde seither geändert; beim Übernehmen ersetzt der Entwurf auch diese Änderung.' : ''), 'Wiederherstellen', { tone: 'neutral' });
+                let yes;
+                if (stored && !sameAt(kept.at, seenAt)) {
+                    const pick = await askNewer(stored);
+                    if (!alive) return;
+                    yes = pick === 'mine'; drop = pick !== null;
+                } else yes = await app.confirmDialog('Nicht gespeicherte Änderung wiederherstellen?', 'Als du den Editor zuletzt verlassen hast, ließ sich die letzte Änderung nicht speichern. Sie ist in diesem Fenster noch vorhanden und wird jetzt erneut gespeichert. Sonst geht sie verloren.' + (kept.rev !== liveRev ? ' Der gültige Grundriss wurde seither geändert; beim Übernehmen ersetzt der Entwurf auch diese Änderung.' : ''), 'Wiederherstellen', { tone: 'neutral' });
                 if (!alive) return;
                 if (yes) { restore(kept.snap); hist.push(snapshot()); hpos = 1; opClash = opClashes(); dirty = true; }
             }
-            unsaved.delete(hallId);
+            if (drop) unsaved.delete(hallId);
         }
         setReady(true);
         if (dirty) schedule(1200);

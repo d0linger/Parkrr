@@ -198,6 +198,9 @@ export function parseHall(data, { catFoot } = {}) {
         const g = obj(s.geometry), f = foot(s.vehicle_type);
         return {
             id: s.id, spotLabel: s.label || '',
+            // The spot's last write as the server names it. Kept as the string it came as: a move
+            // sends it back as its precondition, and a Date would drop the microseconds.
+            version: typeof s.updated_at === 'string' && s.updated_at ? s.updated_at : null,
             x: num(g.x, 1), y: num(g.y, 1), w: num(g.w, s.length_m || f[0]), h: num(g.h, s.width_m || f[1]), rot: num(g.rot, 0),
             status: STATUS[g.status] ? g.status : 'busy', noBuf: !!g.noBuf,
             vehId: s.vehicle_id || null, label: s.vehicle_label || s.label || 'Gefährt', type: s.vehicle_type || '',

@@ -11738,7 +11738,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             // b._wq so rapid undo/redo can't land PUTs out of order (last call wins).
             // Persist the SPOT's own unique label (hall-unique, uq_spots_hall_label), NOT the
             // vehicle display label — two like-named vehicles must not collide on save.
-            const label = b.spotLabel || b.label, geometry = { x: round2(b.x), y: round2(b.y), w: round2(b.w), h: round2(b.h), rot: Math.round(b.rot || 0), status: b.status, noBuf: b.noBuf || undefined };
+            const fx = layoutConflict ? originX - layoutOX : 0, fy = layoutConflict ? originY - layoutOY : 0;
+            const label = b.spotLabel || b.label, geometry = { x: round2(b.x - fx), y: round2(b.y - fy), w: round2(b.w), h: round2(b.h), rot: Math.round(b.rot || 0), status: b.status, noBuf: b.noBuf || undefined };
             const ver = b._ver || 0;
             b._wq = (b._wq || Promise.resolve())
                 .then(() => api.put('/spots/' + b._id, { label, geometry }))
@@ -11771,6 +11772,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         // Leitung in falscher Reihenfolge ankommen. Ein Aufruf währenddessen merkt sich
         // nur einen Nachlauf, der nach dem laufenden startet.
         let saveBusy = false, saveTrail = null, spotErr = null;
+        // Der Grundriss geht nur mit, wenn er sich seit dem Laden oder dem letzten Speichern
+        // geändert hat (layoutSaved): wer nur ein Gefährt verschiebt, hängt nicht an der
+        // Revision des Grundrisses. park zählt nicht mit, es folgt aus dem Rest. Nach einem
+        // Konflikt (layoutConflict) bleibt der Grundriss liegen, die Plätze gehen weiter
+        // raus, und zwar im Koordinatenrahmen des zuletzt geladenen oder gespeicherten
+        // Grundrisses (layoutOX/OY): eine eigene, ungespeicherte Verschiebung der Zeichen-
+        // fläche darf sie nicht neben den Grundriss des Servers stellen.
+        let layoutSaved = null, layoutOX = 0, layoutOY = 0, layoutConflict = false;
+        const layoutKey = (g) => JSON.stringify({ name: P.hallName, g: Object.assign({}, g, { park: undefined }) });
         async function doSaveGeom(silent) {
             if (!silent) saveHalted = false; // manuelles "Speichern" versucht es erneut
             if (saveBusy) { saveTrail = { silent: !!silent && (saveTrail ? saveTrail.silent : true) }; return; }
@@ -11797,12 +11807,29 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             // (cancelPointerWork) must then be saved again.
             const liveDrag = nodeDrag || opDrag || zoneDrag; if (liveDrag) liveDrag.saved = true;
             spotErr = null;
-            let wrote = false;
+            let wrote = false, layoutOpen = false; // layoutOpen: Grundriss geändert, aber nicht geschrieben
             try {
                 // Den Grundriss schreiben nur Bearbeiter; der Hallendienst (Ausbau 35) platziert
                 // nur Gefährte. Bisher scheiterte sein Speichern hier mit 403, bevor ein Platz
                 // geschrieben war.
-                if (canManage()) { const geometry = currentGeometry(); const saved = await api.put('/halls/' + P.hallId, { name: P.hallName, geometry, rev: P.rev }); if (saved && typeof saved.rev === 'number') P.rev = saved.rev; P.storedPark = geometry.park; wrote = true; }
+                if (canManage()) {
+                    const geometry = currentGeometry(), key = layoutKey(geometry), ox = originX, oy = originY;
+                    if (key !== layoutSaved) {
+                        // Nach einem Konflikt versucht nur das manuelle „Speichern“ den Grundriss erneut.
+                        if (layoutConflict && silent) layoutOpen = true;
+                        else try {
+                            const saved = await api.put('/halls/' + P.hallId, { name: P.hallName, geometry, rev: P.rev }); if (saved && typeof saved.rev === 'number') P.rev = saved.rev; P.storedPark = geometry.park;
+                            layoutSaved = key; layoutOX = ox; layoutOY = oy; layoutConflict = false; wrote = true;
+                        } catch (err) {
+                            if (err.status !== 409) throw err;
+                            // 409: jemand anderes hat den Grundriss inzwischen gespeichert. Nicht darüber
+                            // schreiben und nicht wiederholen; der Stand muss neu geladen werden. Die
+                            // geänderten Plätze hängen nicht daran und werden unten trotzdem geschrieben.
+                            layoutConflict = true; layoutOpen = true;
+                            toast('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert. Seite neu laden, um den aktuellen Stand zu sehen; deine letzte Änderung am Grundriss ist nicht gespeichert.', 'error');
+                        }
+                    }
+                }
                 // Free placement: an invalid spot (outside / gate / lane / collision) is kept
                 // locally and stays _dirty, but is NOT persisted until it is valid again.
                 let heldInvalid = 0;
@@ -11817,6 +11844,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 // falsely reporting success — with backoff, unless it halted the loop.
                 if (spotErr) { saveFails = Math.min(saveFails + 1, 7); scheduleSave(); return false; }
                 saveFails = 0;
+                // Der Grundriss bleibt ungespeichert: das zeigt die Leiste weiter an. Neu geplant
+                // wird nur für eine Änderung, die während dieses Speicherns dazukam.
+                if (layoutOpen) { const again = P.dirty; P.dirty = true; renderToolbar(); if (again) scheduleSave(); return true; }
                 if (P.dirty) scheduleSave();
                 else if (heldInvalid && !silent) toast(heldInvalid + (heldInvalid === 1 ? ' Fahrzeug ungültig platziert — nicht gespeichert' : ' Fahrzeuge ungültig platziert — nicht gespeichert'), 'warn');
                 else if (!silent && wrote) toast(canManage() ? 'Grundriss gespeichert' : 'Platzierung gespeichert', 'ok');
@@ -11828,9 +11858,6 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 // silent auto-save path and DON'T reschedule an endless failing loop.
                 if (err.status === 400) { toast('Grundriss zu groß zum Speichern — Bauplan verkleinern/entfernen', 'error'); return false; }
                 if (err.status === 401 || err.status === 403) { haltSave(err); return false; }
-                // 409: jemand anderes hat den Grundriss inzwischen gespeichert. Nicht darüber
-                // schreiben und nicht wiederholen; der Stand muss neu geladen werden.
-                if (err.status === 409) { saveHalted = true; toast('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert. Seite neu laden, um den aktuellen Stand zu sehen; deine letzte Änderung am Grundriss ist nicht gespeichert.', 'error'); return false; }
                 if (!silent) toast(err.message || 'Speichern fehlgeschlagen', 'error');
                 // Server-/Netzfehler: exponentiell länger warten (0,8 s … 60 s).
                 saveFails = Math.min(saveFails + 1, 7);
@@ -12973,9 +13000,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         // initial paint — sync the floor bound to any loaded walls first
         if (P.walls.edges.length) refreshFloorFromWalls();
         setMode(P.mode);
+        // Vergleichsstand für das Speichern: der Grundriss, wie er geladen wurde.
+        layoutSaved = layoutKey(currentGeometry());
         // Fit FIRST, then take the undo baseline — fitView() canonicalises coordinates (shiftWorld),
         // so recording the baseline afterwards keeps hist[0] == what's on screen (no undo jump) (F4).
-        requestAnimationFrame(() => { if (P.walls.edges.length) fitView(); else layout(); pushUndo(); syncParkArea(); if (focusTarget != null) requestAnimationFrame(() => focusSpot(focusTarget));
+        requestAnimationFrame(() => { if (P.walls.edges.length) fitView(); else layout();
+            // Hat das Einpassen nichts verschoben, zählt seine neu berechnete Zeichenfläche
+            // nicht als Änderung am Grundriss; nach einer Verschiebung muss er mit den Plätzen mit.
+            if (!originX && !originY && !P.dirty) layoutSaved = layoutKey(currentGeometry());
+            pushUndo(); syncParkArea(); if (focusTarget != null) requestAnimationFrame(() => focusSpot(focusTarget));
             if (armTarget && P.mode === 'manage') requestAnimationFrame(() => arm(armTarget, true)); });
     }
 

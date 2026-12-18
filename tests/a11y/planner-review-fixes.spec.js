@@ -35,8 +35,11 @@ async function open(page, data, { classic = true } = {}) {
 }
 // Ein Finger auf dem Plan: Playwrights Maus liefert pointerType „mouse“, die Gesten
 // des Planers hören aber nur auf „touch“.
+// Die Stelle muss im Fenster und über der Planfläche liegen: nur dort hört der Planer zu.
+// Sonst bricht der Test mit einer klaren Meldung ab, statt den Finger woanders aufzusetzen.
 const finger = (page, type, id, x, y) => page.evaluate(([t, pid, cx, cy]) => {
   const target = document.elementFromPoint(cx, cy);
+  if (!target || !target.closest('.gp-planwrap')) throw new Error(`${t} bei ${Math.round(cx)}|${Math.round(cy)} trifft nicht die Planfläche, sondern ${target ? target.tagName + '.' + target.getAttribute('class') : 'nichts (außerhalb des Fensters)'}`);
   target.dispatchEvent(new PointerEvent(t, { bubbles: true, cancelable: true, composed: true, pointerId: pid, pointerType: 'touch',
     isPrimary: pid === 11, clientX: cx, clientY: cy, button: 0, buttons: t === 'pointerup' ? 0 : 1 }));
 }, [type, id, x, y]);
@@ -59,11 +62,22 @@ async function settle(page, selector) {
     }
   }, selector);
 }
-// Greift ein Element in seiner Mitte: Ablesen und pointerdown in einem Schritt, damit
-// dazwischen kein Neuaufbau liegen kann. Liefert die Stelle des Fingers.
+// Greift ein Element in seiner Mitte. Erst kommt es ins Bild (Seite und Rollbereich des
+// Plans), dann folgen Ablesen, Treffer prüfen und pointerdown in einem Schritt, damit
+// dazwischen kein Neuaufbau liegen kann. Trifft die Stelle etwas anderes, bricht der Test
+// ab. Die Ebenen, die den ganzen Plan bedecken (Zeichenebene im Planmodus, Ebene der
+// Gefährte), nehmen die Geste an und ordnen sie nach der Stelle zu: dann muss das Oberste
+// darunter zum Element gehören. Liefert die Stelle des Fingers.
 const grab = (page, selector, id) => page.evaluate(([sel, pid]) => {
-  const r = document.querySelector(sel).getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;
-  document.elementFromPoint(x, y).dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, composed: true, pointerId: pid,
+  const el = document.querySelector(sel);
+  if (!el) throw new Error('nichts zu greifen: ' + sel);
+  document.querySelector('.gp-planwrap').scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  el.scrollIntoView({ block: 'center', inline: 'center' });
+  const r = el.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;
+  const hit = document.elementFromPoint(x, y);
+  const below = hit && document.elementsFromPoint(x, y).find(n => !n.matches('.gp-drawoverlay, .gp-layer'));
+  if (!below || !el.contains(below)) throw new Error(`${sel} ist bei ${Math.round(x)}|${Math.round(y)} nicht zu greifen: dort liegt ${below ? below.tagName + '.' + below.getAttribute('class') : 'nichts (außerhalb des Fensters)'}`);
+  hit.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, composed: true, pointerId: pid,
     pointerType: 'touch', isPrimary: true, clientX: x, clientY: y, button: 0, buttons: 1 }));
   return { x, y };
 }, [selector, id]);
@@ -128,9 +142,20 @@ for (const [name, data, subject, handle] of [
     const where = () => rel(page, subject, FAR, subject !== NODE);
     const before = await where();
     const far = async () => (await rel(page, FAR, '.gp-planwrap')).slice(0, 2);
-    const farBefore = await far();
     await grab(page, handle, 11);
-    const edge = await page.locator('.gp-plan').boundingBox();
+    // Der Rand der Zeichenfläche muss mit dem Finger erreichbar sein: der Plan rollt an
+    // seinen Anfang, die Seite zur linken oberen Ecke der Planfläche. Rollen ändert das
+    // gegriffene Stück nicht. Die Stelle liegt knapp innerhalb der sichtbaren Ecke.
+    const edge = await page.evaluate(() => {
+      const w = document.querySelector('.gp-planwrap');
+      w.scrollLeft = 0; w.scrollTop = 0;
+      w.scrollIntoView({ block: 'start', inline: 'start' });
+      const p = document.querySelector('.gp-plan').getBoundingClientRect(), r = w.getBoundingClientRect();
+      return { x: Math.max(p.x, r.x, 0), y: Math.max(p.y, r.y, 0), reach: [p.x - r.x, p.y - r.y] };
+    });
+    expect(edge.reach.every(v => v >= 0), 'die linke obere Ecke des Plans ist sichtbar').toBe(true);
+    // Erst nach dem Rollen ablesen: sonst gälte schon das Rollen als Wachsen.
+    const farBefore = await far();
     const scrolled = () => page.evaluate(() => { const w = document.querySelector('.gp-planwrap'); return [w.scrollLeft, w.scrollTop, w.scrollWidth, w.scrollHeight].join(); });
     const sizeBefore = await scrolled();
     await finger(page, 'pointermove', 11, edge.x + 6, edge.y + 6);
@@ -178,6 +203,71 @@ for (const inFlight of [false, true]) {
     expect(saved(puts[1])).toEqual([0, -9]);
   });
 }
+
+// Das Speichern des Grundrisses prüft dessen Revision. Wer nur ein Gefährt verschiebt,
+// darf daran nicht hängen: sein Platz wird geschrieben, auch wenn inzwischen jemand
+// anderes den Grundriss geändert hat.
+const VEH = '.gp-block.veh';
+async function openWithSaves(page, wallNodes, layoutStatus) {
+  const saves = { layout: [], spot: [] };
+  await open(page, {
+    '/halls/1/plan': plan({ geometry: { walls: { ...walls, nodes: wallNodes } }, spots: [spot(1, 2, 2)] }),
+    '/halls/1': route => {
+      if (route.request().method() !== 'PUT') return json(basePlan.hall)(route);
+      saves.layout.push(bodyOf(route));
+      return layoutStatus === 409 ? json({ error: 'layout changed', rev: 7 }, 409)(route) : json({ rev: saves.layout.length })(route);
+    },
+    '/spots/1': route => { saves.spot.push(bodyOf(route)); return json({ ok: true })(route); } });
+  await settle(page, VEH);
+  return saves;
+}
+// Zieht das Gefährt mit der Maus um dx Pixel nach rechts. Es rückt vorher in die Mitte
+// des Fensters, weg von der Meldung am unteren Rand.
+async function dragVehicle(page, dx) {
+  await settle(page, VEH);
+  await page.locator(VEH).evaluate(n => n.scrollIntoView({ block: 'center', inline: 'center' }));
+  const box = await page.locator(VEH).boundingBox(), x = box.x + box.width / 2, y = box.y + box.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + dx / 2, y, { steps: 4 });
+  await page.mouse.move(x + dx, y, { steps: 4 });
+  await page.mouse.up();
+}
+
+test('Planer: wer nur ein Gefährt verschiebt, schickt den Grundriss nicht mit', async ({ page }) => {
+  // Die Wände liegen schon so, wie das Einpassen sie legt: beim Öffnen verschiebt sich nichts.
+  const saves = await openWithSaves(page, walls.nodes.map(n => ({ x: n.x + 0.7, y: n.y + 0.7 })), 200);
+  await dragVehicle(page, 90);
+  await expect.poll(() => saves.spot.length).toBe(1);
+  expect(saves.spot[0].geometry.x, 'das Gefährt steht weiter rechts').toBeGreaterThan(2);
+  await expect(page.locator('.gp button', { hasText: '✓ Gespeichert' })).toBeVisible();
+  expect(saves.layout).toEqual([]);
+});
+
+test('Planer: nach einem Konflikt am Grundriss wird der verschobene Platz trotzdem gespeichert', async ({ page }) => {
+  // Diese Wände rückt das Einpassen beim Öffnen um 0,5 m (auf 0,7 m Rand): der Grundriss
+  // gilt damit als geändert und geht mit dem ersten Speichern mit. Der Server lehnt ihn ab.
+  const saves = await openWithSaves(page, walls.nodes.map(n => ({ x: n.x + 0.2, y: n.y + 0.2 })), 409);
+  await dragVehicle(page, 90);
+  await expect.poll(() => saves.spot.length).toBe(1);
+  expect(saves.layout.length).toBe(1);
+  await expect(page.locator('#toast')).toContainText('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert');
+  // Geschrieben wird im Rahmen des gespeicherten Grundrisses (y = 2), nicht im
+  // verschobenen (y = 2,5).
+  expect(saves.spot[0].geometry.y).toBe(2);
+  expect(saves.spot[0].geometry.x).toBeGreaterThan(2);
+  // Der Grundriss bleibt offen, das zeigt die Leiste; die nächste Verschiebung speichert
+  // wieder, ohne den Grundriss noch einmal zu versuchen.
+  await expect(page.locator('.gp button', { hasText: '● Speichern' })).toBeVisible();
+  await dragVehicle(page, -60);
+  await expect.poll(() => saves.spot.length).toBe(2);
+  expect(saves.spot[1].geometry.y).toBe(2);
+  expect(saves.spot[1].geometry.x).toBeLessThan(saves.spot[0].geometry.x);
+  expect(saves.layout.length).toBe(1);
+  // „Speichern“ von Hand versucht den Grundriss erneut und meldet den Konflikt wieder.
+  await page.locator('.gp button', { hasText: '● Speichern' }).click();
+  await expect.poll(() => saves.layout.length).toBe(2);
+});
 
 test('Planer: ein gespeicherter Abstand von 0 m bleibt 0 m', async ({ page }) => {
   await open(page, { '/halls/1/plan': plan({ geometry: { settings: { buffer: true, bufferM: 0 } } }) });
