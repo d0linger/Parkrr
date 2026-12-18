@@ -692,6 +692,51 @@ type applyDraftRequest struct {
 	Rev      int             `json:"rev"`
 	// SeenAt as in draftRequest: absent when the tab knows of no stored draft.
 	SeenAt *time.Time `json:"seen_at"`
+	// SpotsSeen names every spot of the hall in the plan the editor's review of
+	// affected vehicles used, each with its version (updated_at as the plan gives
+	// it). Absent: nothing is compared. An empty list says the editor saw no spots.
+	SpotsSeen *[]seenSpot `json:"spots_seen"`
+}
+
+// seenSpot is one spot as the editor's plan carried it.
+type seenSpot struct {
+	ID      int64     `json:"id"`
+	Version time.Time `json:"version"`
+}
+
+// maxSeenSpots bounds spots_seen. No hall holds anywhere near this many spots; a
+// longer list is not a plan.
+const maxSeenSpots = 5000
+
+// spotsAsSeen reports whether the hall holds exactly the spots the editor saw,
+// each with the same last write. The caller holds the hall row FOR UPDATE, which
+// keeps out placing, moving and every insert of a spot (the foreign-key check on
+// the hall row). FOR SHARE on the spots keeps out the writes that do not lock
+// the hall, a plain update or delete of a spot, until the layout is published.
+// Hall before spots, as every writer locks.
+func spotsAsSeen(ctx context.Context, tx pgx.Tx, hallID int64, seen []seenSpot) (bool, error) {
+	want := make(map[int64]time.Time, len(seen))
+	for _, s := range seen {
+		want[s.ID] = s.Version
+	}
+	rows, err := tx.Query(ctx, `SELECT id, updated_at FROM spots WHERE hall_id=$1 FOR SHARE`, hallID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	same, n := true, 0
+	for rows.Next() {
+		var id int64
+		var version time.Time
+		if err := rows.Scan(&id, &version); err != nil {
+			return false, err
+		}
+		n++
+		if v, ok := want[id]; !ok || !v.Equal(version) {
+			same = false
+		}
+	}
+	return same && n == len(want), rows.Err()
 }
 
 // ApplyHallDraft publishes the draft as the live layout: POST /api/halls/{id}/draft/apply.
@@ -699,6 +744,9 @@ type applyDraftRequest struct {
 // in the meantime and the request is answered with 409 and the current revision.
 // A stored draft that another user holds by now, or that is not the one this tab
 // knows (seen_at), is neither published over nor cleared: 409 as well.
+// spots_seen binds the publication to the vehicle positions the editor's review
+// showed: a placement or move since then answers 409 "spots_changed", because a
+// wall through a position nobody was warned about is not an accepted conflict.
 func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
@@ -717,6 +765,17 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 	if !ok || json.Unmarshal(geom, &layout) != nil || len(layout) == 0 {
 		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
 		return
+	}
+	if req.SpotsSeen != nil {
+		ids := make(map[int64]bool, len(*req.SpotsSeen))
+		for _, s := range *req.SpotsSeen {
+			ids[s.ID] = true
+		}
+		// A spot named twice is not a plan either.
+		if len(*req.SpotsSeen) > maxSeenSpots || len(ids) != len(*req.SpotsSeen) {
+			writeError(w, http.StatusBadRequest, "spots_seen is invalid or too large")
+			return
+		}
 	}
 	actorID, _ := actorFrom(r)
 	ctx := r.Context()
@@ -746,6 +805,17 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 	if rev != req.Rev {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "the hall layout was changed in the meantime", "rev": rev})
 		return
+	}
+	if req.SpotsSeen != nil {
+		same, err := spotsAsSeen(ctx, tx, id, *req.SpotsSeen)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not apply draft")
+			return
+		}
+		if !same {
+			writeConflict(w, "spots_changed", "vehicles were placed or moved in the meantime")
+			return
+		}
 	}
 	// geometry.park is not part of what the editor edits: the classic planner
 	// derives it and stores it without a new revision (SetHallParkArea). The

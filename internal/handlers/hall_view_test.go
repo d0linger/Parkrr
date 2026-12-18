@@ -1449,3 +1449,97 @@ func TestDeleteSpotPreconditions(t *testing.T) {
 		t.Fatalf("delete without preconditions: %d %s", w.Code, w.Body.String())
 	}
 }
+
+// Übernehmen gilt für die Stellungen, die die Prüfung gezeigt hat: wurde seither
+// ein Gefährt versetzt, hinzugestellt oder weggenommen, bleibt der Grundriss stehen.
+func TestApplyHallDraftChecksSpotsSeen(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	garage, _ := testGarage(t, h)
+	hall := testHall(t, h, garage, "Geprüft", `{"Wm":10}`)
+	id := strconv.FormatInt(hall, 10)
+	a := testSpot(t, h, hall, "A", `{"x":1,"y":1,"w":2,"h":5,"rot":0}`)
+	testSpot(t, h, hall, "B", `{"x":5,"y":1,"w":2,"h":5,"rot":0}`)
+	// seen: die Plätze, wie sie der Plan gerade liefert.
+	seen := func() string {
+		t.Helper()
+		var plan struct {
+			Spots []struct {
+				ID      int64  `json:"id"`
+				Version string `json:"updated_at"`
+			} `json:"spots"`
+		}
+		w := callJSONRaw(h, h.GetHallPlan, http.MethodGet, "/api/halls/x/plan", id, "")
+		if err := json.Unmarshal(w.Body.Bytes(), &plan); err != nil {
+			t.Fatal(err)
+		}
+		parts := make([]string, 0, len(plan.Spots))
+		for _, s := range plan.Spots {
+			parts = append(parts, `{"id":`+strconv.FormatInt(s.ID, 10)+`,"version":"`+s.Version+`"}`)
+		}
+		return "[" + strings.Join(parts, ",") + "]"
+	}
+	w := callJSONRaw(h, h.SaveHallDraft, http.MethodPut, "/api/halls/x/draft", id, `{"geometry":{"Wm":20},"base_rev":0}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("save draft: %d", w.Code)
+	}
+	at := savedAt(t, w)
+	apply := func(rev int, seenAt, spots string) *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/api/halls/x/draft/apply", id,
+			`{"geometry":{"Wm":30},"rev":`+strconv.Itoa(rev)+`,"seen_at":"`+seenAt+`"`+spots+`}`)
+	}
+	refused := func(what string, w *httptest.ResponseRecorder, wantCode int, wantBody string) {
+		t.Helper()
+		if w.Code != wantCode || !strings.Contains(w.Body.String(), wantBody) {
+			t.Fatalf("%s: %d %s, want %d with %s", what, w.Code, w.Body.String(), wantCode, wantBody)
+		}
+		var live, draft int
+		_ = h.Pool.QueryRow(ctx, `SELECT (geometry->>'Wm')::int, (draft_geometry->>'Wm')::int FROM halls WHERE id=$1`, hall).Scan(&live, &draft)
+		if live != 10 || draft != 20 || hallRev(t, h, hall) != 0 {
+			t.Fatalf("%s: live %d draft %d rev %d, want 10, 20 and 0", what, live, draft, hallRev(t, h, hall))
+		}
+	}
+	before := seen()
+	// Ein Platz wird versetzt.
+	if c := callJSONRaw(h, h.MoveSpot, http.MethodPost, "/api/spots/x/move", strconv.FormatInt(a, 10),
+		`{"geometry":{"x":1,"y":3,"w":2,"h":5,"rot":0}}`).Code; c != http.StatusOK {
+		t.Fatalf("move: %d", c)
+	}
+	refused("apply after a spot was moved", apply(0, at, `,"spots_seen":`+before), http.StatusConflict, `"code":"spots_changed"`)
+	// Ein Platz kommt hinzu.
+	before = seen()
+	c := testSpot(t, h, hall, "C", `{"x":1,"y":7,"w":2,"h":2,"rot":0}`)
+	refused("apply after a spot was added", apply(0, at, `,"spots_seen":`+before), http.StatusConflict, `"code":"spots_changed"`)
+	refused("apply by an editor that saw no spots", apply(0, at, `,"spots_seen":[]`), http.StatusConflict, `"code":"spots_changed"`)
+	// Ein Platz fällt weg.
+	before = seen()
+	if _, err := h.Pool.Exec(ctx, `DELETE FROM spots WHERE id=$1`, c); err != nil {
+		t.Fatal(err)
+	}
+	refused("apply after a spot was removed", apply(0, at, `,"spots_seen":`+before), http.StatusConflict, `"code":"spots_changed"`)
+	// Reihenfolge: erst der Entwurf, dann der Stand des Grundrisses, dann die Plätze.
+	refused("stale draft and stale spots", apply(0, "2001-01-01T00:00:00Z", `,"spots_seen":[]`), http.StatusConflict, `"code":"draft_changed"`)
+	w = apply(7, at, `,"spots_seen":[]`)
+	refused("stale revision and stale spots", w, http.StatusConflict, `"rev":0`)
+	if strings.Contains(w.Body.String(), "spots_changed") {
+		t.Fatalf("stale revision answered as spots_changed: %s", w.Body.String())
+	}
+	// Kein Plan: ein doppelt genannter Platz, eine unlesbare Version.
+	one := `{"id":` + strconv.FormatInt(a, 10) + `,"version":"2001-01-01T00:00:00Z"}`
+	refused("a spot named twice", apply(0, at, `,"spots_seen":[`+one+`,`+one+`]`), http.StatusBadRequest, "spots_seen")
+	refused("an unreadable version", apply(0, at, `,"spots_seen":[{"id":1,"version":"gestern"}]`), http.StatusBadRequest, "invalid request body")
+	// Unverändert seit der Prüfung: veröffentlicht.
+	if w := apply(0, at, `,"spots_seen":`+seen()); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"rev":1`) {
+		t.Fatalf("apply with the spots as seen: %d %s", w.Code, w.Body.String())
+	}
+	// Ohne spots_seen wie bisher, auch wenn sich Plätze geändert haben.
+	testSpot(t, h, hall, "D", `{"x":1,"y":7,"w":2,"h":2,"rot":0}`)
+	if w := callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/api/halls/x/draft/apply", id, `{"geometry":{"Wm":40},"rev":1}`); w.Code != http.StatusOK {
+		t.Fatalf("apply without spots_seen: %d %s", w.Code, w.Body.String())
+	}
+	// Eine Halle ohne Plätze und ein Editor, der keine sah.
+	if w := callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/api/halls/x/draft/apply",
+		strconv.FormatInt(testHall(t, h, garage, "Leer", `{"Wm":10}`), 10), `{"geometry":{"Wm":40},"rev":0,"spots_seen":[]}`); w.Code != http.StatusOK {
+		t.Fatalf("apply to a hall without spots: %d %s", w.Code, w.Body.String())
+	}
+}

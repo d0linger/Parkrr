@@ -60,7 +60,8 @@ export function mountHallEditor(page, ctx) {
     // text), '' when it did. opClash: openings that overlap in the last accepted
     // state (an old layout may bring some along).
     let writing = null, busy = false, take = false, seenAt = null, lockErr = null, opClash = 0;
-    let op = null, opEnd = null, discarding = false, stale = false, loadErr = '', loading = false;
+    // checking: the read of the vehicle positions before the Apply review is under way.
+    let op = null, opEnd = null, discarding = false, stale = false, loadErr = '', loading = false, checking = false;
     let chain = null, hoverPt = null, preview = null, measure = null, guides = [];
     // How often this editor was already started over because the hall's revision
     // moved between the plan read and the draft read (see load).
@@ -728,9 +729,34 @@ export function mountHallEditor(page, ctx) {
         if (gone.length) warns.push((gone.length === 1 ? 'Platz ' : 'Plätze ') + gone.slice(0, 12).join(', ') + (gone.length > 12 ? ' …' : '') + (gone.length === 1 ? ' entfällt.' : ' entfallen.') + ' Gedruckte Platzschilder dazu führen dann ins Leere.');
         notes.push('Plätze: ' + pb + ' → ' + pa + ' · Wände: ' + before.walls.edges.length + ' → ' + E().length + ' · Flächen: ' + before.zones.length + ' → ' + m.zones.length);
         notes.push('Boden: ' + fmtM(polyArea(before.floor), 0) + ' → ' + fmtM(polyArea(m.floor), 0) + ' m²');
-        return { errors, warns, notes };
+        // The positions this review was made from; Apply names them, and the server
+        // refuses when a vehicle was placed or moved since. Without a known version
+        // the entry goes out blank, so the server refuses instead of skipping it.
+        const seen = m.spots.map((s) => ({ id: s.id, version: s.version || '' }));
+        return { errors, warns, notes, seen };
     }
-    function applyDraft() {
+    // Where the vehicles stand now. Placing or moving one does not advance the
+    // layout revision, so the review before Apply reads them itself.
+    async function readSpots() {
+        const now = await api.get('/halls/' + hallId + '/plan');
+        if (!now || !now.hall) throw new Error('Grundriss konnte nicht geladen werden');
+        return parseHall(now, { catFoot: app.catFoot }).spots;
+    }
+    async function applyDraft() {
+        if (checking || busy || !alive) return;
+        checking = true;
+        let spots = null;
+        try { spots = await readSpots(); } catch (err) { /* said below */ }
+        checking = false;
+        if (!alive) return;
+        // No review from positions that may be outdated.
+        if (!spots) { toast('Die Positionen der Gefährte konnten nicht gelesen werden. Bitte erneut versuchen.', 'error'); return; }
+        // Something else came up meanwhile (Discard, a draft changed elsewhere): not on top of it.
+        if (busy || locked || !ready || document.querySelector('dialog[open]')) return;
+        m.spots = spots; redraw();
+        showReview();
+    }
+    function showReview() {
         const rv = review();
         const dlg = el('dialog', { class: 'he-dialog', 'aria-labelledby': 'he-dlg-title' });
         const close = () => { dlg.close(); dlg.remove(); };
@@ -748,7 +774,7 @@ export function mountHallEditor(page, ctx) {
                 // refuses to publish, what was reviewed here is not only in this window.
                 await flush();
                 stored = true;
-                await api.post(draftPath() + '/apply', { geometry: layoutOut(m), rev: liveRev, seen_at: seenAt });
+                await api.post(draftPath() + '/apply', { geometry: layoutOut(m), rev: liveRev, seen_at: seenAt, spots_seen: rv.seen });
                 dirty = false; locked = true; settle();
                 if (dlg.isConnected) close();
                 toast('Grundriss übernommen', 'success');
@@ -768,6 +794,20 @@ export function mountHallEditor(page, ctx) {
                     await retake(err.data, 'Es wurde nichts übernommen.');
                     // Locked means the draft stayed with the other person: back to the editor.
                     if (locked) { if (dlg.isConnected) close(); } else again();
+                    return;
+                }
+                if (conflict && code === 'spots_changed') {
+                    // Nothing was applied: a vehicle was placed or moved since the review.
+                    // It is shown again from where they stand now; applying is asked anew.
+                    let spots = null;
+                    try { spots = await readSpots(); } catch (e) { /* said below */ }
+                    if (!alive) { settle(); toast('Der Grundriss wurde nicht übernommen. ' + (strand() ? LOST : ''), 'error'); return; }
+                    setBusy(false); close();
+                    if (dirty) schedule(1200);
+                    if (!spots) { toast('Inzwischen wurden Gefährte umgestellt, deshalb wurde nichts übernommen. Ihre Positionen konnten nicht gelesen werden.', 'error'); return; }
+                    m.spots = spots; redraw();
+                    toast('Inzwischen wurden Gefährte umgestellt. Bitte die Prüfung erneut ansehen.', 'error');
+                    showReview();
                     return;
                 }
                 let text = (err && err.message) || 'Übernehmen hat nicht geklappt.';

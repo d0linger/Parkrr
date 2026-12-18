@@ -837,3 +837,8 @@ Known limits, stated on the pull request:
 
 - **Previous planner, bound to the layout.** Every position it saves names the layout revision it was checked against; the server refuses the save if the layout was republished since, and the planner stops saving until reload, as for a layout conflict. A write that was queued before a conflict no longer goes out after it.
 - **"Alle platzieren"** and its undo stop starting requests once the hall is left. A delete that was refused as missing or whose answer was lost counts as taken back only if the reloaded plan shows the vehicle unplaced; otherwise it is reported as open.
+
+### 10.14 Changes after the seventh review of the pull request (2026-12-18)
+
+- **Apply is tied to the positions that were reviewed.** "Übernehmen" reads the vehicle positions again before it shows its review, and the request names every spot with its version. If a vehicle was placed, moved or removed since, the server publishes nothing and the review is shown again from the new positions. The review counts every spot, occupied or empty, so a change of the vehicle on an unchanged spot does not alter it and is not part of the comparison.
+- **Previous planner.** Auto-arrange and the undo of a removal start no further request once the planner is left or saving is halted; the deletes of auto-arrange name the layout revision and are refused against a republished layout.

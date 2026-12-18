@@ -12,7 +12,7 @@ function world({ draft = null, rev = 3 } = {}) {
     hall: { id: 1, garage_id: 1, name: 'Halle Nord', sort_order: 0, rev,
       geometry: { Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 3, load: 5,
         excl: [{ kind: 'stell', x: 1, y: 8, w: 3, h: 3.5, rot: 0, label: 'Stellplatz', zid: 'za1', name: 'A1' }] } },
-    spots: [{ id: 11, hall_id: 1, label: 'Demo Hobby #1', geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' }, vehicle_id: 1, vehicle_label: 'Demo Hobby', vehicle_type: 'Wohnwagen', person_id: 1, person_name: 'Demo Person', length_m: 6, width_m: 2.2 }],
+    spots: [{ id: 11, hall_id: 1, label: 'Demo Hobby #1', geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' }, vehicle_id: 1, vehicle_label: 'Demo Hobby', vehicle_type: 'Wohnwagen', person_id: 1, person_name: 'Demo Person', length_m: 6, width_m: 2.2, updated_at: '2026-12-18T09:00:00.000001Z' }],
     // draft: der gespeicherte Entwurf, wie ihn der Server hält. Ohne eigene Antwort
     // verhält sich der Entwurf wie am Server: Speichern legt ihn ab, Verwerfen und
     // Übernehmen räumen ihn weg, und jeder Schreibzugriff muss mit seen_at den Stand
@@ -63,10 +63,13 @@ function world({ draft = null, rev = 3 } = {}) {
       const b = route.request().postDataJSON();
       w.applied.push(b); w.log.push('apply');
       if (w.holdApply) await w.holdApply;
-      // Wie am Server: erst der Stand des Entwurfs, dann die Revision des Grundrisses.
+      // Wie am Server: erst der Stand des Entwurfs, dann die Revision des Grundrisses,
+      // dann die Positionen der Gefährte, die die Prüfung gesehen hat (spots_seen).
+      const seen = (list) => JSON.stringify(list.map((x) => [x.id, x.version]).sort((p, q) => p[0] - q[0]));
       let r = (w.apply && w.apply(w.applied.length))
         || check(b.seen_at, false)
-        || (w.applyStatus === 200 && b.rev === w.hall.rev ? null : [409, { error: 'the hall layout was changed in the meantime', rev: w.hall.rev }]);
+        || (w.applyStatus === 200 && b.rev === w.hall.rev ? null : [409, { error: 'the hall layout was changed in the meantime', rev: w.hall.rev }])
+        || (b.spots_seen && seen(b.spots_seen) !== seen(w.spots.map((x) => ({ id: x.id, version: x.updated_at }))) ? [409, { error: 'vehicles were placed or moved in the meantime', code: 'spots_changed' }] : null);
       if (!r) { w.draft = null; w.hall = { ...w.hall, rev: w.hall.rev + 1, geometry: b.geometry }; r = [200, { status: 'ok', rev: w.hall.rev }]; }
       return json(route, r[0], r[1]);
     },
@@ -1053,6 +1056,120 @@ test('reloading a changed draft also takes where the vehicles stand now, so appl
   const dlg = page.locator('.he-dialog');
   await expect(dlg.locator('.he-rv.warn')).toContainText('1 Gefährt steht danach ungültig');
   await expect(dlg.locator('.he-rv.warn')).toContainText('Demo Hobby');
+});
+
+// Eine Wartungsfläche rechts unten; das Gefährt des Musters steht links oben, also frei.
+const MOVED = 'Inzwischen wurden Gefährte umgestellt. Bitte die Prüfung erneut ansehen.';
+async function maintDraft(page, w) {
+  await open(page, w);
+  await ready(page);
+  await zone(page, 'Wartung', [8, 6.5], [19, 11.5]);
+  await saved(page);
+}
+const second = { id: 12, hall_id: 1, label: 'Demo Zwei #1', geometry: { x: 11, y: 8.5, w: 6, h: 2.2, rot: 0, status: 'busy' }, vehicle_id: 2, vehicle_label: 'Demo Zwei', vehicle_type: 'Wohnwagen', person_id: 1, person_name: 'Demo Person', length_m: 6, width_m: 2.2, updated_at: '2026-12-18T09:30:00.000002Z' };
+
+test('the apply review reads the vehicle positions first, and apply names the ones it showed', async ({ page }) => {
+  const w = world();
+  await maintDraft(page, w);
+  // Seit dem Öffnen des Editors wurde das Gefährt in die neue Wartungsfläche gestellt.
+  w.spots = [{ ...w.spots[0], geometry: { ...w.spots[0].geometry, x: 11, y: 8.5 }, updated_at: '2026-12-18T09:45:00.5Z' }];
+  await page.locator('.he-apply').click();
+  const dlg = page.locator('.he-dialog');
+  await expect(dlg.locator('.he-rv.warn')).toContainText('1 Gefährt steht danach ungültig');
+  await expect(dlg.locator('.he-rv.warn')).toContainText('Demo Hobby');
+  await dlg.locator('.he-apply-ok').click();
+  await expect(page.locator('.hv')).toBeVisible();
+  expect(w.applied).toHaveLength(1);
+  expect(w.applied[0].spots_seen).toEqual([{ id: 11, version: '2026-12-18T09:45:00.5Z' }]);
+  expect(w.hall.rev).toBe(4);
+});
+
+test('a vehicle placed after the review: apply is refused and the review comes again with it', async ({ page }) => {
+  const w = world();
+  await maintDraft(page, w);
+  await page.locator('.he-apply').click();
+  const dlg = page.locator('.he-dialog');
+  await expect(dlg).toContainText('Flächen: 1 → 2');
+  await expect(dlg.locator('.he-rv.warn')).toHaveCount(0);
+  // Während die Prüfung offen ist, stellt jemand ein Gefährt in die neue Fläche.
+  w.spots = [...w.spots, second];
+  await dlg.locator('.he-apply-ok').click();
+  await expect(page.locator('#toast')).toContainText(MOVED);
+  await expect(dlg).toHaveCount(1);
+  await expect(dlg.locator('.he-rv.warn')).toContainText('1 Gefährt steht danach ungültig');
+  await expect(dlg.locator('.he-rv.warn')).toContainText('Demo Zwei');
+  // Nichts übernommen, der Entwurf liegt noch, und es wird nicht von selbst erneut gesendet.
+  await page.waitForTimeout(300);
+  expect(w.applied).toHaveLength(1);
+  expect(w.applied[0].spots_seen).toEqual([{ id: 11, version: w.spots[0].updated_at }]);
+  expect(w.hall.rev).toBe(3);
+  expect(w.draft).not.toBeNull();
+  await expect(dlg.locator('.he-apply-ok')).toBeEnabled();
+  await dlg.locator('.he-apply-ok').click();
+  await expect(page.locator('.hv')).toBeVisible();
+  expect(w.applied[1].spots_seen).toEqual([{ id: 11, version: w.spots[0].updated_at }, { id: 12, version: second.updated_at }]);
+  expect(w.hall.rev).toBe(4);
+});
+
+test('a spot without a known version goes out blank, so the server refuses instead of skipping it', async ({ page }) => {
+  const w = world();
+  w.spots = [{ ...w.spots[0], updated_at: undefined }];
+  await maintDraft(page, w);
+  await page.locator('.he-apply').click();
+  await page.locator('.he-dialog .he-apply-ok').click();
+  await expect(page.locator('#toast')).toContainText(MOVED);
+  expect(w.applied[0].spots_seen).toEqual([{ id: 11, version: '' }]);
+  expect(w.hall.rev).toBe(3);
+});
+
+test('the apply review does not open when the vehicle positions cannot be read', async ({ page }) => {
+  const w = world();
+  await maintDraft(page, w);
+  let down = true;
+  const plan = w.overrides['/halls/1/plan'];
+  await page.route('**/api/halls/1/plan', (route) => (down ? route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"could not load plan"}' }) : plan(route)));
+  await page.locator('.he-apply').click();
+  await expect(page.locator('#toast')).toContainText('Positionen der Gefährte konnten nicht gelesen werden');
+  await expect(page.locator('.he-dialog')).toHaveCount(0);
+  await expect(page.locator('.he')).toHaveAttribute('aria-busy', 'false');
+  await expect(page.locator('.he-body')).not.toHaveAttribute('inert', '');
+  await expect(page.locator('.he-apply')).toBeEnabled();
+  expect(w.applied).toHaveLength(0);
+  // Nach einer Ablehnung ebenso: Lassen sich die Positionen nicht neu lesen, schließt die
+  // Prüfung, und der Entwurf bleibt, wie er ist.
+  down = false;
+  await page.locator('.he-apply').click();
+  const dlg = page.locator('.he-dialog');
+  await expect(dlg).toContainText('Flächen: 1 → 2');
+  w.spots = [...w.spots, second];
+  down = true;
+  await dlg.locator('.he-apply-ok').click();
+  await expect(page.locator('#toast')).toContainText('deshalb wurde nichts übernommen');
+  await expect(dlg).toHaveCount(0);
+  expect(w.applied).toHaveLength(1);
+  expect(w.hall.rev).toBe(3);
+  expect(w.draft).not.toBeNull();
+  await expect(page.locator('.he-body')).not.toHaveAttribute('inert', '');
+  await expect(page.locator('.he-status')).toHaveText(/Entwurf gespeichert/);
+});
+
+test('leaving while the positions are read for the review opens nothing', async ({ page }) => {
+  const w = world();
+  await maintDraft(page, w);
+  const hold = gate();
+  const plan = w.overrides['/halls/1/plan'];
+  let held = 0;
+  await page.route('**/api/halls/1/plan', async (route) => { if (!held++) await hold.p; return plan(route); });
+  // Zwei Klicks: nur eine Abfrage, nur eine Prüfung.
+  await page.locator('.he-apply').click();
+  await page.locator('.he-apply').click();
+  await page.evaluate(() => { location.hash = '#/settings'; });
+  await expect(page.locator('.he')).toHaveCount(0);
+  hold.open();
+  await page.waitForTimeout(300);
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  expect(held).toBe(1);
+  expect(w.applied).toHaveLength(0);
 });
 
 test('an editor reopened while apply is pending stays closed when the layout cannot be read afterwards', async ({ page }) => {

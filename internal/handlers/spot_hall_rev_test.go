@@ -110,3 +110,46 @@ func TestSpotWritesCheckLayoutRevision(t *testing.T) {
 		t.Fatalf("duplicate label with hall_rev: %d %s, want 409 without code", w.Code, w.Body.String())
 	}
 }
+
+// Das automatische Anordnen löscht Plätze, bevor es den Rest speichert: gegen
+// einen inzwischen geänderten Grundriss bleibt auch das Löschen aus.
+func TestDeleteSpotChecksLayoutRevision(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	garage, _ := testGarage(t, h)
+	hall := testHall(t, h, garage, "Löschen", `{"Wm":20}`)
+	spot := testSpot(t, h, hall, "A", `{"x":1,"y":1,"w":2,"h":5,"rot":0}`)
+	del := func(query string) *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.DeleteSpot, http.MethodDelete, "/api/spots/x"+query, strconv.FormatInt(spot, 10), "")
+	}
+	if c := callJSONRaw(h, h.UpdateHall, http.MethodPut, "/api/halls/x", strconv.FormatInt(hall, 10),
+		`{"name":"Löschen","geometry":{"Wm":21},"rev":0}`).Code; c != http.StatusOK {
+		t.Fatalf("layout save: %d", c)
+	}
+	for _, c := range []struct {
+		query, body string
+		code        int
+	}{
+		{"?hall_rev=0", `"code":"layout_changed"`, http.StatusConflict},
+		{"?hall_rev=0&expect_empty=1", `"code":"layout_changed"`, http.StatusConflict},
+		{"?hall_rev=", "invalid precondition", http.StatusBadRequest},
+		{"?hall_rev", "invalid precondition", http.StatusBadRequest},
+		{"?hall_rev=x", "invalid precondition", http.StatusBadRequest},
+		{"?hall_rev=1&expect_empty=", "invalid precondition", http.StatusBadRequest},
+	} {
+		w := del(c.query)
+		var n int
+		_ = h.Pool.QueryRow(ctx, `SELECT count(*) FROM spots WHERE id=$1`, spot).Scan(&n)
+		if w.Code != c.code || !strings.Contains(w.Body.String(), c.body) || n != 1 {
+			t.Fatalf("delete %s: %d %s, %d spots; want %d with %s and the spot kept", c.query, w.Code, w.Body.String(), n, c.code, c.body)
+		}
+	}
+	if w := del("?hall_rev=1"); w.Code != http.StatusOK {
+		t.Fatalf("delete against the current layout: %d %s", w.Code, w.Body.String())
+	}
+	var n int
+	_ = h.Pool.QueryRow(ctx, `SELECT count(*) FROM spots WHERE id=$1`, spot).Scan(&n)
+	if n != 0 {
+		t.Fatal("the spot was not deleted")
+	}
+}

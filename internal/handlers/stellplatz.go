@@ -858,19 +858,25 @@ func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 // query of DELETE /api/spots/{id}: expect_version (the spot's version as the
 // plan or a move gave it) and vehicle_id or expect_empty=1 (who stands on it).
 // Undo of a placement sends them, so it does not take away a placement another
-// operator has moved or re-assigned since.
+// operator has moved or re-assigned since. hall_rev is the layout revision of the
+// spot's hall the client decided against: the previous planner's auto-arrange
+// sends it, so a delete does not go through when the batch it prepares would be
+// refused for a layout that changed.
 type spotDeleteExpect struct {
 	Version   *time.Time
 	VehicleID *int64
 	Empty     bool
+	HallRev   *int
 }
 
-func (e spotDeleteExpect) any() bool { return e.Version != nil || e.VehicleID != nil || e.Empty }
+func (e spotDeleteExpect) any() bool {
+	return e.Version != nil || e.VehicleID != nil || e.Empty || e.HallRev != nil
+}
 
 // parseSpotDeleteExpect reads the preconditions; ok is false for a value that
 // cannot be read. An unreadable precondition must not count as none, and a key
 // that is there with a blank value is one: only a query without any of the
-// three keys asks for an unconditional delete.
+// four keys asks for an unconditional delete.
 func parseSpotDeleteExpect(q url.Values) (e spotDeleteExpect, ok bool) {
 	if q.Has("expect_version") {
 		t, err := time.Parse(time.RFC3339Nano, q.Get("expect_version"))
@@ -885,6 +891,13 @@ func parseSpotDeleteExpect(q url.Values) (e spotDeleteExpect, ok bool) {
 			return e, false
 		}
 		e.VehicleID = &id
+	}
+	if q.Has("hall_rev") {
+		rev, err := strconv.Atoi(q.Get("hall_rev"))
+		if err != nil {
+			return e, false
+		}
+		e.HallRev = &rev
 	}
 	if q.Has("expect_empty") {
 		empty, err := strconv.ParseBool(q.Get("expect_empty"))
@@ -935,6 +948,10 @@ func (h *Handler) deleteSpotIfUnchanged(w http.ResponseWriter, r *http.Request, 
 		writeConflict(w, "changed", "another vehicle stands on the spot by now")
 		return
 	}
+	// The hall row is locked, so its revision is the one this delete commits under.
+	if layoutMoved(w, expect.HallRev, locked.ToRev) {
+		return
+	}
 	if _, err := tx.Exec(ctx, `DELETE FROM spots WHERE id=$1`, id); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not delete spot")
 		return
@@ -953,7 +970,8 @@ func (h *Handler) deleteSpotIfUnchanged(w http.ResponseWriter, r *http.Request, 
 
 // DeleteSpot removes a spot; a vehicle standing on it is freed (SET NULL).
 // With preconditions in the query (spotDeleteExpect) it answers 409 "changed"
-// and deletes nothing when the spot is no longer the one the client saw.
+// and deletes nothing when the spot is no longer the one the client saw, and
+// 409 "layout_changed" when the hall's layout is not the one it named.
 func (h *Handler) DeleteSpot(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {

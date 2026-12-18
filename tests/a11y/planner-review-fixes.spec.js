@@ -459,3 +459,72 @@ test('Platz-Link: zeigt die neue Ansicht, ohne die gewählte bisherige Ansicht z
   await expect(page.locator('.hv')).toBeVisible();
   expect(await stored()).toBe('neu');
 });
+
+// Auto-Anordnen und „Rückgängig“ gehören zur Route: wer den Planer verlässt, löst
+// keinen weiteren Request mehr aus. Das Löschen des Auto-Anordnens hängt am Grundriss
+// wie die übrigen Schreibzugriffe (hall_rev).
+// Gefährte 1 und 2 sind länger als die Halle (14 m): für sie gibt es keinen Platz,
+// Auto-Anordnen nimmt sie aus dem Plan. Gefährt 3 passt und wird nur verschoben.
+async function openArrange(page, answerDelete) {
+  const calls = [];
+  const note = (answer) => async route => { const u = new URL(route.request().url()); calls.push(route.request().method() + ' ' + u.pathname.slice(4) + u.search); return (await answer(route))(route); };
+  const base = plan({ spots: [spot(1, 0, 0, { w: 20 }), spot(2, 0, 3, { w: 20 }), spot(3, 1, 6)] });
+  await open(page, {
+    '/halls/1/plan': { ...base, hall: { ...base.hall, rev: 4 } },
+    '/spots/1': note(answerDelete), '/spots/2': note(() => json({ ok: true })),
+    '/halls/1/spots/geometry': note(() => json({ ok: true })) });
+  await page.locator('button', { hasText: 'Platzierte anordnen' }).click();
+  await page.locator('#confirm-ok').click();
+  return calls;
+}
+
+test('Planer: wer während des Auto-Anordnens weitergeht, löst keinen weiteren Request aus', async ({ page }) => {
+  let release; const held = new Promise(resolve => { release = resolve; });
+  const calls = await openArrange(page, async () => { await held; return json({ ok: true }); });
+  await expect.poll(() => calls.length).toBe(1);
+  await page.evaluate(() => { location.hash = '#/persons'; });
+  await expect(page.locator('.gp')).toHaveCount(0);
+  release();
+  await expect(page.locator('#toast')).toContainText('Auto-Anordnen abgebrochen');
+  await page.waitForTimeout(400);
+  expect(calls, 'weder das zweite Löschen noch der Batch').toEqual(['DELETE /spots/1?hall_rev=4']);
+});
+
+test('Planer: das Löschen beim Auto-Anordnen trägt die Revision, ein überholter Grundriss beendet den Lauf', async ({ page }) => {
+  const calls = await openArrange(page, () => stale);
+  await expect(page.locator('#toast')).toContainText('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert');
+  await page.waitForTimeout(400);
+  expect(calls, 'nur das erste Löschen, mit hall_rev').toEqual(['DELETE /spots/1?hall_rev=4']);
+  await expect(page.locator('.gp-block.veh'), 'kein Gefährt wurde aus dem Plan genommen').toHaveCount(3);
+});
+
+test('Planer: ein Platzieren, das hinter einem abgelehnten Grundriss wartet, geht nicht mehr hinaus', async ({ page }) => {
+  // Das Einpassen verschiebt den Grundriss: nach dem Ziehen geht er zuerst hinaus und
+  // bleibt hier hängen. „Rückgängig“ nach „Entfernen“ wartet dahinter.
+  let release; const held = new Promise(resolve => { release = resolve; });
+  let posted = 0;
+  const saves = { layout: 0 };
+  const data = plan({ geometry: { walls: { ...walls, nodes: walls.nodes.map(n => ({ x: n.x + 0.2, y: n.y + 0.2 })) } }, spots: [spot(1, 2, 2)] });
+  await open(page, {
+    '/halls/1/plan': { ...data, hall: { ...data.hall, rev: 4 } },
+    '/halls/1': async route => {
+      if (route.request().method() !== 'PUT') return json(basePlan.hall)(route);
+      saves.layout++; await held;
+      return json({ error: 'layout changed', rev: 7 }, 409)(route);
+    },
+    '/spots/1': json({ ok: true }),
+    '/halls/1/spots': route => { posted++; return json({ id: 50, label: 'x' }, 201)(route); },
+    '/spots/50/vehicle': json({ ok: true }) });
+  await dragVehicle(page, 90);
+  await expect.poll(() => saves.layout).toBe(1);
+  await page.getByRole('button', { name: 'Entfernen', exact: true }).click();
+  await expect(page.locator('#toast')).toContainText('aus dem Plan entfernt');
+  await page.locator('#toast').getByRole('button', { name: 'Rückgängig' }).click();
+  await page.waitForTimeout(300);
+  expect(posted, 'wartet auf den Grundriss').toBe(0);
+  release();
+  await expect(page.locator('#toast')).toContainText('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert');
+  await page.waitForTimeout(400);
+  expect(posted, 'nach dem Konflikt nicht mehr geschickt').toBe(0);
+  await expect(page.locator('#toast'), 'die Meldung zum Konflikt bleibt stehen').toContainText('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert');
+});
