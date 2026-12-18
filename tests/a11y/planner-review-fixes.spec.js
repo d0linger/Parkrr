@@ -208,13 +208,14 @@ for (const inFlight of [false, true]) {
 // hängt daran nicht: der Grundriss geht dann gar nicht mit. Ist er aber geändert und der
 // Server lehnt ihn ab, hält das Speichern an, bis neu geladen wird.
 const VEH = '.gp-block.veh';
-async function openWithSaves(page, wallNodes, layoutStatus) {
+async function openWithSaves(page, wallNodes, layoutStatus, hold) {
   const saves = { layout: [], spot: [] };
   await open(page, {
     '/halls/1/plan': plan({ geometry: { walls: { ...walls, nodes: wallNodes } }, spots: [spot(1, 2, 2)] }),
-    '/halls/1': route => {
+    '/halls/1': async route => {
       if (route.request().method() !== 'PUT') return json(basePlan.hall)(route);
       saves.layout.push(bodyOf(route));
+      if (hold) await hold;
       return layoutStatus === 409 ? json({ error: 'layout changed', rev: 7 }, 409)(route) : json({ rev: saves.layout.length })(route);
     },
     '/spots/1': route => { saves.spot.push(bodyOf(route)); return json({ ok: true })(route); } });
@@ -266,6 +267,26 @@ test('Planer: ein Konflikt am Grundriss hält das Speichern an, kein Platz wird 
   await page.waitForTimeout(1200);
   expect(saves.layout.length).toBe(2);
   expect(saves.spot).toEqual([]);
+});
+
+// Der Konflikt kommt, während schon die nächste Änderung auf ihr Speichern wartet: die
+// Entprellung von vorher darf danach nicht mehr feuern, sonst gingen Grundriss oder Plätze
+// doch noch hinaus.
+test('Planer: ein Konflikt am Grundriss hält auch das Speichern an, das währenddessen schon anstand', async ({ page }) => {
+  let release;
+  const saves = await openWithSaves(page, walls.nodes.map(n => ({ x: n.x + 0.2, y: n.y + 0.2 })), 409, new Promise(resolve => { release = resolve; }));
+  await dragVehicle(page, 90);
+  await expect.poll(() => saves.layout.length).toBe(1);
+  // Das Speichern des Grundrisses läuft noch. Rückgängig stellt das Gefährt zurück und
+  // zieht die Entprellung neu auf; gleich danach antwortet der Server mit dem Konflikt.
+  await page.keyboard.press('Control+z');
+  await expect(page.locator('#toast')).toContainText('Rückgängig');
+  release();
+  await expect(page.locator('#toast')).toContainText('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert');
+  await page.waitForTimeout(2500); // deutlich länger als die Entprellung (0,8 s)
+  expect(saves.layout.length).toBe(1);
+  expect(saves.spot, 'kein Platz nach dem Konflikt geschrieben').toEqual([]);
+  await expect(page.locator('.gp button', { hasText: '● Speichern' })).toBeVisible();
 });
 
 // Wer weitergeht, während die Halle noch lädt, bekommt sie nicht mehr eingehängt: keine

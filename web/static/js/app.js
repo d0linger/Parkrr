@@ -11794,6 +11794,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         const layoutKey = (g) => JSON.stringify({ name: P.hallName, g: Object.assign({}, g, { park: undefined }) });
         async function doSaveGeom(silent) {
             if (!silent) saveHalted = false; // manuelles "Speichern" versucht es erneut
+            // Angehalten schreibt kein stilles Speichern mehr, egal woher es kommt (Timer,
+            // Verlassen, Nachlauf): sonst gingen nach einem Konflikt noch Plätze hinaus.
+            else if (saveHalted) return;
             if (saveBusy) { saveTrail = { silent: !!silent && (saveTrail ? saveTrail.silent : true) }; return; }
             saveBusy = true;
             let ok = false;
@@ -11857,7 +11860,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 if (err.status === 401 || err.status === 403) { haltSave(err); return false; }
                 // 409: jemand anderes hat den Grundriss inzwischen gespeichert. Nicht darüber
                 // schreiben und nicht wiederholen; der Stand muss neu geladen werden.
-                if (err.status === 409) { saveHalted = true; toast('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert. Seite neu laden, um den aktuellen Stand zu sehen; deine letzte Änderung am Grundriss ist nicht gespeichert.', 'error'); return false; }
+                if (err.status === 409) { haltSave(err); toast('Der Grundriss wurde inzwischen von einer anderen Sitzung geändert. Seite neu laden, um den aktuellen Stand zu sehen; deine letzte Änderung am Grundriss ist nicht gespeichert.', 'error'); return false; }
                 if (!silent) toast(err.message || 'Speichern fehlgeschlagen', 'error');
                 // Server-/Netzfehler: exponentiell länger warten (0,8 s … 60 s).
                 saveFails = Math.min(saveFails + 1, 7);
@@ -12153,7 +12156,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 fit.append(line('Gewicht ' + (b.t != null ? b.t.toFixed(2).replace('.', ',') : '?') + ' ≤ ' + P.load.toFixed(1) + ' t', weightOK(b)));
                 el0.append(fit);
                 // Per-vehicle buffer opt-out (only meaningful while global buffer is on).
-                el0.append(el('button', { class: 'btn btn-ghost btn-sm btn-block', style: 'margin:.15rem 0 .35rem' + (b.noBuf ? '' : ';border-color:var(--gpteal2);color:var(--gpteal2)'), onclick: () => { b.noBuf = !b.noBuf; dirtySpot(b); markDirty(); pushUndo(); persistSpot(b); draw(); } }, el('span', {}, icon('shield', 15), b.noBuf ? ' Pufferzone: aus' : ' Pufferzone: an')));
+                el0.append(el('button', { class: 'btn btn-ghost btn-sm btn-block', style: 'margin:.15rem 0 .35rem' + (b.noBuf ? '' : ';border-color:var(--gpteal2);color:var(--gpteal2)'), onclick: () => { b.noBuf = !b.noBuf; dirtySpot(b); markDirty(); pushUndo(); if (!saveHalted) persistSpot(b); draw(); } }, el('span', {}, icon('shield', 15), b.noBuf ? ' Pufferzone: aus' : ' Pufferzone: an')));
                 // Planer-Darstellung: Ladebedarf + Symbol pro Fahrzeug — direkt hier (im Sync
                 // mit dem Fahrzeug-Formular, da dieselben Fahrzeug-Spalten geschrieben werden).
                 if (b.vehId) {

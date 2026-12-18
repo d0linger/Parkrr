@@ -945,6 +945,20 @@ test('a draft that cannot be loaded keeps the editor closed and offers to try ag
   expect(w.drafts[0].geometry.tor).toBe(4.5);
 });
 
+test('a hall that is gone when the draft is read keeps the editor closed', async ({ page }) => {
+  // The server answers 200 without geometry for a hall without a draft; 404 means the
+  // hall was deleted after the plan was read.
+  const w = world();
+  w.get = () => [404, { error: 'hall not found' }];
+  await open(page, w);
+  await expect(page.locator('.he-status')).toHaveText('Entwurf konnte nicht geladen werden');
+  await expect(page.locator('.he')).toHaveAttribute('aria-busy', 'true');
+  await expect(page.locator('.he-body')).toHaveAttribute('inert', '');
+  await expect(page.locator('.he-apply')).toBeDisabled();
+  await expect(page.locator('.he-reload')).toHaveText('Erneut versuchen');
+  expect(w.drafts).toHaveLength(0);
+});
+
 test('a draft changed in another window locks the editor; reloading shows it and saving goes on from there', async ({ page }) => {
   const w = world();
   await open(page, w);

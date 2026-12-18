@@ -799,28 +799,34 @@ type spotDeleteExpect struct {
 func (e spotDeleteExpect) any() bool { return e.Version != nil || e.VehicleID != nil || e.Empty }
 
 // parseSpotDeleteExpect reads the preconditions; ok is false for a value that
-// cannot be read. An unreadable precondition must not count as none.
+// cannot be read. An unreadable precondition must not count as none, and a key
+// that is there with a blank value is one: only a query without any of the
+// three keys asks for an unconditional delete.
 func parseSpotDeleteExpect(q url.Values) (e spotDeleteExpect, ok bool) {
-	if v := q.Get("expect_version"); v != "" {
-		t, err := time.Parse(time.RFC3339Nano, v)
+	if q.Has("expect_version") {
+		t, err := time.Parse(time.RFC3339Nano, q.Get("expect_version"))
 		if err != nil {
 			return e, false
 		}
 		e.Version = &t
 	}
-	if v := q.Get("vehicle_id"); v != "" {
-		id, err := strconv.ParseInt(v, 10, 64)
+	if q.Has("vehicle_id") {
+		id, err := strconv.ParseInt(q.Get("vehicle_id"), 10, 64)
 		if err != nil {
 			return e, false
 		}
 		e.VehicleID = &id
 	}
-	if v := q.Get("expect_empty"); v != "" {
-		empty, err := strconv.ParseBool(v)
+	if q.Has("expect_empty") {
+		empty, err := strconv.ParseBool(q.Get("expect_empty"))
 		if err != nil {
 			return e, false
 		}
 		e.Empty = empty
+		// expect_empty=0 alone states nothing to check.
+		if !e.any() {
+			return e, false
+		}
 	}
 	return e, true
 }

@@ -139,7 +139,8 @@ func TestPlaceAndMoveVehicle(t *testing.T) {
 		t.Fatalf("place: %d %s", w.Code, w.Body.String())
 	}
 	var res struct {
-		ID int64 `json:"id"`
+		ID      int64  `json:"id"`
+		Version string `json:"version"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &res)
 	var spot, hall int64
@@ -148,6 +149,18 @@ func TestPlaceAndMoveVehicle(t *testing.T) {
 	}
 	if spot != res.ID || hall != hallA {
 		t.Fatalf("vehicle stands on spot %d in hall %d, want %d in %d", spot, hall, res.ID, hallA)
+	}
+	// Die Antwort nennt den Stand des neuen Platzes so, wie ihn der Plan liefert:
+	// das Undo des Platzierens braucht dafür kein Neuladen.
+	var plan struct {
+		Spots []struct {
+			ID        int64  `json:"id"`
+			UpdatedAt string `json:"updated_at"`
+		} `json:"spots"`
+	}
+	_ = json.Unmarshal(callJSONRaw(h, h.GetHallPlan, http.MethodGet, "/api/halls/x/plan", strconv.FormatInt(hallA, 10), "").Body.Bytes(), &plan)
+	if res.Version == "" || len(plan.Spots) != 1 || plan.Spots[0].ID != spot || plan.Spots[0].UpdatedAt != res.Version {
+		t.Fatalf("placement version %q, plan %+v", res.Version, plan.Spots)
 	}
 	if c := place(hallB, vid).Code; c != http.StatusConflict {
 		t.Fatalf("second placement: %d, want 409", c)
@@ -1404,6 +1417,11 @@ func TestDeleteSpotPreconditions(t *testing.T) {
 	// Eine unlesbare Vorbedingung ist keine fehlende.
 	kept("unreadable version", del("?expect_version=gestern"), http.StatusBadRequest, "invalid precondition")
 	kept("unreadable vehicle", del(seen+"&vehicle_id=x"), http.StatusBadRequest, "invalid precondition")
+	// Ein genannter, aber leerer Schlüssel auch nicht: sonst löschte er unbedingt.
+	for _, query := range []string{"?expect_version=", "?vehicle_id=", "?expect_empty=", "?expect_version", "?expect_empty=0",
+		seen + "&vehicle_id=", "?expect_version=&vehicle_id=" + b} {
+		kept("blank precondition "+query, del(query), http.StatusBadRequest, "invalid precondition")
+	}
 	// Unverändert: weg damit, das Gefährt ist frei, das Protokoll nennt den Platz.
 	setVehicle(vidB)
 	if w := del(seen + "&vehicle_id=" + b); w.Code != http.StatusOK {

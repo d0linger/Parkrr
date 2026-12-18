@@ -1035,12 +1035,11 @@ export function mountHallEditor(page, ctx) {
         try { draft = await api.get(draftPath()); } catch (err) {
             if (!alive) return;
             // Without the stored draft nothing may be edited: the first save would
-            // replace it with the live layout. 404 is a hall without one.
-            if (!err || err.status !== 404) {
-                loadErr = 'Entwurf konnte nicht geladen werden'; setReady(false); paintStatus();
-                toast((err && err.message) || loadErr, 'error');
-                return;
-            }
+            // replace it with the live layout. That includes 404: a hall without a
+            // draft answers 200 with no geometry, 404 means the hall is gone.
+            loadErr = 'Entwurf konnte nicht geladen werden'; setReady(false); paintStatus();
+            toast((err && err.message) || loadErr, 'error');
+            return;
         }
         if (!alive) return;
         // The draft answer names the hall's revision at that read, also without a

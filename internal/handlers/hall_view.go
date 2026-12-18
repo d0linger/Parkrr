@@ -139,10 +139,13 @@ func (h *Handler) PlaceVehicle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not place vehicle")
 		return
 	}
+	// version is the new spot's updated_at, as a move answers it: Undo of this
+	// placement sends it back, so it does not delete a spot moved since.
 	var newID int64
+	var version time.Time
 	err = tx.QueryRow(ctx,
-		`INSERT INTO spots (hall_id, label, geometry) VALUES ($1,$2,$3) RETURNING id`,
-		hallID, spotLabel, geom).Scan(&newID)
+		`INSERT INTO spots (hall_id, label, geometry) VALUES ($1,$2,$3) RETURNING id, updated_at`,
+		hallID, spotLabel, geom).Scan(&newID, &version)
 	if err != nil {
 		switch {
 		case isForeignKeyViolation(err):
@@ -167,7 +170,7 @@ func (h *Handler) PlaceVehicle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not place vehicle")
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"id": newID, "label": spotLabel, "hall_id": hallID})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": newID, "label": spotLabel, "hall_id": hallID, "version": version})
 }
 
 // spotExpect is the geometry a client believes a spot has. Undo of a move sends

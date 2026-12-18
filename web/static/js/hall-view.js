@@ -614,6 +614,7 @@ export function mountHallView(page, ctx) {
     // standing included. A numbered place is taken under the same rule: not without a way
     // out, and not if it shuts in a vehicle that can leave. Vehicles already on the plan
     // are not moved.
+    let asking = false; // the question of this run is the one open in the app's confirm dialog
     async function placeAll() {
         const PG = window.PG;
         if (!PG || busyAll || mode || !unplaced.length) return;
@@ -659,55 +660,56 @@ export function mountHallView(page, ctx) {
             const msg = (n === all ? (n === 1 ? 'Das Gefährt passt' : 'Alle ' + n + ' Gefährte passen') : n + ' von ' + all + ' Gefährten passen') + ' in die Halle.'
                 + (cx.on ? ' Jedes behält einen Weg zur Fahrstraße.' : ' Diese Halle hat keine Fahrstraße und kein Tor; ein Weg hinaus wird deshalb nicht geprüft.')
                 + ' Bereits platzierte Gefährte bleiben stehen.' + (n < all ? ' Die übrigen bleiben unter „Nicht platziert“.' : '');
-            if (!(await app.confirmDialog('Alle automatisch einstellen', msg, 'Einstellen'))) return;
+            // The question belongs to this view: left while it waits in the queue, it does not open;
+            // left while it is open, the cleanup closes it. Whatever it answers, a view that is
+            // gone writes nothing.
+            let ok = false;
+            try { ok = await app.confirmDialog('Alle automatisch einstellen', msg, 'Einstellen', { valid: () => (asking = alive) }); }
+            finally { asking = false; }
+            if (!ok || !alive) return;
             const made = [];
-            let failed = 0, stopped = null, unsure = null;
+            let failed = 0, stopped = null;
             for (const { v, g } of plan) {
-                try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' }, hall_rev: rev }); if (r && r.id) made.push({ id: r.id, v, g }); }
+                // The version in the answer names this very write; Undo deletes on that condition only.
+                try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' }, hall_rev: rev }); if (r && r.id) made.push({ id: r.id, v, version: r.version }); }
                 catch (err) {
                     // Any conflict means the plan is no longer the one this run was worked out for:
                     // the rest of it is void. The code only chooses the words.
                     if (err && err.status === 409) { stopped = conflictText(err) || 'Der Plan wurde inzwischen geändert'; break; }
                     // No answer at all: the server may have stored this placement all the same. The
-                    // run stops here, and the reload below tells whether the vehicle stands.
-                    if (!err || !err.status) { stopped = 'Keine Verbindung zum Server'; unsure = { v, g }; break; }
+                    // run stops here. Which write put a vehicle where the plan then shows it cannot
+                    // be told, so it is not counted and never Undo's to delete.
+                    if (!err || !err.status) { stopped = 'Keine Verbindung zum Server. ' + v.label + ' ist vielleicht trotzdem gespeichert, bitte im Plan prüfen'; break; }
                     failed++;
                 }
             }
             const fresh = await refresh({ quiet: true });
             if (!alive) return;
-            // What Undo may take back. The answer to a placement names no version; the reload does.
-            // A spot that does not stand, in that reload, where this run put it was changed by someone
-            // else already and is not this run's to delete; one that is gone needs no Undo. Without
-            // a reload the version stays unknown, and the vehicle alone is the condition.
-            const same = (s, g) => s.vehId != null && ['x', 'y', 'w', 'h'].every((k) => Math.abs(s[k] - g[k]) < 0.011) && (Math.round(s.rot || 0) - g.rot) % 360 === 0;
-            let undo = made, changed = 0;
-            if (fresh) {
-                if (unsure) { const s = m.spots.find((x) => x.vehId === unsure.v.id); if (s && same(s, unsure.g)) made.push({ id: s.id, ...unsure }); }
-                undo = [];
-                for (const u of made) {
-                    const s = vehOf(u.id);
-                    if (s && s.vehId === u.v.id && same(s, u.g)) undo.push({ ...u, version: s.version });
-                    else if (s) changed++;
-                }
-            }
+            // What Undo may take back: the placements whose answer named their version. A spot
+            // someone changed since has another version by then, and the server refuses its delete.
+            const undo = made.filter((u) => u.version), skipped = made.length - undo.length;
             tab = 'plan'; paintTabs(); paintList();
             if (stopped) toast(stopped + '. ' + made.length + ' von ' + n + (n === 1 ? ' Gefährt' : ' Gefährten') + ' eingestellt' + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
             if (failed) toast(failed + (failed === 1 ? ' Gefährt konnte' : ' Gefährte konnten') + ' nicht gespeichert werden', 'error');
-            const done = made.length + (made.length === 1 ? ' Gefährt eingestellt' : ' Gefährte eingestellt');
+            const cannot = (k) => k + (k === 1 ? ' Gefährt konnte' : ' Gefährte konnten') + ' nicht zurückgenommen werden';
+            const done = made.length + (made.length === 1 ? ' Gefährt eingestellt' : ' Gefährte eingestellt')
+                + (!skipped ? '' : undo.length ? '. ' + skipped + ' davon ' + (skipped === 1 ? 'lässt' : 'lassen') + ' sich nicht zurücknehmen' : '. Zurücknehmen ist hier nicht möglich');
             if (undo.length) app.toastAction(done, 'Rückgängig', async () => {
-                // A spot someone changed since is refused by the server and stays; the others go.
-                let kept = changed;
+                let kept = skipped;
+                // Deletes without an answer: the server may have carried them out all the same.
+                const open = [];
                 for (const u of undo) {
-                    // The reload after the run failed: a later one may have brought the spot.
-                    const now = u.version ? null : vehOf(u.id);
-                    if (now && !(now.vehId === u.v.id && same(now, u.g))) { kept++; continue; }
-                    try { await delSpot(u.id, u.version || (now && now.version), u.v.id); } catch (err) { if (!err || err.status !== 404) kept++; }
+                    try { await delSpot(u.id, u.version, u.v.id); }
+                    catch (err) { if (!err || !err.status) open.push(u); else if (err.status !== 404) kept++; }
                 }
-                await refresh({ quiet: true });
-                if (alive && kept) toast(kept + (kept === 1 ? ' Gefährt konnte' : ' Gefährte konnten') + ' nicht zurückgenommen werden', 'error');
+                // The reload tells what became of those: a spot that is gone was taken back.
+                const now = await refresh({ quiet: true });
+                if (!alive) return;
+                if (now) kept += open.filter((u) => vehOf(u.id)).length;
+                if (kept) toast(cannot(kept), 'error');
+                if (!now && open.length) toast(open.length === 1 ? 'Bei 1 Gefährt ist offen, ob es zurückgenommen wurde – bitte im Plan prüfen' : 'Bei ' + open.length + ' Gefährten ist offen, ob sie zurückgenommen wurden – bitte im Plan prüfen', 'error');
             }, 9000);
-            else if (made.length) toast(done, 'success');
+            else if (made.length) toast(done, skipped ? '' : 'success');
         } finally { busyAll = false; }
     }
 
@@ -880,7 +882,9 @@ export function mountHallView(page, ctx) {
     document.addEventListener('visibilitychange', onVisible);
     const onOnline = () => refresh({ quiet: true });
     window.addEventListener('online', onOnline);
-    app.setCleanup(() => { alive = false; if (stopScan) stopScan(); ro.disconnect(); document.removeEventListener('keydown', onKey); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('online', onOnline); memo.set(hallId, { ...mem, sel, tab, overlay, pane: root.dataset.pane }); });
+    // A question of "Alle platzieren" still open is closed with the view, which answers it with no.
+    const closeAsk = () => { const c = asking && document.getElementById('confirm'); if (c && c.open) c.close(); };
+    app.setCleanup(() => { alive = false; closeAsk(); if (stopScan) stopScan(); ro.disconnect(); document.removeEventListener('keydown', onKey); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('online', onOnline); memo.set(hallId, { ...mem, sel, tab, overlay, pane: root.dataset.pane }); });
     memo.set(hallId, mem);
 
     // ---------- start ----------

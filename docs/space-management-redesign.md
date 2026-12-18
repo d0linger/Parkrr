@@ -819,3 +819,16 @@ Known limit, kept on purpose: the "space still free" check on the server covers 
 - **Editor.** Opening compares the revision of the draft answer with the plan and starts over on a mismatch (at most twice, then "Erneut versuchen"); reloading also takes current vehicle positions; restoring kept work warns when the valid layout changed as well.
 - **Navigation.** A hall page whose data arrives after the user has moved on is no longer mounted.
 - "Abstand" is disabled with a reason on a hall whose stored layout has an unexpected shape.
+
+### 10.12 Changes after the fifth review of the pull request (2026-12-18)
+
+- **Undo of "Alle platzieren"** deletes only placements whose answer this run received, on the condition of the version that answer named. A placement whose answer was lost is never deleted by Undo; the message asks to check the plan. A delete whose answer was lost is reported as taken back, not taken back or unknown, depending on what the reloaded plan shows.
+- Leaving the hall closes an open "Alle platzieren" question, and nothing is written for a hall that was left.
+- **Previous planner.** A layout conflict also cancels a save that was already scheduled.
+- **Editor.** A hall that was deleted in the meantime keeps the editor closed.
+- A delete precondition sent with an empty value is refused instead of ignored.
+
+Known limits, stated on the pull request:
+
+- Two numbered places whose names agree in their first 40 characters share one sign and one link. Place names are short labels; a separate id per place would be a change of the stored layout.
+- Undo of a placement does not notice that the same vehicle was taken off and put back on the same spot in between; the plan is the same in that case.
