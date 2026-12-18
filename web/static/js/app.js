@@ -9957,7 +9957,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         const want = query ? query.get('ansicht') : null;
         if (want === 'neu' || want === 'alt') setHallUi(want);
         if (query && query.get('grundriss') === '1' && canManage()) return hallEditorRoute(page, id);
-        if (hallUi() === 'neu') return hallViewRoute(page, id, query || new URLSearchParams());
+        // Ein Platz-Link (QR-Code, ?platz=) zeigt die neue Ansicht nur für diesen Aufruf:
+        // die gemerkte Wahl bleibt, wie sie ist. Ein ausdrückliches ?ansicht=alt geht vor.
+        const place = query ? query.get('platz') : null;
+        if (hallUi() === 'neu' || (place && want !== 'alt')) return hallViewRoute(page, id, query || new URLSearchParams());
         const [data] = await Promise.all([api.get('/halls/' + id + '/plan'), loadRouteModule(loadGeometry)]);
         // Zuletzt geoeffnete Halle: Vorbelegung, wenn "Im Plan platzieren" fragen muss.
         try { localStorage.setItem('parkrr-last-hall', String(id)); } catch (e) { /* storage blocked */ }
@@ -10698,10 +10701,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             // vor dem Griff: ihr pointerup wird gleich verschluckt, sonst zöge die nächste
             // Bewegung die alte Ecke weiter und das Loslassen speicherte sie.
             if (nodeDrag || opDrag || zoneDrag || zoneDraw) {
+                // Hat ein Speichern den halb gezogenen Stand schon geschrieben (oder schreibt
+                // ihn gerade), muss der zurückgestellte Stand hinterher: sonst zeigte der Plan
+                // „Gespeichert“, und nach dem Neuladen stünde die verworfene Änderung da.
+                const d = nodeDrag || opDrag || zoneDrag, resave = !!(d && d.moved && d.saved);
                 if (nodeDrag && nodeDrag.moved) { const n = P.walls.nodes[nodeDrag.ni]; if (n) { n.x = nodeDrag.ox; n.y = nodeDrag.oy; } _encKey = null; }
                 if (opDrag && opDrag.moved) { const o = ((P.walls.edges[opDrag.ei] || {}).ops || [])[opDrag.oi]; if (o) { o.c = opDrag.c0; o.w = opDrag.w0; } }
                 if (zoneDrag && zoneDrag.moved) { const b = P.excl.find((x) => x.id === zoneDrag.id); if (b) Object.assign(b, zoneDrag.o0); }
                 nodeDrag = null; opDrag = null; zoneDrag = null; zoneDraw = null; P.guide = null;
+                if (resave) markDirty();
                 draw();
             }
         }
@@ -11193,6 +11201,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             P.spots.forEach((s) => { s.x += dx; s.y += dy; dirtySpot(s); });
             P.floor = P.floor.map(([x, y]) => [round2(x + dx), round2(y + dy)]);
             if (P.plan) { P.plan.x += dx; P.plan.y += dy; }
+            // A drag in progress remembers where it started (for resize/rotate and for the
+            // rollback in cancelPointerWork): keep those values in the shifted frame too.
+            if (nodeDrag) { nodeDrag.ox = round2(nodeDrag.ox + dx); nodeDrag.oy = round2(nodeDrag.oy + dy); }
+            if (zoneDrag) { zoneDrag.o0.x += dx; zoneDrag.o0.y += dy; if (zoneDrag.mode === 'rotate') { zoneDrag.cx += dx; zoneDrag.cy += dy; } }
         }
         // Grow the canvas by l/t/r/b metres, keeping content visually anchored (scroll comp).
         // The scale is a fixed base now, so growth simply extends the plane (no rescale).
@@ -11781,6 +11793,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         }
         async function saveGeomOnce(silent) {
             P.dirty = false; renderToolbar(); // optimistic; a change during the save re-flags it
+            // This save reads the live geometry, mid-drag included: a rollback of that drag
+            // (cancelPointerWork) must then be saved again.
+            const liveDrag = nodeDrag || opDrag || zoneDrag; if (liveDrag) liveDrag.saved = true;
             spotErr = null;
             let wrote = false;
             try {

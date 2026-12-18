@@ -26,10 +26,10 @@ func TestPlaceNameFor(t *testing.T) {
 	overlap := []byte(`{"excl":[
 		{"kind":"stell","name":"B2","x":0,"y":0,"w":6,"h":3},
 		{"kind":"stell","name":"A2","x":3,"y":0,"w":6,"h":3}]}`)
-	if got := placeNameFor(overlap, []byte(`{"x":3,"y":0.5,"w":2,"h":2}`)); got != "B2" {
+	if got := placeNameFor(overlap, []byte(`{"x":3,"y":0.5,"w":2,"h":2}`), nil, nil, ""); got != "B2" {
 		t.Errorf("place in an overlap: %q, want B2 (first in the layout)", got)
 	}
-	if got := placeNameFor(overlap, []byte(`{"x":7,"y":0.5,"w":1,"h":2}`)); got != "A2" {
+	if got := placeNameFor(overlap, []byte(`{"x":7,"y":0.5,"w":1,"h":2}`), nil, nil, ""); got != "A2" {
 		t.Errorf("place outside the overlap: %q, want A2", got)
 	}
 	cases := map[string]string{
@@ -38,15 +38,32 @@ func TestPlaceNameFor(t *testing.T) {
 		`{"x":11,"y":2,"w":4,"h":2}`:   "A2",
 		`{"x":15,"y":0,"w":2,"h":2}`:   "",
 		`{"x":21,"y":0.5,"w":4,"h":2}`: "",
-		`{"x":1}`:                      "",
 	}
 	for spot, want := range cases {
-		if got := placeNameFor(hall, []byte(spot)); got != want {
+		if got := placeNameFor(hall, []byte(spot), nil, nil, ""); got != want {
 			t.Errorf("place of %s: %q, want %q", spot, got, want)
 		}
 	}
-	if placeNameFor([]byte(`{}`), []byte(`{"x":0,"y":0,"w":1,"h":1}`)) != "" {
+	if placeNameFor([]byte(`{}`), []byte(`{"x":0,"y":0,"w":1,"h":1}`), nil, nil, "") != "" {
 		t.Error("a hall without places must not name one")
+	}
+	// A spot geometry without a size is drawn with the vehicle's measures (parseHall
+	// in plan-core.js); the place is the one under the center of that footprint.
+	l, wd, far := 4.0, 2.0, 40.0
+	if got := placeNameFor(hall, []byte(`{"x":1,"y":1}`), &l, &wd, ""); got != "A10" {
+		t.Errorf("spot without a size, vehicle 4 x 2 m: %q, want A10 (center 3/2)", got)
+	}
+	if got := placeNameFor(hall, []byte(`{"x":1,"y":1}`), &far, &wd, ""); got != "" {
+		t.Errorf("spot without a size, vehicle 40 x 2 m: %q, want none (center 21/2)", got)
+	}
+	// One entry the server cannot read does not cost the places next to it.
+	mixed := []byte(`{"excl":[
+		{"kind":"wall","x":"links","y":0,"w":1,"h":1},
+		{"kind":"stell","name":"A1","x":0,"y":0,"w":6,"h":3},
+		"kein Objekt",
+		{"kind":"stell","name":"A2","x":10,"y":0,"w":"breit","h":3}]}`)
+	if got := hallPlaces(mixed); len(got) != 1 || got[0].Name != "A1" {
+		t.Errorf("places next to an unreadable entry: %+v, want only A1", got)
 	}
 	for _, c := range [][2]string{{"A2", "A10"}, {"A9", "B1"}, {"7", "12"}, {"a1", "A2"}} {
 		if !naturalLess(c[0], c[1]) || naturalLess(c[1], c[0]) {
@@ -86,6 +103,12 @@ func TestHallPlaceLabels(t *testing.T) {
 	}
 	if one := w.Body.String(); !strings.Contains(one, "Platz B2") || strings.Contains(one, "Platz B1") {
 		t.Fatal("the single sign is not the one for B2")
+	}
+	// The QR names the place but no view: scanning a sign must not change the view
+	// the browser has stored.
+	r := httptest.NewRequest(http.MethodGet, "http://parkrr.test/api/halls/x/place-labels", nil)
+	if got, want := h.placeLink(r, hall, "B 2"), "/#/hall/"+strconv.FormatInt(hall, 10)+"?platz=B+2"; !strings.HasSuffix(got, want) || strings.Contains(got, "ansicht") {
+		t.Errorf("place link %q, want it to end in %q without a view", got, want)
 	}
 	if c := get(hall, "?platz=Z9").Code; c != http.StatusNotFound {
 		t.Fatalf("unknown place: %d, want 404", c)

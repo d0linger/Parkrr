@@ -185,11 +185,6 @@ export function layoutOut(m) {
     out.v = 2;
     return out;
 }
-// The stored geometry with only settings changed: everything else goes back exactly as
-// it came, fields this view does not know included.
-export function layoutWithSettings(m, patch) {
-    return { ...m.raw, settings: { ...obj(m.raw.settings), ...patch } };
-}
 
 // GET /halls/{id}/plan -> full model (layout + placements).
 export function parseHall(data, { catFoot } = {}) {

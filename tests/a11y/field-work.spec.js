@@ -338,8 +338,14 @@ test('Planer: ein Übergabeprotokoll geht nicht mehr auf, wenn die Auswahl gewec
   await blocks.nth(0).click();
   // Der Knopf ist beschäftigt, solange das Öffnen läuft. Den Knopf selbst festhalten:
   // mit dem Aufheben der Auswahl verschwindet er aus der Seite, sein Zustand bleibt lesbar.
-  const first = await page.getByRole('button', { name: 'Übergabeprotokoll' }).elementHandle();
-  await first.click();
+  // Der Planer zeichnet nach der Auswahl noch einmal; ein Knopf von davor ist dann nicht
+  // mehr in der Seite. Ein Klick auf so einen Knopf scheitert, ohne etwas auszulösen,
+  // also wird mit dem Knopf von jetzt wiederholt.
+  let first;
+  await expect(async () => {
+    first = await page.getByRole('button', { name: 'Übergabeprotokoll' }).elementHandle({ timeout: 2000 });
+    await first.click({ timeout: 2000 });
+  }).toPass({ timeout: 15000 });
   await expect.poll(() => asked).toBe(1);
   expect(await first.getAttribute('aria-busy')).toBe('true');
   await page.keyboard.press('Escape'); // Auswahl aufheben; die Seite wird dabei nicht neu aufgebaut

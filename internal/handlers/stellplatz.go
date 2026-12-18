@@ -338,11 +338,140 @@ func (h *Handler) UpdateHall(w http.ResponseWriter, r *http.Request) {
 		SortOrder   int    `json:"sort_order"`
 		FloorPlanOf string `json:"floor_plan"`
 	}
+	// A layout save cannot change the name. The name read as "before" may be older
+	// than the row lock (a rename that committed while this write waited), and the
+	// trail must not put that rename down to this save.
+	if req.Rev != nil {
+		prevName = newName
+	}
 	changes := diffFields(
 		hallAudit{Name: prevName, SortOrder: prevSort, FloorPlanOf: blobState(prevGeom)},
 		hallAudit{Name: newName, SortOrder: req.SortOrder, FloorPlanOf: blobState(geom)})
 	h.auditChange(r, "update", "hall", id, "updated hall "+newName, changes)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "rev": newRev})
+}
+
+// hallSettingsPatch holds the hall settings the "Abstand" dialog of the
+// Hallenansicht writes. A key that is absent stays as stored.
+type hallSettingsPatch struct {
+	Buffer  *bool    `json:"buffer,omitempty"`
+	BufferM *float64 `json:"bufferM,omitempty"`
+}
+
+// UnmarshalJSON reads the two keys and passes over any other setting: a client
+// that sends the whole settings object still changes only these.
+func (p *hallSettingsPatch) UnmarshalJSON(b []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	*p = hallSettingsPatch{}
+	if v, ok := raw["buffer"]; ok {
+		if err := json.Unmarshal(v, &p.Buffer); err != nil {
+			return err
+		}
+	}
+	if v, ok := raw["bufferM"]; ok {
+		if err := json.Unmarshal(v, &p.BufferM); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// UpdateHallSettings merges those settings into geometry.settings:
+// PUT /api/halls/{id}/settings. Everything else in the stored geometry stays as it
+// is, in particular geometry.park, which the classic planner rewrites without a
+// new revision (SetHallParkArea): a full layout save from a plan loaded before
+// that would put the older value back. Same revision check and answer as the
+// layout save (UpdateHall), and it advances rev like one.
+func (h *Handler) UpdateHallSettings(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	var req struct {
+		Settings hallSettingsPatch `json:"settings"`
+		Rev      *int              `json:"rev"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.Rev == nil {
+		writeError(w, http.StatusBadRequest, "rev is required")
+		return
+	}
+	if req.Settings.Buffer == nil && req.Settings.BufferM == nil {
+		writeError(w, http.StatusBadRequest, "settings is empty")
+		return
+	}
+	if m := req.Settings.BufferM; m != nil && (math.IsNaN(*m) || *m < 0 || *m > 5) {
+		writeError(w, http.StatusBadRequest, "bufferM must be between 0 and 5")
+		return
+	}
+	patch, err := json.Marshal(req.Settings)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not update hall")
+		return
+	}
+	ctx := r.Context()
+	tx, err := h.Pool.Begin(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not update hall")
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var rev int
+	var name string
+	var isObject bool
+	var prevSettings []byte
+	err = tx.QueryRow(ctx,
+		`SELECT rev, name, jsonb_typeof(geometry) = 'object',
+		        CASE WHEN jsonb_typeof(geometry->'settings') = 'object' THEN geometry->'settings' ELSE '{}'::jsonb END
+		   FROM halls WHERE id=$1 FOR UPDATE`, id).Scan(&rev, &name, &isObject, &prevSettings)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "hall not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "could not update hall")
+		return
+	}
+	if rev != *req.Rev {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "the hall layout was changed in the meantime", "rev": rev})
+		return
+	}
+	if !isObject {
+		writeError(w, http.StatusBadRequest, "the hall has no layout to carry settings")
+		return
+	}
+	var newSettings []byte
+	if err := tx.QueryRow(ctx,
+		`UPDATE halls SET geometry = jsonb_set(geometry, '{settings}', $1::jsonb || $2::jsonb),
+		        rev=rev+1, updated_at=now()
+		  WHERE id=$3 RETURNING geometry->'settings'`, prevSettings, patch, id).Scan(&newSettings); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not update hall")
+		return
+	}
+	// Only the two keys of the dialog go into the trail, before and after.
+	var before, after map[string]any
+	_ = json.Unmarshal(prevSettings, &before)
+	_ = json.Unmarshal(newSettings, &after)
+	pick := func(m map[string]any) map[string]any {
+		return map[string]any{"buffer": m["buffer"], "buffer_m": m["bufferM"]}
+	}
+	if err := h.auditChangeTx(ctx, tx, r, "update", "hall", id, "updated spacing of hall "+name,
+		diffFields(pick(before), pick(after))); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not update hall")
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not update hall")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "rev": rev + 1})
 }
 
 // RenameHall changes only a hall's name (editor). The floor plan is not part of

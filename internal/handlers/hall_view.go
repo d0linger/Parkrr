@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"math"
@@ -115,7 +116,7 @@ func (h *Handler) PlaceVehicle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if spotID != nil {
-		writeError(w, http.StatusConflict, "this vehicle already stands on a spot")
+		writeConflict(w, "already_placed", "this vehicle already stands on a spot")
 		return
 	}
 	if taken, err := footprintOccupied(ctx, tx, hallID, 0, spotFootprintOf(geom, length, width, typ)); err != nil {
@@ -190,7 +191,64 @@ type moveRequest struct {
 	Geometry json.RawMessage `json:"geometry"`
 	// Expect, when present, makes the move conditional on the spot's stored geometry.
 	Expect *spotExpect `json:"expect"`
+	// ExpectVersion, when present, makes the move conditional on the spot's last
+	// write: the "version" a move answered with. Unlike Expect it also notices a
+	// spot that was moved away and back to the same coordinates.
+	ExpectVersion *time.Time `json:"expect_version"`
 }
+
+// errSpotGone: the spot vanished, or stands in another hall, between reading its
+// hall and locking it.
+var errSpotGone = errors.New("spot gone")
+
+// lockSpotInHalls takes the locks of a move in the order every writer uses: the
+// hall rows first (two of them in id order for a move into another hall), then
+// the spot. Deleting a hall locks the hall and then, through the cascade, its
+// spots; taking the spot first could deadlock with that. toHall <= 0 means the
+// spot's own hall. The spot's hall is read without a lock to know which hall to
+// lock, and checked again once the spot is locked.
+func lockSpotInHalls(ctx context.Context, tx pgx.Tx, spotID, toHall int64) (fromHall, target int64, label string, geometry []byte, version time.Time, err error) {
+	if err = tx.QueryRow(ctx, `SELECT hall_id FROM spots WHERE id=$1`, spotID).Scan(&fromHall); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			err = errSpotGone
+		}
+		return
+	}
+	target = toHall
+	if target <= 0 {
+		target = fromHall
+	}
+	halls := []int64{fromHall}
+	if target < fromHall {
+		halls = []int64{target, fromHall}
+	} else if target > fromHall {
+		halls = []int64{fromHall, target}
+	}
+	for _, hallID := range halls {
+		var found bool
+		if found, err = lockHallPlacements(ctx, tx, hallID); err != nil {
+			return
+		}
+		if !found {
+			// Without its hall the spot is gone as well (cascade).
+			err = errHallGone
+			if hallID == fromHall {
+				err = errSpotGone
+			}
+			return
+		}
+	}
+	var hallNow int64
+	err = tx.QueryRow(ctx, `SELECT hall_id, label, geometry, updated_at FROM spots WHERE id=$1 FOR UPDATE`, spotID).
+		Scan(&hallNow, &label, &geometry, &version)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && hallNow != fromHall) {
+		err = errSpotGone
+	}
+	return
+}
+
+// errHallGone: the target hall of a move does not exist.
+var errHallGone = errors.New("hall gone")
 
 // MoveSpot changes where a placement stands: POST /api/spots/{id}/move.
 //
@@ -222,30 +280,21 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var fromHall int64
-	var label string
-	var prevGeom []byte
-	if err := tx.QueryRow(ctx, `SELECT hall_id, label, geometry FROM spots WHERE id=$1 FOR UPDATE`, spotID).Scan(&fromHall, &label, &prevGeom); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "spot not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "could not move spot")
+	fromHall, toHall, label, prevGeom, prevVersion, err := lockSpotInHalls(ctx, tx, spotID, req.HallID)
+	switch {
+	case errors.Is(err, errSpotGone):
+		writeError(w, http.StatusNotFound, "spot not found")
 		return
-	}
-	if req.Expect != nil && !req.Expect.matches(prevGeom) {
-		writeConflict(w, "changed", "the spot was moved again in the meantime")
-		return
-	}
-	toHall := req.HallID
-	if toHall <= 0 {
-		toHall = fromHall
-	}
-	if found, err := lockHallPlacements(ctx, tx, toHall); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not move spot")
-		return
-	} else if !found {
+	case errors.Is(err, errHallGone):
 		writeError(w, http.StatusNotFound, "hall not found")
+		return
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "could not move spot")
+		return
+	}
+	if (req.Expect != nil && !req.Expect.matches(prevGeom)) ||
+		(req.ExpectVersion != nil && !req.ExpectVersion.Equal(prevVersion)) {
+		writeConflict(w, "changed", "the spot was moved again in the meantime")
 		return
 	}
 	// The vehicle on the spot: its size stands in for a geometry without one, and
@@ -271,9 +320,13 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resultID := spotID
+	// version names this write of the spot: updated_at, which every write of a
+	// spot's geometry sets (this one, UpdateSpot, BatchUpdateSpotGeometry, and the
+	// insert of a new spot).
+	var version time.Time
 	var changes map[string]any
 	if toHall == fromHall {
-		if _, err := tx.Exec(ctx, `UPDATE spots SET geometry=$1, updated_at=now() WHERE id=$2`, geom, spotID); err != nil {
+		if err := tx.QueryRow(ctx, `UPDATE spots SET geometry=$1, updated_at=now() WHERE id=$2 RETURNING updated_at`, geom, spotID).Scan(&version); err != nil {
 			writeError(w, http.StatusInternalServerError, "could not move spot")
 			return
 		}
@@ -287,7 +340,7 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		err = tx.QueryRow(ctx,
-			`INSERT INTO spots (hall_id, label, geometry) VALUES ($1,$2,$3) RETURNING id`, toHall, newLabel, geom).Scan(&resultID)
+			`INSERT INTO spots (hall_id, label, geometry) VALUES ($1,$2,$3) RETURNING id, updated_at`, toHall, newLabel, geom).Scan(&resultID, &version)
 		if err != nil {
 			switch {
 			case isForeignKeyViolation(err):
@@ -322,7 +375,7 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not move spot")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": resultID, "hall_id": toHall})
+	writeJSON(w, http.StatusOK, map[string]any{"id": resultID, "hall_id": toHall, "version": version})
 }
 
 // --- layout draft ---
@@ -383,8 +436,10 @@ type draftRequest struct {
 	// Take: replace a draft another user holds. Without it that draft is kept and
 	// the request answered with 409.
 	Take bool `json:"take"`
-	// SeenAt goes with Take: the "at" of the foreign draft the user was shown when
-	// they confirmed the takeover. A draft saved after that is not replaced.
+	// SeenAt is the draft this tab knows: the "at" it last loaded or got back from
+	// its own last save, absent when it knows of no stored draft. A write is refused
+	// when the stored draft is another one by now: saved from a second tab,
+	// discarded, applied, or (with Take) changed after the takeover was confirmed.
 	SeenAt *time.Time `json:"seen_at"`
 }
 
@@ -401,20 +456,50 @@ func (d storedDraft) foreignTo(actorID int64) bool {
 	return d.Has && d.By != nil && *d.By != actorID
 }
 
+// seenAs reports whether seen names the stored draft: its timestamp, or nothing
+// when there is no draft.
+func (d storedDraft) seenAs(seen *time.Time) bool {
+	if !d.Has || d.At == nil {
+		return seen == nil
+	}
+	return seen != nil && d.At.Equal(*seen)
+}
+
+// refuses answers the 409 of a draft write that must not go through and reports
+// true: draft_foreign when another user holds the draft and the request does not
+// take it over, draft_changed when the stored draft is not the one the tab knows.
+func (d storedDraft) refuses(w http.ResponseWriter, actorID int64, take bool, seen *time.Time) bool {
+	if d.foreignTo(actorID) && !take {
+		writeDraftConflict(w, "draft_foreign", "another user holds the draft of this hall", d)
+		return true
+	}
+	if !d.seenAs(seen) {
+		writeDraftConflict(w, "draft_changed", "the draft was changed in the meantime", d)
+		return true
+	}
+	return false
+}
+
 // writeDraftConflict answers 409 and names the draft that stands in the way, so
 // the editor can show whose it is and offer the takeover of exactly that one.
+// "at" is null when no draft is stored any more.
 func writeDraftConflict(w http.ResponseWriter, code, msg string, d storedDraft) {
-	body := map[string]any{"error": msg, "code": code, "by_name": d.ByName}
-	if d.At != nil {
-		body["at"] = *d.At
+	body := map[string]any{"error": msg, "code": code, "by_name": "", "at": nil}
+	if d.Has {
+		body["by_name"] = d.ByName
+		if d.At != nil {
+			body["at"] = *d.At
+		}
 	}
 	writeJSON(w, http.StatusConflict, body)
 }
 
 // SaveHallDraft stores the editor's working copy: PUT /api/halls/{id}/draft.
 // It never touches the live geometry. The draft belongs to whoever started it;
-// another user gets 409 and the holder's name unless they explicitly take over,
-// and a takeover replaces only the draft that user was shown.
+// another user gets 409 and the holder's name unless they explicitly take over.
+// Every save names the draft its tab knows (seen_at) and replaces only that one:
+// a second tab of the same user, or a takeover confirmed for a draft that was
+// changed or discarded since, gets 409 instead of overwriting.
 func (h *Handler) SaveHallDraft(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
@@ -451,14 +536,7 @@ func (h *Handler) SaveHallDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	foreign := cur.foreignTo(actorID)
-	if foreign && !req.Take {
-		writeDraftConflict(w, "draft_foreign", "another user holds the draft of this hall", cur)
-		return
-	}
-	// The takeover was confirmed for one particular draft. If its holder saved
-	// again since, or yet another user holds it now, the confirmation is stale.
-	if foreign && (req.SeenAt == nil || cur.At == nil || !cur.At.Equal(*req.SeenAt)) {
-		writeDraftConflict(w, "draft_changed", "the draft was changed after the takeover was confirmed", cur)
+	if cur.refuses(w, actorID, req.Take, req.SeenAt) {
 		return
 	}
 	// base_rev names the live layout the editor had loaded when it wrote this. An
@@ -491,13 +569,23 @@ func (h *Handler) SaveHallDraft(w http.ResponseWriter, r *http.Request) {
 }
 
 // DiscardHallDraft throws the draft away: DELETE /api/halls/{id}/draft.
-// Only the holder's own draft: one that another user took over in the meantime
+// Only the holder's own draft, and only the one the tab knows (?seen_at=): one
+// that another user took over, or that a second tab saved again in the meantime,
 // stays, and the request is answered with 409.
 func (h *Handler) DiscardHallDraft(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
+	}
+	var seenAt *time.Time
+	if v := r.URL.Query().Get("seen_at"); v != "" {
+		t, err := time.Parse(time.RFC3339Nano, v)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "seen_at is not a timestamp")
+			return
+		}
+		seenAt = &t
 	}
 	actorID, _ := actorFrom(r)
 	ctx := r.Context()
@@ -518,8 +606,7 @@ func (h *Handler) DiscardHallDraft(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not discard draft")
 		return
 	}
-	if cur.foreignTo(actorID) {
-		writeDraftConflict(w, "draft_foreign", "another user holds the draft of this hall", cur)
+	if cur.refuses(w, actorID, false, seenAt) {
 		return
 	}
 	if cur.Has {
@@ -548,13 +635,15 @@ type applyDraftRequest struct {
 	// that "Übernehmen" publishes exactly what was checked on screen.
 	Geometry json.RawMessage `json:"geometry"`
 	Rev      int             `json:"rev"`
+	// SeenAt as in draftRequest: absent when the tab knows of no stored draft.
+	SeenAt *time.Time `json:"seen_at"`
 }
 
 // ApplyHallDraft publishes the draft as the live layout: POST /api/halls/{id}/draft/apply.
 // rev must be the live revision the editor last saw; otherwise the layout changed
 // in the meantime and the request is answered with 409 and the current revision.
-// A stored draft that another user holds by now is neither published over nor
-// cleared: 409 as well.
+// A stored draft that another user holds by now, or that is not the one this tab
+// knows (seen_at), is neither published over nor cleared: 409 as well.
 func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
@@ -596,8 +685,7 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not apply draft")
 		return
 	}
-	if cur.foreignTo(actorID) {
-		writeDraftConflict(w, "draft_foreign", "another user holds the draft of this hall", cur)
+	if cur.refuses(w, actorID, false, req.SeenAt) {
 		return
 	}
 	if rev != req.Rev {

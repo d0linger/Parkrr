@@ -27,10 +27,18 @@ type hallPlace struct {
 
 // hallPlaces reads the named places out of a hall geometry, in the order of the
 // layout. Anything it does not understand is skipped: the geometry belongs to the
-// frontend.
+// frontend. Each entry is decoded on its own, so one it cannot read (a wall with
+// a text where a number belongs) does not take the places next to it along.
 func hallPlaces(geometry []byte) []hallPlace {
 	var g struct {
-		Excl []struct {
+		Excl []json.RawMessage `json:"excl"`
+	}
+	if json.Unmarshal(geometry, &g) != nil {
+		return nil
+	}
+	var out []hallPlace
+	for _, raw := range g.Excl {
+		var e struct {
 			Kind string  `json:"kind"`
 			Name string  `json:"name"`
 			X    float64 `json:"x"`
@@ -38,13 +46,10 @@ func hallPlaces(geometry []byte) []hallPlace {
 			W    float64 `json:"w"`
 			H    float64 `json:"h"`
 			Rot  float64 `json:"rot"`
-		} `json:"excl"`
-	}
-	if json.Unmarshal(geometry, &g) != nil {
-		return nil
-	}
-	var out []hallPlace
-	for _, e := range g.Excl {
+		}
+		if json.Unmarshal(raw, &e) != nil {
+			continue
+		}
 		name := strings.TrimSpace(e.Name)
 		if e.Kind != "stell" || name == "" || e.W <= 0 || e.H <= 0 {
 			continue
@@ -74,24 +79,21 @@ func (p hallPlace) contains(x, y float64) bool {
 }
 
 // placeNameFor is the name of the place a spot stands on, or "" when the hall has
-// no places or the spot stands outside all of them.
-func placeNameFor(hallGeometry, spotGeometry []byte) string {
-	return placeNameIn(hallPlaces(hallGeometry), spotGeometry)
+// no places or the spot stands outside all of them. length, width and typ are
+// those of the vehicle on the spot: the plan draws a spot geometry without a size
+// with them, and the place is the one under the center of what the plan draws.
+func placeNameFor(hallGeometry, spotGeometry []byte, length, width *float64, typ string) string {
+	return placeNameIn(hallPlaces(hallGeometry), spotGeometry, length, width, typ)
 }
 
 // placeNameIn is placeNameFor for places already read (in layout order), so a
 // sheet with many vehicles parses the hall once.
-func placeNameIn(places []hallPlace, spotGeometry []byte) string {
+func placeNameIn(places []hallPlace, spotGeometry []byte, length, width *float64, typ string) string {
 	if len(places) == 0 {
 		return ""
 	}
-	var s struct {
-		X, Y, W, H *float64
-	}
-	if json.Unmarshal(spotGeometry, &s) != nil || s.X == nil || s.Y == nil || s.W == nil || s.H == nil {
-		return ""
-	}
-	cx, cy := *s.X+*s.W/2, *s.Y+*s.H/2
+	f := spotFootprintOf(spotGeometry, length, width, typ)
+	cx, cy := f.X+f.W/2, f.Y+f.H/2
 	for _, p := range places {
 		if p.contains(cx, cy) {
 			return p.Name
@@ -130,6 +132,8 @@ func naturalLess(a, b string) bool {
 }
 
 // placeLink is the address a place sign's QR opens: the hall with that place shown.
+// It names no view: a link with "platz" opens the Hallenansicht for that one
+// visit, and scanning a sign does not change the view the browser has stored.
 func (h *Handler) placeLink(r *http.Request, hallID int64, name string) string {
 	base := strings.TrimRight(h.PublicBaseURL, "/")
 	if base == "" {
@@ -139,7 +143,7 @@ func (h *Handler) placeLink(r *http.Request, hallID int64, name string) string {
 		}
 		base = scheme + "://" + r.Host
 	}
-	return base + "/#/hall/" + strconv.FormatInt(hallID, 10) + "?ansicht=neu&platz=" + url.QueryEscape(name)
+	return base + "/#/hall/" + strconv.FormatInt(hallID, 10) + "?platz=" + url.QueryEscape(name)
 }
 
 func fmtMetres(v float64) string {

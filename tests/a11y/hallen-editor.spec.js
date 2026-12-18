@@ -13,39 +13,66 @@ function world({ draft = null, rev = 3 } = {}) {
       geometry: { Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 3, load: 5,
         excl: [{ kind: 'stell', x: 1, y: 8, w: 3, h: 3.5, rot: 0, label: 'Stellplatz', zid: 'za1', name: 'A1' }] } },
     spots: [{ id: 11, hall_id: 1, label: 'Demo Hobby #1', geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' }, vehicle_id: 1, vehicle_label: 'Demo Hobby', vehicle_type: 'Wohnwagen', person_id: 1, person_name: 'Demo Person', length_m: 6, width_m: 2.2 }],
-    draft, drafts: [], applied: [], deleted: 0, applyStatus: 200,
+    // draft: der gespeicherte Entwurf, wie ihn der Server hält. Ohne eigene Antwort
+    // verhält sich der Entwurf wie am Server: Speichern legt ihn ab, Verwerfen und
+    // Übernehmen räumen ihn weg, und jeder Schreibzugriff muss mit seen_at den Stand
+    // nennen, den dieses Fenster zuletzt gesehen hat (sonst 409 draft_changed).
+    draft, drafts: [], applied: [], deleted: 0, dels: [], gets: 0, applyStatus: 200,
     // log: Reihenfolge, in der Schreibzugriffe ankommen und beantwortet werden.
-    // hold*: hält eine Antwort zurück; put/del/apply: eigene Antwort [Status, Körper].
-    log: [], holdGet: null, holdPut: null, put: null, del: null, apply: null,
+    // hold*: hält eine Antwort zurück; get/put/del/apply: eigene Antwort [Status, Körper].
+    log: [], holdGet: null, holdPut: null, holdDel: null, holdApply: null, get: null, put: null, del: null, apply: null,
   };
   const json = (route, status, body) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+  const storedAt = () => (w.draft && w.draft.geometry ? w.draft.draft.at : null);
+  const refuse = (code) => [409, { error: code, code, by_name: w.draft ? w.draft.draft.by_name : '', at: storedAt() }];
+  // Die Prüfung des Servers vor jedem Schreibzugriff: fremder Halter, dann der Stand.
+  const check = (seen, take) => (w.draft && w.draft.draft.by_id !== 1 && !take ? refuse('draft_foreign') : (seen || null) !== storedAt() ? refuse('draft_changed') : null);
   w.overrides = {
     '/garages/1/halls': [{ id: 1, garage_id: 1, name: 'Halle Nord', sort_order: 0, rev }],
     '/halls/1/plan': (route) => json(route, 200, { hall: w.hall, garage_name: 'Demo-Garage', spots: w.spots }),
     '/vehicles/unassigned': [], '/planner-icons': [],
     '/halls/1/draft': async (route) => {
       const m = route.request().method();
-      if (m === 'GET') { if (w.holdGet) await w.holdGet; return json(route, 200, w.draft ? w.draft : { geometry: null, rev }); }
+      if (m === 'GET') {
+        if (w.holdGet) await w.holdGet;
+        const r = (w.get && w.get(++w.gets)) || [200, w.draft ? w.draft : { geometry: null, rev }];
+        return json(route, r[0], r[1]);
+      }
       if (m === 'PUT') {
         const b = route.request().postDataJSON(); w.drafts.push(b); w.log.push('put');
         const n = w.drafts.length, wait = w.holdPut && w.holdPut(b, n);
         if (wait) await wait;
-        const r = (w.put && w.put(b, n)) || [200, { status: 'ok', at: '2026-12-18T10:00:00Z' }];
+        let r = (w.put && w.put(b, n)) || check(b.seen_at, b.take);
+        if (!r) {
+          const at = '2026-12-18T10:00:' + String(n).padStart(2, '0') + 'Z';
+          w.draft = { geometry: b.geometry, draft: { by_id: 1, by_name: 'Demo', at, base_rev: b.base_rev }, rev };
+          r = [200, { status: 'ok', at }];
+        }
         w.log.push('put ' + r[0]);
         return json(route, r[0], r[1]);
       }
-      w.deleted++; w.log.push('delete');
-      const r = (w.del && w.del(w.deleted)) || [200, { status: 'ok' }];
+      const seen = new URL(route.request().url()).searchParams.get('seen_at');
+      w.deleted++; w.dels.push(seen); w.log.push('delete');
+      if (w.holdDel) await w.holdDel;
+      let r = (w.del && w.del(w.deleted)) || check(seen, false);
+      if (!r) { w.draft = null; r = [200, { status: 'ok' }]; }
       return json(route, r[0], r[1]);
     },
-    '/halls/1/draft/apply': (route) => {
-      w.applied.push(route.request().postDataJSON()); w.log.push('apply');
-      const r = (w.apply && w.apply(w.applied.length)) || (w.applyStatus === 200 ? [200, { status: 'ok', rev: rev + 1 }] : [409, { error: 'the hall layout was changed in the meantime', rev: rev + 1 }]);
+    '/halls/1/draft/apply': async (route) => {
+      const b = route.request().postDataJSON();
+      w.applied.push(b); w.log.push('apply');
+      if (w.holdApply) await w.holdApply;
+      let r = (w.apply && w.apply(w.applied.length))
+        || (w.applyStatus === 200 ? null : [409, { error: 'the hall layout was changed in the meantime', rev: rev + 1 }])
+        || check(b.seen_at, false);
+      if (!r) { w.draft = null; w.hall = { ...w.hall, rev: w.hall.rev + 1, geometry: b.geometry }; r = [200, { status: 'ok', rev: w.hall.rev }]; }
       return json(route, r[0], r[1]);
     },
   };
   return w;
 }
+// Ein anderer Benutzer hält jetzt den Entwurf (mit dem bisherigen Inhalt).
+const heldBy = (w, id, name, at) => { w.draft = { geometry: (w.draft || w.hall).geometry, draft: { by_id: id, by_name: name, at, base_rev: 3 }, rev: 3 }; };
 async function open(page, w, { width = 1440, role = 'admin' } = {}) {
   await page.setViewportSize({ width, height: 900 });
   const requests = await mockUI(page, { role, overrides: w.overrides });
@@ -112,6 +139,8 @@ test('a change goes to the draft only; apply sends the checked layout with the l
   await expect.poll(() => w.applied.length).toBe(1);
   expect(w.applied[0].rev).toBe(3);
   expect(w.applied[0].geometry.excl).toHaveLength(2);
+  // Übernehmen nennt den Entwurf, den dieses Fenster zuletzt gespeichert hat.
+  expect(w.applied[0].seen_at).toBe('2026-12-18T10:00:0' + w.drafts.length + 'Z');
   await expect(page.locator('.hv')).toBeVisible();
 });
 
@@ -191,8 +220,9 @@ test('apply names what breaks: a vehicle inside a new blocked area, and a stale 
   await expect(dlg.locator('.he-rv.warn')).toContainText('Demo Hobby');
   // Gleich nach der Änderung, noch vor dem automatischen Speichern.
   await dlg.locator('.he-apply-ok').click();
-  await expect(dlg.locator('[role="alert"]')).toContainText('inzwischen von jemand anderem geändert');
-  // „Dein Entwurf ist gespeichert“ stimmt: Der Stand ging vor dem Übernehmen an den Server.
+  await expect(dlg.locator('[role="alert"]')).toContainText('inzwischen geändert, deshalb wurde nichts übernommen');
+  // „Dein Entwurf ist gespeichert“ stimmt: Der Stand ging vor dem Übernehmen an den Server
+  // und liegt dort noch (der Editor fragt nach, bevor er es sagt).
   await expect(dlg.locator('[role="alert"]')).toContainText('Dein Entwurf ist gespeichert');
   expect(w.log).toEqual(['put', 'put 200', 'apply']);
   expect(kinds(w.drafts[0])).toEqual(['stell', 'maint']);
@@ -257,10 +287,12 @@ test('a failed discard keeps the pending change and keeps saving', async ({ page
   await page.locator('.he-discard').click();
   await page.locator('#confirm-ok').click();
   await expect(page.locator('#toast')).toContainText('could not discard draft');
-  // Die zweite Änderung ist vor dem Löschversuch gespeichert worden.
-  expect(w.log).toEqual(['put', 'put 200', 'put', 'put 200', 'delete']);
-  expect(kinds(w.drafts[1])).toEqual(['stell', 'lane', 'lane']);
+  // Verwerfen selbst speichert nichts vorher. Die zweite Änderung bleibt im Fenster
+  // und wird, falls noch nicht geschehen, danach wieder von selbst gespeichert.
+  expect(w.log.filter((x) => x === 'delete')).toHaveLength(1);
   await expect(page.locator('.he')).toBeVisible();
+  await expect.poll(() => w.drafts.length).toBe(2);
+  expect(kinds(w.drafts[1])).toEqual(['stell', 'lane', 'lane']);
   await saved(page);
   await drag(page, [15, 8.5], [18, 11]);
   await expect.poll(() => w.drafts.length).toBe(3);
@@ -318,9 +350,10 @@ test('apply on a draft someone else took over publishes nothing and asks; taking
   await ready(page);
   await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
   await saved(page);
-  w.apply = (n) => (n === 1 ? [409, { error: 'another user holds the draft of this hall', code: 'draft_foreign', by_name: 'anna', at: '2026-12-18T09:00:00Z' }] : null);
-  // Beim Zurückholen hat inzwischen bert gespeichert: noch einmal fragen.
-  w.put = (b, n) => (n === 2 ? [409, { error: 'the draft was changed in the meantime', code: 'draft_changed', by_name: 'bert', at: '2026-12-18T09:05:00Z' }] : null);
+  // anna hat den Entwurf übernommen; beim Zurückholen hat inzwischen bert gespeichert:
+  // noch einmal fragen.
+  heldBy(w, 77, 'anna', '2026-12-18T09:00:00Z');
+  w.put = (b, n) => { if (n === 2) heldBy(w, 78, 'bert', '2026-12-18T09:05:00Z'); return null; };
   await page.locator('.he-apply').click();
   await page.locator('.he-dialog .he-apply-ok').click();
   const fg = page.locator('.he-foreign');
@@ -349,7 +382,7 @@ test('discard on a draft someone else took over deletes nothing; leaving writes 
   await ready(page);
   await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
   await saved(page);
-  w.del = () => [409, { error: 'another user holds the draft of this hall', code: 'draft_foreign', by_name: 'anna', at: '2026-12-18T09:00:00Z' }];
+  heldBy(w, 77, 'anna', '2026-12-18T09:00:00Z');
   await page.locator('.he-discard').click();
   await page.locator('#confirm-ok').click();
   const fg = page.locator('.he-foreign');
@@ -469,6 +502,332 @@ test('fitting the floor to the walls is refused for two separate outlines', asyn
   await page.waitForTimeout(1500);
   expect(w.drafts).toHaveLength(n);
   expect(w.drafts[n - 1].geometry.floor).toEqual([[0, 0], [24, 0], [24, 14], [0, 14]]);
+});
+
+test('fitting the floor to the walls is refused when walls cross', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  await ready(page);
+  // Ein geschlossener Zug, dessen erste und dritte Wand sich kreuzen.
+  await page.keyboard.press('w');
+  for (const [x, y] of [[12, 2], [18, 8], [12, 8], [16, 2], [12, 2]]) await click(page, x, y);
+  await expect.poll(() => { const g = (w.drafts[w.drafts.length - 1] || {}).geometry; return g && g.walls ? g.walls.edges.length : 0; }).toBe(4);
+  await saved(page);
+  await page.keyboard.press('b');
+  await page.locator('.he-opts .hv-seg-btn', { hasText: 'An Wände anpassen' }).click();
+  await expect(page.locator('#toast')).toContainText('Die Wände kreuzen sich');
+  const n = w.drafts.length;
+  await page.waitForTimeout(1500);
+  expect(w.drafts).toHaveLength(n);
+  expect(w.drafts[n - 1].geometry.floor).toEqual([[0, 0], [20, 0], [20, 12], [0, 12]]);
+});
+
+test('nothing can be edited while discard is pending; a failed discard gives editing back', async ({ page }) => {
+  const w = world();
+  const hold = gate();
+  w.holdDel = hold.p;
+  w.del = () => [500, { error: 'could not discard draft' }];
+  await open(page, w);
+  await ready(page);
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  await page.locator('.he-discard').click();
+  await page.locator('#confirm-ok').click();
+  await expect.poll(() => w.log.includes('delete')).toBe(true);
+  // Plan und Eigenschaften sind stillgelegt, Tastatur und Verlauf ebenso.
+  await expect(page.locator('.he-body')).toHaveAttribute('inert', '');
+  await expect(page.getByRole('button', { name: 'Rückgängig' })).toBeDisabled();
+  await expect(page.locator('.he-discard')).toBeDisabled();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('Control+z');
+  await page.keyboard.press('w');
+  await expect(page.locator('.he-tool[data-tool="zone"]')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.pl-zone')).toHaveCount(2);
+  hold.open();
+  await expect(page.locator('#toast')).toContainText('could not discard draft');
+  await expect(page.locator('.he-body')).not.toHaveAttribute('inert', '');
+  // Nichts wurde verändert: Es gibt nichts nachzuspeichern.
+  await page.waitForTimeout(1500);
+  expect(w.log).toEqual(['put', 'put 200', 'delete']);
+  // Jetzt geht es wieder: Die gewählte Fläche rückt 10 cm nach rechts.
+  await page.keyboard.press('ArrowRight');
+  await expect.poll(() => w.drafts.length).toBe(2);
+  expect(w.drafts[1].geometry.excl[1]).toMatchObject({ kind: 'lane', x: 0.6 });
+});
+
+test('the apply dialog stays while apply is pending and nothing can be edited behind it', async ({ page }) => {
+  const w = world();
+  const hold = gate();
+  w.holdApply = hold.p;
+  w.apply = (n) => (n === 1 ? [500, { error: 'could not apply draft' }] : null);
+  await open(page, w);
+  await ready(page);
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  await page.locator('.he-apply').click();
+  const dlg = page.locator('.he-dialog');
+  await dlg.locator('.he-apply-ok').click();
+  await expect.poll(() => w.log.includes('apply')).toBe(true);
+  await expect(dlg.getByRole('button', { name: 'Zurück zum Entwurf' })).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await expect(dlg).toBeVisible();
+  await expect(page.locator('.he-body')).toHaveAttribute('inert', '');
+  await page.keyboard.press('Delete');
+  hold.open();
+  await expect(dlg.locator('[role="alert"]')).toContainText('could not apply draft');
+  await expect(page.locator('.he-body')).not.toHaveAttribute('inert', '');
+  await dlg.getByRole('button', { name: 'Zurück zum Entwurf' }).click();
+  await expect(dlg).toHaveCount(0);
+  await expect(page.locator('.pl-zone')).toHaveCount(2);
+  await page.waitForTimeout(1500);
+  expect(w.log).toEqual(['put', 'put 200', 'apply']);
+  // Der zweite Versuch geht durch, mit dem Stand, den dieses Fenster zuletzt gespeichert hat.
+  await page.locator('.he-apply').click();
+  await dlg.locator('.he-apply-ok').click();
+  await expect(page.locator('.hv')).toBeVisible();
+  expect(w.applied[1].seen_at).toBe('2026-12-18T10:00:01Z');
+});
+
+test('a stale revision does not claim a saved draft when the draft is gone', async ({ page }) => {
+  const w = world();
+  // In einem anderen Fenster wurde der Entwurf übernommen: Er ist weg, der Grundriss neuer.
+  w.apply = () => { w.draft = null; return [409, { error: 'the hall layout was changed in the meantime', rev: 4 }]; };
+  await open(page, w);
+  await ready(page);
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  await page.locator('.he-apply').click();
+  const alert = page.locator('.he-dialog [role="alert"]');
+  await page.locator('.he-dialog .he-apply-ok').click();
+  await expect(alert).toContainText('deshalb wurde nichts übernommen');
+  await expect(alert).toContainText('nicht mehr so vorhanden');
+  await expect(alert).not.toContainText('ist gespeichert');
+  await expect(alert).not.toContainText('Öffne den Editor neu');
+});
+
+test('discard does not need the pending change saved: it waits for the write in flight and deletes', async ({ page }) => {
+  const w = world();
+  const second = gate();
+  // Die zweite Speicherung scheitert (etwa: Entwurf zu groß).
+  w.holdPut = (b, n) => (n === 2 ? second.p : null);
+  w.put = (b, n) => (n === 2 ? [400, { error: 'request body too large' }] : null);
+  await open(page, w);
+  await ready(page);
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  await drag(page, [9, 8.5], [13, 11]);
+  await expect.poll(() => w.drafts.length).toBe(2);
+  await page.locator('.he-discard').click();
+  await page.locator('#confirm-ok').click();
+  await page.waitForTimeout(300);
+  expect(w.deleted).toBe(0);
+  second.open();
+  await expect(page.locator('.hv')).toBeVisible();
+  expect(w.log).toEqual(['put', 'put 200', 'put', 'put 400', 'delete']);
+  // Gelöscht wird der Entwurf, den dieses Fenster zuletzt gespeichert hat.
+  expect(w.dels).toEqual(['2026-12-18T10:00:01Z']);
+  await page.waitForTimeout(1500);
+  expect(w.log).toHaveLength(5);
+});
+
+test('a discard that finishes after leaving does not pull the user back', async ({ page }) => {
+  const w = world();
+  const hold = gate();
+  w.holdDel = hold.p;
+  await open(page, w);
+  await ready(page);
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  await page.locator('.he-discard').click();
+  await page.locator('#confirm-ok').click();
+  await expect.poll(() => w.log.includes('delete')).toBe(true);
+  await page.evaluate(() => { location.hash = '#/settings'; });
+  await expect(page.locator('.he')).toHaveCount(0);
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+  hold.open();
+  await expect(page.locator('#toast')).toContainText('Entwurf verworfen');
+  await page.waitForTimeout(500);
+  expect(await page.evaluate(() => location.hash)).toBe('#/settings');
+  await expect(page.locator('.hv')).toHaveCount(0);
+});
+
+test('an editor reopened while apply is pending waits for it and starts on the applied layout', async ({ page }) => {
+  const w = world();
+  const hold = gate();
+  w.holdApply = hold.p;
+  const requests = await open(page, w);
+  await ready(page);
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  await page.locator('.he-apply').click();
+  await page.locator('.he-dialog .he-apply-ok').click();
+  await expect.poll(() => w.log.includes('apply')).toBe(true);
+  const reads = () => requests.filter((r) => r.method === 'GET' && r.path === '/halls/1/draft').length;
+  await page.evaluate(() => { location.hash = '#/settings'; });
+  await expect(page.locator('.he')).toHaveCount(0);
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+  const before = reads();
+  await page.evaluate(() => { location.hash = '#/hall/1?grundriss=1'; });
+  await expect(page.locator('.he')).toHaveAttribute('aria-busy', 'true');
+  await page.waitForTimeout(300);
+  expect(reads()).toBe(before);
+  hold.open();
+  await expect(page.locator('#toast')).toContainText('Grundriss übernommen');
+  // Der Editor bleibt offen (kein Sprung zur Hallenansicht) und steht auf dem neuen Stand.
+  await ready(page);
+  expect(reads()).toBe(before + 1);
+  await expect(page.locator('.pl-zone')).toHaveCount(2);
+  await zone(page, 'Wartung', [9, 8.5], [13, 11]);
+  await expect.poll(() => w.drafts.length).toBe(2);
+  expect(w.drafts[1]).toMatchObject({ base_rev: 4, seen_at: null });
+  expect(await page.evaluate(() => location.hash)).toBe('#/hall/1?grundriss=1');
+});
+
+test('a last save that fails on leaving keeps the change; reopening offers it and saves it again', async ({ page }) => {
+  const w = world();
+  // Nach der ersten Speicherung fällt der Server aus, bis der Editor wieder offen ist.
+  let down = false;
+  w.put = () => (down ? [500, { error: 'could not save draft' }] : null);
+  await open(page, w);
+  await ready(page);
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  down = true;
+  await drag(page, [9, 8.5], [13, 11]);
+  await expect(page.locator('.pl-zone')).toHaveCount(3);
+  await page.getByRole('button', { name: '‹ Zur Halle' }).click();
+  await expect(page.locator('.hv')).toBeVisible();
+  await expect(page.locator('#toast')).toContainText('Die letzte Änderung am Entwurf ist nicht gespeichert');
+  expect(w.log[w.log.length - 1]).toBe('put 500');
+  expect(kinds(w.draft)).toEqual(['stell', 'lane']);
+  down = false;
+  const n = w.drafts.length;
+  await page.evaluate(() => { location.hash = '#/hall/1?grundriss=1'; });
+  const confirm = page.locator('#confirm');
+  await expect(confirm).toContainText('Nicht gespeicherte Änderung wiederherstellen?');
+  // Bis zur Antwort ist der gespeicherte Entwurf zu sehen und nichts bedienbar.
+  await expect(page.locator('.he')).toHaveAttribute('aria-busy', 'true');
+  await page.locator('#confirm-ok').click();
+  await loaded(page);
+  await expect(page.locator('.pl-zone')).toHaveCount(3);
+  await expect.poll(() => w.drafts.length).toBe(n + 1);
+  expect(kinds(w.drafts[n])).toEqual(['stell', 'lane', 'lane']);
+  expect(w.drafts[n].seen_at).toBe('2026-12-18T10:00:01Z');
+  await saved(page);
+  // Rückgängig führt zum gespeicherten Entwurf zurück.
+  await page.keyboard.press('Control+z');
+  await expect(page.locator('.pl-zone')).toHaveCount(2);
+  // Einmal angeboten, nicht noch einmal.
+  await saved(page);
+  await page.getByRole('button', { name: '‹ Zur Halle' }).click();
+  await expect(page.locator('.hv')).toBeVisible();
+  await page.evaluate(() => { location.hash = '#/hall/1?grundriss=1'; });
+  await loaded(page);
+  await expect(page.locator('.he-status')).toHaveText('Entwurf geladen');
+});
+
+test('a draft that cannot be loaded keeps the editor closed and offers to try again', async ({ page }) => {
+  const draftGeom = { Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 4.2, load: 5, excl: [] };
+  const w = world({ draft: { geometry: draftGeom, draft: { by_id: 1, by_name: 'Demo', at: '2026-12-09T08:00:00Z', base_rev: 3 }, rev: 3 } });
+  w.get = (n) => (n === 1 ? [500, { error: 'could not load draft' }] : null);
+  await open(page, w);
+  await expect(page.locator('.he-status')).toHaveText('Entwurf konnte nicht geladen werden');
+  await expect(page.locator('.he')).toHaveAttribute('aria-busy', 'true');
+  await expect(page.locator('.he-body')).toHaveAttribute('inert', '');
+  await expect(page.locator('.he-apply')).toBeDisabled();
+  await expect(page.locator('.he-discard')).toBeDisabled();
+  await page.keyboard.press('z');
+  await expect(page.locator('.he-tool[data-tool="select"]')).toHaveAttribute('aria-pressed', 'true');
+  const retry = page.locator('.he-reload');
+  await expect(retry).toHaveText('Erneut versuchen');
+  await retry.click();
+  await loaded(page);
+  await expect(page.locator('.he-status')).toHaveText('Entwurf geladen');
+  await expect(retry).toBeHidden();
+  await expect(page.locator('.he-insp .he-num').first()).toHaveValue('4.2');
+  // Der gespeicherte Entwurf wurde nie mit dem gültigen Grundriss überschrieben.
+  expect(w.drafts).toHaveLength(0);
+  const tor = page.locator('.he-insp .he-num').first();
+  await tor.fill('4.5'); await tor.press('Tab');
+  await expect.poll(() => w.drafts.length).toBe(1);
+  expect(w.drafts[0]).toMatchObject({ seen_at: '2026-12-09T08:00:00Z', take: false });
+  expect(w.drafts[0].geometry.tor).toBe(4.5);
+});
+
+test('a draft changed in another window locks the editor; reloading shows it and saving goes on from there', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  await ready(page);
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  expect(w.drafts[0].seen_at).toBe(null);
+  // Derselbe Benutzer speichert in einem zweiten Fenster einen anderen Stand.
+  const other = { ...w.hall.geometry, excl: [{ kind: 'power', x: 2, y: 2, w: 4, h: 3, rot: 0, zid: 'zp', label: 'Strom' }] };
+  w.draft = { geometry: other, draft: { by_id: 1, by_name: 'Demo', at: '2026-12-18T11:00:00Z', base_rev: 3 }, rev: 3 };
+  await drag(page, [9, 8.5], [13, 11]);
+  const dlg = page.locator('.he-changed');
+  await expect(dlg).toContainText('in einem anderen Fenster geändert');
+  expect(w.drafts[1].seen_at).toBe('2026-12-18T10:00:01Z');
+  // Esc: ansehen, aber nichts mehr ändern und nichts mehr schreiben.
+  await page.keyboard.press('Escape');
+  await expect(dlg).toHaveCount(0);
+  await expect(page.locator('.he-status')).toHaveText(/gesperrt: an anderer Stelle geändert/);
+  await expect(page.locator('.he-body')).toHaveAttribute('inert', '');
+  await expect(page.locator('.he-apply')).toBeDisabled();
+  await expect(page.locator('.he-discard')).toBeDisabled();
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('Control+z');
+  await expect(page.locator('.pl-zone')).toHaveCount(3);
+  await page.waitForTimeout(1500);
+  expect(w.log).toEqual(['put', 'put 200', 'put', 'put 409']);
+  expect(w.draft.geometry).toEqual(other);
+  // Neu laden zeigt den Stand des anderen Fensters; von dort geht es weiter.
+  await page.locator('.he-reload').click();
+  await loaded(page);
+  await expect(page.locator('.he-status')).toHaveText('Entwurf geladen');
+  await expect(page.locator('.pl-zone')).toHaveCount(1);
+  await expect(page.locator('.he-reload')).toBeHidden();
+  await zone(page, 'Wartung', [10, 1], [14, 4]);
+  await expect.poll(() => w.drafts.length).toBe(3);
+  expect(w.drafts[2]).toMatchObject({ seen_at: '2026-12-18T11:00:00Z', take: false });
+  expect(kinds(w.drafts[2])).toEqual(['power', 'maint']);
+  await saved(page);
+});
+
+test('apply and discard on a draft changed elsewhere write nothing; leaving writes nothing either', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  await ready(page);
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  // Der Entwurf wurde anderswo verworfen: Es gibt keinen mehr.
+  w.draft = null;
+  await page.locator('.he-discard').click();
+  await page.locator('#confirm-ok').click();
+  const dlg = page.locator('.he-changed');
+  await expect(dlg).toContainText('gibt es nicht mehr');
+  await expect(page.locator('#toast')).not.toContainText('Entwurf verworfen');
+  expect(w.dels).toEqual(['2026-12-18T10:00:01Z']);
+  await dlg.locator('.he-ch-reload').click();
+  await ready(page);
+  await expect(page.locator('.pl-zone')).toHaveCount(1);
+  // Neu begonnen, gespeichert; dann hat anna übernommen und es bert weitergegeben … der
+  // Server nennt, wer den Entwurf zuletzt geändert hat.
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  w.apply = () => [409, { error: 'the draft was changed in the meantime', code: 'draft_changed', by_name: 'anna', at: '2026-12-18T12:00:00Z' }];
+  await page.locator('.he-apply').click();
+  await page.locator('.he-dialog .he-apply-ok').click();
+  await expect(dlg).toContainText('anna hat den Entwurf inzwischen geändert');
+  await expect(page.locator('.he-dialog:not(.he-changed)')).toHaveCount(0);
+  await expect(page.locator('#toast')).not.toContainText('Grundriss übernommen');
+  const n = w.log.length;
+  await dlg.locator('.he-ch-leave').click();
+  await expect(page.locator('.hv')).toBeVisible();
+  await page.waitForTimeout(1500);
+  expect(w.log).toHaveLength(n);
 });
 
 test('below 1024 px the editor explains itself and offers the hall view', async ({ page }) => {

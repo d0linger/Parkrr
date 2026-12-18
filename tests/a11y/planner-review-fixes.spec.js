@@ -41,25 +41,59 @@ const finger = (page, type, id, x, y) => page.evaluate(([t, pid, cx, cy]) => {
     isPrimary: pid === 11, clientX: cx, clientY: cy, button: 0, buttons: t === 'pointerup' ? 0 : 1 }));
 }, [type, id, x, y]);
 
-test('Planer: ein zweiter Finger beendet das Ziehen einer Wandecke, sie steht wieder am alten Ort', async ({ page }) => {
-  const walls = { nodes: [{ x: 0, y: 0 }, { x: 14, y: 0 }, { x: 14, y: 9 }, { x: 0, y: 9 }], edges: [{ a: 0, b: 1 }, { a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 0 }] };
-  const requests = await open(page, { '/halls/1/plan': plan({ geometry: { walls } }) });
+// Der Planer legt nach dem Öffnen und nach dem Moduswechsel verzögert neu aus
+// (ResizeObserver, 60 ms) und baut dabei SVG und Blöcke neu auf. Erst wenn dasselbe
+// Element eine Weile an derselben Stelle steht, taugt es für eine Geste. Gezählt werden
+// Ablesungen, nicht Millisekunden: die Uhr der Seite steht.
+async function settle(page, selector) {
+  await expect(page.locator(selector).first()).toBeAttached();
+  await page.evaluate(async (sel) => {
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    const read = () => { const n = document.querySelector(sel), r = n && n.getBoundingClientRect(); return { n, at: r ? [r.x, r.y, r.width, r.height].join() : '' }; };
+    await frame(); await frame();
+    let last = read();
+    for (let same = 0; same < 6;) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      const now = read();
+      if (now.n && now.n === last.n && now.at === last.at) same++; else { same = 0; last = now; }
+    }
+  }, selector);
+}
+// Greift ein Element in seiner Mitte: Ablesen und pointerdown in einem Schritt, damit
+// dazwischen kein Neuaufbau liegen kann. Liefert die Stelle des Fingers.
+const grab = (page, selector, id) => page.evaluate(([sel, pid]) => {
+  const r = document.querySelector(sel).getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;
+  document.elementFromPoint(x, y).dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, composed: true, pointerId: pid,
+    pointerType: 'touch', isPrimary: true, clientX: x, clientY: y, button: 0, buttons: 1 }));
+  return { x, y };
+}, [selector, id]);
+// Lage von a gegenüber b in Pixeln (Mitte zu Mitte), auf Wunsch samt Größe von a: bleibt
+// gleich, wenn der Plan als Ganzes wandert, etwa weil die Zeichenfläche wächst. Eine
+// gewählte Wandecke ist größer gezeichnet, dort zählt nur die Lage.
+const rel = (page, a, b, size = true) => page.evaluate(([sa, sb, withSize]) => {
+  const ra = document.querySelector(sa).getBoundingClientRect(), rb = document.querySelector(sb).getBoundingClientRect();
+  return [ra.x + ra.width / 2 - rb.x - rb.width / 2, ra.y + ra.height / 2 - rb.y - rb.height / 2, ra.width, ra.height].map(Math.round).slice(0, withSize ? 4 : 2);
+}, [a, b, size]);
+const walls = { nodes: [{ x: 0, y: 0 }, { x: 14, y: 0 }, { x: 14, y: 9 }, { x: 0, y: 9 }], edges: [{ a: 0, b: 1 }, { a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 0 }] };
+const NODE = '.gp-wnode[data-node="0"]', NEXT = '.gp-wnode[data-node="1"]', FAR = '.gp-wnode[data-node="2"]', ZONE = '.gp-block[data-id="x0"]';
+// Öffnet den bisherigen Planer im Planmodus und wartet, bis er steht.
+async function openPlanMode(page, data, selector = NODE) {
+  const requests = await open(page, data);
   await page.getByRole('button', { name: 'Garagenplaner', exact: true }).click();
-  const node = page.locator('.gp-wnode[data-node="0"]');
-  await expect(node).toHaveCount(1);
-  await node.scrollIntoViewIfNeeded();
-  const at = async () => [await node.getAttribute('cx'), await node.getAttribute('cy')];
-  const before = await at();
-  const box = await node.boundingBox();
-  const x = box.x + box.width / 2, y = box.y + box.height / 2;
+  await settle(page, selector);
+  return requests;
+}
 
-  await finger(page, 'pointerdown', 11, x, y);
+test('Planer: ein zweiter Finger beendet das Ziehen einer Wandecke, sie steht wieder am alten Ort', async ({ page }) => {
+  const requests = await openPlanMode(page, { '/halls/1/plan': plan({ geometry: { walls } }) });
+  const before = await rel(page, NODE, FAR, false);
+  const { x, y } = await grab(page, NODE, 11);
   await finger(page, 'pointermove', 11, x + 40, y + 30);
-  expect(await at(), 'die Ecke folgt dem Finger').not.toEqual(before);
+  expect(await rel(page, NODE, FAR, false), 'die Ecke folgt dem Finger').not.toEqual(before);
 
   // Zweiter Finger: Pinch. Die Ecke geht zurück.
   await finger(page, 'pointerdown', 12, x + 60, y + 10);
-  expect(await at()).toEqual(before);
+  expect(await rel(page, NODE, FAR, false)).toEqual(before);
   await finger(page, 'pointerup', 11, x + 40, y + 30);
   await finger(page, 'pointerup', 12, x + 60, y + 10);
 
@@ -68,10 +102,82 @@ test('Planer: ein zweiter Finger beendet das Ziehen einer Wandecke, sie steht wi
   const writesBefore = requests.filter(r => r.method !== 'GET').length;
   await finger(page, 'pointermove', 13, x + 50, y + 50);
   await finger(page, 'pointerup', 13, x + 50, y + 50);
-  expect(await at()).toEqual(before);
+  expect(await rel(page, NODE, FAR, false)).toEqual(before);
   await page.waitForTimeout(1200); // länger als die Speicherverzögerung
   expect(requests.filter(r => r.method !== 'GET').length).toBe(writesBefore);
 });
+
+// Zieht man an den linken oberen Rand, wächst die Zeichenfläche dorthin und alles
+// rückt nach rechts unten. Der gemerkte Ausgangsstand muss mitrücken, sonst stellt
+// der zweite Finger das Stück um genau diesen Versatz daneben.
+const zonePlan = { '/halls/1/plan': plan({ geometry: { walls, excl: [{ kind: 'column', x: 8, y: 4, w: 2, h: 2, rot: 0 }] }, spots: [] }) };
+for (const [name, data, subject, handle] of [
+  ['eine Wandecke', { '/halls/1/plan': plan({ geometry: { walls } }) }, NODE, NODE],
+  ['eine verschobene Fläche', zonePlan, ZONE, ZONE],
+  ['eine in der Größe gezogene Fläche', zonePlan, ZONE, ZONE + ' .gp-rz-nw'],
+  ['eine gedrehte Fläche', zonePlan, ZONE, ZONE + ' .gp-rot'],
+]) {
+  test('Planer: wächst die Zeichenfläche beim Ziehen, stellt der zweite Finger ' + name + ' an den alten Ort', async ({ page }) => {
+    await openPlanMode(page, data, subject);
+    if (handle !== subject) {
+      // Griffe hat nur die gewählte Fläche: einmal antippen.
+      const tap = await grab(page, subject, 9);
+      await finger(page, 'pointerup', 9, tap.x, tap.y);
+      await settle(page, handle);
+    }
+    const where = () => rel(page, subject, FAR, subject !== NODE);
+    const before = await where();
+    const far = async () => (await rel(page, FAR, '.gp-planwrap')).slice(0, 2);
+    const farBefore = await far();
+    await grab(page, handle, 11);
+    const edge = await page.locator('.gp-plan').boundingBox();
+    const scrolled = () => page.evaluate(() => { const w = document.querySelector('.gp-planwrap'); return [w.scrollLeft, w.scrollTop, w.scrollWidth, w.scrollHeight].join(); });
+    const sizeBefore = await scrolled();
+    await finger(page, 'pointermove', 11, edge.x + 6, edge.y + 6);
+    expect(await where(), 'das Stück folgt dem Finger').not.toEqual(before);
+    expect([await scrolled(), await far()], 'die Zeichenfläche ist gewachsen').not.toEqual([sizeBefore, farBefore]);
+
+    await finger(page, 'pointerdown', 12, edge.x + 60, edge.y + 40);
+    expect(await where()).toEqual(before);
+  });
+}
+
+// Ein Auto-Speichern mitten im Ziehen schreibt den halben Stand. Stellt der zweite
+// Finger ihn zurück, muss der alte Stand hinterher, auch wenn das Speichern noch läuft.
+for (const inFlight of [false, true]) {
+  test('Planer: nach dem Auto-Speichern mitten im Ziehen speichert der zweite Finger den alten Stand' + (inFlight ? ', auch während das Speichern läuft' : ''), async ({ page }) => {
+    const puts = []; let release = null;
+    await openPlanMode(page, { '/halls/1/plan': plan({ geometry: { walls } }),
+      '/halls/1': async route => {
+        if (route.request().method() !== 'PUT') return json(basePlan.hall)(route);
+        const n = puts.push(bodyOf(route));
+        if (inFlight && n === 1) await new Promise(resolve => { release = resolve; });
+        return json({ rev: n })(route);
+      } });
+    // Lage der Ecke 0 gegenüber Ecke 3 im gespeicherten Grundriss; keine der beiden
+    // fasst die erste Änderung an.
+    const saved = body => { const a = body.geometry.walls.nodes[0], b = body.geometry.walls.nodes[3]; return [Math.round((a.x - b.x) * 100) / 100, Math.round((a.y - b.y) * 100) / 100]; };
+
+    // Erste Änderung (Ecke 1), losgelassen: der Plan ist geändert, das Speichern steht an.
+    const first = await grab(page, NEXT, 11);
+    await finger(page, 'pointermove', 11, first.x - 40, first.y + 30);
+    await finger(page, 'pointerup', 11, first.x - 40, first.y + 30);
+    expect(puts.length).toBe(0);
+    // Gleich die nächste Ecke greifen und halten, bis das Auto-Speichern kommt.
+    await settle(page, NODE);
+    const before = await rel(page, NODE, FAR, false);
+    const { x, y } = await grab(page, NODE, 11);
+    await finger(page, 'pointermove', 11, x + 80, y + 60);
+    await expect.poll(() => puts.length).toBe(1);
+    expect(saved(puts[0]), 'gespeichert ist der halb gezogene Stand').not.toEqual([0, -9]);
+
+    await finger(page, 'pointerdown', 12, x + 120, y + 20);
+    expect(await rel(page, NODE, FAR, false)).toEqual(before);
+    if (release) release();
+    await expect.poll(() => puts.length, { timeout: 5000 }).toBe(2);
+    expect(saved(puts[1])).toEqual([0, -9]);
+  });
+}
 
 test('Planer: ein gespeicherter Abstand von 0 m bleibt 0 m', async ({ page }) => {
   await open(page, { '/halls/1/plan': plan({ geometry: { settings: { buffer: true, bufferM: 0 } } }) });
@@ -137,8 +243,27 @@ test('Hallenansicht: ein Tipp mitten in ein „Kurz weg“-Gefährt wählt es au
   await open(page, { '/halls/1/plan': plan({ spots: [{ ...basePlan.spots[0], away: true }] }) }, { classic: false });
   const veh = page.locator('.pl-veh.is-away');
   await expect(veh).toHaveCount(1);
+  await settle(page, '.pl-veh.is-away .pl-veh-body');
   const box = await veh.locator('.pl-veh-body').boundingBox();
   // Knapp neben der Mitte: dort liegt kein Zeichen, nur die Fläche des Gefährts.
   await page.mouse.click(box.x + box.width * 0.2, box.y + box.height * 0.5);
   await expect(veh).toHaveClass(/is-sel/);
+});
+
+test('Platz-Link: zeigt die neue Ansicht, ohne die gewählte bisherige Ansicht zu überschreiben', async ({ page }) => {
+  await classicHallView(page);
+  await mockUI(page, { role: 'admin', overrides });
+  const stored = () => page.evaluate(() => localStorage.getItem('parkrr-hall-ui'));
+  await page.goto(origin + '/#/hall/1?platz=A2');
+  await expect(page.locator('.hv')).toBeVisible();
+  expect(await stored()).toBe('alt');
+  // Ohne Platz in der Adresse gilt wieder die gemerkte Wahl.
+  await page.evaluate(() => { location.hash = '#/hall/1'; });
+  await expect(page.locator('.gp')).toBeVisible();
+  await expect(page.locator('.hv')).toHaveCount(0);
+  expect(await stored()).toBe('alt');
+  // ?ansicht= merkt sich die Wahl weiterhin.
+  await page.evaluate(() => { location.hash = '#/hall/1?ansicht=neu'; });
+  await expect(page.locator('.hv')).toBeVisible();
+  expect(await stored()).toBe('neu');
 });

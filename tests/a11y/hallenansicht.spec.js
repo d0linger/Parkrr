@@ -144,6 +144,26 @@ test('move: a suggestion is one tap, an invalid position cannot be confirmed, un
   expect(w.writes[1][2]).toEqual({ geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0 } });
 });
 
+test('move: undo names the version the move answered with, when the server sends one', async ({ page }) => {
+  const w = world();
+  const move = w.overrides['/spots/11/move'];
+  w.overrides['/spots/11/move'] = (route) => {
+    const b = route.request().postDataJSON(); w.writes.push(['move', 11, b]);
+    w.spots[0].geometry = b.geometry; return w.json(route, 200, { id: 11, hall_id: 1, version: '2026-12-10T12:00:00.123456Z' });
+  };
+  expect(typeof move).toBe('function');
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-act-move').click();
+  await page.locator('.hv-sugg-btn').first().click();
+  await page.locator('.hv-mode-ok').click();
+  await expect.poll(() => w.writes.length).toBe(1);
+  await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
+  await expect.poll(() => w.writes.length).toBe(2);
+  // Die Version ersetzt die Stelle: `expect` geht dann nicht mit.
+  expect(w.writes[1][2]).toEqual({ geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect_version: '2026-12-10T12:00:00.123456Z' });
+});
+
 test('move: undo is refused when the vehicle was moved again, and the plan is reloaded', async ({ page }) => {
   const w = world();
   await open(page, w);
@@ -336,7 +356,9 @@ test('scanner: a place sign of another hall opens in the new view, whatever view
   await expect(page.locator('.hv-name')).toHaveText('Halle Süd');
   await expect(page.locator('.hv-detail h3')).toHaveText('Platz A2');
   await expect(page.locator('.gp')).toHaveCount(0);
-  expect(page.url()).toContain('#/hall/2?ansicht=neu&platz=A2');
+  // Der Weg nennt nur den Platz; die gemerkte Wahl der Ansicht bleibt, wie sie war.
+  expect(page.url()).toMatch(/#\/hall\/2\?platz=A2$/);
+  expect(await page.evaluate(() => localStorage.getItem('parkrr-hall-ui'))).toBe('alt');
 });
 test('scanner: a camera granted after the view was left is switched off again', async ({ page }) => {
   const w = world();
@@ -497,6 +519,76 @@ test('place all: a refused placement stops the run, says how many stand and relo
   // Das dritte Gefährt wurde nicht mehr versucht.
   expect(w.writes.map((x) => x[0])).toEqual(['place', 'refused']);
   await expect(page.locator('.pl-veh')).toHaveCount(3);
+});
+
+for (const [what, body, text] of [
+  ['without a code', { error: 'conflict' }, 'Der Plan wurde inzwischen geändert'],
+  ['for a vehicle that stands on the plan by now', { error: 'this vehicle already stands on a spot', code: 'already_placed' }, 'Dieses Gefährt steht inzwischen schon im Plan'],
+]) {
+  test('place all: a 409 ' + what + ' stops the run too', async ({ page }) => {
+    const w = world();
+    w.unplaced.push(
+      { id: 4, label: 'Demo MG', type: 'PKW', person_id: 4, person_name: 'Demo Person 4', length_m: 4, width_m: 1.6, needs_power: false, end_date: null },
+      { id: 5, label: 'Demo Mini', type: 'PKW', person_id: 5, person_name: 'Demo Person 5', length_m: 3.5, width_m: 1.5, needs_power: false, end_date: null });
+    const place = w.overrides['/halls/1/placements'];
+    let n = 0;
+    w.overrides['/halls/1/placements'] = (route) => {
+      if (++n !== 2) return place(route);
+      w.writes.push(['refused', route.request().postDataJSON()]);
+      return w.json(route, 409, body);
+    };
+    await open(page, w);
+    await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+    await page.locator('.hv-all').click();
+    const dlg = page.locator('dialog[open]').first();
+    await expect(dlg).toContainText('Alle 3 Gefährte passen in die Halle.');
+    await dlg.getByRole('button', { name: 'Einstellen' }).click();
+    await expect(page.locator('.toast').filter({ hasText: 'von 3' })).toContainText(text + '. 1 von 3 Gefährten eingestellt – Plan neu geladen');
+    // Das dritte Gefährt wurde nicht mehr versucht; das erste lässt sich zurücknehmen.
+    expect(w.writes.map((x) => x[0])).toEqual(['place', 'refused']);
+    await expect(page.locator('.pl-veh')).toHaveCount(3);
+    await expect(page.locator('.toast button', { hasText: 'Rückgängig' })).toBeVisible();
+  });
+}
+
+test('place all: a numbered place close to the lane but behind a wall is left free', async ({ page }) => {
+  const w = world();
+  // Platz C1 endet 0,35 m vor der Fahrstraße (y 5), dazwischen steht eine Wand über die ganze Breite.
+  // Demo Hobby steht schon hinter dieser Wand; das hält den Lauf für die anderen nicht auf.
+  w.hall.geometry.excl.push(
+    { kind: 'stell', x: 12, y: 2.75, w: 5, h: 1.9, rot: 0, label: 'Stellplatz', zid: 'zc1', name: 'C1' },
+    { kind: 'wall', x: 0, y: 4.65, w: 20, h: 0.3, rot: 0, label: 'Säule/Wand' });
+  w.unplaced.push({ id: 4, label: 'Demo MG', type: 'PKW', person_id: 4, person_name: 'Demo Person 4', length_m: 4, width_m: 1.6, needs_power: false, end_date: null });
+  await open(page, w);
+  await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+  await page.locator('.hv-all').click();
+  const dlg = page.locator('dialog[open]').first();
+  await expect(dlg).toContainText('Alle 2 Gefährte passen in die Halle. Jedes behält einen Weg zur Fahrstraße.');
+  await dlg.getByRole('button', { name: 'Einstellen' }).click();
+  await expect.poll(() => w.writes.length).toBe(2);
+  // Keines steht hinter der Wand: weder auf C1 noch auf freier Fläche dort.
+  for (const x of w.writes) expect(x[1].geometry.y + x[1].geometry.h / 2 > 4.95).toBe(true);
+});
+
+test('Abstand: only the two settings go to the server, with the revision; the plan is not sent', async ({ page }) => {
+  const w = world();
+  const sent = [];
+  w.overrides['/halls/1/settings'] = (route) => {
+    sent.push([route.request().method(), route.request().postDataJSON()]);
+    w.hall.geometry.settings = { ...(w.hall.geometry.settings || {}), ...sent[sent.length - 1][1].settings }; w.hall.rev = 4;
+    return w.json(route, 200, { id: 1, rev: 4 });
+  };
+  const requests = await open(page, w);
+  await page.locator('.hv-head button', { hasText: 'Abstand' }).click();
+  const dlg = page.locator('dialog[open]').first();
+  await dlg.locator('label[for="f_buffer"]').click();
+  await expect(dlg.locator('#f_buffer')).toBeChecked();
+  await dlg.getByLabel('Abstand (m)').fill('0.5');
+  await dlg.getByRole('button', { name: 'Speichern' }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toEqual(['PUT', { settings: { buffer: true, bufferM: 0.5 }, rev: 3 }]);
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  expect(writesOf(requests)).toEqual(['PUT /halls/1/settings']);
 });
 
 test('touch: after a pinch the finger that stays goes on moving the view', async ({ page }) => {

@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // Umbenennen fasst den Grundriss nicht an: der alte Weg schickte die Geometrie mit
@@ -210,11 +213,35 @@ func TestHallDraftLifecycle(t *testing.T) {
 	if w := call(h.GetHallDraft, http.MethodGet, ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"geometry":null`) {
 		t.Fatalf("no draft yet: %d %s", w.Code, w.Body.String())
 	}
-	if c := call(h.SaveHallDraft, http.MethodPut, `{"geometry":{"Wm":20},"base_rev":0}`).Code; c != http.StatusOK {
-		t.Fatalf("save draft: %d", c)
+	w := call(h.SaveHallDraft, http.MethodPut, `{"geometry":{"Wm":20},"base_rev":0}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("save draft: %d", w.Code)
 	}
-	if c := call(h.SaveHallDraft, http.MethodPut, `{"geometry":{"Wm":21},"base_rev":0}`).Code; c != http.StatusOK {
-		t.Fatalf("autosave: %d", c)
+	first := savedAt(t, w)
+	w = call(h.SaveHallDraft, http.MethodPut, `{"geometry":{"Wm":21},"base_rev":0,"seen_at":"`+first+`"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("autosave: %d %s", w.Code, w.Body.String())
+	}
+	// Ein zweiter Tab desselben Benutzers kennt noch den ersten Stand oder gar keinen:
+	// er überschreibt den neueren nicht, verwirft ihn nicht und veröffentlicht nichts.
+	for _, stale := range []string{`,"seen_at":"` + first + `"`, ``, `,"seen_at":null`} {
+		sw := call(h.SaveHallDraft, http.MethodPut, `{"geometry":{"Wm":99},"base_rev":0`+stale+`}`)
+		if sw.Code != http.StatusConflict || !strings.Contains(sw.Body.String(), `"code":"draft_changed"`) || !strings.Contains(sw.Body.String(), `"at":"`+savedAt(t, w)+`"`) {
+			t.Fatalf("save from a stale tab (%s): %d %s", stale, sw.Code, sw.Body.String())
+		}
+		sw = callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/api/halls/x/draft/apply", id, `{"geometry":{"Wm":99},"rev":0`+stale+`}`)
+		if sw.Code != http.StatusConflict || !strings.Contains(sw.Body.String(), `"code":"draft_changed"`) {
+			t.Fatalf("apply from a stale tab (%s): %d %s", stale, sw.Code, sw.Body.String())
+		}
+	}
+	for _, q := range []string{"", "?seen_at=" + url.QueryEscape(first)} {
+		sw := callJSONRaw(h, h.DiscardHallDraft, http.MethodDelete, "/api/halls/x/draft"+q, id, "")
+		if sw.Code != http.StatusConflict || !strings.Contains(sw.Body.String(), `"code":"draft_changed"`) {
+			t.Fatalf("discard from a stale tab (%s): %d %s", q, sw.Code, sw.Body.String())
+		}
+	}
+	if c := callJSONRaw(h, h.DiscardHallDraft, http.MethodDelete, "/api/halls/x/draft?seen_at=gestern", id, "").Code; c != http.StatusBadRequest {
+		t.Fatalf("discard with an unreadable seen_at: %d, want 400", c)
 	}
 	var live, draft int
 	_ = h.Pool.QueryRow(ctx, `SELECT (geometry->>'Wm')::int, (draft_geometry->>'Wm')::int FROM halls WHERE id=$1`, hall).Scan(&live, &draft)
@@ -226,7 +253,7 @@ func TestHallDraftLifecycle(t *testing.T) {
 	if starts != 1 {
 		t.Fatalf("draft start audited %d times, want once", starts)
 	}
-	w := call(h.GetHallDraft, http.MethodGet, "")
+	w = call(h.GetHallDraft, http.MethodGet, "")
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"Wm":21`) {
 		t.Fatalf("get draft: %d %s", w.Code, w.Body.String())
 	}
@@ -277,15 +304,16 @@ func TestHallDraftLifecycle(t *testing.T) {
 	if got := draftAt(t, h, id); got == seen || !strings.Contains(w.Body.String(), `"at":"`+got+`"`) {
 		t.Fatalf("takeover answered %s, draft now at %s (before %s)", w.Body.String(), got, seen)
 	}
+	taken := savedAt(t, w)
 	// Der Grundriss ändert sich inzwischen: Übernehmen mit altem Stand scheitert.
 	if _, err := h.Pool.Exec(ctx, `UPDATE halls SET rev=rev+1 WHERE id=$1`, hall); err != nil {
 		t.Fatal(err)
 	}
-	w = callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/api/halls/x/draft/apply", id, `{"geometry":{"Wm":31},"rev":0}`)
-	if w.Code != http.StatusConflict {
-		t.Fatalf("stale apply: %d", w.Code)
+	w = callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/api/halls/x/draft/apply", id, `{"geometry":{"Wm":31},"rev":0,"seen_at":"`+taken+`"}`)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"rev":1`) {
+		t.Fatalf("stale apply: %d %s", w.Code, w.Body.String())
 	}
-	w = callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/api/halls/x/draft/apply", id, `{"geometry":{"Wm":31},"rev":1}`)
+	w = callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/api/halls/x/draft/apply", id, `{"geometry":{"Wm":31},"rev":1,"seen_at":"`+taken+`"}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("apply: %d %s", w.Code, w.Body.String())
 	}
@@ -302,11 +330,31 @@ func TestHallDraftLifecycle(t *testing.T) {
 	if hallRev(t, h, hall) != 2 {
 		t.Fatalf("an empty layout was published: rev %d", hallRev(t, h, hall))
 	}
-	if c := call(h.SaveHallDraft, http.MethodPut, `{"geometry":{"Wm":40},"base_rev":2}`).Code; c != http.StatusOK {
-		t.Fatalf("save draft before discard: %d", c)
+	// Der Entwurf ist veröffentlicht und damit weg: ein Tab, der ihn noch kennt,
+	// erfährt das (at null), statt ihn neu anzulegen. Das gilt auch für ein
+	// Übernehmen, das für diesen Entwurf bestätigt wurde.
+	for _, body := range []string{
+		`{"geometry":{"Wm":50},"base_rev":2,"seen_at":"` + taken + `"}`,
+		`{"geometry":{"Wm":50},"base_rev":2,"take":true,"seen_at":"` + taken + `"}`,
+	} {
+		w = call(h.SaveHallDraft, http.MethodPut, body)
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"draft_changed"`) || !strings.Contains(w.Body.String(), `"at":null`) {
+			t.Fatalf("save over a draft that is gone %s: %d %s", body, w.Code, w.Body.String())
+		}
 	}
-	if c := call(h.DiscardHallDraft, http.MethodDelete, "").Code; c != http.StatusOK {
+	if _ = h.Pool.QueryRow(ctx, `SELECT draft_geometry IS NOT NULL FROM halls WHERE id=$1`, hall).Scan(&hasDraft); hasDraft {
+		t.Fatal("a draft that was gone was created again")
+	}
+	w = call(h.SaveHallDraft, http.MethodPut, `{"geometry":{"Wm":40},"base_rev":2}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("save draft before discard: %d", w.Code)
+	}
+	if c := callJSONRaw(h, h.DiscardHallDraft, http.MethodDelete, "/api/halls/x/draft?seen_at="+url.QueryEscape(savedAt(t, w)), id, "").Code; c != http.StatusOK {
 		t.Fatalf("discard: %d", c)
+	}
+	// Ohne Entwurf und ohne bekannten Stand ist Verwerfen kein Fehler.
+	if c := call(h.DiscardHallDraft, http.MethodDelete, "").Code; c != http.StatusOK {
+		t.Fatalf("discard without a draft: %d", c)
 	}
 	var discards int
 	_ = h.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE entity='hall' AND entity_id=$1 AND summary='discarded layout draft'`, hall).Scan(&discards)
@@ -322,6 +370,18 @@ func TestHallDraftLifecycle(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"rev":2`) || !strings.Contains(w.Body.String(), `"base_rev":2`) {
 		t.Fatalf("plan: %d %s", w.Code, w.Body.String())
 	}
+}
+
+// savedAt is the "at" a draft save answered with.
+func savedAt(t *testing.T, w *httptest.ResponseRecorder) string {
+	t.Helper()
+	var res struct {
+		At string `json:"at"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || res.At == "" {
+		t.Fatalf("save answered without at: %s", w.Body.String())
+	}
+	return res.At
 }
 
 func draftAt(t *testing.T, h *Handler, id string) string {
@@ -610,5 +670,323 @@ func TestConcurrentPlacementsOnSameSpace(t *testing.T) {
 	}
 	if placed != 1 || refused != n-1 {
 		t.Fatalf("%d placed, %d refused; want 1 and %d", placed, refused, n-1)
+	}
+}
+
+// Ein Gefährt, das schon steht, wird mit einem eigenen Code abgelehnt, damit die
+// Hallenansicht den Grund nennen kann.
+func TestPlaceVehicleAlreadyPlaced(t *testing.T) {
+	h := testHandler(t)
+	garage, _ := testGarage(t, h)
+	hall := strconv.FormatInt(testHall(t, h, garage, "Doppelt", `{}`), 10)
+	_, vid, _ := seasonFixture(t, h, "")
+	place := func(x int) *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/api/halls/x/placements", hall,
+			`{"vehicle_id":`+strconv.FormatInt(vid, 10)+`,"geometry":{"x":`+strconv.Itoa(x)+`,"y":1,"w":5,"h":2,"rot":0}}`)
+	}
+	if w := place(1); w.Code != http.StatusCreated {
+		t.Fatalf("place: %d %s", w.Code, w.Body.String())
+	}
+	if w := place(20); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"already_placed"`) {
+		t.Fatalf("second placement of the same vehicle: %d %s, want 409 already_placed", w.Code, w.Body.String())
+	}
+}
+
+// Rückgängig nennt die Version, die das eigene Umsetzen geschrieben hat. Steht der
+// Platz nach einem fremden Hin und Zurück wieder auf denselben Koordinaten, ist es
+// trotzdem ein anderer Stand: die Koordinaten allein würden das nicht merken.
+func TestMoveSpotVersion(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	garage, _ := testGarage(t, h)
+	hall := testHall(t, h, garage, "Version", `{}`)
+	other := testHall(t, h, garage, "Version 2", `{}`)
+	spot := testSpot(t, h, hall, "V1", `{"x":1,"y":1,"w":5,"h":2,"rot":0}`)
+	id := strconv.FormatInt(spot, 10)
+	move := func(spotID, body string) (*httptest.ResponseRecorder, string) {
+		w := callJSONRaw(h, h.MoveSpot, http.MethodPost, "/api/spots/x/move", spotID, body)
+		var res struct {
+			Version string `json:"version"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &res)
+		return w, res.Version
+	}
+	w, mine := move(id, `{"geometry":{"x":10,"y":1,"w":5,"h":2,"rot":0}}`)
+	if w.Code != http.StatusOK || mine == "" {
+		t.Fatalf("move: %d %s, want a version", w.Code, w.Body.String())
+	}
+	// Die Version ist updated_at des Platzes, wie der Plan es liefert.
+	plan := callJSONRaw(h, h.GetHallPlan, http.MethodGet, "/api/halls/x/plan", strconv.FormatInt(hall, 10), "")
+	if !strings.Contains(plan.Body.String(), `"updated_at":"`+mine+`"`) {
+		t.Fatalf("plan does not carry the version %s: %s", mine, plan.Body.String())
+	}
+	// Ein anderer setzt weg und wieder zurück auf x=10, einmal über die
+	// Hallenansicht, einmal über den bisherigen Planer.
+	if w, _ := move(id, `{"geometry":{"x":20,"y":1,"w":5,"h":2,"rot":0}}`); w.Code != http.StatusOK {
+		t.Fatalf("foreign move: %d", w.Code)
+	}
+	if c := callJSONRaw(h, h.UpdateSpot, http.MethodPut, "/api/spots/x", id, `{"label":"V1","geometry":{"x":10,"y":1,"w":5,"h":2,"rot":0}}`).Code; c != http.StatusOK {
+		t.Fatalf("classic move back: %d", c)
+	}
+	undo := `{"geometry":{"x":1,"y":1,"w":5,"h":2,"rot":0},"expect_version":"`
+	if w, _ := move(id, undo+mine+`"}`); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"changed"`) {
+		t.Fatalf("undo after a move away and back: %d %s, want 409 changed", w.Code, w.Body.String())
+	}
+	var x float64
+	_ = h.Pool.QueryRow(ctx, `SELECT (geometry->>'x')::float FROM spots WHERE id=$1`, spot).Scan(&x)
+	if x != 10 {
+		t.Fatalf("refused undo moved the spot: x %v, want 10", x)
+	}
+	// Auch das Anordnen im Batch schreibt einen neuen Stand.
+	var current string
+	_ = h.Pool.QueryRow(ctx, `SELECT to_json(updated_at)#>>'{}' FROM spots WHERE id=$1`, spot).Scan(&current)
+	if c := callJSONRaw(h, h.BatchUpdateSpotGeometry, http.MethodPut, "/api/halls/x/spots/geometry", strconv.FormatInt(hall, 10),
+		`{"spots":[{"id":`+id+`,"geometry":{"x":10,"y":1,"w":5,"h":2,"rot":0}}]}`).Code; c != http.StatusOK {
+		t.Fatalf("batch: %d", c)
+	}
+	if w, _ := move(id, undo+current+`"}`); w.Code != http.StatusConflict {
+		t.Fatalf("undo after a batch write: %d, want 409", w.Code)
+	}
+	// Mit der Version des letzten eigenen Umsetzens geht es, auch in eine andere Halle;
+	// der neue Platz dort bringt seine eigene Version mit.
+	w, mine = move(id, `{"geometry":{"x":30,"y":1,"w":5,"h":2,"rot":0}}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("own move: %d", w.Code)
+	}
+	w, crossed := move(id, `{"hall_id":`+strconv.FormatInt(other, 10)+`,"geometry":{"x":1,"y":1,"w":5,"h":2,"rot":0},"expect_version":"`+mine+`"}`)
+	var res struct {
+		ID int64 `json:"id"`
+	}
+	if w.Code != http.StatusOK || crossed == "" || json.Unmarshal(w.Body.Bytes(), &res) != nil || res.ID == spot {
+		t.Fatalf("move into another hall with the current version: %d %s", w.Code, w.Body.String())
+	}
+	if w, _ := move(strconv.FormatInt(res.ID, 10), `{"hall_id":`+strconv.FormatInt(hall, 10)+`,"geometry":{"x":30,"y":1,"w":5,"h":2,"rot":0},"expect_version":"`+crossed+`"}`); w.Code != http.StatusOK {
+		t.Fatalf("undo of the move into another hall: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// Umsetzen sperrt erst die Halle, dann den Platz, wie das Löschen einer Halle
+// (Halle, dann über die Kaskade ihre Plätze). Umgekehrt könnten sich beide
+// gegenseitig blockieren, und eine Anfrage endete mit 500. Zwei Umsetzungen
+// zwischen denselben zwei Hallen in Gegenrichtung sperren beide Hallen in
+// derselben Reihenfolge.
+func TestMoveSpotLockOrder(t *testing.T) {
+	h := testHandler(t)
+	garage, _ := testGarage(t, h)
+	run := func(fns ...func() int) []int {
+		codes := make([]int, len(fns))
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i, fn := range fns {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				codes[i] = fn()
+			}()
+		}
+		close(start)
+		wg.Wait()
+		return codes
+	}
+	for i := 0; i < 25; i++ {
+		n := strconv.Itoa(i)
+		hall := testHall(t, h, garage, "Sperre "+n, `{}`)
+		spot := testSpot(t, h, hall, "S", `{"x":1,"y":1,"w":5,"h":2,"rot":0}`)
+		codes := run(
+			func() int {
+				return callJSONRaw(h, h.MoveSpot, http.MethodPost, "/api/spots/x/move", strconv.FormatInt(spot, 10),
+					`{"geometry":{"x":10,"y":1,"w":5,"h":2,"rot":0}}`).Code
+			},
+			func() int {
+				return callJSONRaw(h, h.DeleteHall, http.MethodDelete, "/api/halls/x", strconv.FormatInt(hall, 10), "").Code
+			})
+		if (codes[0] != http.StatusOK && codes[0] != http.StatusNotFound) || codes[1] != http.StatusOK {
+			t.Fatalf("round %d: move %d, delete %d; want 200 or 404 and 200", i, codes[0], codes[1])
+		}
+	}
+	for i := 0; i < 25; i++ {
+		n := strconv.Itoa(i)
+		a := testHall(t, h, garage, "Hin "+n, `{}`)
+		b := testHall(t, h, garage, "Her "+n, `{}`)
+		inA := testSpot(t, h, a, "A", `{"x":1,"y":1,"w":5,"h":2,"rot":0}`)
+		inB := testSpot(t, h, b, "B", `{"x":1,"y":1,"w":5,"h":2,"rot":0}`)
+		cross := func(spot, to int64) func() int {
+			return func() int {
+				return callJSONRaw(h, h.MoveSpot, http.MethodPost, "/api/spots/x/move", strconv.FormatInt(spot, 10),
+					`{"hall_id":`+strconv.FormatInt(to, 10)+`,"geometry":{"x":20,"y":1,"w":5,"h":2,"rot":0}}`).Code
+			}
+		}
+		if codes := run(cross(inA, b), cross(inB, a)); codes[0] != http.StatusOK || codes[1] != http.StatusOK {
+			t.Fatalf("round %d: moves in opposite directions answered %d and %d, want 200 twice", i, codes[0], codes[1])
+		}
+	}
+	// Ein Ziel, das es nicht gibt, und ein Platz, den es nicht gibt.
+	hall := testHall(t, h, garage, "Sperre Rest", `{}`)
+	spot := testSpot(t, h, hall, "S", `{"x":1,"y":1,"w":5,"h":2,"rot":0}`)
+	if w := callJSONRaw(h, h.MoveSpot, http.MethodPost, "/api/spots/x/move", strconv.FormatInt(spot, 10),
+		`{"hall_id":`+strconv.FormatInt(hall+1000000, 10)+`,"geometry":{"x":1,"y":1}}`); w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "hall not found") {
+		t.Fatalf("unknown target hall: %d %s", w.Code, w.Body.String())
+	}
+	if w := callJSONRaw(h, h.MoveSpot, http.MethodPost, "/api/spots/x/move", strconv.FormatInt(spot+1000000, 10),
+		`{"geometry":{"x":1,"y":1}}`); w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "spot not found") {
+		t.Fatalf("unknown spot: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// Der Abstand-Dialog schreibt nur seine zwei Einstellungen. Die nutzbare Fläche, die
+// der bisherige Planer ohne neue Revision einträgt, und alles andere im Grundriss
+// bleiben, wie sie gespeichert sind.
+func TestUpdateHallSettings(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	garage, _ := testGarage(t, h)
+	hall := testHall(t, h, garage, "Abstand", `{"Wm":10,"settings":{"buffer":false,"bufferM":0.5,"allowBlocking":true}}`)
+	id := strconv.FormatInt(hall, 10)
+	put := func(hallID, body string) *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.UpdateHallSettings, http.MethodPut, "/api/halls/x/settings", hallID, body)
+	}
+	// Nach dem Laden der Hallenansicht meldet der bisherige Planer die Fläche.
+	if c := callJSONRaw(h, h.SetHallParkArea, http.MethodPut, "/api/halls/x/park-area", id, `{"park_m2":80}`).Code; c != http.StatusOK {
+		t.Fatalf("park area: %d", c)
+	}
+	w := put(id, `{"settings":{"buffer":true,"bufferM":1.2,"allowBlocking":false,"fremd":1},"rev":0}`)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"rev":1`) {
+		t.Fatalf("save settings: %d %s", w.Code, w.Body.String())
+	}
+	var geom string
+	_ = h.Pool.QueryRow(ctx, `SELECT geometry::text FROM halls WHERE id=$1`, hall).Scan(&geom)
+	var got struct {
+		Wm       float64
+		Park     *float64
+		Settings map[string]any
+	}
+	if err := json.Unmarshal([]byte(geom), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Wm != 10 || got.Park == nil || *got.Park != 80 {
+		t.Fatalf("layout after the settings save: %s; want Wm 10 and park 80", geom)
+	}
+	if s := got.Settings; s["buffer"] != true || s["bufferM"] != 1.2 || s["allowBlocking"] != true || len(s) != 3 {
+		t.Fatalf("settings: %v; want buffer true, bufferM 1.2, allowBlocking untouched, nothing else", s)
+	}
+	if hallRev(t, h, hall) != 1 {
+		t.Fatalf("rev: %d, want 1", hallRev(t, h, hall))
+	}
+	var changes string
+	_ = h.Pool.QueryRow(ctx, `SELECT changes::text FROM audit_log WHERE entity='hall' AND entity_id=$1 AND summary LIKE 'updated spacing%' ORDER BY id DESC LIMIT 1`, hall).Scan(&changes)
+	if !strings.Contains(changes, `"buffer_m"`) || !strings.Contains(changes, "1.2") {
+		t.Fatalf("audit of the settings save: %s", changes)
+	}
+	// Ein veralteter Stand wird wie beim Grundriss abgelehnt, mit der aktuellen Revision.
+	if w := put(id, `{"settings":{"buffer":false},"rev":0}`); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"rev":1`) {
+		t.Fatalf("stale settings save: %d %s", w.Code, w.Body.String())
+	}
+	// Nur ein Schlüssel: der andere bleibt.
+	if w := put(id, `{"settings":{"buffer":false},"rev":1}`); w.Code != http.StatusOK {
+		t.Fatalf("one key: %d %s", w.Code, w.Body.String())
+	}
+	var buffer bool
+	var bufferM float64
+	_ = h.Pool.QueryRow(ctx, `SELECT (geometry#>>'{settings,buffer}')::bool, (geometry#>>'{settings,bufferM}')::float8 FROM halls WHERE id=$1`, hall).Scan(&buffer, &bufferM)
+	if buffer || bufferM != 1.2 {
+		t.Fatalf("after one key: buffer %v, bufferM %v; want false and 1.2", buffer, bufferM)
+	}
+	for _, body := range []string{`{"settings":{"buffer":true}}`, `{"settings":{},"rev":2}`, `{"rev":2}`,
+		`{"settings":{"bufferM":9},"rev":2}`, `{"settings":{"bufferM":-1},"rev":2}`, `{"settings":{"buffer":"ja"},"rev":2}`} {
+		if c := put(id, body).Code; c != http.StatusBadRequest {
+			t.Fatalf("%s: %d, want 400", body, c)
+		}
+	}
+	if hallRev(t, h, hall) != 2 {
+		t.Fatalf("a refused request advanced rev: %d", hallRev(t, h, hall))
+	}
+	if c := put(strconv.FormatInt(hall+1000000, 10), `{"settings":{"buffer":true},"rev":0}`).Code; c != http.StatusNotFound {
+		t.Fatalf("unknown hall: %d, want 404", c)
+	}
+	// Eine Halle ohne Einstellungen bekommt sie angelegt.
+	bare := testHall(t, h, garage, "Abstand leer", `{}`)
+	if w := put(strconv.FormatInt(bare, 10), `{"settings":{"buffer":true,"bufferM":0.3},"rev":0}`); w.Code != http.StatusOK {
+		t.Fatalf("hall without settings: %d %s", w.Code, w.Body.String())
+	}
+	_ = h.Pool.QueryRow(ctx, `SELECT (geometry#>>'{settings,buffer}')::bool, (geometry#>>'{settings,bufferM}')::float8 FROM halls WHERE id=$1`, bare).Scan(&buffer, &bufferM)
+	if !buffer || bufferM != 0.3 {
+		t.Fatalf("hall without settings: buffer %v, bufferM %v", buffer, bufferM)
+	}
+}
+
+// Eine Umbenennung, die abgeschlossen wird, während ein Grundriss-Speichern auf die
+// Zeile wartet, steht im Protokoll nicht als Änderung dieses Speicherns.
+func TestLayoutSaveDoesNotAuditConcurrentRename(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	garage, _ := testGarage(t, h)
+	hall := testHall(t, h, garage, "Vorher", `{"Wm":10}`)
+	id := strconv.FormatInt(hall, 10)
+	tx, err := h.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `UPDATE halls SET name='Nachher' WHERE id=$1`, hall); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan int, 1)
+	go func() {
+		done <- callJSONRaw(h, h.UpdateHall, http.MethodPut, "/api/halls/x", id, `{"name":"Vorher","geometry":{"Wm":11},"rev":0}`).Code
+	}()
+	// Das Speichern hat seine Anweisung begonnen und wartet auf die Zeile.
+	select {
+	case c := <-done:
+		t.Fatalf("layout save did not wait for the row: %d", c)
+	case <-time.After(400 * time.Millisecond):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if c := <-done; c != http.StatusOK {
+		t.Fatalf("layout save: %d", c)
+	}
+	var name, summary, changes string
+	_ = h.Pool.QueryRow(ctx, `SELECT name FROM halls WHERE id=$1`, hall).Scan(&name)
+	_ = h.Pool.QueryRow(ctx, `SELECT summary, changes::text FROM audit_log WHERE entity='hall' AND entity_id=$1 ORDER BY id DESC LIMIT 1`, hall).Scan(&summary, &changes)
+	if name != "Nachher" || summary != "updated hall Nachher" {
+		t.Fatalf("name %q, audit summary %q; want Nachher", name, summary)
+	}
+	if strings.Contains(changes, `"name"`) || strings.Contains(changes, "Vorher") {
+		t.Fatalf("the layout save is credited with the rename: %s", changes)
+	}
+}
+
+// Die Etiketten nennen den nummerierten Platz auch dann, wenn die Platzgeometrie
+// keine Größe trägt: der Plan zeichnet sie mit den Maßen des Gefährts.
+func TestVehicleLabelsUseFootprintFallback(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	garage, _ := testGarage(t, h)
+	hall := testHall(t, h, garage, "Etikett", `{"excl":[{"kind":"stell","name":"Q7","x":2,"y":1.5,"w":2,"h":1}]}`)
+	_, vid, _ := seasonFixture(t, h, "")
+	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET length_m=4, width_m=2 WHERE id=$1`, vid); err != nil {
+		t.Fatal(err)
+	}
+	// Mitte bei 3/2 mit den Maßen 4 × 2 m; ohne sie gäbe es keine Mitte.
+	spot := testSpot(t, h, hall, "intern-77", `{"x":1,"y":1}`)
+	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET spot_id=$1 WHERE id=$2`, spot, vid); err != nil {
+		t.Fatal(err)
+	}
+	for name, w := range map[string]*httptest.ResponseRecorder{
+		"vehicle label": callJSONRaw(h, h.VehicleLabel, http.MethodGet, "/api/vehicles/x/label", strconv.FormatInt(vid, 10), ""),
+		"hall sheet":    callJSONRaw(h, h.HallLabels, http.MethodGet, "/api/halls/x/labels", strconv.FormatInt(hall, 10), ""),
+	} {
+		if body := w.Body.String(); w.Code != http.StatusOK || !strings.Contains(body, "Platz Q7") || strings.Contains(body, "intern-77") {
+			t.Errorf("%s: %d, names the place Q7: %v, names the internal label: %v", name, w.Code, strings.Contains(body, "Platz Q7"), strings.Contains(body, "intern-77"))
+		}
+	}
+	// Steht die Mitte außerhalb jedes Platzes, bleibt es beim internen Namen.
+	if _, err := h.Pool.Exec(ctx, `UPDATE spots SET geometry='{"x":20,"y":1}' WHERE id=$1`, spot); err != nil {
+		t.Fatal(err)
+	}
+	if body := callJSONRaw(h, h.VehicleLabel, http.MethodGet, "/api/vehicles/x/label", strconv.FormatInt(vid, 10), "").Body.String(); !strings.Contains(body, "intern-77") {
+		t.Error("outside every place the label must keep the internal spot label")
 	}
 }

@@ -32,6 +32,20 @@ test('way out: a vehicle in an enclosed pocket cannot leave, one beside the lane
   assert.equal(canExit(cx, { x: 0.5, y: 0.5, w: 4, h: 1.8, rot: 0 }, m.spots.slice(0, 1)), true);
 });
 
+test('way out: a wall between a vehicle and the nearby lane shuts it in', async () => {
+  const { parseLayout, exitContext, canExit } = await core();
+  // Das Gefährt endet 0,4 m vor der Fahrstraße (y 5); die Wand steht genau dazwischen.
+  const car = { x: 8, y: 2.8, w: 4, h: 1.8, rot: 0 };
+  const open = { ...parseLayout(geometry()), spots: [] };
+  assert.equal(canExit(exitContext(PG, open), car, []), true);
+  const g = geometry(); g.excl.push({ kind: 'wall', x: 0, y: 4.65, w: 20, h: 0.3, rot: 0 });
+  const shut = { ...parseLayout(g), spots: [] };
+  assert.equal(canExit(exitContext(PG, shut), car, []), false);
+  // Mit einem Tor in der Wand (hier: die Wand endet bei x 14) führt ein Weg außen herum.
+  const h = geometry(); h.excl.push({ kind: 'wall', x: 0, y: 4.65, w: 14, h: 0.3, rot: 0 });
+  assert.equal(canExit(exitContext(PG, { ...parseLayout(h), spots: [] }), car, []), true);
+});
+
 test('way out: no lane and no gate means no rule; a gate in a wall is a target', async () => {
   const { parseLayout, exitContext, exitTargets } = await core();
   const bare = { ...parseLayout({ ...geometry(), excl: [] }), spots: [] };
@@ -90,8 +104,8 @@ test('suggestions: a numbered place without a way out is not suggested, a manual
   assert.equal(suggest({ ...parseLayout(g2), spots: spots() }, 4, 1.8, { limit: 4, PG })[0].place, 'P2');
 });
 
-test('layout: wall blocks typed by the previous planner keep their type, settings are saved without rewriting the plan', async () => {
-  const { parseLayout, layoutOut, layoutWithSettings, checkPlacement } = await core();
+test('layout: wall blocks typed by the previous planner keep their type', async () => {
+  const { parseLayout, layoutOut, checkPlacement } = await core();
   const g = geometry({ buffer: false, bufferM: 1, extra: 'x' });
   g.excl.push({ kind: 'wall_fire', x: 10, y: 0, w: 5, h: 0.3, rot: 0, label: 'Brandwand', mat: 'stahlbeton', note: 'F90' });
   const m = { ...parseLayout(g), spots: [] };
@@ -105,9 +119,4 @@ test('layout: wall blocks typed by the previous planner keep their type, setting
   assert.equal(parseLayout(layoutOut(m)).zones[1].src.kind, 'wall_fire');
   m.zones[1].kind = 'column';
   assert.equal(layoutOut(m).excl[1].kind, 'column');
-  // Nur die Einstellungen ändern sich; jedes gespeicherte Feld bleibt, auch ein unbekanntes.
-  const s = layoutWithSettings(m, { buffer: true, bufferM: 0.5 });
-  assert.deepEqual(s.excl, g.excl);
-  assert.deepEqual(s.settings, { buffer: true, bufferM: 0.5, extra: 'x' });
-  assert.deepEqual({ ...s, settings: null }, { ...g, settings: null });
 });

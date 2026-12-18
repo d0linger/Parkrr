@@ -7,7 +7,7 @@
 
 import {
     parseHall, layoutBounds, checkPlacement, wallBodies, places, placeOf, fitInZone, suggest, occupancy,
-    inPower, hasPowerZones, heightOK, weightOK, centre, pointInBlock, quad, Camera, bindPointer, createRenderer, svgEl, r2, fmtM, STATUS, layoutWithSettings,
+    inPower, hasPowerZones, heightOK, weightOK, centre, pointInBlock, quad, Camera, bindPointer, createRenderer, svgEl, r2, fmtM, STATUS,
     exitContext, canExit, routeBlocks, magnet,
 } from './plan-core.js';
 // Sets window.PG: packing, way-out check and scored suggestions, shared with the previous planner.
@@ -26,6 +26,7 @@ const CONFLICT = {
     occupied: 'Dort steht inzwischen ein anderes Gefährt',
     not_eligible: 'Dieses Gefährt kann nicht mehr eingestellt werden',
     changed: 'Das Gefährt wurde inzwischen erneut umgesetzt',
+    already_placed: 'Dieses Gefährt steht inzwischen schon im Plan',
 };
 const conflictText = (err) => (err && err.status === 409 && err.data && CONFLICT[err.data.code]) || null;
 
@@ -571,10 +572,13 @@ export function mountHallView(page, ctx) {
         } else if (md.type === 'move') {
             const s = md.spot, before = { x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot, status: s.status, noBuf: s.noBuf || undefined };
             leave();
-            const ok = await act(() => api.post('/spots/' + s.id + '/move', { geometry: { ...geom, status: s.status, noBuf: s.noBuf || undefined } }));
-            // Undo takes back this move only: `expect` is where it put the vehicle. If someone
-            // moved it again since, the server refuses and the plan is reloaded.
-            if (ok) app.toastAction(s.label + ' umgesetzt', 'Rückgängig', () => act(() => api.post('/spots/' + s.id + '/move', { geometry: before, expect: geom })));
+            const res = await act(() => api.post('/spots/' + s.id + '/move', { geometry: { ...geom, status: s.status, noBuf: s.noBuf || undefined } }));
+            // Undo takes back this move only. The version the move answered with names this very
+            // write, so a vehicle moved away and back again is noticed too; an answer without one
+            // falls back to `expect`, where the move put the vehicle. If someone moved it again
+            // since, the server refuses and the plan is reloaded.
+            const mine = res && res.version != null ? { expect_version: res.version } : { expect: geom };
+            if (res) app.toastAction(s.label + ' umgesetzt', 'Rückgängig', () => act(() => api.post('/spots/' + s.id + '/move', { geometry: before, ...mine })));
         } else {
             const s = md.spot;
             leave(); incoming = null;
@@ -612,8 +616,11 @@ export function mountHallView(page, ctx) {
             if (rest.length) {
                 const grown = (s) => ({ x: s.x - pad, y: s.y - pad, w: s.w + 2 * pad, h: s.h + 2 * pad, rot: s.rot || 0 });
                 const hard = routeBlocks(m, walls).concat(m.zones.filter((z) => z.kind === 'lane' || z.kind === 'maint' || z.kind === 'exit' || z.kind === 'gate' || z.kind === 'door' || z.kind === 'window').map(rect), sim.spots.map(grown));
+                // A vehicle that cannot leave as it stands (behind a wall, parked in by hand) must not
+                // veto every new place: it only stays in the way. The others must keep their way out.
+                const stuck = cx.on ? sim.spots.filter((s) => !free.includes(s)) : [];
                 const res = PG.packRects(rest.map((it) => ({ id: it.v.id, w: it.f.w, h: it.f.h })), hard, cx.bounds, m.floor,
-                    { margin: pad, gap: pad, gates: cx.targets, routeObstacles: cx.blocks, allowBlocking: !cx.on, driveways: m.zones.filter((z) => z.kind === 'lane').map(rect), preplaced: sim.spots.map(rect) });
+                    { margin: pad, gap: pad, gates: cx.targets, routeObstacles: cx.blocks.concat(stuck.map(rect)), allowBlocking: !cx.on, driveways: m.zones.filter((z) => z.kind === 'lane').map(rect), preplaced: (cx.on ? free : sim.spots).map(rect) });
                 const by = new Map(res.placements.map((p) => [p.id, p]));
                 for (const it of rest) {
                     const p = by.get(it.v.id);
@@ -633,9 +640,9 @@ export function mountHallView(page, ctx) {
             for (const { v, g } of plan) {
                 try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' } }); if (r && r.id) made.push(r.id); }
                 catch (err) {
-                    // The plan is no longer the one this run was worked out for: the rest of it is void.
-                    stopped = conflictText(err);
-                    if (stopped) break;
+                    // Any conflict means the plan is no longer the one this run was worked out for:
+                    // the rest of it is void. The code only chooses the words.
+                    if (err && err.status === 409) { stopped = conflictText(err) || 'Der Plan wurde inzwischen geändert'; break; }
                     failed++;
                 }
             }
@@ -701,9 +708,9 @@ export function mountHallView(page, ctx) {
                 { name: 'bufferM', label: 'Abstand (m)', type: 'number', step: '0.1', min: 0, max: 5, value: st.bufferM },
             ],
             save: async (d) => {
-                // Only the two settings change; the floor plan goes back as it is stored.
-                const geometry = layoutWithSettings(m, { buffer: !!d.buffer, bufferM: Math.max(0, Math.min(5, Number(d.bufferM) || 0)) });
-                await api.put('/halls/' + hallId, { name: m.name, geometry, sort_order: (halls.find((h) => h.id === hallId) || {}).sort_order || 0, rev: m.rev });
+                // Only the two settings go to the server, which merges them into the stored plan:
+                // a copy of the plan from here could put back something changed since it was loaded.
+                await api.put('/halls/' + hallId + '/settings', { settings: { buffer: !!d.buffer, bufferM: Math.max(0, Math.min(5, Number(d.bufferM) || 0)) }, rev: m.rev });
             },
         });
         refresh({ quiet: true });
@@ -730,8 +737,9 @@ export function mountHallView(page, ctx) {
         if (mh) {
             const name = new URLSearchParams(mh[2] || '').get('platz');
             if (Number(mh[1]) === hallId && name && showPlace(name, true)) return true;
-            // A place sign asks for this view; the choice of another tab must not send it to the previous planner.
-            app.navigate('hall/' + mh[1] + (name ? '?ansicht=neu&platz=' + encodeURIComponent(name) : ''));
+            // A place link opens in this view for this one navigation; the route does not store
+            // that as the browser's choice of view.
+            app.navigate('hall/' + mh[1] + (name ? '?platz=' + encodeURIComponent(name) : ''));
             return true;
         }
         return false;

@@ -399,6 +399,7 @@
     // hasExitPath(foot, obstacles, targets, bounds, opts?) → can a vehicle at `foot` reach a driveway/
     // gate (`targets`)? Two-stage check, then a BFS fallback:
     //   1) DIRECT (1-step): the footprint already touches a target (within exitTol) → drives straight out.
+    //      A gap to the target counts only while nothing stands in it: a wall between the two is no exit.
     //   2) CORRIDOR (multi-step): sweep the footprint's own box along an axis toward a target. If that
     //      corridor is clear of PLACED OBJECTS (other vehicles, walls, columns), the vehicle can drive
     //      over the free parking area onto the driveway. Empty parking space is drivable — it is not an
@@ -422,7 +423,13 @@
         const exitTol = o.exitTol != null ? o.exitTol : 0.4;
         for (const t of targets) { const a = _aabb(t);
             const dx = Math.max(a.x - (fa.x + fa.w), fa.x - (a.x + a.w), 0), dy = Math.max(a.y - (fa.y + fa.h), fa.y - (a.y + a.h), 0);
-            if (Math.hypot(dx, dy) <= exitTol) return true;
+            if (Math.hypot(dx, dy) > exitTol) continue;
+            // Touching or standing on the target: out. Across a gap, only if the strip between the two
+            // is free; a wall or another vehicle in it leaves the question to the stages below.
+            if (dx <= _EPS && dy <= _EPS) return true;
+            const gx0 = dx > _EPS ? Math.min(fa.x + fa.w, a.x + a.w) : Math.max(fa.x, a.x), gx1 = dx > _EPS ? Math.max(fa.x, a.x) : Math.min(fa.x + fa.w, a.x + a.w);
+            const gy0 = dy > _EPS ? Math.min(fa.y + fa.h, a.y + a.h) : Math.max(fa.y, a.y), gy1 = dy > _EPS ? Math.max(fa.y, a.y) : Math.min(fa.y + fa.h, a.y + a.h);
+            if (!hits({ x: gx0, y: gy0, w: gx1 - gx0, h: gy1 - gy0 })) return true;
         }
         // Stage 2 — straight manoeuvring CORRIDOR to a target, across free (unoccupied) parking area.
         for (const t of targets) {

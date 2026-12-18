@@ -790,3 +790,15 @@ Placed vehicles are not affected either way.
 - **Automatic placement.** Numbered places are checked for a way to the lane like free positions. Collected vehicles are no longer offered for placing.
 - **Smaller points.** Search finds unplaced vehicles by plate; changing "Abstand" no longer rewrites the layout; a layout save no longer undoes a rename; a re-placed vehicle gets a free label; moves within a hall record old and new position in the audit trail; wall types set in the previous planner survive a save in the new editor.
 - **Previous planner.** A second finger ends a wall, opening or zone drag; a saved spacing of 0 m stays 0 m; undo after "Entfernen" restores the right position and the no-spacing mark.
+
+### 10.9 Changes after the second review of the pull request (2026-12-18)
+
+- **Draft version.** Every draft write names the draft this window last saw. A second window of the same user, or an older tab, gets a conflict and must reload the draft; it can no longer overwrite, discard or publish over newer work.
+- **Editor.** No editing while apply or discard is running; discard no longer needs a successful save first; a failed last save on leaving is kept and offered when the editor is reopened; a draft that cannot be loaded keeps the editor closed with "Erneut versuchen"; crossing walls are refused by "An Wände anpassen".
+- **Way to the lane.** A wall between a vehicle and a nearby lane now counts: the vehicle is shut in. This applies to suggestions, "Alle automatisch einstellen" and the previous planner's suggestions and auto-arrange (shared geometry code).
+- **Undo of a move** names the version of the move, so it is refused even if the vehicle was moved away and back.
+- **Spacing ("Abstand")** is saved through its own request (`PUT /api/halls/{id}/settings`) and leaves the rest of the stored layout alone.
+- **Place signs** link to `#/hall/{id}?platz=…`; the link shows the new view once without changing the view chosen in that browser.
+- **Locks.** Hall before spot everywhere in the new requests, so a move and a hall deletion cannot block each other.
+
+Known limit, kept on purpose: the "space still free" check on the server covers the new view's requests only. The previous planner saves as before (its own client-side validation, its group moves and auto-arrange go out as several requests, and its overlap tolerance is 2 cm instead of 1 cm), so a previous-planner save and a new-view placement made at the same moment by two people can still end overlapping. The overlap is visible on the plan and either view can move the vehicle. This goes away with the previous planner.
