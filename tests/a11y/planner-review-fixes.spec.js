@@ -508,33 +508,24 @@ test('Planer: das Löschen beim Auto-Anordnen trägt die Revision, ein überholt
 });
 
 // Bleibt der Platz, weil er inzwischen ein anderer ist (anderes Gefährt, ein „Kurz weg“
-// kehrt dorthin zurück), war der Rest ohne ihn gepackt: kein Batch, das Speichern bleibt
-// aber nicht angehalten. Die schon verschobenen Plätze gehen zurück und gelten als
-// geändert: das nächste Speichern schreibt ihre Lage von vor dem Lauf.
+// kehrt dorthin zurück), war der Rest ohne ihn gepackt: kein Batch, und das Speichern
+// hält an. Der Planer schreibt nichts zurück; was am Server gilt, zeigt das Neuladen.
 const changed = json({ error: 'a paused vehicle returns to this spot', code: 'changed' }, 409);
-test('Planer: lehnt der Server das Löschen beim Auto-Anordnen als geändert ab, endet der Lauf ohne Batch', async ({ page }) => {
-  // Lage in Gefährtlängen statt Pixeln: der Maßstab der Zeichenfläche darf sich ändern.
-  const place3 = () => page.locator('.gp-block.veh[data-id="3"]').evaluate(n => {
-    const w = parseFloat(n.style.width);
-    return [parseFloat(n.style.left) / w, parseFloat(n.style.top) / w, n.style.transform].map(v => typeof v === 'number' ? v.toFixed(3) : v).join(' ');
-  });
-  let was = null;
+test('Planer: lehnt der Server das Löschen beim Auto-Anordnen als geändert ab, endet der Lauf ohne Batch und hält an', async ({ page }) => {
   const puts = [];
-  const calls = await openArrange(page, () => changed, async () => { was = await place3(); }, { puts });
+  const calls = await openArrange(page, () => changed, undefined, { puts });
   await expect(page.locator('#toast')).toContainText('Auto-Anordnen abgebrochen: ein Stellplatz wurde inzwischen geändert. Bitte neu laden.');
-  // Länger als die Entprellung des Speicherns: danach ist Gefährt 3 einmal geschrieben,
-  // an der Stelle von vor dem Lauf.
+  // Länger als die Entprellung des Speicherns: es geht nichts mehr hinaus.
   await page.waitForTimeout(1500);
-  expect(calls, 'kein zweites Löschen, kein Batch, nur der zurückgestellte Platz').toEqual(['DELETE /spots/1?hall_rev=4&vehicle_id=1', 'PUT /spots/3']);
-  expect(puts, 'die Lage von vor dem Lauf').toEqual(['/spots/3 1|6|0']);
+  expect(calls, 'kein zweites Löschen, kein Batch, kein Zurückschreiben').toEqual(['DELETE /spots/1?hall_rev=4&vehicle_id=1']);
+  expect(puts, 'keine Lage wird geschrieben').toEqual([]);
   await expect(page.locator('.gp-block.veh'), 'kein Gefährt wurde aus dem Plan genommen').toHaveCount(3);
-  expect(await place3(), 'Gefährt 3 steht wieder, wo es vor dem Lauf stand').toBe(was);
 });
 
 // Ein Auto-Speichern während des Laufs (hier ausgelöst über den Status von Gefährt 3)
 // legt den schon verschobenen Platz an der neuen Stelle ab. Lehnt der Server danach das
-// Löschen ab, muss das nächste Speichern die alte Stelle zurückschreiben.
-test('Planer: ein während des Auto-Anordnens gespeicherter Platz wird nach der Ablehnung an der alten Stelle gespeichert', async ({ page }) => {
+// Löschen ab, schreibt der Planer nichts nach: das Speichern hält an.
+test('Planer: nach der Ablehnung beim Auto-Anordnen geht auch nach einem Zwischenspeichern nichts mehr hinaus', async ({ page }) => {
   let release; const held = new Promise(resolve => { release = resolve; });
   const puts = [];
   // Die beiden zu langen Gefährte stehen unten, damit die neue Stelle von Gefährt 3
@@ -546,11 +537,10 @@ test('Planer: ein während des Auto-Anordnens gespeicherter Platz wird nach der 
   await expect.poll(() => calls.length).toBe(1);
   await page.locator('.gp-segd button').nth(1).click();
   await expect.poll(() => puts.length, 'das Auto-Speichern schreibt die neue Stelle').toBe(1);
-  expect(puts[0], 'nicht die Stelle von vor dem Lauf').not.toBe('/spots/3 7|1|0');
   release();
   await expect(page.locator('#toast')).toContainText('Auto-Anordnen abgebrochen: ein Stellplatz wurde inzwischen geändert. Bitte neu laden.');
-  await expect.poll(() => puts.length, 'das nächste Speichern schreibt den Platz noch einmal').toBe(2);
-  expect(puts[1], 'die Stelle von vor dem Lauf').toBe('/spots/3 7|1|0');
+  await page.waitForTimeout(1500);
+  expect(puts.length, 'kein weiteres Speichern nach dem Anhalten').toBe(1);
   expect(calls.filter(c => c.includes('geometry')), 'kein Batch').toEqual([]);
 });
 
@@ -691,8 +681,9 @@ test('Planer: das Wegräumen trägt die Version des eben angelegten Platzes', as
 });
 
 // Das Wegräumen löscht nur einen leeren Platz (expect_empty). Hat ihn inzwischen jemand
-// belegt oder hängt ein „Kurz weg“ an ihm, bleibt er am Server und darum auch im Plan.
-test('Planer: ein Platz, den das Wegräumen nicht löschen darf, bleibt im Plan stehen', async ({ page }) => {
+// belegt oder hängt ein „Kurz weg“ an ihm, bleibt er am Server. Der Planer erfindet ihn
+// nicht im Plan nach (seine Lage kennt nur der Server), er hält das Speichern an.
+test('Planer: ein Platz, den das Wegräumen nicht löschen darf, hält das Speichern an', async ({ page }) => {
   let release; const held = new Promise(resolve => { release = resolve; });
   const { calls, data } = linkCalls(held, { '/spots/2': [json({ ok: true })], '/spots/50': [changed] });
   await open(page, { '/halls/1/plan': plan({ spots: [spot(1, 1, 1), spot(2, 1, 5)] }), ...data });
@@ -704,6 +695,6 @@ test('Planer: ein Platz, den das Wegräumen nicht löschen darf, bleibt im Plan 
   await haltByBuffer(page, calls);
   release();
   await expect.poll(() => calls.includes('DELETE /spots/50?expect_empty=1')).toBe(true);
-  await expect(page.locator('.gp-block.veh[data-id="50"]'), 'der Platz steht weiter im Plan').toHaveCount(1);
+  await expect(page.locator('.gp-block.veh[data-id="50"]'), 'kein erfundener Platz im Plan').toHaveCount(0);
   expect(calls.filter(c => c.startsWith('PUT /spots/50')), 'kein Verknüpfen').toEqual([]);
 });

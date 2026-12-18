@@ -11805,19 +11805,21 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         // 409 changed auf ein bedingtes Löschen: auf dem Platz steht inzwischen ein anderes
         // Gefährt, er wurde verschoben, oder ein „Kurz weg“ kehrt dorthin zurück.
         const isSpotChanged = (err) => !!err && err.status === 409 && !!err.data && err.data.code === 'changed';
-        // Einen eben angelegten Platz wegräumen, dessen Gefährt nicht verknüpft werden
-        // konnte. Nur solange er leer ist (expect_empty): hat ihn inzwischen jemand belegt
-        // oder hängt ein „Kurz weg“ an ihm, bleibt er. Dann steht er am Server im Plan,
-        // also auch hier, als leerer Platz, bis neu geladen wird: sonst gälte die Stelle
-        // als frei. expect_version ist der Stand, mit dem das Anlegen geantwortet hat: hat
-        // ihn inzwischen jemand verschoben, ist er nicht mehr der eben angelegte und bleibt.
-        async function dropUnlinkedSpot(spot, g) {
+        // Der bisherige Planer ist eine Ausweichansicht. Seine Abläufe aus mehreren Requests
+        // (Anlegen, dann Verknüpfen; Löschen, dann Batch) sind bewusst keine Transaktion:
+        // lehnt der Server einen Schritt ab, hält er das Speichern an und bittet um Neuladen.
+        // Er schreibt dann nichts mehr nach, außer diesem Wegräumen des eben angelegten,
+        // noch leeren Platzes, dessen Gefährt nicht verknüpft werden konnte. Gelöscht wird
+        // nur, solange er leer und der eben angelegte ist (expect_empty, expect_version).
+        // Sonst bleibt er am Server; welcher Stand dort gilt, zeigt erst das Neuladen.
+        async function dropUnlinkedSpot(spot) {
             const ver = typeof spot.updated_at === 'string' && spot.updated_at ? '&expect_version=' + encodeURIComponent(spot.updated_at) : '';
             try { await api.del('/spots/' + spot.id + '?expect_empty=1' + ver); }
             catch (e) {
-                if (!isSpotChanged(e) || plannerLeft() || P.spots.some((x) => x._id === spot.id)) return;
-                P.spots.push({ _id: spot.id, kind: 'veh', label: spot.label || 'Platz', spotLabel: spot.label || '', type: '', vehId: null, personId: null, personName: '', x: g.x, y: g.y, w: g.w, h: g.h, rot: g.rot || 0, status: g.status || 'busy', noBuf: !!g.noBuf, _dirty: false });
-                draw();
+                if (!isSpotChanged(e) || plannerLeft()) return;
+                const was = saveHalted;
+                haltSave(e);
+                if (!was) toast('Ein Stellplatz wurde inzwischen geändert. Speichern ist angehalten, bitte neu laden.', 'error');
             }
         }
         // Persist a resized vehicle's footprint as its real Länge×Breite via the existing
@@ -12094,9 +12096,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             // Fünfzig Gefährte hießen vorher fünfzig Requests, und ein Abbruch in der
             // Mitte hinterließ eine halb angeordnete Halle (Hundert 74).
             const batch = [];
-            // Stand vor dem Lauf: lehnt der Server ein Löschen ab, weil der Platz inzwischen
-            // ein anderer ist, gilt die ganze Anordnung nicht mehr (sie rechnete ohne ihn).
-            const before = spots.map((b) => ({ b, x: b.x, y: b.y, rot: b.rot, inv: b._invalid, dirty: b._dirty }));
+            // Lehnt der Server ein Löschen ab, weil der Platz inzwischen ein anderer ist, gilt
+            // die ganze Anordnung nicht mehr (sie rechnete ohne ihn): Speichern hält an.
             let spotChanged = false;
             for (const it of items) {
                 // Angehalten mitten im Lauf (409 layout_changed, 401/403) oder Planer
@@ -12124,8 +12125,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                             if (isLayoutConflict(e)) { errs++; layoutConflict(e); break; }
                             // Der Platz bleibt (anderes Gefährt, verschoben oder ein „Kurz weg“
                             // kehrt dorthin zurück), die übrigen waren aber ohne ihn gepackt:
-                            // der Lauf endet vor jedem weiteren Request, ohne Batch.
-                            if (isSpotChanged(e)) { errs++; spotChanged = true; break; }
+                            // der Lauf endet vor jedem weiteren Request, ohne Batch, und das
+                            // Speichern hält an. Was am Server gilt, zeigt das Neuladen.
+                            if (isSpotChanged(e)) { errs++; spotChanged = true; haltSave(e); break; }
                             // The delete failed, so this vehicle stays on the plan at its OLD position —
                             // but the pack was computed WITHOUT it, so its neighbours may already have
                             // been moved onto that space. Leaving it flagged valid would show an overlap
@@ -12143,7 +12145,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                         // angelegten Platz aber wie bei einem Fehler wieder wegräumen. Das
                         // Verknüpfen prüft den Grundriss am Server nicht, darum hier.
                         try { await spotWrite(() => api.put('/spots/' + spot.id + '/vehicle', { vehicle_id: p.id }), true, true); }
-                        catch (linkErr) { await dropUnlinkedSpot(spot, { x: pl.x, y: pl.y, w: it.f.w, h: it.f.h, rot: pl.rot || 0 }); throw linkErr; }
+                        catch (linkErr) { await dropUnlinkedSpot(spot); throw linkErr; }
                         P.spots.push({ _id: spot.id, kind: 'veh', label: p.label, spotLabel: spot.label, type: p.type || '', vehId: p.id, personId: p.person_id || null, personName: p.person_name || '', L: p.length_m, W: p.width_m, H: p.height_m, t: p.weight_t, x: pl.x, y: pl.y, w: it.f.w, h: it.f.h, rot: pl.rot || 0, status: 'busy', _dirty: false });
                         P.palette = P.palette.filter((x) => x.id !== p.id); staged++;
                     } catch (err) { // keep in staging on failure
@@ -12155,18 +12157,6 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 } // else: staging vehicle with no room → stays in staging
             }
 
-            // Die schon verschobenen Plätze gehen zurück auf den Stand vor dem Lauf: blieben
-            // sie verschoben und geändert, schriebe das nächste Speichern sie einzeln hinaus,
-            // auch auf die Fläche des Platzes, der geblieben ist. Ein verschobener Platz
-            // gilt danach als geändert: ein Speichern während des Laufs kann ihn schon an
-            // der neuen Stelle abgelegt haben, das nächste schreibt die alte zurück.
-            if (spotChanged) {
-                const moved = new Set(batch);
-                before.forEach((o) => {
-                    o.b.x = o.x; o.b.y = o.y; o.b.rot = o.rot; o.b._invalid = o.inv;
-                    if (moved.has(o.b)) dirtySpot(o.b); else o.b._dirty = o.dirty;
-                });
-            }
             if (batch.length && !spotChanged) {
                 try {
                     const vers = batch.map((b) => b._ver || 0);
@@ -12940,7 +12930,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 // Verlassen oder inzwischen angehalten zählt wie ein Fehler: nicht
                 // verknüpfen (das Verknüpfen prüft den Grundriss nicht), den Platz wegräumen.
                 try { await spotWrite(() => api.put('/spots/' + spot.id + '/vehicle', { vehicle_id: p.id }), true, true); }
-                catch (linkErr) { await dropUnlinkedSpot(spot, { x: pc.x, y: pc.y, w: pc.w, h: pc.h, rot, noBuf: !!pc.noBuf }); throw linkErr; }
+                catch (linkErr) { await dropUnlinkedSpot(spot); throw linkErr; }
                 P.spots.push({ _id: spot.id, kind: 'veh', label: p.label, spotLabel: spot.label || spotLabel, type: p.type || '', vehId: p.id, personId: p.person_id || null, personName: p.person_name || '', L: p.length_m, W: p.width_m, H: p.height_m, t: p.weight_t, needsPower: !!p.needs_power, x: pc.x, y: pc.y, w: pc.w, h: pc.h, rot, status: 'busy', noBuf: !!pc.noBuf, _dirty: false });
                 P.palette = P.palette.filter((x) => x.id !== p.id); P.sel = spot.id;
                 const nb = P.spots[P.spots.length - 1];

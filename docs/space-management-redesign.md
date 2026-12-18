@@ -861,4 +861,16 @@ Known limits, stated on the pull request:
 ### 10.17 Changes after the tenth review of the pull request (2026-12-18)
 
 - A vehicle returning from "Kurz weg" to its spot counts as a change of that spot, so an open layout review is asked again.
-- Previous planner: when auto-arrange ends on a refused removal, the vehicles it had already moved are saved back at their earlier positions; the clean-up of a spot it created deletes it only while it is still the spot it created.
+- Previous planner: the clean-up of a spot it created deletes it only while it is still the spot it created.
+
+### 10.18 Changes after the eleventh review of the pull request (2026-12-18)
+
+Design rule for the previous planner, stated on the pull request: it is the temporary alternate view. Its sequences of several requests (create a spot, then link the vehicle; remove spots, then save the new arrangement) are deliberately not one transaction. When the server refuses any step, it stops saving and asks for a reload; it then writes nothing more, except removing a spot it has just created and could not link, and only while that spot is still empty and unchanged. It does not try to repair positions on its own; the reload shows what the server holds.
+
+- Auto-arrange that meets a refused removal therefore halts instead of putting vehicles back (the round-ten repair is taken out).
+- A refused clean-up halts as well, instead of showing a guessed spot in the plan.
+
+Known limits, stated on the pull request:
+
+- Linking a vehicle to a freshly created spot in the previous planner does not name the layout revision; a layout published exactly between creating and linking is not noticed by that link. The new hall view places in one transaction.
+- Assigning a vehicle to an existing spot in the previous planner does not count as a change of that spot for the apply check. It matters only for a spot stored without its own size; both views store the size on every spot they create (the development database has none without).
