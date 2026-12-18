@@ -1,6 +1,42 @@
 package handlers
 
-import "testing"
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// The one overlap rule of spot writes, shared with the browser: the same table
+// is read by the node test of serverOverlap (web/static/js/geometry.js), so the
+// planner refuses locally exactly what the server would answer 409 occupied.
+func TestOverlapCasesFixture(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "tests", "fixtures", "overlap-cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type rect struct{ X, Y, W, H, Rot float64 }
+	var cases []struct {
+		Name    string `json:"name"`
+		A, B    rect
+		Overlap bool `json:"overlap"`
+	}
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatal(err)
+	}
+	if len(cases) == 0 {
+		t.Fatal("no cases")
+	}
+	for _, c := range cases {
+		a, b := footprint(c.A), footprint(c.B)
+		if got := footprintsOverlap(a, b); got != c.Overlap {
+			t.Errorf("%s: overlap %v, want %v", c.Name, got, c.Overlap)
+		}
+		if got := footprintsOverlap(b, a); got != c.Overlap {
+			t.Errorf("%s (swapped): overlap %v, want %v", c.Name, got, c.Overlap)
+		}
+	}
+}
 
 // Same cases as quadsOverlap in plan-core.js: flush is not an overlap, more than
 // a centimeter into each other is, and a turned footprint is tested as it stands.

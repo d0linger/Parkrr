@@ -102,10 +102,8 @@ test('Platz vorschlagen: der Vorjahresplatz kommt zuerst, ein Tipp legt das Gef�
   await expect(first).toHaveAccessibleName('Vorschlag 1 체bernehmen: Vorjahresplatz');
   await first.click();
   await expect.poll(() => calls).toEqual([
-    // Zuschnitt und Verkn체pfen nennen den Stand, auf dem sie beruhen; das Verkn체pfen den,
-    // den der Zuschnitt zur체ckgemeldet hat.
-    ['spot', { label: 'Wohnmobil Huber #2', geometry: { x: 7.5, y: 5, w: 6, h: 2.4, rot: 0, status: 'busy' }, hall_rev: 0, expect_version: 'v3' }],
-    ['vehicle', { vehicle_id: unassigned[0].id, hall_rev: 0, expect_version: 'v3-zugeschnitten', expect_empty: true }]]);
+    // Zuschnitt und Verkn체pfen in einem Request, auf dem Stand, auf dem er beruht.
+    ['vehicle', { vehicle_id: unassigned[0].id, geometry: { x: 7.5, y: 5, w: 6, h: 2.4, rot: 0, status: 'busy' }, label: 'Wohnmobil Huber #2', hall_rev: 0, expect_version: 'v3', expect_empty: true }]]);
   await expect(page.getByText('steht wieder auf dem Platz vom Vorjahr')).toBeVisible();
 });
 

@@ -373,6 +373,50 @@ test('remove: one tap with undo, which places the vehicle where it stood', async
   expect(w.writes.find((x) => x[0] === 'place')[1]).toMatchObject({ vehicle_id: 1, geometry: { x: 1, y: 1, w: 6, h: 2.2 }, hall_rev: 3 });
 });
 
+// Status and "ohne Abstand" write the whole spot, its position included: only on the stand the
+// panel shows (version, layout revision, the vehicle on it). The server refuses anything else.
+function spotWrites(w) {
+  w.puts = [];
+  w.overrides['/spots/11'] = (route) => {
+    const b = route.request().postDataJSON(); w.puts.push(b);
+    const s = w.spots.find((x) => x.id === 11);
+    if (b.expect_version !== s.updated_at || b.vehicle_id !== s.vehicle_id || b.hall_rev !== w.hall.rev) return w.json(route, 409, { error: 'the spot was changed in the meantime', code: 'changed' });
+    s.geometry = b.geometry; s.updated_at = '2026-12-10T12:00:01.5Z';
+    return w.json(route, 200, { id: 11, version: s.updated_at, hall_rev: w.hall.rev });
+  };
+}
+test('status: the toggle names the version, the layout and the vehicle it was shown', async ({ page }) => {
+  const w = world();
+  w.hall.geometry.settings = { buffer: true, bufferM: 0.5 };
+  spotWrites(w);
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-statseg .hv-seg-btn', { hasText: 'Reserviert' }).click();
+  await expect.poll(() => w.puts.length).toBe(1);
+  expect(w.puts[0]).toEqual({ label: 'Demo Hobby #1', geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 0, status: 'resv' }, expect_version: V0, hall_rev: 3, vehicle_id: 1 });
+  await expect(page.locator('.hv-statseg .hv-seg-btn', { hasText: 'Reserviert' })).toHaveAttribute('aria-pressed', 'true');
+  // The next write names the version the reloaded plan gives.
+  await page.locator('.hv-check input').check();
+  await expect.poll(() => w.puts.length).toBe(2);
+  expect(w.puts[1]).toMatchObject({ geometry: { status: 'resv', noBuf: true }, expect_version: '2026-12-10T12:00:01.5Z', hall_rev: 3, vehicle_id: 1 });
+  await expect(page.locator('.toast')).not.toContainText('inzwischen');
+});
+test('status: a spot moved by someone else since is refused, and the plan is reloaded', async ({ page }) => {
+  const w = world();
+  spotWrites(w);
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  // Someone else moves the vehicle while the panel is open.
+  w.spots[0].geometry = { x: 12, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' };
+  w.spots[0].updated_at = '2026-12-10T11:59:00.654321Z';
+  await page.locator('.hv-statseg .hv-seg-btn', { hasText: 'Reserviert' }).click();
+  await expect(page.locator('.toast')).toContainText('Der Stellplatz wurde inzwischen geändert – Plan neu geladen');
+  expect(w.puts.length).toBe(1);
+  // The other operator's move stands; the panel shows the reloaded spot, not reserved.
+  await expect(page.locator('.pl-veh[data-spot="11"]')).toHaveAttribute('transform', 'translate(15 2.1) rotate(0)');
+  await expect(page.locator('.hv-statseg .hv-seg-btn', { hasText: 'Belegt' })).toHaveAttribute('aria-pressed', 'true');
+});
+
 test('a reader sees the plan but no action that writes', async ({ page }) => {
   const w = world();
   await open(page, w, { role: 'viewer' });

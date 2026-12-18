@@ -210,18 +210,22 @@ for (const inFlight of [false, true]) {
 // hängt daran nicht: der Grundriss geht dann gar nicht mit. Ist er aber geändert und der
 // Server lehnt ihn ab, hält das Speichern an, bis neu geladen wird.
 const VEH = '.gp-block.veh';
-async function openWithSaves(page, wallNodes, layoutStatus, hold, { rev, spotAnswer } = {}) {
+async function openWithSaves(page, wallNodes, layoutStatus, hold, { rev, spotAnswer, layoutAnswer, more = {} } = {}) {
   const saves = { layout: [], spot: [] };
   const data = plan({ geometry: { walls: { ...walls, nodes: wallNodes } }, spots: [spot(1, 2, 2)] });
   await open(page, {
     '/halls/1/plan': rev == null ? data : { ...data, hall: { ...data.hall, rev } },
     '/halls/1': async route => {
       if (route.request().method() !== 'PUT') return json(basePlan.hall)(route);
-      saves.layout.push(bodyOf(route));
+      const sent = bodyOf(route);
+      saves.layout.push(sent);
       if (hold) await hold;
-      return layoutStatus === 409 ? json({ error: 'layout changed', rev: 7 }, 409)(route) : json({ rev: (rev || 0) + saves.layout.length })(route);
+      if (layoutAnswer) return layoutAnswer(sent)(route);
+      // Wie der Server: die neue Revision und den neuen Stand jedes mitgeschickten Platzes.
+      return layoutStatus === 409 ? json({ error: 'layout changed', rev: 7 }, 409)(route)
+        : json({ rev: (rev || 0) + saves.layout.length, versions: Object.fromEntries((sent.spots || []).map(s => [s.id, 'L' + s.id + '-' + saves.layout.length])) })(route);
     },
-    '/spots/1': async route => { saves.spot.push(bodyOf(route)); return (spotAnswer ? await spotAnswer(saves.spot.length) : json({ ok: true }))(route); } });
+    '/spots/1': async route => { saves.spot.push(bodyOf(route)); return (spotAnswer ? await spotAnswer(saves.spot.length) : json({ ok: true }))(route); }, ...more });
   await settle(page, VEH);
   return saves;
 }
@@ -313,14 +317,34 @@ test('Planer: der Platz trägt die Revision des Grundrisses und seinen Stand mit
   expect(saves.layout).toEqual([]);
 });
 
-test('Planer: nach dem eigenen Speichern des Grundrisses trägt der Platz dessen neue Revision', async ({ page }) => {
-  // Das Einpassen verschiebt den Grundriss: er geht zuerst hinaus, der Platz danach.
+// Das Einpassen beim Öffnen verschiebt den Ursprung: Grundriss und Plätze stehen damit in
+// einem neuen Rahmen. Beide gehen in EINEM Request hinaus (spots), damit der Server sie
+// zusammen schreibt oder gar nicht; danach tragen Platz und Grundriss die neuen Stände.
+test('Planer: ein verschobener Grundriss nimmt seine Plätze im selben Request mit', async ({ page }) => {
   const saves = await openWithSaves(page, walls.nodes.map(n => ({ x: n.x + 0.2, y: n.y + 0.2 })), 200, null, { rev: 4 });
   await dragVehicle(page, 90);
-  await expect.poll(() => saves.spot.length).toBe(1);
-  expect(saves.layout.map(b => b.rev)).toEqual([4]);
-  expect(saves.spot[0].hall_rev, 'die Revision aus der Antwort auf den Grundriss').toBe(5);
+  await expect.poll(() => saves.layout.length).toBe(1);
+  expect(saves.layout[0].rev).toBe(4);
+  expect(saves.layout[0].spots, 'der Platz im neuen Rahmen, mit Stand und Gefährt').toEqual([
+    { id: 1, geometry: expect.objectContaining({ w: 6, h: 2.4 }), expect_version: 'v1', vehicle_id: 1 }]);
   await expect(page.locator('.gp button', { hasText: '✓ Gespeichert' })).toBeVisible();
+  expect(saves.spot, 'kein eigener PUT für den Platz').toEqual([]);
+  // Die nächste Änderung am Platz trägt die Revision und den Stand aus der Antwort.
+  await dragVehicle(page, -60);
+  await expect.poll(() => saves.spot.length).toBe(1);
+  expect(saves.spot[0]).toMatchObject({ hall_rev: 5, expect_version: 'L1-1', vehicle_id: 1 });
+});
+
+test('Planer: lehnt der Server einen mitgeschickten Platz ab, gilt auch der Grundriss nicht und das Speichern hält an', async ({ page }) => {
+  const saves = await openWithSaves(page, walls.nodes.map(n => ({ x: n.x + 0.2, y: n.y + 0.2 })), 200, null,
+    { rev: 4, layoutAnswer: () => json({ error: 'the spot was changed in the meantime', code: 'changed', id: 1 }, 409) });
+  await dragVehicle(page, 90);
+  await expect.poll(() => saves.layout.length).toBe(1);
+  await expect(page.locator('#toast')).toContainText(CHANGED_MSG);
+  await dragVehicle(page, -60);
+  await page.waitForTimeout(2500); // deutlich länger als die Entprellung (0,8 s)
+  expect([saves.layout.length, saves.spot.length], 'danach nichts mehr').toEqual([1, 0]);
+  await saveByHand(page, CHANGED_MSG, () => [saves.layout.length, saves.spot.length]);
 });
 
 // Lehnt der Server einen Platz ab, gleich mit welchem Grund, hält das Speichern an: eine
@@ -517,7 +541,7 @@ test('Planer: Auto-Anordnen schickt Entfernen und Verschieben in einem Request u
   const sent = bodies[BATCH][0];
   expect(sent.hall_rev).toBe(4);
   expect(sent.remove).toEqual([{ id: 1, vehicle_id: 1, expect_version: 'v1' }, { id: 2, vehicle_id: 2, expect_version: 'v2' }]);
-  expect(sent.spots).toEqual([{ id: 3, geometry: expect.objectContaining({ w: 6, h: 2.4 }), expect_version: 'v3' }]);
+  expect(sent.spots).toEqual([{ id: 3, geometry: expect.objectContaining({ w: 6, h: 2.4 }), expect_version: 'v3', vehicle_id: 3 }]);
   expect(sent.place).toEqual([]);
   await expect(page.locator('.gp-block.veh'), 'die beiden zu langen sind aus dem Plan').toHaveCount(1);
   // Der nächste Schreibzugriff auf Gefährt 3 nennt den Stand aus der Antwort.
@@ -607,26 +631,36 @@ for (const [name, layoutStatus, leave] of [['trägt dessen neue Revision', 200, 
   });
 }
 
-// Platzieren auf den bisherigen Platz: erst der Zuschnitt, dann das Verknüpfen, beide auf
-// dem Stand, den der Planer kennt. Lehnt der Server das Verknüpfen ab, hält das Speichern an.
-test('Planer: lehnt der Server das Verknüpfen auf dem bisherigen Platz ab, hält das Speichern an', async ({ page }) => {
+// Platzieren auf den bisherigen Platz: Zuschnitt und Verknüpfen in EINEM Request, auf dem
+// Stand, den der Planer kennt. Lehnt der Server ihn ab, ist nichts davon geschrieben, und das
+// Speichern hält an.
+async function openPrevSpot(page, linkAnswer) {
   const calls = [];
   const note = (answer) => route => { calls.push([route.request().method() + ' ' + new URL(route.request().url()).pathname.slice(4), bodyOf(route)]); return answer(route); };
   const unassigned = overrides['/vehicles/unassigned'].map((v, i) => i === 0 ? { ...v, prev_spot_id: 3, prev_hall_id: 1, prev_from_copy: true } : v);
   await open(page, { '/vehicles/unassigned': unassigned,
     '/halls/1/plan': plan({ spots: [spot(1, 1, 1), { id: 3, label: 'Leerer Platz #3', updated_at: 'v3', geometry: { x: 7.5, y: 5, w: 6, h: 2.4, rot: 0 } }] }),
-    '/spots/1': note(json({ ok: true })), '/spots/3': note(json({ id: 3, version: 'v3-zugeschnitten' })), '/spots/3/vehicle': note(changed) });
+    '/spots/1': note(json({ ok: true })), '/spots/3': note(json({ ok: true })), '/spots/3/vehicle': note(linkAnswer) });
   await page.locator('.gp-vehc', { hasText: unassigned[0].label }).locator('.gp-vpick').click();
   await page.getByRole('button', { name: /^Vorschlag 1 übernehmen: Vorjahresplatz/ }).click();
+  return { calls, veh: unassigned[0] };
+}
+test('Planer: der bisherige Platz wird in einem Request zugeschnitten und verknüpft', async ({ page }) => {
+  const { calls, veh } = await openPrevSpot(page, json({ id: 3, version: 'v3-belegt' }));
+  await expect(page.locator('#toast')).toContainText('steht wieder auf dem Platz vom Vorjahr');
+  expect(calls.map(c => c[0])).toEqual(['PUT /spots/3/vehicle']);
+  expect(calls[0][1]).toEqual({ vehicle_id: veh.id, geometry: expect.objectContaining({ status: 'busy', rot: 0 }), label: 'Leerer Platz #3', hall_rev: 0, expect_version: 'v3', expect_empty: true });
+  await expect(page.locator('.gp-vehc', { hasText: veh.label })).toHaveCount(0);
+});
+test('Planer: lehnt der Server das Verknüpfen auf dem bisherigen Platz ab, hält das Speichern an', async ({ page }) => {
+  const { calls, veh } = await openPrevSpot(page, changed);
   await expect(page.locator('#toast')).toContainText(CHANGED_MSG);
-  expect(calls.map(c => c[0])).toEqual(['PUT /spots/3', 'PUT /spots/3/vehicle']);
-  expect(calls[0][1]).toMatchObject({ hall_rev: 0, expect_version: 'v3' });
-  expect(calls[1][1]).toEqual({ vehicle_id: unassigned[0].id, hall_rev: 0, expect_version: 'v3-zugeschnitten', expect_empty: true });
-  await expect(page.locator('.gp-vehc', { hasText: unassigned[0].label }), 'das Gefährt bleibt in „Nicht platziert“').toHaveCount(1);
+  expect(calls.map(c => c[0])).toEqual(['PUT /spots/3/vehicle']);
+  await expect(page.locator('.gp-vehc', { hasText: veh.label }), 'das Gefährt bleibt in „Nicht platziert“').toHaveCount(1);
   await page.keyboard.press('Escape'); // das bereite Gefährt abwählen, sonst legte der Tipp es ab
   await toggleBuffer(page, 1);
   await page.waitForTimeout(1500); // länger als die Entprellung (0,8 s)
-  expect(calls.length, 'danach kein Request mehr').toBe(2);
+  expect(calls.length, 'danach kein Request mehr').toBe(1);
 });
 
 test('Planer: lehnt der Server ein Platzieren ab, bleibt das Gefährt in „Nicht platziert“ und das Speichern hält an', async ({ page }) => {
@@ -645,4 +679,84 @@ test('Planer: lehnt der Server ein Platzieren ab, bleibt das Gefährt in „Nich
   await toggleBuffer(page, 1);
   await page.waitForTimeout(1500); // länger als die Entprellung (0,8 s)
   expect(puts, 'danach kein Request mehr').toEqual([]);
+});
+
+// „Pufferzone“, während die Anordnung noch läuft: der PUT wartet hinter ihr und wird erst
+// gebaut, wenn er an der Reihe ist. Er trägt die angeordnete Lage und den Stand aus der
+// Antwort, nicht die Lage von vorher mit dem neuen Stand.
+test('Planer: ein Puffer-Wechsel während der Anordnung schickt die angeordnete Lage', async ({ page }) => {
+  let release; const held = new Promise(resolve => { release = resolve; });
+  const { calls, bodies } = await openArrange(page, async () => { await held; return json({ updated: 1, removed: 2, placed: [], versions: { 3: 'v3-neu' } }); });
+  await expect.poll(() => calls).toEqual([BATCH]);
+  await toggleBuffer(page, 3);
+  await page.waitForTimeout(300);
+  expect(calls, 'der PUT wartet hinter der Anordnung').toEqual([BATCH]);
+  release();
+  await expect.poll(() => (bodies['PUT /spots/3'] || []).length).toBe(1);
+  const arranged = bodies[BATCH][0].spots[0].geometry, put = bodies['PUT /spots/3'][0];
+  expect([put.geometry.x, put.geometry.y, put.geometry.rot]).toEqual([arranged.x, arranged.y, arranged.rot]);
+  expect(put).toMatchObject({ expect_version: 'v3-neu', vehicle_id: 3, hall_rev: 4, geometry: { noBuf: true } });
+});
+
+// Maße eines platzierten Gefährts: der Server ändert dessen Platz nur auf dem Stand, den der
+// Planer kennt. Meldet er keinen neuen (nur die Höhe geändert), bleibt der bekannte Stand.
+test('Planer: Maße nennen den Stand des Platzes, und ohne neuen Stand bleibt der bekannte', async ({ page }) => {
+  const dims = [];
+  const saves = await openWithSaves(page, still, 200, null, { rev: 4,
+    more: { '/vehicles/1/dimensions': route => { dims.push(bodyOf(route)); return json({ status: 'ok' })(route); } } });
+  await page.locator(VEH).first().evaluate(n => n.scrollIntoView({ block: 'center', inline: 'center' }));
+  await page.locator(VEH).first().click();
+  await page.locator('.gp button', { hasText: /^\s*Maße\s*$/ }).click();
+  await page.getByLabel('Höhe (m)').fill('2.9');
+  await page.locator('dialog[open]').getByRole('button', { name: 'Speichern' }).click();
+  await expect.poll(() => dims.length).toBe(1);
+  expect(dims[0]).toEqual({ length_m: 6, width_m: 2.4, height_m: 2.9, weight_t: null, expect_spot_version: 'v1' });
+  // Länge und Breite stehen im Formular: der Platz wird neu gespeichert, auf dem bekannten Stand.
+  await expect.poll(() => saves.spot.length).toBe(1);
+  expect(saves.spot[0]).toMatchObject({ expect_version: 'v1', vehicle_id: 1, hall_rev: 4 });
+});
+
+// Ein Platzieren geht erst hinaus, wenn das Speichern davor gelungen ist: der Server prüft die
+// Stelle gegen die Plätze, die er hat. Scheitert es, bleibt das Gefährt in „Nicht platziert“,
+// und das Speichern versucht es weiter.
+test('Planer: scheitert das Speichern vor dem Platzieren, geht das Platzieren nicht hinaus', async ({ page }) => {
+  const posted = [];
+  const saves = await openWithSaves(page, still, 200, null, { rev: 4, spotAnswer: () => json({ error: 'boom' }, 500),
+    more: { '/halls/1/placements': placements(posted) } });
+  await dragVehicle(page, 90);
+  await expect.poll(() => saves.spot.length).toBe(1);
+  const veh = overrides['/vehicles/unassigned'][0];
+  await page.locator('.gp-vehc', { hasText: veh.label }).locator('.gp-vpick').click();
+  await page.getByRole('button', { name: /^Vorschlag 1 übernehmen/ }).click();
+  await expect(page.locator('#toast')).toContainText('Erst speichern, dann platzieren – wird erneut versucht.');
+  expect(posted).toEqual([]);
+  await expect(page.locator('.gp-vehc', { hasText: veh.label })).toHaveCount(1);
+  // Das Speichern läuft weiter (mit wachsender Wartezeit).
+  await expect.poll(() => saves.spot.length, { timeout: 8000 }).toBeGreaterThan(2);
+});
+
+// Der Server lehnt eine Platzierung ab, die mehr als 1 cm in einen anderen Platz reicht; der
+// Planer selbst lässt beim Ziehen 2 cm zu. Vor dem Senden gilt die Regel des Servers.
+test('Planer: eine Platzierung 1,5 cm in einem anderen Platz wird hier abgelehnt, nicht am Server', async ({ page }) => {
+  const posted = [];
+  await open(page, {
+    '/halls/1/plan': plan({ spots: [spot(1, 1, 1, { noBuf: true }), spot(2, 6.985, 1, { noBuf: true })] }),
+    '/spots/1': json({ ok: true }),
+    '/halls/1/placements': placements(posted) });
+  await removeFirst(page);
+  await page.locator('#toast').getByRole('button', { name: 'Rückgängig' }).click();
+  await expect(page.locator('#toast')).toContainText('Kein Platz frei');
+  await page.waitForTimeout(300);
+  expect(posted).toEqual([]);
+});
+
+// Mehr als 500 Einträge nimmt der Server in einem Request nicht an: dann geht gar nichts
+// hinaus, und der Planer sagt es.
+test('Planer: eine Anordnung mit mehr als 500 Änderungen geht nicht hinaus', async ({ page }) => {
+  const many = Array.from({ length: 501 }, (_, i) => spot(100 + i, 0, (i % 20) * 0.3, { w: 20 }));
+  const { calls } = await openArrange(page, () => json({}), { spots: many });
+  await expect(page.locator('#toast')).toContainText('Zu viele Änderungen für ein Anordnen (501, höchstens 500)');
+  await page.waitForTimeout(300);
+  expect(calls).toEqual([]);
+  await expect(page.locator('.gp-block.veh')).toHaveCount(501);
 });

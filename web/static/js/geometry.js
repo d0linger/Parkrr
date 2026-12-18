@@ -175,6 +175,28 @@
     // True if two blocks {x,y,w,h,rot} overlap (SAT, ≤2 cm touch = separate). Public for tests/reuse.
     const rectsCollide = (a, b) => _sat(_quad(a), _quad(b));
 
+    // The server's overlap rule for a spot write (footprintsOverlap in
+    // internal/handlers/hall_overlap.go): two footprints overlap only when they reach
+    // more than 1 cm into each other. A placement the planner sends must pass it, or the
+    // server refuses it (409 occupied). Ported operation for operation, unnormalized axes
+    // included: a pair exactly 1 cm deep sits on the boundary, and other float steps
+    // would decide it differently (tests/fixtures/overlap-cases.json, shared with Go).
+    const SERVER_OVERLAP_TOL = 0.01;
+    const _srvProject = (q, nx, ny) => { let lo = Infinity, hi = -Infinity; for (const p of q) { const d = p[0] * nx + p[1] * ny; lo = Math.min(lo, d); hi = Math.max(hi, d); } return [lo, hi]; };
+    const serverOverlap = (a, b) => {
+        const qa = _quad(a), qb = _quad(b);
+        for (const q of [qa, qb]) {
+            for (let i = 0; i < q.length; i++) {
+                const p = q[i], n = q[(i + 1) % 4];
+                const nx = -(n[1] - p[1]), ny = n[0] - p[0];
+                const [minA, maxA] = _srvProject(qa, nx, ny), [minB, maxB] = _srvProject(qb, nx, ny);
+                let l = Math.hypot(nx, ny); if (l === 0) l = 1;
+                if (maxA - minB <= SERVER_OVERLAP_TOL * l || maxB - minA <= SERVER_OVERLAP_TOL * l) return false;
+            }
+        }
+        return true;
+    };
+
     // ---- MaxRects free-rectangle helpers (Jylänki 2010) ----
     const _EPS = 1e-4;
     // AABB of a (possibly rotated) block → {x,y,w,h}.
@@ -584,7 +606,7 @@
         return out;
     }
 
-    const PG = { ringAreaS, pointInPoly, segCross, polySelfIntersects, insetRing, roomAreas, arcPts, parseDXF, rectsCollide, packRects, hasExitPath, pointInBlock, blockCenter, suggestPlacements };
+    const PG = { ringAreaS, pointInPoly, segCross, polySelfIntersects, insetRing, roomAreas, arcPts, parseDXF, rectsCollide, serverOverlap, packRects, hasExitPath, pointInBlock, blockCenter, suggestPlacements };
     if (typeof module !== 'undefined' && module.exports) module.exports = PG;
     if (root) root.PG = PG;
 })(typeof window !== 'undefined' ? window : null);

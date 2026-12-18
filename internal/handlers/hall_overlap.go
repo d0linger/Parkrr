@@ -7,7 +7,9 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -224,19 +226,40 @@ func footprintOccupied(ctx context.Context, tx pgx.Tx, hallID, selfSpot int64, c
 // freeSpotLabel returns base, or base with a counter when a spot of the hall
 // already carries it. Collecting a Gefährt frees its spot but leaves the spot in
 // the plan; placing the same Gefährt again must not fail on that spot's label
-// (uq_spots_hall_label, case-insensitive). Call it under lockHallPlacements.
+// (uq_spots_hall_label, case-insensitive). Every candidate fits the label limit
+// of a spot edit (maxNameLen bytes): an unused base that fits stays as it is, a
+// counter takes its room from the end of the base, cut at a character boundary.
+// Call it under lockHallPlacements.
 func freeSpotLabel(ctx context.Context, tx pgx.Tx, hallID int64, base string) (string, error) {
+	const most = 500
+	candidates := make([]string, 0, most)
+	candidates = append(candidates, cutLabel(base, maxNameLen))
+	for n := 2; n <= most; n++ {
+		suffix := " (" + strconv.Itoa(n) + ")"
+		candidates = append(candidates, cutLabel(base, maxNameLen-len(suffix))+suffix)
+	}
 	var label string
+	// lower() as the unique index compares, so the check matches what it refuses.
 	err := tx.QueryRow(ctx,
 		`SELECT c.label
-		   FROM (SELECT $2::text AS label, 1 AS n
-		         UNION ALL
-		         SELECT $2::text || ' (' || g || ')', g FROM generate_series(2, 500) g) c
+		   FROM unnest($2::text[]) WITH ORDINALITY AS c(label, n)
 		  WHERE NOT EXISTS (SELECT 1 FROM spots s WHERE s.hall_id = $1 AND lower(s.label) = lower(c.label))
-		  ORDER BY c.n LIMIT 1`, hallID, base).Scan(&label)
+		  ORDER BY c.n LIMIT 1`, hallID, candidates).Scan(&label)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// Every candidate is taken: the insert then answers with the label conflict.
-		return base, nil
+		return candidates[0], nil
 	}
 	return label, err
+}
+
+// cutLabel shortens s to at most n bytes without splitting a character, and
+// drops the blanks the cut leaves at the end.
+func cutLabel(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return strings.TrimRight(s[:n], " ")
 }

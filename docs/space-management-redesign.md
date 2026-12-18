@@ -886,4 +886,10 @@ The review rounds 6 to 13 patched the previous planner with client-side guards; 
 - **One client rule.** Any refused write (409, 401, 403) stops saving with one message; only a reload lifts it. Server errors and lost connections keep the existing retry with backoff.
 - The client-side machinery of the earlier rounds (rollback of a created spot, separate halt flags, waits and re-checks between requests, repairing positions after a refusal) is removed.
 
+- **The occupant counts too.** Every spot write also names the vehicle it expects on the spot (or that it is empty); the version alone does not change when a vehicle leaves.
+- **Related writes go together.** A layout save takes the spots it moved along in the same request; linking a vehicle to an existing spot carries the new footprint in the same request; a dimensions change names the spot version it was based on.
+- **One lock order.** Every write that touches a spot and a vehicle locks the hall, then the spot, then the vehicle (including pause start, return and deletion), so concurrent requests wait for each other instead of failing.
+- **One overlap rule.** Before sending, the previous planner checks placements with the server's rule (1 cm tolerance); a shared table of test cases (`tests/fixtures/overlap-cases.json`) is checked in Go and in the browser code. A placement is sent only after the pending position saves have succeeded. Auto-arrange with more than 500 changes is not sent; the message points to a smaller scope.
+- The new hall view's status, spacing and dimension changes name the spot version, layout revision and occupant as well.
+
 Known limits (unchanged): unlinking a vehicle, vehicle edits other than dimensions, collection and the end of a pause do not advance a spot's version; occupant changes are guarded by naming the vehicle (`vehicle_id`) or an empty spot (`expect_empty`) instead.

@@ -724,7 +724,14 @@ export function mountHallView(page, ctx) {
 
     // ---------- actions ----------
     const spotGeom = (s, patch = {}) => { const g = { x: r2(s.x), y: r2(s.y), w: r2(s.w), h: r2(s.h), rot: Math.round(s.rot || 0), status: s.status, noBuf: s.noBuf || undefined, ...patch }; if (!g.noBuf) delete g.noBuf; return g; };
-    const saveSpot = (s, patch) => act(() => api.put('/spots/' + s.id, { label: s.spotLabel || s.label, geometry: spotGeom(s, patch) }));
+    // Status and "ohne Abstand" write the whole spot, its position included. So the write names
+    // what the panel shows: the spot's version, the layout revision and the vehicle on it. Moved,
+    // reassigned or a new layout since, the server refuses and act() reloads the plan and says so.
+    const saveSpot = (s, patch) => act(async () => {
+        const res = await api.put('/spots/' + s.id, { label: s.spotLabel || s.label, geometry: spotGeom(s, patch), expect_version: s.version || undefined, hall_rev: m.rev, ...occupant(s) });
+        if (res && res.version) s.version = res.version;
+        return res;
+    });
     // Who stands on a spot as this view believes: the vehicle, or expressly nobody. A write that
     // names neither would skip the server's check of the occupant.
     const occupant = (s) => (s.vehId ? { vehicle_id: s.vehId } : { expect_empty: true });
@@ -752,11 +759,15 @@ export function mountHallView(page, ctx) {
             fields: vf.map(([name, label, v]) => ({ name, label, type: 'number', step: '0.01', min: 0, value: v != null ? v : '' })),
             save: async (f) => {
                 const body = {}; vf.forEach(([n]) => { body[n] = f[n] === '' || f[n] == null ? null : Number(f[n]); });
-                await api.put('/vehicles/' + s.vehId + '/dimensions', body);
+                // Both writes name the spot state the form was opened on: the dimensions
+                // save checks it and answers the spot's new version, the footprint write
+                // then names that one, so another session's move in between is refused.
+                const res = await act(() => api.put('/vehicles/' + s.vehId + '/dimensions', { ...body, expect_spot_version: s.version || undefined }));
+                if (!res) return;
                 // The footprint follows length and width, about the same centre.
                 if (body.length_m && body.width_m) {
                     const c = centre(s);
-                    await api.put('/spots/' + s.id, { label: s.spotLabel || s.label, geometry: spotGeom(s, { x: r2(c.x - body.length_m / 2), y: r2(c.y - body.width_m / 2), w: body.length_m, h: body.width_m }) });
+                    await act(() => api.put('/spots/' + s.id, { label: s.spotLabel || s.label, geometry: spotGeom(s, { x: r2(c.x - body.length_m / 2), y: r2(c.y - body.width_m / 2), w: body.length_m, h: body.width_m }), expect_version: res.spot_version || s.version || undefined, hall_rev: m.rev, ...occupant(s) }));
                 }
             },
         });

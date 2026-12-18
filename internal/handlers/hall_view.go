@@ -31,13 +31,16 @@ type placementRequest struct {
 }
 
 // spotLabelFor is the hall-unique label of a placement: the vehicle's display
-// label plus its id, as the old planner writes it.
+// label plus its id, as the old planner writes it. The label part gives way so
+// that the whole stays within what a spot edit accepts (maxNameLen bytes): a
+// label of umlauts is longer in bytes than in characters.
 func spotLabelFor(label string, vehicleID int64) string {
 	r := []rune(label)
 	if len(r) > 70 {
 		r = r[:70]
 	}
-	return string(r) + " #" + strconv.FormatInt(vehicleID, 10)
+	id := " #" + strconv.FormatInt(vehicleID, 10)
+	return cutLabel(string(r), maxNameLen-len(id)) + id
 }
 
 // writeConflict answers 409 with a machine code next to the message. The
@@ -307,6 +310,24 @@ func occupantMatches(wantVehicle *int64, wantEmpty bool, got *int64) bool {
 		return false
 	}
 	return wantVehicle == nil || (got != nil && *got == *wantVehicle)
+}
+
+// occupantConflict locks the vehicle standing on a spot the caller has locked
+// (hall, then spot, then this vehicle) and compares it with who the client
+// believes stands there (occupantMatches). Assigning or freeing a vehicle writes
+// the vehicle, not the spot: the spot's version alone does not notice it, and
+// without the vehicle lock an unassign could slip in before the write commits.
+// nil when the occupant is the expected one or the client named none.
+func occupantConflict(ctx context.Context, tx pgx.Tx, spotID int64, wantVehicle *int64, wantEmpty bool) (*spotConflict, error) {
+	var vehicleID *int64
+	err := tx.QueryRow(ctx, `SELECT id FROM vehicles WHERE spot_id=$1 FOR UPDATE`, spotID).Scan(&vehicleID)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+	if !occupantMatches(wantVehicle, wantEmpty, vehicleID) {
+		return changedConflict("another vehicle stands on the spot by now"), nil
+	}
+	return nil, nil
 }
 
 // pauseHoldsSpot reports whether a running "Kurz weg" gave this spot up and
