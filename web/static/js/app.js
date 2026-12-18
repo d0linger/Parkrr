@@ -11798,14 +11798,21 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             while (layoutBusy) await layoutBusy;
             if (stopLeft && plannerLeft()) throw PLANNER_LEFT;
             if (stopHalted && saveHalted) throw SAVE_HALTED;
-            const p = send(); spotBusy.add(p);
-            try { return await p; } finally { spotBusy.delete(p); }
+            // Wer auf die laufenden Schreibzugriffe wartet (das Speichern des Grundrisses),
+            // sieht einen Konflikt schon als Anhalten: das geschieht hier, bevor der
+            // Schreibzugriff als erledigt gilt, nicht erst beim Aufrufer.
+            const p = send();
+            const settled = p.then(() => {}, (e) => { if (isLayoutConflict(e)) haltSave(e); });
+            spotBusy.add(settled);
+            try { return await p; } finally { spotBusy.delete(settled); }
         }
         // 409 layout_changed: der Grundriss ist nicht mehr der, gegen den der Platz geprüft
         // wurde. Wie der Konflikt beim Speichern des Grundrisses: anhalten, neu laden.
         const LAYOUT_CONFLICT = 'Der Grundriss wurde inzwischen von einer anderen Sitzung geändert. Seite neu laden, um den aktuellen Stand zu sehen; deine letzte Änderung am Grundriss ist nicht gespeichert.';
         const isLayoutConflict = (err) => !!err && err.status === 409 && !!err.data && err.data.code === 'layout_changed';
-        function layoutConflict(err) { haltSave(err); toast(LAYOUT_CONFLICT, 'error'); }
+        // Auch dieser Stand lässt sich nur durch Neuladen auflösen: „Speichern“ hebt das
+        // Anhalten nicht auf, es bekäme denselben Konflikt.
+        function layoutConflict(err) { mustReload = true; haltSave(err); toast(LAYOUT_CONFLICT, 'error'); }
         // 409 changed auf ein bedingtes Löschen: auf dem Platz steht inzwischen ein anderes
         // Gefährt, er wurde verschoben, oder ein „Kurz weg“ kehrt dorthin zurück.
         const isSpotChanged = (err) => !!err && err.status === 409 && !!err.data && err.data.code === 'changed';
@@ -11905,6 +11912,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                             const saved = await api.put('/halls/' + P.hallId, { name: P.hallName, geometry, rev: P.rev }); if (saved && typeof saved.rev === 'number') P.rev = saved.rev;
                         } catch (err) {
                             // Anhalten, bevor die Wartenden weiterlaufen; gemeldet wird unten.
+                            if (err.status === 409) mustReload = true;
                             if (err.status === 401 || err.status === 403 || err.status === 409) haltSave(err);
                             throw err;
                         } finally { layoutBusy = null; release(); }

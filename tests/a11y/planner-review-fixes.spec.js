@@ -261,12 +261,11 @@ test('Planer: ein Konflikt am Grundriss hält das Speichern an, kein Platz wird 
   await page.waitForTimeout(2500);
   expect(saves.layout.length).toBe(1);
   expect(saves.spot, 'kein Platz über den Stand der anderen Sitzung geschrieben').toEqual([]);
-  // „Speichern“ von Hand versucht den Grundriss erneut, bekommt den Konflikt wieder und
-  // schreibt auch dann keinen Platz.
+  // Auch „Speichern“ von Hand schickt nichts mehr: erst das Neuladen hebt das Anhalten auf.
   await page.locator('.gp button', { hasText: '● Speichern' }).click();
-  await expect.poll(() => saves.layout.length).toBe(2);
+  await expect(page.locator('#toast')).toContainText('Speichern ist angehalten, bis die Seite neu geladen ist.');
   await page.waitForTimeout(1200);
-  expect(saves.layout.length).toBe(2);
+  expect(saves.layout.length).toBe(1);
   expect(saves.spot).toEqual([]);
 });
 
@@ -718,9 +717,16 @@ test('Planer: ein gescheitertes Wegräumen hält das Speichern an und sagt es', 
   await expect(page.locator('#toast')).toContainText('aus dem Plan entfernt');
   await page.locator('#toast').getByRole('button', { name: 'Rückgängig' }).click();
   await expect(page.locator('#toast')).toContainText('Ein nicht verknüpfter Stellplatz konnte nicht entfernt werden');
-  // Danach geht kein Platz mehr hinaus, auch nicht über „Pufferzone“.
+  // Danach geht kein Platz mehr hinaus, auch nicht über „Pufferzone“: der Schalter
+  // wechselt (die Änderung ist da), geschrieben wird sie nicht.
   await selectFirst(page);
-  await page.locator('.gp button', { hasText: 'Pufferzone:' }).click();
-  await page.waitForTimeout(600);
+  const toggle = page.locator('.gp button', { hasText: 'Pufferzone:' });
+  const was = await toggle.textContent();
+  await toggle.click();
+  await expect(toggle).not.toHaveText(was);
+  await page.waitForTimeout(1500); // länger als die Entprellung (0,8 s)
   expect(calls.filter(c => c === 'PUT /spots/1'), 'angehalten').toEqual([]);
+  await page.locator('.gp button', { hasText: '● Speichern' }).click();
+  await expect(page.locator('#toast')).toContainText('Speichern ist angehalten, bis die Seite neu geladen ist.');
+  expect(calls.filter(c => c === 'PUT /spots/1'), 'auch nach „Speichern“ nicht').toEqual([]);
 });

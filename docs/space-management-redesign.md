@@ -869,7 +869,7 @@ Design rule for the previous planner, stated on the pull request: it is the temp
 
 - Auto-arrange that meets a refused removal therefore halts instead of putting vehicles back (the round-ten repair is taken out).
 - A refused or failed clean-up halts as well, instead of showing a guessed spot in the plan.
-- After such a refusal only a reload lifts the halt; "Speichern" does not, and a layout save that was waiting is not sent.
+- After such a refusal, and after a layout conflict, only a reload lifts the halt; "Speichern" does not, and a layout save that was waiting for vehicle saves is not sent.
 
 Known limits, stated on the pull request:
 
