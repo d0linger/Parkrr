@@ -857,3 +857,8 @@ Known limits, stated on the pull request:
 ### 10.16 Changes after the ninth review of the pull request (2026-12-18)
 
 - **"Kurz weg", continued.** A spot any running pause returns to is kept on a move to another hall, also for the paused vehicle's own move; the kept spot counts as changed. The previous planner's clean-up of a spot it created but could not link deletes it only while it is still empty and not held by a pause, and auto-arrange ends without saving when the server refuses one of its removals.
+
+### 10.17 Changes after the tenth review of the pull request (2026-12-18)
+
+- A vehicle returning from "Kurz weg" to its spot counts as a change of that spot, so an open layout review is asked again.
+- Previous planner: when auto-arrange ends on a refused removal, the vehicles it had already moved are saved back at their earlier positions; the clean-up of a spot it created deletes it only while it is still the spot it created.

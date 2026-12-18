@@ -471,6 +471,11 @@ func (h *Handler) ReturnFromPause(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			relinked = ct.RowsAffected() == 1
+			if relinked {
+				if err := touchReturnedSpot(r.Context(), tx, *p.PrevSpotID); err != nil {
+					return err
+				}
+			}
 		}
 		return nil
 	})
@@ -614,10 +619,16 @@ func (h *Handler) DeletePause(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		if p.PrevSpotID != nil {
-			if _, err := tx.Exec(r.Context(),
+			ct, err := tx.Exec(r.Context(),
 				`UPDATE vehicles SET spot_id = $2, updated_at = now() WHERE id = $1 AND spot_id IS NULL
-				   AND NOT EXISTS (SELECT 1 FROM vehicles o WHERE o.spot_id = $2)`, p.VehicleID, *p.PrevSpotID); err != nil {
+				   AND NOT EXISTS (SELECT 1 FROM vehicles o WHERE o.spot_id = $2)`, p.VehicleID, *p.PrevSpotID)
+			if err != nil {
 				return err
+			}
+			if ct.RowsAffected() == 1 {
+				if err := touchReturnedSpot(r.Context(), tx, *p.PrevSpotID); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -744,4 +755,15 @@ func (h *Handler) PausesDue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// touchReturnedSpot advances the version of the spot a vehicle returned to from a
+// pause. A spot stored without its own size takes it from the vehicle on it, so
+// the return can change what the layout editor's review showed; apply
+// (spots_seen) and moves (expect_version) then notice it. The vehicle update just
+// before already took a key-share lock on this spot (foreign key), so taking the
+// row lock here adds no new lock order.
+func touchReturnedSpot(ctx context.Context, tx pgx.Tx, spotID int64) error {
+	_, err := tx.Exec(ctx, `UPDATE spots SET updated_at = now() WHERE id = $1`, spotID)
+	return err
 }

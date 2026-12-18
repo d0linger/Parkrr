@@ -184,12 +184,18 @@ func TestPausedVehicleKeepsItsSpot(t *testing.T) {
 	if w := del(seen + "&expect_empty=1"); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"changed"`) || !exists(spot) {
 		t.Fatalf("conditional delete of a spot a pause refers to: %d %s", w.Code, w.Body.String())
 	}
+	beforeReturn := spotVersion(t, h, hall, spot)
 	if body := back(p); !strings.Contains(body, `"relinked":true`) {
 		t.Fatalf("Ist zurück did not put A back: %s", body)
 	}
 	if got := spotOf(vidA); got == nil || *got != spot {
 		t.Fatalf("A stands on %v, want %d", got, spot)
 	}
+	// Die Rückkehr ändert, was auf dem Platz steht: sein Stand rückt weiter.
+	if spotVersion(t, h, hall, spot) == beforeReturn {
+		t.Fatal("the return from the pause left the spot's version unchanged")
+	}
+	seen = "?expect_version=" + url.QueryEscape(spotVersion(t, h, hall, spot))
 
 	// A ist kurz weg und wird über den bisherigen Planer wieder auf denselben Platz
 	// gesetzt: Stand und Gefährt stimmen, das Undo nimmt den Platz trotzdem nicht weg.

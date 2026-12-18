@@ -11809,9 +11809,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         // konnte. Nur solange er leer ist (expect_empty): hat ihn inzwischen jemand belegt
         // oder hängt ein „Kurz weg“ an ihm, bleibt er. Dann steht er am Server im Plan,
         // also auch hier, als leerer Platz, bis neu geladen wird: sonst gälte die Stelle
-        // als frei.
+        // als frei. expect_version ist der Stand, mit dem das Anlegen geantwortet hat: hat
+        // ihn inzwischen jemand verschoben, ist er nicht mehr der eben angelegte und bleibt.
         async function dropUnlinkedSpot(spot, g) {
-            try { await api.del('/spots/' + spot.id + '?expect_empty=1'); }
+            const ver = typeof spot.updated_at === 'string' && spot.updated_at ? '&expect_version=' + encodeURIComponent(spot.updated_at) : '';
+            try { await api.del('/spots/' + spot.id + '?expect_empty=1' + ver); }
             catch (e) {
                 if (!isSpotChanged(e) || plannerLeft() || P.spots.some((x) => x._id === spot.id)) return;
                 P.spots.push({ _id: spot.id, kind: 'veh', label: spot.label || 'Platz', spotLabel: spot.label || '', type: '', vehId: null, personId: null, personName: '', x: g.x, y: g.y, w: g.w, h: g.h, rot: g.rot || 0, status: g.status || 'busy', noBuf: !!g.noBuf, _dirty: false });
@@ -12155,8 +12157,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
 
             // Die schon verschobenen Plätze gehen zurück auf den Stand vor dem Lauf: blieben
             // sie verschoben und geändert, schriebe das nächste Speichern sie einzeln hinaus,
-            // auch auf die Fläche des Platzes, der geblieben ist.
-            if (spotChanged) before.forEach((o) => { o.b.x = o.x; o.b.y = o.y; o.b.rot = o.rot; o.b._invalid = o.inv; o.b._dirty = o.dirty; });
+            // auch auf die Fläche des Platzes, der geblieben ist. Ein verschobener Platz
+            // gilt danach als geändert: ein Speichern während des Laufs kann ihn schon an
+            // der neuen Stelle abgelegt haben, das nächste schreibt die alte zurück.
+            if (spotChanged) {
+                const moved = new Set(batch);
+                before.forEach((o) => {
+                    o.b.x = o.x; o.b.y = o.y; o.b.rot = o.rot; o.b._invalid = o.inv;
+                    if (moved.has(o.b)) dirtySpot(o.b); else o.b._dirty = o.dirty;
+                });
+            }
             if (batch.length && !spotChanged) {
                 try {
                     const vers = batch.map((b) => b._ver || 0);
