@@ -954,7 +954,7 @@ func (h *Handler) deleteSpotIfUnchanged(w http.ResponseWriter, r *http.Request, 
 	}
 	// A vehicle that is "kurz weg" returns to this spot. Version and occupant do
 	// not show that, and the delete would clear the pause's reference to it.
-	if held, err := pauseHoldsSpot(ctx, tx, id, nil); err != nil {
+	if held, err := pauseHoldsSpot(ctx, tx, id); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not delete spot")
 		return
 	} else if held {
@@ -1249,7 +1249,7 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 		if err := tx.QueryRow(ctx, `SELECT spot_id, length_m, width_m FROM vehicles WHERE id=$1`, id).Scan(&spotID, &l0, &w0); err != nil {
 			return err
 		}
-		if spotID != nil && !(sameDim(l0, req.LengthM) && sameDim(w0, req.WidthM)) {
+		if spotID != nil && (!sameDim(l0, req.LengthM) || !sameDim(w0, req.WidthM)) {
 			if _, err := tx.Exec(ctx, `UPDATE spots SET updated_at=now() WHERE id=$1`, *spotID); err != nil {
 				return err
 			}

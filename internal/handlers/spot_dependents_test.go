@@ -201,14 +201,63 @@ func TestPausedVehicleKeepsItsSpot(t *testing.T) {
 	if got := spotOf(vidA); got == nil || *got != spot {
 		t.Fatalf("refused delete freed the vehicle: spot %v", got)
 	}
-	// Die eigene Ruhezeit hält den Platz nicht fest, wenn das Gefährt selbst umzieht.
-	if moved = move(spot, a, 10); exists(spot) {
-		t.Fatal("the vehicle's own pause kept its old spot")
+	// Auch die eigene Ruhezeit hält den Platz fest, wenn das Gefährt selbst umzieht:
+	// verlässt es den neuen Platz vor „Ist zurück“, kommt es auf den alten zurück.
+	if moved = move(spot, a, 10); !exists(spot) {
+		t.Fatal("the move deleted the spot the moving vehicle's own pause returns to")
+	}
+	if got := spotOf(vidA); got == nil || *got != moved {
+		t.Fatalf("A stands on %v after its move, want %d", got, moved)
+	}
+	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET spot_id=NULL WHERE id=$1`, vidA); err != nil {
+		t.Fatal(err)
+	}
+	if body := back(p); !strings.Contains(body, `"relinked":true`) {
+		t.Fatalf("Ist zurück did not put A back on its own spot: %s", body)
+	}
+	if got := spotOf(vidA); got == nil || *got != spot {
+		t.Fatalf("A stands on %v after its return, want %d", got, spot)
+	}
+
+	// Ein Platz ohne eigene Maße zeigte den Umriss des Gefährts, das wegzieht. Er
+	// bleibt für die Ruhezeit stehen, gilt aber als geändert: eine Prüfung von
+	// vorher übernimmt nicht mehr.
+	bare := testSpot(t, h, hall, "R0", `{"x":20,"y":1}`)
+	assign(bare, vidB)
+	p = release(vidB)
+	assign(bare, vidB)
+	hallID := strconv.FormatInt(hall, 10)
+	w := callJSONRaw(h, h.SaveHallDraft, http.MethodPut, "/api/halls/x/draft", hallID, `{"geometry":{"Wm":20},"base_rev":0}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("save draft: %d %s", w.Code, w.Body.String())
+	}
+	at := savedAt(t, w)
+	seenSpots := func() string {
+		return `[{"id":` + strconv.FormatInt(spot, 10) + `,"version":"` + spotVersion(t, h, hall, spot) + `"},` +
+			`{"id":` + strconv.FormatInt(bare, 10) + `,"version":"` + spotVersion(t, h, hall, bare) + `"}]`
+	}
+	apply := func(spots string) *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/api/halls/x/draft/apply", hallID,
+			`{"geometry":{"Wm":30},"rev":0,"seen_at":"`+at+`","spots_seen":`+spots+`}`)
+	}
+	reviewed, bareSeen := seenSpots(), spotVersion(t, h, hall, bare)
+	move(bare, b, 20)
+	if !exists(bare) {
+		t.Fatal("the move deleted the spot without dimensions a pause returns to")
+	}
+	if now := spotVersion(t, h, hall, bare); now == bareSeen {
+		t.Fatalf("the kept spot lost its vehicle and kept its version %s", now)
+	}
+	if w := apply(reviewed); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"spots_changed"`) {
+		t.Fatalf("apply reviewed before the vehicle left the kept spot: %d %s, want 409 spots_changed", w.Code, w.Body.String())
+	}
+	if w := apply(seenSpots()); w.Code != http.StatusOK {
+		t.Fatalf("apply with the spots as they are: %d %s", w.Code, w.Body.String())
+	}
+	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET spot_id=NULL WHERE id=$1`, vidB); err != nil {
+		t.Fatal(err)
 	}
 	back(p)
-	if got := spotOf(vidA); got == nil || *got != moved {
-		t.Fatalf("A stands on %v after its return, want %d", got, moved)
-	}
 
 	// Ohne laufende Ruhezeit löscht das bedingte Löschen wie bisher, und das
 	// unbedingte fragt nicht nach ihr.

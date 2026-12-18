@@ -853,3 +853,7 @@ Known limits, stated on the pull request:
 
 - A spot stored without its own width and length takes its size from the vehicle. Editing a tariff's default size, or giving a vehicle another tariff, does not count as a change of such a spot for the apply check. Both views store the size with the spot when they place a vehicle, so this concerns spots written through the API directly.
 - The previous planner's auto-arrange removes vehicles that do not fit and then saves the new positions as separate steps, as before this change. If the layout is republished exactly between the two, the removal stays and the rest is refused; the planner halts and asks for a reload.
+
+### 10.16 Changes after the ninth review of the pull request (2026-12-18)
+
+- **"Kurz weg", continued.** A spot any running pause returns to is kept on a move to another hall, also for the paused vehicle's own move; the kept spot counts as changed. The previous planner's clean-up of a spot it created but could not link deletes it only while it is still empty and not held by a pause, and auto-arrange ends without saving when the server refuses one of its removals.
