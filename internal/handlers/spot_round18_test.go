@@ -318,3 +318,30 @@ func TestSpotEditAndLinkCheckedForOverlap(t *testing.T) {
 		t.Fatalf("refused link assigned the vehicle: %v %v", on, err)
 	}
 }
+
+// A coordinate stored as a string that spells a number is read as that number,
+// as the planners draw it: the overlap check does not put it at the default.
+func TestJsNumReadsNumericText(t *testing.T) {
+	for raw, want := range map[string]float64{`10`: 10, `"10"`: 10, `" 2.5 "`: 2.5, `"+.5"`: 0.5, `"1e1"`: 10, `null`: 0, `"x"`: -1, `"0x10"`: -1, `""`: -1, `[1]`: -1, ``: -1} {
+		if got := jsNum([]byte(raw), -1); got != want {
+			t.Errorf("jsNum(%s) = %v, want %v", raw, got, want)
+		}
+	}
+}
+
+func TestSpotEditSeesNumericTextNeighbor(t *testing.T) {
+	h := testHandler(t)
+	garage, _ := testGarage(t, h)
+	hall := testHall(t, h, garage, "Text", `{"Wm":30}`)
+	a := testSpot(t, h, hall, "A", `{"x":20,"y":1,"w":2,"h":2,"rot":0}`)
+	testSpot(t, h, hall, "B", `{"x":"10","y":1,"w":2,"h":2,"rot":0}`)
+	edit := func(x string) *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.UpdateSpot, http.MethodPut, "/api/spots/x", idStr(a),
+			`{"label":"A","geometry":{"x":`+x+`,"y":1,"w":2,"h":2,"rot":0},"expect_version":"`+planSpotVersion(t, h, hall, a)+`","expect_empty":true}`)
+	}
+	// x=1 is free (B stands at 10, not at the default 1).
+	if w := edit("1"); w.Code != http.StatusOK {
+		t.Fatalf("move to a free position: %d %s", w.Code, w.Body.String())
+	}
+	wantConflict(t, "move onto B at \"10\"", edit("10.5"), "occupied")
+}

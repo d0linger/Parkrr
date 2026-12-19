@@ -11803,7 +11803,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         // tolerance while dragging) and clear of every other spot by the server's own rule (1 cm,
         // PG.serverOverlap). The server checks moved spots against the hall as it stands; a
         // position between the two rules would be refused and stop saving, so it stays to save.
-        const savable = (b) => validVeh(b, b._id) && !P.spots.some((o) => o !== b && o._id !== b._id && PG.serverOverlap(geomOf(b), o));
+        // Both sides as the server stores them (geomOf: rounded, rotation in whole degrees).
+        const savable = (b) => validVeh(b, b._id) && !P.spots.some((o) => o !== b && o._id !== b._id && PG.serverOverlap(geomOf(b), geomOf(o)));
         const geomOf = (b) => ({ x: round2(b.x), y: round2(b.y), w: round2(b.w), h: round2(b.h), rot: Math.round(b.rot || 0), status: b.status, noBuf: b.noBuf || undefined });
         // Bedingungen eines Löschens: derselbe Stand, dasselbe Gefährt (oder keins).
         const spotCond = (b) => '?' + (b._version ? 'expect_version=' + encodeURIComponent(b._version) + '&' : '') + (b.vehId ? 'vehicle_id=' + encodeURIComponent(b.vehId) : 'expect_empty=1');
@@ -11843,6 +11844,24 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                     spotErr = err; toast(err.message || 'Speichern fehlgeschlagen', 'error');
                 });
         }
+        // Mehrere Plätze in einem Request (PUT /halls/{id}/spots/geometry), mit denselben
+        // Bedingungen je Platz wie persistSpot (Stand, Gefährt oder leer, Revision).
+        function persistSpots(list) {
+            let sent = [];
+            return write(() => {
+                sent = list.filter((b) => { const ok = savable(b); b._invalid = !ok; return ok; }).map((b) => ({ b, ver: b._ver || 0 }));
+                if (!sent.length) throw SKIPPED;
+                return api.put('/halls/' + P.hallId + '/spots/geometry', { hall_rev: P.rev, spots: sent.map(({ b }) => spotEntry(b)) });
+            }, { afterLeave: true })
+                .then((res) => {
+                    const versions = (res && res.versions) || {};
+                    sent.forEach(({ b, ver }) => { if (versions[b._id]) b._version = versions[b._id]; if ((b._ver || 0) === ver) b._dirty = false; });
+                }, (err) => {
+                    list.forEach((b) => { b._dirty = true; }); P.dirty = true; renderToolbar();
+                    if (err === SKIPPED || refused(err)) return;
+                    spotErr = err; toast(err.message || 'Speichern fehlgeschlagen', 'error');
+                });
+        }
         // Länge und Breite eines platzierten Gefährts schreiben auch seinen Platz. Der Server
         // tut das nur auf dem Stand des Platzes, den der Planer kennt (expect_spot_version),
         // und meldet dann den neuen. Ohne Meldung (nur Höhe oder Gewicht) bleibt der Platz,
@@ -11859,7 +11878,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 if (!(sp && sp._version)) return api.put('/vehicles/' + vehId + '/dimensions', body);
                 const req = { ...body, expect_spot_version: sp._version };
                 const cand = size && { ...sp, w: size.w, h: size.h };
-                foot = !!(cand && validVeh(cand, sp._id) && !P.spots.some((b) => b._id !== sp._id && PG.serverOverlap(geomOf(cand), b)));
+                foot = !!(cand && validVeh(cand, sp._id) && !P.spots.some((b) => b._id !== sp._id && PG.serverOverlap(geomOf(cand), geomOf(b))));
                 if (foot) { ver = sp._ver || 0; Object.assign(req, { spot_geometry: toServer(geomOf(cand)), hall_rev: P.rev }); }
                 return api.put('/vehicles/' + vehId + '/dimensions', req);
             }).then((res) => {
@@ -11958,14 +11977,19 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 // Free placement: an invalid spot (outside / gate / lane / collision) is kept
                 // locally and stays _dirty, but is NOT persisted until it is valid again.
                 let heldInvalid = 0;
+                const go = [];
                 for (const b of P.spots) {
                     if (!b._dirty) continue;
                     if (!savable(b)) { b._invalid = true; heldInvalid++; continue; }
                     b._invalid = false;
-                    await persistSpot(b);
-                    if (halted) break;
-                    wrote = true;
+                    go.push(b);
                 }
+                // Mehrere Plätze gehen zusammen hinaus, in einem Request, den der Server ganz oder
+                // gar nicht schreibt: er prüft jeden an seiner neuen Stelle gegen die neuen Stellen
+                // der anderen. Einzeln geschickt träfe der erste die alte Stelle des zweiten.
+                if (go.length === 1) await persistSpot(go[0]);
+                else for (let i = 0; i < go.length && !halted; i += 500) await persistSpots(go.slice(i, i + 500));
+                if (go.length) wrote = true;
                 if (halted) { P.dirty = true; renderToolbar(); return false; }
                 // A failed spot write re-flags P.dirty (persistSpot); reschedule instead of
                 // falsely reporting success — with backoff.
@@ -12955,7 +12979,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             while (saveRun) await saveRun;
             if (halted || plannerLeft()) return true; // write() hält es an und meldet es
             if (saveFails > 0 || unsaved()) { toast('Erst speichern, dann platzieren – wird erneut versucht.', 'warn'); return false; }
-            if (P.spots.some((b) => b._id !== selfId && PG.serverOverlap(g, b))) { toast(NO_ROOM, 'warn'); return false; }
+            // Ein Platz, der ungültig steht, wird nicht gespeichert: am Server steht er noch an
+            // seiner alten Stelle, die der Plan nicht mehr zeigt. Ein Platzieren dort würde
+            // abgelehnt und hielte das Speichern an; deshalb erst jenen Platz korrigieren.
+            if (P.spots.some((b) => b._dirty && b._id !== selfId && !savable(b))) { toast('Erst die ungültig stehenden Plätze korrigieren – bis dahin gilt am Server ihre alte Lage.', 'warn'); return false; }
+            if (P.spots.some((b) => b._id !== selfId && PG.serverOverlap(g, geomOf(b)))) { toast(NO_ROOM, 'warn'); return false; }
             return true;
         }
         // undoOf: the spot an Undo of „Entfernen“ restores. The server refuses it once the

@@ -10,7 +10,12 @@
 const SVGNS = 'http://www.w3.org/2000/svg';
 
 // ---------- small helpers ----------
-export const num = (v, d) => (typeof v === 'number' && Number.isFinite(v) ? v : (v === null ? 0 : d));
+// A number, or a string that spells a decimal number ("10", as the previous planner and the
+// server read it); null counts as 0; anything else takes the default.
+const NUMERIC_TEXT = /^[-+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][-+]?[0-9]+)?$/;
+export const num = (v, d) => (typeof v === 'number' && Number.isFinite(v) ? v
+    : typeof v === 'string' && NUMERIC_TEXT.test(v.trim()) && Number.isFinite(Number(v.trim())) ? Number(v.trim())
+        : (v === null ? 0 : d));
 export const r2 = (v) => Math.round(v * 100) / 100;
 const obj = (v) => { if (v && typeof v === 'object' && !Array.isArray(v)) return v; if (typeof v === 'string') { try { const o = JSON.parse(v); return o && typeof o === 'object' ? o : {}; } catch (e) { return {}; } } return {}; };
 export const fmtM = (v, digits = 1) => v.toFixed(digits).replace('.', ',');
