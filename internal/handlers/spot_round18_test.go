@@ -149,3 +149,61 @@ func TestPlacementUndoBoundToItsRemoval(t *testing.T) {
 		`{"vehicle_id":`+idStr(fresh)+`,"geometry":{"x":20,"y":1,"w":5,"h":2,"rot":0},"undo_of_spot":`+first+`}`)
 	wantConflict(t, "undo without a removal", w, "changed")
 }
+
+// A batch move is checked where it ends up: an arrangement computed from an older
+// plan must not cover a spot placed since. Spots that trade places within the
+// batch are checked in their final positions and pass.
+func TestBatchMoveCheckedForOverlap(t *testing.T) {
+	h := testHandler(t)
+	garage, _ := testGarage(t, h)
+	hall := testHall(t, h, garage, "Batch", `{}`)
+	id := strconv.FormatInt(hall, 10)
+	a := idStr(testSpot(t, h, hall, "A", `{"x":1,"y":1,"w":5,"h":2,"rot":0}`))
+	b := idStr(testSpot(t, h, hall, "B", `{"x":10,"y":1,"w":5,"h":2,"rot":0}`))
+	batch := func(body string) *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.BatchUpdateSpotGeometry, http.MethodPut, "/api/halls/x/spots/geometry", id, body)
+	}
+	// A onto B (placed after the client loaded its plan): refused, nothing moved.
+	w := wantConflict(t, "move onto another spot", batch(`{"spots":[{"id":`+a+`,"geometry":{"x":10.5,"y":1,"w":5,"h":2,"rot":0}}]}`), "occupied")
+	if got, _ := w["id"].(float64); idStr(int64(got)) != a {
+		t.Fatalf("conflict names %v, want spot %s", w["id"], a)
+	}
+	if fw, _ := storedSpotSize(t, h, mustID(t, a)); fw != 5 {
+		t.Fatalf("spot A changed: w=%v", fw)
+	}
+	// A and B trade places in one batch: fine.
+	if w := batch(`{"spots":[{"id":` + a + `,"geometry":{"x":10,"y":1,"w":5,"h":2,"rot":0}},{"id":` + b + `,"geometry":{"x":1,"y":1,"w":5,"h":2,"rot":0}}]}`); w.Code != http.StatusOK {
+		t.Fatalf("swap: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func mustID(t *testing.T, s string) int64 {
+	t.Helper()
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// Sizes the footprint leaves out come from the category's defaults, as the plan
+// draws the spot: a short default length does not reach the neighbour.
+func TestSetVehicleDimensionsFootprintUsesCategoryDefaults(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	hall, spot, vid := dimsSpot(t, h)
+	var cat int64
+	if err := h.Pool.QueryRow(ctx, `INSERT INTO categories (name, default_length_m, default_width_m) VALUES ('Kurz-'||clock_timestamp()::text, 2, 2) RETURNING id`).Scan(&cat); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET category_id=$1 WHERE id=$2`, cat, vid); err != nil {
+		t.Fatal(err)
+	}
+	testSpot(t, h, hall, "N", `{"x":4,"y":1,"w":3,"h":2,"rot":0}`)
+	seen := planSpotVersion(t, h, hall, spot)
+	w := callJSONRaw(h, h.SetVehicleDimensions, http.MethodPut, "/api/vehicles/x/dimensions", idStr(vid),
+		`{"length_m":null,"width_m":2,"expect_spot_version":"`+seen+`","spot_geometry":{"x":1,"y":1,"h":2,"rot":0}}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("footprint from the category default: %d %s", w.Code, w.Body.String())
+	}
+}

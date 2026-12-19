@@ -478,6 +478,22 @@ test('Maße: height alone leaves the spot as it stands', async ({ page }) => {
   await page.waitForTimeout(300);
   expect(w.puts).toEqual([]);
 });
+// A new size that does not stand where the vehicle is (outside the floor, in a wall, over
+// another spot) is not written into the plan: the dimensions are saved alone, the spot keeps
+// its size, and the view says the vehicle needs another place.
+test('Maße: a new size that does not fit saves the dimensions alone and asks to move the vehicle', async ({ page }) => {
+  const w = world();
+  const dlg = await openDims(page, w, { dims: (route) => w.json(route, 200, { status: 'ok', spot_version: V1 }), spotPut: (route) => w.json(route, 200, {}) });
+  await dlg.getByLabel('Breite (m)').fill('8');
+  await dlg.getByRole('button', { name: 'Speichern' }).click();
+  await expect(dlg).toBeHidden();
+  expect(w.dims).toHaveLength(1);
+  expect(w.dims[0]).toMatchObject({ width_m: 8, expect_spot_version: V0 });
+  expect(w.dims[0].spot_geometry).toBeUndefined();
+  await expect(page.locator('#toast')).toContainText('Die neue Größe passt hier nicht');
+  await expect(page.locator('#toast')).toContainText('Demo Hobby bitte umsetzen');
+  expect(w.puts).toEqual([]);
+});
 // Nothing is stored when the server refuses: the form stays open, and a retry sends the same
 // single request again.
 test('Maße: a failed save keeps the form open, and a retry sends the footprint again', async ({ page }) => {

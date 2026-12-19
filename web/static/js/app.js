@@ -12005,11 +12005,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                     // Scale the placed footprint to the real Länge×Breite (maßstabsgetreu); it goes
                     // with the dimensions in one request.
                     const size = body.length_m != null && body.width_m != null ? { w: body.length_m, h: body.width_m } : null;
-                    const stored = await putDims(veh.id, body, size);
+                    await putDims(veh.id, body, size);
                     const sp = P.spots.find((s) => s.vehId === veh.id);
                     if (sp) {
                         sp.L = body.length_m; sp.W = body.width_m; sp.H = body.height_m; sp.t = body.weight_t;
-                        if (size && (sp.w !== size.w || sp.h !== size.h || !stored)) { sp.w = size.w; sp.h = size.h; if (!stored) { dirtySpot(sp); markDirty(); } }
+                        // Always a new generation of the spot: a save queued behind the dimensions
+                        // may have sent the old size with the new version, and this one follows it
+                        // with the size the server stored (the same, if nothing came between).
+                        if (size) { sp.w = size.w; sp.h = size.h; dirtySpot(sp); markDirty(); }
                     }
                     const pl = P.palette.find((x) => x.id === veh.id); if (pl) { pl.length_m = body.length_m; pl.width_m = body.width_m; pl.height_m = body.height_m; pl.weight_t = body.weight_t; }
                 } });

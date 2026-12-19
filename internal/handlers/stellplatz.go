@@ -1618,13 +1618,24 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 				// The new footprint is checked like a placement or a move, under the
 				// hall lock just taken: one that reaches into another spot refuses the
 				// dimensions as well.
+				// Sizes the geometry leaves out come from the new dimensions, then the
+				// category's defaults, as the plan draws the spot.
 				var typ string
+				var defL, defW *float64
 				if err := tx.QueryRow(ctx,
-					`SELECT COALESCE(cat.name, '') FROM vehicles v LEFT JOIN categories cat ON cat.id = v.category_id WHERE v.id=$1`,
-					id).Scan(&typ); err != nil {
+					`SELECT COALESCE(cat.name, ''), cat.default_length_m, cat.default_width_m
+					   FROM vehicles v LEFT JOIN categories cat ON cat.id = v.category_id WHERE v.id=$1`,
+					id).Scan(&typ, &defL, &defW); err != nil {
 					return err
 				}
-				if taken, err := footprintOccupied(ctx, tx, locked.FromHall, *spotID, spotFootprintOf(spotGeom, req.LengthM, req.WidthM, typ)); err != nil {
+				footL, footW := req.LengthM, req.WidthM
+				if footL == nil {
+					footL = defL
+				}
+				if footW == nil {
+					footW = defW
+				}
+				if taken, err := footprintOccupied(ctx, tx, locked.FromHall, *spotID, spotFootprintOf(spotGeom, footL, footW, typ)); err != nil {
 					return err
 				} else if taken {
 					return &spotConflict{status: http.StatusConflict, code: "occupied", msg: "the new size reaches into another spot"}
@@ -1772,6 +1783,7 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 		if c := layoutConflict(req.HallRev, rev); c != nil {
 			return c
 		}
+		batch.checkMoves = true
 		res, err = h.applySpotBatchTx(ctx, tx, r, hallID, rev, batch)
 		return err
 	})
@@ -1833,6 +1845,12 @@ type spotBatch struct {
 	spotIDs    []int64
 	vehicleIDs []int64
 	shift      *spotShift
+	// checkMoves: every moved spot is checked, where it ends up, against the
+	// hall's other spots (409 "occupied"). The batch endpoint sets it: an
+	// arrangement computed from a plan loaded earlier must not cover a vehicle
+	// placed since, which changes neither the layout revision nor the versions
+	// of the spots the batch names.
+	checkMoves bool
 }
 
 // parseSpotBatch checks the entries before anything is locked: a spot is either
@@ -2020,6 +2038,21 @@ func (h *Handler) applySpotBatchTx(ctx context.Context, tx pgx.Tx, r *http.Reque
 			return res, err
 		}
 		res.versions[strconv.FormatInt(u.ID, 10)] = v
+	}
+	if b.checkMoves {
+		// After all moves: each moved spot where it stands now, against every
+		// other spot of the hall as it stands now (the other moved ones included).
+		for _, u := range b.updates {
+			fp, err := storedSpotFootprint(ctx, tx, u.ID)
+			if err != nil {
+				return res, err
+			}
+			if taken, err := footprintOccupied(ctx, tx, hallID, u.ID, fp); err != nil {
+				return res, err
+			} else if taken {
+				return res, (&spotConflict{status: http.StatusConflict, code: "occupied", msg: "another vehicle stands there by now"}).naming("id", u.ID)
+			}
+		}
 	}
 	if len(b.updates) > 0 {
 		// EIN Audit-Eintrag für alle Verschiebungen statt fünfzig einzelner: die

@@ -812,11 +812,12 @@ test('Planer: Maße nennen den Stand des Platzes, und ohne neuen Stand bleibt de
   await page.locator('dialog[open]').getByRole('button', { name: 'Speichern' }).click();
   await expect.poll(() => dims.length).toBe(1);
   // Länge und Breite stehen im Formular: die Grundfläche des Platzes geht im selben Request
-  // mit, auf dem bekannten Stand; kein eigenes Speichern des Platzes danach.
+  // mit, auf dem bekannten Stand. Danach folgt der Platz noch einmal mit derselben Größe:
+  // ein Speichern, das hinter den Maßen wartete, könnte die alte geschickt haben.
   expect(dims[0]).toEqual({ length_m: 6, width_m: 2.4, height_m: 2.9, weight_t: null, expect_spot_version: 'v1',
     spot_geometry: { x: 2, y: 2, w: 6, h: 2.4, rot: 0, status: 'busy' }, hall_rev: 4 });
-  await page.waitForTimeout(1500);
-  expect(saves.spot).toEqual([]);
+  await expect.poll(() => saves.spot.length).toBe(1);
+  expect(saves.spot[0]).toMatchObject({ geometry: { x: 2, y: 2, w: 6, h: 2.4 }, expect_version: 'v1', vehicle_id: 1, hall_rev: 4 });
 });
 
 // Ein Platzieren geht erst hinaus, wenn das Speichern davor gelungen ist: der Server prüft die

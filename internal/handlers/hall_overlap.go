@@ -263,3 +263,24 @@ func cutLabel(s string, n int) string {
 	}
 	return strings.TrimRight(s[:n], " ")
 }
+
+// storedSpotFootprint is a spot's footprint as the plan draws it now: its stored
+// geometry, sized by its own w/h or else its vehicle's dimensions or category
+// defaults, as footprintOccupied reads the other spots.
+func storedSpotFootprint(ctx context.Context, tx pgx.Tx, spotID int64) (footprint, error) {
+	var geom []byte
+	var length, width *float64
+	var typ string
+	err := tx.QueryRow(ctx,
+		`SELECT s.geometry,
+		        COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m),
+		        COALESCE(cat.name, '')
+		   FROM spots s
+		   LEFT JOIN vehicles   v   ON v.spot_id = s.id
+		   LEFT JOIN categories cat ON cat.id = v.category_id
+		  WHERE s.id = $1`, spotID).Scan(&geom, &length, &width, &typ)
+	if err != nil {
+		return footprint{}, err
+	}
+	return spotFootprintOf(geom, length, width, typ), nil
+}
