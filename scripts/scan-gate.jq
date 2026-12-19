@@ -7,9 +7,10 @@
 # acceptance: jq exits non-zero and the gate fails.
 def valid_entry:
   type == "object"
-  and (.id | type == "string" and test("^(CVE|GHSA)-"))
+  and (.id | type == "string" and test("^CVE-[0-9]{4}-[0-9]{4,}$|^GHSA(-[23456789cfghjmpqrvwx]{4}){3}$"))
   and (.arch == "amd64" or .arch == "arm64")
-  and (.packages | type == "array" and length > 0 and all(.[]; type == "string" and length > 0))
+  # Package names as Alpine and Trivy write them: no blanks, nothing empty.
+  and (.packages | type == "array" and length > 0 and all(.[]; type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._+-]*$")))
   and (.until | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$"))
   # A real calendar date: 2027-02-31 would otherwise roll over into March.
   and ((.until + "T00:00:00Z" | fromdateiso8601 | strftime("%Y-%m-%d")) == .until)
