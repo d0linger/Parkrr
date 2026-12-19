@@ -1,6 +1,6 @@
 const { test: base, expect } = require('@playwright/test');
 const AxeBuilder = require('@axe-core/playwright').default;
-const { mockUI, origin } = require('./helpers/ui-fixture');
+const { mockUI, origin, classicHallView } = require('./helpers/ui-fixture');
 const { overrides, invoice } = require('./helpers/overhaul-fixture');
 
 // Polish 2026-10-14: danger signal, money words, location state, the global invoice
@@ -17,6 +17,8 @@ const test = base.extend({
 });
 test.use({ serviceWorkers: 'block', locale: 'de-DE', timezoneId: 'Europe/Vienna', reducedMotion: 'reduce' });
 test.beforeEach(async ({ page }) => {
+  // Diese Datei prüft den bisherigen Planer; Standard ist inzwischen die neue Hallenansicht.
+  await classicHallView(page);
   await page.clock.setFixedTime(new Date('2026-09-10T12:00:00Z'));
   await page.addInitScript(() => {
     localStorage.setItem('parkrr-veh', '0');
@@ -201,7 +203,7 @@ test('planner controls expose names and state, and the guide is legible on light
   for (const name of ['Darstellung Symbol', 'Darstellung Foto', 'Darstellung Rechteck']) {
     await expect(page.getByRole('button', { name, exact: true })).toHaveAttribute('aria-pressed', /true|false/);
   }
-  await expect(page.locator('.planner-guide-hint')).toHaveText('Gültige Platzierungen speichern sofort · Grundriss mit „Speichern“');
+  await expect(page.locator('.planner-guide-hint')).toHaveText('Alles speichert automatisch · ungültige Lagen erst, wenn sie gültig sind');
   expect(await seriousAxe(page, '.gp')).toEqual([]);
 });
 

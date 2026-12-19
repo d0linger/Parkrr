@@ -1,9 +1,11 @@
 const { test, expect } = require('@playwright/test');
-const { mockUI, origin } = require('./helpers/ui-fixture');
+const { mockUI, origin, classicHallView } = require('./helpers/ui-fixture');
 const { overrides } = require('./helpers/overhaul-fixture');
 test.use({ serviceWorkers: 'block' });
 
 test.beforeEach(async ({ page }) => {
+  // Diese Datei prüft den bisherigen Planer; Standard ist inzwischen die neue Hallenansicht.
+  await classicHallView(page);
   await page.addInitScript(() => localStorage.setItem('parkrr_portal_lang', 'de'));
 });
 
@@ -136,45 +138,53 @@ async function selectSpot(page) {
   await expect(page.locator('.gp-segd')).toBeVisible();
 }
 const setStatus = (page, label) => page.locator('.gp-segd button', { hasText: label }).click();
-const hallPuts = (requests) => requests.filter(r => r.path === '/halls/1' && r.method === 'PUT').length;
+// Eine Statusänderung schreibt nur den Stellplatz; der Grundriss geht nicht mehr mit.
+// Jedes Speichern eines Stellplatzes scheitert mit diesem Status; gezählt wird hier,
+// weil die Anfrage die Fixture nicht mehr erreicht.
+async function failSpotSaves(page, status, error) {
+  const seen = { puts: 0 };
+  await page.route('**/api/spots/*', route => {
+    if (route.request().method() !== 'PUT') return route.fallback();
+    seen.puts++;
+    return route.fulfill({ status, json: { error } });
+  });
+  return seen;
+}
 
 test('planner autosave stops on 401 and hands over to login', async ({ page }) => {
-  const requests = await mockUI(page, { role: 'admin', overrides: { ...overrides,
-    '/halls/1': route => route.fulfill({ status: 401, json: { error: 'not authenticated' } }),
-  } });
+  await mockUI(page, { role: 'admin', overrides });
+  const saves = await failSpotSaves(page, 401, 'not authenticated');
   await openPlanner(page);
   await selectSpot(page);
   await setStatus(page, 'Reserviert');
   await expect(page.locator('#login-view')).toBeVisible();
   await page.waitForTimeout(2500);
-  expect(hallPuts(requests)).toBe(1);
+  expect(saves.puts).toBe(1);
 });
 
 test('planner autosave backs off exponentially on 5xx', async ({ page }) => {
-  const requests = await mockUI(page, { role: 'admin', overrides: { ...overrides,
-    '/halls/1': route => route.fulfill({ status: 503, json: { error: 'unavailable' } }),
-  } });
+  await mockUI(page, { role: 'admin', overrides });
+  const saves = await failSpotSaves(page, 503, 'unavailable');
   await openPlanner(page);
   await selectSpot(page);
   await setStatus(page, 'Reserviert');
-  await expect.poll(() => hallPuts(requests)).toBe(1);
+  await expect.poll(() => saves.puts).toBe(1);
   // Fixed 800 ms retries would have fired about five times by now; backoff waits 0.8, 1.6, 3.2 s.
   await page.waitForTimeout(4000);
-  expect(hallPuts(requests)).toBeLessThanOrEqual(3);
+  expect(saves.puts).toBeLessThanOrEqual(3);
   await expect(page.locator('.gp-tbtn', { hasText: 'Speichern' })).toBeEnabled();
 });
 
 test('leaving the planner flushes a pending edit once and then stops', async ({ page }) => {
-  const requests = await mockUI(page, { role: 'admin', overrides: { ...overrides,
-    '/halls/1': route => route.fulfill({ status: 503, json: { error: 'unavailable' } }),
-  } });
+  await mockUI(page, { role: 'admin', overrides });
+  const saves = await failSpotSaves(page, 503, 'unavailable');
   await openPlanner(page);
   await selectSpot(page);
   await setStatus(page, 'Reserviert');
   await page.evaluate(() => { location.hash = '#/dashboard'; });
-  await expect.poll(() => hallPuts(requests)).toBe(1);
+  await expect.poll(() => saves.puts).toBe(1);
   await page.waitForTimeout(3000);
-  expect(hallPuts(requests)).toBe(1);
+  expect(saves.puts).toBe(1);
 });
 
 test('a spot edit made while its PUT is in flight is not dropped', async ({ page }) => {

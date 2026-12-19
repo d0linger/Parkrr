@@ -1,6 +1,6 @@
 const { test: base, expect } = require('@playwright/test');
 const AxeBuilder = require('@axe-core/playwright').default;
-const { mockUI, origin } = require('./helpers/ui-fixture');
+const { mockUI, origin, classicHallView } = require('./helpers/ui-fixture');
 const { overrides } = require('./helpers/overhaul-fixture');
 
 // Die zwölf offenen Punkte aus dem Vorher-Nachher-Vergleich vom 14.10.2026:
@@ -18,6 +18,8 @@ const test = base.extend({
 });
 test.use({ serviceWorkers: 'block', locale: 'de-DE', timezoneId: 'Europe/Vienna', reducedMotion: 'reduce' });
 test.beforeEach(async ({ page }) => {
+  // Diese Datei prüft den bisherigen Planer; Standard ist inzwischen die neue Hallenansicht.
+  await classicHallView(page);
   await page.clock.setFixedTime(new Date('2026-09-10T12:00:00Z'));
   await page.addInitScript(() => { localStorage.setItem('parkrr-veh', '0'); localStorage.setItem('parkrr_portal_lang', 'de'); });
 });
@@ -49,7 +51,7 @@ test('planner on a phone: unplaced strip above the plan, rare tools behind “Me
 
 test('planner: tap a vehicle, then Enter places it at the suggested free spot', async ({ page }) => {
   const requests = await arrange(page, 1440, 'light', { overrides: {
-    '/halls/1/spots': route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ id: 77, label: 'Demo Wohnmobil 2 #2' }) }),
+    '/halls/1/placements': route => route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify({ id: 77, label: 'Demo Wohnmobil 2 #2', version: 'v77' }) }),
   } });
   await open(page, 'hall/1');
   const card = page.locator('.gp-unplaced .gp-vehc').first();
@@ -58,7 +60,7 @@ test('planner: tap a vehicle, then Enter places it at the suggested free spot', 
   await expect(page.locator('.gp-armprev')).toBeVisible();
   await expect(page.locator('.gp-armprev')).not.toHaveClass(/bad/);
   await page.keyboard.press('Enter');
-  await expect.poll(() => writes(requests).map(r => r.method + ' ' + r.path)).toEqual(['POST /halls/1/spots', 'PUT /spots/77/vehicle']);
+  await expect.poll(() => writes(requests).map(r => r.method + ' ' + r.path)).toEqual(['POST /halls/1/placements']);
   await expect(page.locator('.gp-armbar')).toBeHidden();
   await expect(page.locator('#toast')).toContainText('platziert');
 });

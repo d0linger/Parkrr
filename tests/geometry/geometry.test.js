@@ -322,6 +322,66 @@ test('hasExitPath 1-step — car flush to the driveway exits directly despite ti
     assert.equal(PG.hasExitPath(foot, [nbL, nbR], [gate], { minX: 0, minY: 0, maxX: 10, maxY: 6 }, { clearance: 1.0, exitTol: 0.4 }), true);
 });
 
+// A gap to the driveway is a direct exit only while nothing stands in it.
+test('hasExitPath 1-step — a wall in the gap to the driveway is no exit, a clear gap still is', () => {
+    const bounds = { minX: 0, minY: 0, maxX: 10, maxY: 6 };
+    const lane = { x: 0, y: 4.3, w: 10, h: 1.7, rot: 0 };
+    const car = { x: 4, y: 1.9, w: 4, h: 2, rot: 0 }; // ends at y3.9, 0.4 m before the lane
+    const wall = { x: 0, y: 4, w: 10, h: 0.3, rot: 0 }; // full width, between the two
+    const o = { clearance: 1.15, exitTol: 0.5, cell: 0.25 };
+    assert.equal(PG.hasExitPath(car, [], [lane], bounds, o), true, 'clear gap: straight out');
+    assert.equal(PG.hasExitPath(car, [wall], [lane], bounds, o), false, 'walled off from the only lane');
+    // A wall beside the gap, not in it, changes nothing.
+    assert.equal(PG.hasExitPath(car, [{ x: 0, y: 4, w: 4, h: 0.3, rot: 0 }, { x: 8, y: 4, w: 2, h: 0.3, rot: 0 }], [lane], bounds, { clearance: 5, exitTol: 0.5 }), true);
+    // A wall across part of the gap ends the shortcut; the car is then judged like any other
+    // (here: the 1.5 m opening in the wall is too narrow for the 2 m body).
+    assert.equal(PG.hasExitPath(car, [{ x: 0, y: 4, w: 8.2, h: 0.3, rot: 0 }, { x: 9.7, y: 4, w: 0.3, h: 0.3, rot: 0 }], [lane], bounds, o), false);
+    // Diagonal gap (corner to corner): the same rule.
+    const side = { x: 8.3, y: 4.2, w: 1.7, h: 1.8, rot: 0 };
+    assert.equal(PG.hasExitPath(car, [], [side], bounds, { clearance: 5, exitTol: 0.5 }), true);
+    assert.equal(PG.hasExitPath(car, [{ x: 8, y: 0, w: 0.3, h: 6, rot: 0 }, { x: 0, y: 3.9, w: 10, h: 0.3, rot: 0 }], [side], bounds, o), false);
+});
+
+// The gap shortcut needs room for the whole vehicle, not only where vehicle and target overlap.
+test('hasExitPath 1-step — a clear sliver of the gap narrower than the vehicle is no exit', () => {
+    const bounds = { minX: 0, minY: 0, maxX: 10, maxY: 6 };
+    const car = { x: 4, y: 1.9, w: 4, h: 2, rot: 0 }; // ends at y3.9, 0.4 m before the lane
+    const lane = { x: 7.8, y: 4.3, w: 2.2, h: 1.7, rot: 0 }; // only 0.2 m of it lies under the car
+    const walls = [{ x: 0, y: 4, w: 7.8, h: 0.3, rot: 0 }, { x: 8.2, y: 4, w: 1.8, h: 0.3, rot: 0 }]; // 0.4 m opening
+    assert.equal(PG.hasExitPath(car, walls, [lane], bounds, { exitTol: 0.5 }), false, 'the 2 m car does not pass the 0.4 m opening');
+    // The same opening, but the lane spans the car and the opening is wider than the car: out.
+    const wide = { x: 0, y: 4.3, w: 10, h: 1.7, rot: 0 };
+    assert.equal(PG.hasExitPath(car, [{ x: 0, y: 4, w: 3.9, h: 0.3, rot: 0 }, { x: 8.1, y: 4, w: 1.9, h: 0.3, rot: 0 }], [wide], bounds, { exitTol: 0.5 }), true);
+    // Sideways: a lane right of the car, a wall with a 0.4 m opening between them.
+    const tall = { x: 1, y: 1, w: 2, h: 4, rot: 0 }; // ends at x3, 0.4 m before the lane
+    const side = { x: 3.4, y: 4.6, w: 2, h: 1.4, rot: 0 };
+    const post = [{ x: 3.1, y: 0, w: 0.3, h: 4.6, rot: 0 }, { x: 3.1, y: 5, w: 0.3, h: 1, rot: 0 }];
+    assert.equal(PG.hasExitPath(tall, post, [side], bounds, { exitTol: 0.5 }), false, 'sideways the same rule');
+});
+
+test('hasExitPath 1-step — touching or standing on the driveway needs no gap check', () => {
+    const bounds = { minX: 0, minY: 0, maxX: 10, maxY: 6 };
+    const lane = { x: 0, y: 4, w: 10, h: 2, rot: 0 };
+    const nb = [{ x: 2, y: 0, w: 2, h: 5, rot: 0 }, { x: 6, y: 0, w: 2, h: 5, rot: 0 }];
+    assert.equal(PG.hasExitPath({ x: 4, y: 0, w: 2, h: 4, rot: 0 }, nb, [lane], bounds, { clearance: 1 }), true, 'flush');
+    assert.equal(PG.hasExitPath({ x: 4, y: 0.5, w: 2, h: 4, rot: 0 }, nb, [lane], bounds, { clearance: 1 }), true, 'half a metre onto the lane');
+});
+
+test('packRects routing — nothing is packed behind a wall that runs along the driveway', () => {
+    // Above the wall (y 0–4) there is room for both cars and the wide spacing makes the packer's
+    // direct-exit reach 1.5 m: without the gap check they would count as "at the lane".
+    const bounds = { minX: 0, minY: 0, maxX: 10, maxY: 12 };
+    const wall = { x: 0, y: 4, w: 10, h: 0.3, rot: 0 }, lane = { x: 0, y: 4.3, w: 10, h: 2, rot: 0 };
+    const items = [{ id: 'a', w: 4, h: 2 }, { id: 'b', w: 4, h: 2 }];
+    const opts = { margin: 0, gap: 1, gates: [lane], routeObstacles: [wall], driveways: [lane], route: { cell: 0.25 } };
+    const res = PG.packRects(items, [wall, lane], bounds, null, Object.assign({ allowBlocking: false }, opts));
+    assert.equal(res.placed, 2);
+    for (const p of res.placements) { const f = foot(p, 4, 2); assert.ok(f.y >= 6.3 - 1e-6, 'placed behind the wall: ' + JSON.stringify(f)); }
+    // Only the space behind the wall left: then nothing is placed at all.
+    const shut = PG.packRects(items, [wall, lane], { minX: 0, minY: 0, maxX: 10, maxY: 6.3 }, null, Object.assign({ allowBlocking: false }, opts));
+    assert.equal(shut.placed, 0);
+});
+
 test('packRects — full comb against the driveway is identical for allowBlocking false and true', () => {
     const bounds = { minX: 0, minY: 0, maxX: 12, maxY: 8 };
     const driveway = { x: 0, y: 5, w: 12, h: 3, rot: 0 };

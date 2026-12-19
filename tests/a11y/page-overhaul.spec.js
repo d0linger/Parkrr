@@ -1,6 +1,6 @@
 const { test, expect } = require('@playwright/test');
 const path = require('node:path');
-const { mockUI, origin } = require('./helpers/ui-fixture');
+const { mockUI, origin, classicHallView } = require('./helpers/ui-fixture');
 const { overrides } = require('./helpers/overhaul-fixture');
 const AxeBuilder = require('@axe-core/playwright').default;
 test.use({ serviceWorkers: 'block' });
@@ -10,6 +10,8 @@ const captureDir = process.env.PARKRR_CAPTURE_DIR
   ? path.resolve(process.env.PARKRR_CAPTURE_DIR)
   : path.resolve(__dirname, '../../.impeccable/review/page-overhaul');
 test.beforeEach(async ({ page }) => {
+  // Diese Datei prüft den bisherigen Planer; Standard ist inzwischen die neue Hallenansicht.
+  await classicHallView(page);
   await page.clock.setFixedTime(new Date('2026-09-10T12:00:00Z'));
   await page.addInitScript(() => { localStorage.setItem('parkrr-veh', '0'); localStorage.setItem('parkrr_portal_lang', 'de'); });
 });

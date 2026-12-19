@@ -59,7 +59,8 @@ func TestBatchSpotGeometryAppliesAll(t *testing.T) {
 	hallID, ids := mkHallWithSpots(t, h, 3)
 	spots := make([]map[string]any, 0, len(ids))
 	for i, id := range ids {
-		spots = append(spots, map[string]any{"id": id, "geometry": map[string]any{"x": float64(i + 1), "y": 2.5, "w": 5, "h": 2, "rot": 0}})
+		// Side by side, not overlapping: the batch checks every moved spot where it ends up.
+		spots = append(spots, map[string]any{"id": id, "geometry": map[string]any{"x": float64(6*i + 1), "y": 2.5, "w": 5, "h": 2, "rot": 0}})
 	}
 	rec := batchPut(t, h, hallID, map[string]any{"spots": spots})
 	if rec.Code != http.StatusOK {
@@ -72,8 +73,8 @@ func TestBatchSpotGeometryAppliesAll(t *testing.T) {
 		}
 		var g struct{ X float64 }
 		_ = json.Unmarshal(geom, &g)
-		if g.X != float64(i+1) {
-			t.Errorf("spot %d: x=%v, erwartet %d", id, g.X, i+1)
+		if g.X != float64(6*i+1) {
+			t.Errorf("spot %d: x=%v, erwartet %d", id, g.X, 6*i+1)
 		}
 	}
 }

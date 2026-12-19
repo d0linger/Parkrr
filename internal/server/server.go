@@ -387,6 +387,15 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	route("GET /api/garages/{id}/halls", authed(hf(h.ListHalls)))
 	route("POST /api/garages/{id}/halls", editor(hf(h.CreateHall)))
 	route("PUT /api/halls/{id}", editor(hf(h.UpdateHall)))
+	route("PUT /api/halls/{id}/name", editor(hf(h.RenameHall)))
+	route("PUT /api/halls/{id}/settings", editor(hf(h.UpdateHallSettings)))
+	route("GET /api/halls/{id}/draft", editor(hf(h.GetHallDraft)))
+	route("PUT /api/halls/{id}/draft", editor(hf(h.SaveHallDraft)))
+	route("DELETE /api/halls/{id}/draft", editor(hf(h.DiscardHallDraft)))
+	route("POST /api/halls/{id}/draft/apply", editor(hf(h.ApplyHallDraft)))
+	route("GET /api/halls/{id}/place-labels", authed(hf(h.HallPlaceLabels)))
+	route("POST /api/halls/{id}/placements", hall(hf(h.PlaceVehicle)))
+	route("POST /api/spots/{id}/move", hall(hf(h.MoveSpot)))
 	route("PUT /api/halls/{id}/park-area", editor(hf(h.SetHallParkArea)))
 	route("DELETE /api/halls/{id}", editor(hf(h.DeleteHall)))
 	route("GET /api/halls/{id}/plan", authed(hf(h.GetHallPlan)))
@@ -810,7 +819,7 @@ func securityHeaders(authMgr *auth.Manager, next http.Handler) http.Handler {
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
 		h.Set("Cross-Origin-Resource-Policy", "same-origin")
 		h.Set("Permissions-Policy",
-			"geolocation=(), camera=(), microphone=(), payment=(), usb=(), interest-cohort=()")
+			"geolocation=(), camera=(self), microphone=(), payment=(), usb=(), interest-cohort=()")
 		// blob: for object URLs the SPA builds itself (e.g. the portal pay-QR fetched
 		// with an auth header and shown via URL.createObjectURL) — same-origin, local.
 		csp := "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; " +

@@ -584,3 +584,48 @@ vollständig; für den Rechnungsversand außerdem der automatische Rechnungslauf
 2. Einstellvertrag-Vorlage speichern.
 3. Abholzeitfenster eintragen.
 4. Die erste Wertsicherung anpassen, mit Mail an die Kunden nur, wenn gewollt.
+
+## Hallenansicht
+
+Jede Halle öffnet in der Hallenansicht. Der bisherige Planer bleibt vorerst als
+Ausweichansicht erhalten; umgeschaltet wird je Browser, und die Wahl bleibt, bis man
+zurückwechselt:
+
+- **Zum bisherigen Planer:** oben „Bisherige Ansicht“. **Zurück:** im Planer oben
+  „Neue Ansicht“.
+- **Finden:** links die Liste, oben das Suchfeld (Name, Kennzeichen, Person,
+  Platznummer). Treffer sind im Plan hervorgehoben. Am Telefon zuerst die Liste;
+  ein Tipp öffnet den Plan mit dem Gefährt.
+- **Einstellen:** Reiter „Nicht platziert“, Gefährt antippen. Der Plan zeigt bis zu
+  vier freie Stellen; eine antippen oder selbst auf den Plan tippen, dann „Hier
+  einstellen“. Rot heißt: hier geht es nicht, der Grund steht dabei.
+- **Umsetzen:** Gefährt antippen, „Umsetzen“. Gespeichert wird erst mit „Hier
+  abstellen“; danach gibt es einige Sekunden „Rückgängig“.
+- **Drehen und Einrasten:** das gewählte Gefährt direkt ziehen; es rastet bündig an
+  Wänden, Flächen und Nachbarn ein (mit Mindestabstand, wenn er eingeschaltet ist).
+  Der runde Griff dreht es in 15°-Schritten, mit Alt frei; „Drehen“ dreht um 90°.
+- **Weg zur Fahrstraße:** Vorschläge nennen nur Stellen, von denen ein Weg zur
+  Fahrstraße oder zum Tor führt und die niemanden zuparken. Von Hand geht jede freie
+  Stelle; fehlt der Weg oder wird jemand zugeparkt, steht das als Warnung dabei.
+- **Alle automatisch einstellen** (Reiter „Nicht platziert“, ab zwei Gefährten):
+  füllt zuerst freie nummerierte Plätze, ordnet den Rest so an, dass jedes Gefährt
+  einen Weg zur Fahrstraße behält. Bereits platzierte bleiben stehen. Mit „Rückgängig“.
+- **Zahlen:** unten rechts im Plan freie, belegte und ausgenommene Fläche,
+  Hallenmaße und Torhöhe.
+- **Einfärbung:** „Strom“ zeigt, wer Strom braucht und ohne steht; „Abholung“, wessen
+  Mietende in 14 Tagen liegt oder überfällig ist.
+- **Nummerierte Plätze:** im Grundriss-Editor mit dem Werkzeug „Plätze“ (P) ein
+  Rechteck aufziehen und Anzahl und Nummern wählen. Danach zeigt die Halle, wie viele
+  Plätze frei sind, und schlägt freie Plätze zuerst vor. „Platzschild“ druckt ein
+  Schild mit QR-Code.
+- **Grundriss bearbeiten:** nur Administrator und Bearbeiter, ab 1024 Pixel Breite.
+  Der Editor arbeitet an einem **Entwurf**; der gültige Grundriss ändert sich erst mit
+  „Übernehmen“. Der Entwurf speichert sich selbst und bleibt nach dem Schließen
+  erhalten.
+- **Scannen:** liest Etiketten und Platzschilder in Chrome und Edge. Wo der Browser
+  das nicht kann (iPhone), öffnet die Kamera-App dieselben Codes.
+
+Nicht in der neuen Ansicht, weiterhin im bisherigen Planer: Bauplan hinterlegen (Bild,
+DXF), automatisch anordnen, Vorlagen, Export als SVG oder DXF. Nach einer Änderung im
+neuen Editor die Halle einmal als Bearbeiter im bisherigen Planer öffnen, damit die
+Flächenauslastung der Startseite neu gerechnet wird.

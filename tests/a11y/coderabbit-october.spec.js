@@ -1,6 +1,9 @@
 const { test, expect } = require('@playwright/test');
-const { mockUI, origin } = require('./helpers/ui-fixture');
+const { mockUI, origin, classicHallView } = require('./helpers/ui-fixture');
 const { overrides } = require('./helpers/overhaul-fixture');
+
+// Diese Datei prüft den bisherigen Planer; Standard ist inzwischen die neue Hallenansicht.
+test.beforeEach(async ({ page }) => { await classicHallView(page); });
 
 test.use({ serviceWorkers: 'block', locale: 'de-DE', timezoneId: 'Europe/Vienna', reducedMotion: 'reduce' });
 

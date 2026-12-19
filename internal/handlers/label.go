@@ -45,14 +45,19 @@ func (h *Handler) VehicleLabel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var label, plate, person, spot, hall string
+	var hallGeom, spotGeom []byte
+	var length, width *float64
+	var typ string
 	err := h.Pool.QueryRow(r.Context(),
 		`SELECT v.label, v.license_plate, trim(p.first_name || ' ' || p.last_name),
-		        COALESCE(s.label, ''), COALESCE(hh.name, '')
+		        COALESCE(s.label, ''), COALESCE(hh.name, ''), hh.geometry, s.geometry,
+		        COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m), COALESCE(cat.name, '')
 		   FROM vehicles v
 		   JOIN persons p ON p.id = v.person_id
+		   LEFT JOIN categories cat ON cat.id = v.category_id
 		   LEFT JOIN spots s ON s.id = v.spot_id
 		   LEFT JOIN halls hh ON hh.id = s.hall_id
-		  WHERE v.id = $1`, id).Scan(&label, &plate, &person, &spot, &hall)
+		  WHERE v.id = $1`, id).Scan(&label, &plate, &person, &spot, &hall, &hallGeom, &spotGeom, &length, &width, &typ)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "vehicle not found")
@@ -60,6 +65,13 @@ func (h *Handler) VehicleLabel(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
+	}
+	// In a hall with numbered places the label names the place, not the spot's
+	// internal label.
+	if spotGeom != nil {
+		if name := placeNameFor(hallGeom, spotGeom, length, width, typ); name != "" {
+			spot = name
+		}
 	}
 
 	qrURI, err := qrDataURI(h.vehicleLink(r, id), 260)
@@ -124,8 +136,19 @@ func (h *Handler) HallLabels(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
+	// Layout and spots come from one snapshot. Read one after the other, a layout
+	// published in between and a move after it could match a spot's new position
+	// against the old places and print a place the vehicle never stood on.
+	ctx := r.Context()
+	tx, err := h.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		serverError(w, r, "query failed", err)
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
 	var hallName string
-	if err := h.Pool.QueryRow(r.Context(), `SELECT name FROM halls WHERE id=$1`, id).Scan(&hallName); err != nil {
+	var hallGeom []byte
+	if err := tx.QueryRow(ctx, `SELECT name, geometry FROM halls WHERE id=$1`, id).Scan(&hallName, &hallGeom); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "hall not found")
 			return
@@ -133,10 +156,12 @@ func (h *Handler) HallLabels(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "query failed", err)
 		return
 	}
-	rows, err := h.Pool.Query(r.Context(),
-		`SELECT v.id, v.label, v.license_plate, trim(p.first_name || ' ' || p.last_name), s.label
+	rows, err := tx.Query(ctx,
+		`SELECT v.id, v.label, v.license_plate, trim(p.first_name || ' ' || p.last_name), s.label, s.geometry,
+		        COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m), COALESCE(cat.name, '')
 		   FROM vehicles v
 		   JOIN persons p ON p.id = v.person_id
+		   LEFT JOIN categories cat ON cat.id = v.category_id
 		   JOIN spots s ON s.id = v.spot_id
 		  WHERE s.hall_id = $1 AND NOT v.archived
 		  ORDER BY s.label, v.id`, id)
@@ -145,14 +170,21 @@ func (h *Handler) HallLabels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rows.Close()
+	places := hallPlaces(hallGeom)
 	var cards strings.Builder
 	n := 0
 	for rows.Next() {
 		var vid int64
 		var label, plate, person, spot string
-		if err := rows.Scan(&vid, &label, &plate, &person, &spot); err != nil {
+		var spotGeom []byte
+		var length, width *float64
+		var typ string
+		if err := rows.Scan(&vid, &label, &plate, &person, &spot, &spotGeom, &length, &width, &typ); err != nil {
 			serverError(w, r, "scan failed", err)
 			return
+		}
+		if name := placeNameIn(places, spotGeom, length, width, typ); name != "" {
+			spot = name
 		}
 		qrURI, err := qrDataURI(h.vehicleLink(r, vid), 260)
 		if err != nil {
@@ -167,6 +199,10 @@ func (h *Handler) HallLabels(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "query failed", err)
 		return
 	}
+	// Everything is read: give the connection back before the sheet goes out at
+	// the pace of the client.
+	rows.Close()
+	_ = tx.Rollback(ctx)
 	setLabelHeaders(w)
 	_, _ = w.Write([]byte(renderLabelSheet(html.EscapeString(hallName), n, cards.String()))) // #nosec G705 -- inputs HTML-escaped above
 }

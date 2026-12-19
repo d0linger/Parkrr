@@ -205,6 +205,13 @@ var auditIgnoredPerFunc = map[string]map[string]bool{
 	// the user's change (the agreement flag) and must stay audited, which is why this
 	// is scoped to the handler instead of living in auditIgnoredColumns.
 	"DeletePayment": {"paid": true, "paid_through": true},
+	// Der Layout-Entwurf ist die Arbeitskopie des Editors: er speichert sich alle paar
+	// Sekunden selbst und ändert nichts, was außer dem Bearbeiter jemand sieht. Beginn,
+	// Übernahme durch einen anderen Benutzer und Verwerfen stehen als Ereignis im
+	// Protokoll; der gültige Grundriss wird erst durch ApplyHallDraft ersetzt, und das
+	// ist dort mit Vorher/Nachher belegt.
+	"SaveHallDraft":    {"draft_geometry": true, "draft_by": true, "draft_by_name": true, "draft_at": true, "draft_base_rev": true},
+	"DiscardHallDraft": {"draft_geometry": true, "draft_by": true, "draft_by_name": true, "draft_at": true, "draft_base_rev": true},
 	// ApplyCredit ist dieselbe Sache in die andere Richtung: das Verrechnen eines
 	// vorhandenen Guthabens stempelt über settleItemTx `paid=true` auf die gedeckten
 	// Gefährte und Zusatzkosten. Auch das ist der mechanische Nachvollzug einer

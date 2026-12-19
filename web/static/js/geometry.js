@@ -175,6 +175,28 @@
     // True if two blocks {x,y,w,h,rot} overlap (SAT, ≤2 cm touch = separate). Public for tests/reuse.
     const rectsCollide = (a, b) => _sat(_quad(a), _quad(b));
 
+    // The server's overlap rule for a spot write (footprintsOverlap in
+    // internal/handlers/hall_overlap.go): two footprints overlap only when they reach
+    // more than 1 cm into each other. A placement the planner sends must pass it, or the
+    // server refuses it (409 occupied). Ported operation for operation, unnormalized axes
+    // included: a pair exactly 1 cm deep sits on the boundary, and other float steps
+    // would decide it differently (tests/fixtures/overlap-cases.json, shared with Go).
+    const SERVER_OVERLAP_TOL = 0.01;
+    const _srvProject = (q, nx, ny) => { let lo = Infinity, hi = -Infinity; for (const p of q) { const d = p[0] * nx + p[1] * ny; lo = Math.min(lo, d); hi = Math.max(hi, d); } return [lo, hi]; };
+    const serverOverlap = (a, b) => {
+        const qa = _quad(a), qb = _quad(b);
+        for (const q of [qa, qb]) {
+            for (let i = 0; i < q.length; i++) {
+                const p = q[i], n = q[(i + 1) % 4];
+                const nx = -(n[1] - p[1]), ny = n[0] - p[0];
+                const [minA, maxA] = _srvProject(qa, nx, ny), [minB, maxB] = _srvProject(qb, nx, ny);
+                let l = Math.hypot(nx, ny); if (l === 0) l = 1;
+                if (maxA - minB <= SERVER_OVERLAP_TOL * l || maxB - minA <= SERVER_OVERLAP_TOL * l) return false;
+            }
+        }
+        return true;
+    };
+
     // ---- MaxRects free-rectangle helpers (Jylänki 2010) ----
     const _EPS = 1e-4;
     // AABB of a (possibly rotated) block → {x,y,w,h}.
@@ -399,6 +421,7 @@
     // hasExitPath(foot, obstacles, targets, bounds, opts?) → can a vehicle at `foot` reach a driveway/
     // gate (`targets`)? Two-stage check, then a BFS fallback:
     //   1) DIRECT (1-step): the footprint already touches a target (within exitTol) → drives straight out.
+    //      A gap to the target counts only while nothing stands in it: a wall between the two is no exit.
     //   2) CORRIDOR (multi-step): sweep the footprint's own box along an axis toward a target. If that
     //      corridor is clear of PLACED OBJECTS (other vehicles, walls, columns), the vehicle can drive
     //      over the free parking area onto the driveway. Empty parking space is drivable — it is not an
@@ -422,7 +445,23 @@
         const exitTol = o.exitTol != null ? o.exitTol : 0.4;
         for (const t of targets) { const a = _aabb(t);
             const dx = Math.max(a.x - (fa.x + fa.w), fa.x - (a.x + a.w), 0), dy = Math.max(a.y - (fa.y + fa.h), fa.y - (a.y + a.h), 0);
-            if (Math.hypot(dx, dy) <= exitTol) return true;
+            if (Math.hypot(dx, dy) > exitTol) continue;
+            // Touching or standing on the target: out. Across a gap, only if the whole vehicle can cross
+            // it: the target spans the vehicle's full width across the gap, and the vehicle-wide strip
+            // between the two is free. A narrow clear fragment (an opening in a wall smaller than the
+            // vehicle) is no exit, and a corner-to-corner gap is never a straight crossing: those cases
+            // go to the stages below, which model the whole body.
+            if (dx <= _EPS && dy <= _EPS) return true;
+            if (dx > _EPS && dy > _EPS) continue;
+            if (dy > _EPS) {
+                if (a.x > fa.x + _EPS || a.x + a.w < fa.x + fa.w - _EPS) continue;
+                const gy0 = Math.min(fa.y + fa.h, a.y + a.h), gy1 = Math.max(fa.y, a.y);
+                if (!hits({ x: fa.x, y: gy0, w: fa.w, h: gy1 - gy0 })) return true;
+            } else {
+                if (a.y > fa.y + _EPS || a.y + a.h < fa.y + fa.h - _EPS) continue;
+                const gx0 = Math.min(fa.x + fa.w, a.x + a.w), gx1 = Math.max(fa.x, a.x);
+                if (!hits({ x: gx0, y: fa.y, w: gx1 - gx0, h: fa.h })) return true;
+            }
         }
         // Stage 2 — straight manoeuvring CORRIDOR to a target, across free (unoccupied) parking area.
         for (const t of targets) {
@@ -577,7 +616,18 @@
         return out;
     }
 
-    const PG = { ringAreaS, pointInPoly, segCross, polySelfIntersects, insetRing, roomAreas, arcPts, parseDXF, rectsCollide, packRects, hasExitPath, pointInBlock, blockCenter, suggestPlacements };
+    // A spot coordinate as the server (jsNum) and the new view (num in plan-core.js) read it:
+    // a number, or a string that spells a decimal number with spaces (U+0020 only) around it;
+    // null counts as 0; anything else takes the default. One rule, one place for the spot.
+    const COORD_TEXT = /^ *([-+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][-+]?[0-9]+)?) *$/;
+    function coordNum(v, d) {
+        if (typeof v === 'number') return Number.isFinite(v) ? v : d;
+        if (v === null) return 0;
+        const m = typeof v === 'string' ? COORD_TEXT.exec(v) : null;
+        const n = m ? Number(m[1]) : NaN;
+        return Number.isFinite(n) ? n : d;
+    }
+    const PG = { coordNum, ringAreaS, pointInPoly, segCross, polySelfIntersects, insetRing, roomAreas, arcPts, parseDXF, rectsCollide, serverOverlap, packRects, hasExitPath, pointInBlock, blockCenter, suggestPlacements };
     if (typeof module !== 'undefined' && module.exports) module.exports = PG;
     if (root) root.PG = PG;
 })(typeof window !== 'undefined' ? window : null);

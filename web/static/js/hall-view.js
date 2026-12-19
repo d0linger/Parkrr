@@ -1,0 +1,952 @@
+// Hallenansicht: where does which Gefährt stand, and the everyday actions on it
+// (einstellen, umsetzen, aus dem Plan nehmen, Übergabe, Kurz weg).
+//
+// The layout itself is never changed here; that is the editor (hall-editor.js).
+// Every action is one request and is followed by a reload of the plan, so the
+// screen always shows what the server holds.
+
+import {
+    parseHall, layoutBounds, checkPlacement, wallBodies, places, placeOf, fitInZone, suggest, occupancy,
+    inPower, hasPowerZones, heightOK, weightOK, centre, pointInBlock, quad, Camera, bindPointer, createRenderer, svgEl, r2, fmtM, STATUS,
+    exitContext, canExit, routeBlocks, magnet, placeId,
+} from './plan-core.js';
+// Sets window.PG: packing, way-out check and scored suggestions, shared with the previous planner.
+import './geometry.js';
+
+// What survives a rebuild of the route (the app re-renders after its own dialogs).
+const memo = new Map();
+// A placement on its way into another hall: set here, consumed by the next mount.
+let incoming = null;
+
+const NARROW = 900;
+const isNarrow = () => window.innerWidth < NARROW;
+const DAY = 86400000;
+// What the server answers when the plan changed under a write (409 with a code).
+const CONFLICT = {
+    occupied: 'Dort steht inzwischen ein anderes Gefährt',
+    not_eligible: 'Dieses Gefährt kann nicht mehr eingestellt werden',
+    changed: 'Der Stellplatz wurde inzwischen geändert',
+    layout_changed: 'Der Grundriss wurde inzwischen geändert',
+    already_placed: 'Dieses Gefährt steht inzwischen schon im Plan',
+};
+const conflictText = (err) => (err && err.status === 409 && err.data && CONFLICT[err.data.code]) || null;
+
+export function mountHallView(page, ctx) {
+    const { app, hallId } = ctx;
+    const { el, api, toast } = app;
+    const canAct = app.canHall(), canEdit = app.canManage();
+    const mem = memo.get(hallId) || {};
+    let m = null, unplaced = [], halls = ctx.halls || [];
+    let sel = mem.sel || null, mode = null, q = '', tab = mem.tab || 'plan', overlay = mem.overlay || 'belegung';
+    let conflicts = new Map(), placeHi = null, stale = null, alive = true, firstFit = true, wallsC = null, busyAll = false;
+    let loadSeq = 0, latest = null;
+
+    // ---------- skeleton ----------
+    page.innerHTML = '';
+    const root = el('div', { class: 'hv', 'data-pane': mem.pane || 'list' });
+    const title = el('h2', { class: 'hv-name' });
+    const eyebrow = el('span', { class: 'hv-eyebrow' });
+    const counts = el('p', { class: 'hv-counts', role: 'status' });
+    const headActions = el('div', { class: 'hv-head-actions' });
+    const hallPick = el('select', { class: 'hv-hallpick', 'aria-label': 'Halle wechseln' });
+    hallPick.addEventListener('change', () => app.navigate('hall/' + hallPick.value));
+    const head = el('header', { class: 'hv-head' },
+        el('button', { class: 'btn btn-ghost btn-sm hv-back', type: 'button', onclick: () => app.navigate(m ? 'garage/' + m.garageId : 'garages') }, '‹ Garage'),
+        el('div', { class: 'hv-titles' }, eyebrow, title), hallPick, counts, headActions);
+    const paneSwitch = el('div', { class: 'hv-panes', role: 'group', 'aria-label': 'Ansicht' });
+    const search = el('input', { type: 'search', class: 'hv-search', placeholder: 'Gefährt, Kennzeichen, Person, Platz', 'aria-label': 'In der Halle suchen', autocomplete: 'off', enterkeyhint: 'search' });
+    const tabs = el('div', { class: 'hv-tabs', role: 'tablist' });
+    const list = el('div', { class: 'hv-list' });
+    const side = el('aside', { class: 'hv-side', 'aria-label': 'Gefährte dieser Halle' }, search, tabs, list);
+    const svg = svgEl('svg', { class: 'hv-svg', role: 'img', 'aria-label': 'Hallenplan' });
+    const banner = el('div', { class: 'hv-banner', role: 'status', 'aria-live': 'polite' });
+    banner.hidden = true;
+    const offline = el('div', { class: 'hv-offline', role: 'alert' });
+    offline.hidden = true;
+    const overlaySeg = el('div', { class: 'hv-overlay', role: 'group', 'aria-label': 'Einfärbung' });
+    const zoomLabel = el('span', { class: 'hv-zoom-pct', 'aria-live': 'off' }, '100 %');
+    const zoomBox = el('div', { class: 'hv-zoom', role: 'group', 'aria-label': 'Zoom' },
+        el('button', { type: 'button', class: 'hv-ibtn', 'aria-label': 'Verkleinern', onclick: () => cam.zoomAt(cam.vw / 2, cam.vh / 2, 1 / 1.3) }, '−'),
+        zoomLabel,
+        el('button', { type: 'button', class: 'hv-ibtn', 'aria-label': 'Vergrößern', onclick: () => cam.zoomAt(cam.vw / 2, cam.vh / 2, 1.3) }, '+'),
+        el('button', { type: 'button', class: 'hv-ibtn hv-fit', 'aria-label': 'Ganze Halle zeigen', title: 'Ganze Halle zeigen', onclick: () => fit() }, '⤢'));
+    const legend = el('div', { class: 'hv-legend' });
+    const stats = el('div', { class: 'hv-stats', 'aria-label': 'Flächen dieser Halle' });
+    const stage = el('div', { class: 'hv-stage' }, svg, el('div', { class: 'hv-tools' }, overlaySeg, zoomBox), el('div', { class: 'hv-foot' }, legend, stats), banner, offline);
+    const detail = el('aside', { class: 'hv-detail', 'aria-label': 'Auswahl' });
+    detail.hidden = true;
+    root.append(head, paneSwitch, el('div', { class: 'hv-body' }, side, stage, detail));
+    page.append(root);
+
+    // ---------- plan surface ----------
+    const cam = new Camera();
+    const R = createRenderer(svg, cam, {
+        vehIcon: (s) => app.vehIcon(s),
+        labelMode: () => 'name',
+        warn: (s) => conflicts.has(s.id),
+    });
+    // Only a zoom the user chose is remembered; otherwise the plan fills the stage again.
+    cam.onChange(() => { zoomLabel.textContent = cam.percent + ' %'; mem.cam = { k: cam.k, tx: cam.tx, ty: cam.ty, zoomed: Math.abs(cam.percent - 100) >= 1 }; if (m) renderMode(); });
+    // The banner lies over the top of the plan while a vehicle is being placed: nothing
+    // that has to be reached (the vehicle, its rotation handle) may end up beneath it.
+    const padTop = (base) => (mode && !banner.hidden ? Math.max(base, banner.offsetTop + banner.offsetHeight + 10) : base);
+    const pad = () => (isNarrow() ? { t: padTop(56), r: 16, b: detail.hidden ? 56 : Math.min(window.innerHeight * 0.5, detail.offsetHeight + 16), l: 16 } : { t: padTop(60), r: 28, b: 60, l: 28 });
+    const fit = () => { if (m) cam.fit(layoutBounds(m), pad()); };
+    const spotBox = (b) => { const qd = quad(b), xs = qd.map((p) => p[0]), ys = qd.map((p) => p[1]); const g = canAct ? 46 / cam.k : 0, x0 = Math.min(...xs) - g, y0 = Math.min(...ys) - g, x1 = Math.max(...xs) + g, y1 = Math.max(...ys) + g; return { x0, y0, x1, y1, w: x1 - x0, h: y1 - y0 }; };
+    const ro = new ResizeObserver(() => {
+        const r = svg.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) return;
+        const wasFit = firstFit || Math.abs(cam.percent - 100) < 1;
+        cam.setViewport(r.width, r.height);
+        if (firstFit && mem.cam && mem.cam.zoomed && m) { cam.k = mem.cam.k; cam.tx = mem.cam.tx; cam.ty = mem.cam.ty; cam.fitScale(layoutBounds(m), pad()); cam.emit(); firstFit = false; }
+        else if (wasFit) { fit(); firstFit = false; }
+        else { if (m) cam.fitScale(layoutBounds(m), pad()); cam.emit(); }
+        const focus = mode ? mode.cand : (sel && vehOf(sel));
+        if (focus) cam.reveal(spotBox(focus), pad());
+    });
+    ro.observe(svg);
+
+    const pointer = bindPointer(svg, cam, {
+        tap(ev, w) {
+            if (mode) {
+                const sg = ev.target.closest && ev.target.closest('[data-sugg]');
+                if (sg) { setCand(mode.sugg[Number(sg.dataset.sugg)]); return; }
+                if (ev.target.closest && ev.target.closest('[data-ghost],[data-rot]')) return;
+                setCand(snapCand({ ...mode.cand, x: w.x - mode.cand.w / 2, y: w.y - mode.cand.h / 2 }));
+                return;
+            }
+            if (ev.target.closest && ev.target.closest('[data-rot]')) return;
+            const hit = R.hit(ev.target);
+            if (hit.spot) select(hit.spot.id);
+            else if (hit.zone && hit.zone.kind === 'stell' && hit.zone.name) showPlace(hit.zone.name);
+            else { placeHi = null; select(null); }
+        },
+        dragStart(ev, w) {
+            if (!canAct) return null;
+            if (ev.target.closest && ev.target.closest('[data-rot]')) {
+                // The handle turns the vehicle about its centre: 15° steps, free with Alt.
+                if (!mode) { const s = vehOf(sel); if (!s) return null; startMove(s, true); }
+                const c = centre(mode.cand);
+                const done = () => { if (mode) { mode.light = false; mode.chk = null; renderMode(); cam.reveal(spotBox(mode.cand), pad()); } };
+                return {
+                    move(e2, w2) {
+                        let a = Math.atan2(w2.y - c.y, w2.x - c.x) * 180 / Math.PI + 90;
+                        if (!e2.altKey) a = Math.round(a / 15) * 15;
+                        setCand({ ...mode.cand, rot: ((Math.round(a) % 360) + 360) % 360 }, true);
+                    },
+                    end: done, cancel: done,
+                };
+            }
+            const onGhost = mode && ev.target.closest && ev.target.closest('[data-ghost]');
+            if (!mode) {
+                const hit = R.hit(ev.target);
+                if (!hit.spot || hit.spot.id !== sel) return null;
+                startMove(hit.spot, true);
+            } else if (!onGhost) return null;
+            const off = { x: w.x - mode.cand.x, y: w.y - mode.cand.y };
+            return {
+                move(e2, w2) { setCand(snapCand({ ...mode.cand, x: w2.x - off.x, y: w2.y - off.y }), true); },
+                end() { if (mode) { mode.light = false; mode.chk = null; renderMode(); cam.reveal(spotBox(mode.cand), pad()); } },
+                cancel() { if (mode) { mode.light = false; mode.chk = null; renderMode(); } },
+            };
+        },
+    });
+
+    // ---------- data ----------
+    const put = (parent, ...kids) => parent.append(...kids.filter((k) => k != null && k !== false));
+    const vehOf = (id) => (m ? m.spots.find((s) => s.id === id) : null);
+    const dueDays = (d) => (d ? Math.round((new Date(d + 'T00:00:00') - new Date(app.today() + 'T00:00:00')) / DAY) : null);
+    const isDue = (s) => { const d = dueDays(s.endDate); return d != null && d <= 14 && s.vehStatus !== 'collected'; };
+
+    function apply(data, free) {
+        m = parseHall(data, { catFoot: app.catFoot });
+        unplaced = free || [];
+        const walls = wallBodies(m);
+        wallsC = walls;
+        if (mode) { mode.chk = null; mode.free = null; mode.cx = exitContext(window.PG, m, walls); }
+        conflicts = new Map();
+        for (const s of m.spots) { const c = checkPlacement(m, s, s.id, walls); if (!c.ok) conflicts.set(s.id, c.text); }
+        if (sel && !vehOf(sel)) sel = null;
+        stale = null;
+        R.draw(m);
+        paint();
+    }
+    // Only the newest reload counts: an older one that answers late (started before a
+    // write, say) must neither put the old plan back nor report a failure. Its caller
+    // gets the outcome of the newest instead.
+    function refresh(opts) { const seq = ++loadSeq, p = load(seq, opts); latest = p; return p; }
+    async function load(seq, { quiet = false } = {}) {
+        try {
+            const [data, free] = await Promise.all([api.get('/halls/' + hallId + '/plan'), api.get('/vehicles/unassigned')]);
+            if (!alive) return false;
+            if (seq !== loadSeq) return latest;
+            apply(data, free);
+            return true;
+        } catch (err) {
+            if (!alive) return false;
+            if (seq !== loadSeq) return latest;
+            if (err && err.status === 401) return false;
+            stale = stale || new Date();
+            paintOffline();
+            if (!quiet) toast(err.message || 'Plan konnte nicht geladen werden', 'error');
+            return false;
+        }
+    }
+    function paintOffline() {
+        offline.hidden = !stale;
+        if (!stale) return;
+        offline.replaceChildren(
+            el('span', {}, 'Keine Verbindung. Der Plan zeigt den Stand von ' + stale.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) + ' Uhr.'),
+            el('button', { type: 'button', class: 'btn btn-sm', onclick: () => refresh() }, 'Erneut laden'));
+    }
+    // One write, then the truth from the server. `fn` returns a promise.
+    async function act(fn, okText) {
+        try { const res = await fn(); if (okText) toast(okText, 'success'); await refresh({ quiet: true }); return res === undefined ? true : res; }
+        catch (err) {
+            if (err && err.status === 409) {
+                // Said after the reload, so the sentence is true: a failed reload leaves the old plan up.
+                const fresh = await refresh({ quiet: true });
+                if (alive) toast((conflictText(err) || err.message || 'Inzwischen geändert') + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
+            }
+            else toast(err.message || 'Das hat nicht geklappt', 'error');
+            return false;
+        }
+    }
+
+    // ---------- painting ----------
+    function paint() {
+        if (!m) return;
+        eyebrow.textContent = m.garageName || 'Garage';
+        title.textContent = m.name;
+        const occ = occupancy(m), pl = places(m);
+        const parts = [m.spots.length + (m.spots.length === 1 ? ' Gefährt' : ' Gefährte')];
+        if (pl.total) parts.push((pl.total - pl.occupied) + ' von ' + pl.total + ' Plätzen frei');
+        else if (occ.pct != null) parts.push(occ.pct + ' % der Fläche belegt');
+        if (conflicts.size) parts.push(conflicts.size + (conflicts.size === 1 ? ' Konflikt' : ' Konflikte'));
+        counts.textContent = parts.join(' · ');
+        const fx = m.floor.map((p) => p[0]), fy = m.floor.map((p) => p[1]);
+        const stat = (k, val) => el('span', { class: 'hv-stat' }, el('b', {}, val), ' ' + k);
+        stats.replaceChildren(
+            stat('frei', Math.round(Math.max(0, occ.net - occ.used)) + ' m²'),
+            stat('belegt' + (occ.pct != null ? ' · ' + occ.pct + ' %' : ''), Math.round(occ.used) + ' m²'),
+            stat('ausgenommen', Math.round(occ.floorArea - occ.net) + ' m²'),
+            stat('Halle', fmtM(Math.max(...fx) - Math.min(...fx)) + ' × ' + fmtM(Math.max(...fy) - Math.min(...fy)) + ' m'),
+            stat('Torhöhe', fmtM(m.tor) + ' m'));
+        hallPick.hidden = halls.length < 2;
+        hallPick.replaceChildren(...halls.map((h) => { const o = el('option', { value: String(h.id) }, h.name); if (h.id === hallId) o.selected = true; return o; }));
+        paintHead(); paintPanes(); paintOverlay(); paintTabs(); paintList(); paintDetail(); paintPlanState(); paintOffline();
+    }
+    function paintHead() {
+        headActions.replaceChildren();
+        if (canEdit && m.draft) headActions.append(el('span', { class: 'hv-chip hv-chip-warn', title: 'Ein Grundriss-Entwurf ist noch nicht übernommen' }, 'Entwurf: ' + (m.draft.by_name || 'offen')));
+        headActions.append(el('button', { type: 'button', class: 'btn btn-sm hv-scan-btn', title: 'QR-Code eines Etiketts oder Platzschilds scannen', onclick: scan }, 'Scannen'));
+        if (canEdit) headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-edit', onclick: () => app.openEditor(hallId) }, 'Grundriss bearbeiten'));
+        if (canEdit) {
+            // A stored layout the server cannot merge settings into: saving would be refused every
+            // time, so the button says what has to happen first.
+            const b = el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-buffer', onclick: hallSettings }, 'Abstand');
+            if (m.foreign) { b.disabled = true; b.title = 'Der Grundriss muss zuerst im Editor übernommen werden'; }
+            headActions.append(b);
+        }
+        headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-classic', title: 'Zur bisherigen Planer-Ansicht wechseln', onclick: () => app.openClassic(hallId) }, 'Bisherige Ansicht'));
+    }
+    function paintPanes() {
+        const pane = root.dataset.pane;
+        paneSwitch.replaceChildren(...[['list', 'Liste'], ['plan', 'Plan']].map(([k, lab]) =>
+            el('button', { type: 'button', class: 'hv-pane-btn' + (pane === k ? ' on' : ''), 'aria-pressed': String(pane === k), onclick: () => setPane(k) }, lab)));
+    }
+    function setPane(k) { root.dataset.pane = k; mem.pane = k; paintPanes(); if (k === 'plan') requestAnimationFrame(() => { const r = svg.getBoundingClientRect(); cam.setViewport(r.width, r.height); if (sel && vehOf(sel)) cam.reveal(spotBox(vehOf(sel)), pad()); else if (firstFit || Math.abs(cam.percent - 100) < 1) fit(); else R.sync(); }); }
+    function paintOverlay() {
+        const due = m.spots.filter(isDue).length, miss = m.spots.filter((s) => s.needsPower && hasPowerZones(m) && !inPower(m, s)).length;
+        const opts = [['belegung', 'Belegung', 0], ['strom', 'Strom', miss], ['abholung', 'Abholung', due]];
+        overlaySeg.replaceChildren(...opts.map(([k, lab, n]) => el('button', { type: 'button', class: 'hv-seg-btn' + (overlay === k ? ' on' : ''), 'aria-pressed': String(overlay === k), onclick: () => { overlay = k; mem.overlay = k; paintOverlay(); paintPlanState(); paintList(); } },
+            lab, n ? el('span', { class: 'hv-seg-n' }, String(n)) : null)));
+        const L = {
+            belegung: [['st-busy', 'Belegt'], ['st-resv', 'Reserviert'], ['st-move', 'Ein/Aus'], ['is-away', 'Kurz weg']],
+            strom: [['ov-ok', 'braucht Strom, steht richtig'], ['ov-miss', 'braucht Strom, steht ohne'], ['ov-off', 'kein Strom nötig']],
+            abholung: [['ov-due', 'Mietende in 14 Tagen oder überfällig'], ['ov-off', 'später oder offen']],
+        }[overlay];
+        legend.replaceChildren(...L.map(([cls, lab]) => el('span', { class: 'hv-leg' }, el('i', { class: 'hv-leg-sw ' + cls }), lab)));
+    }
+    function hits() {
+        const t = q.trim().toLowerCase();
+        if (!t) return null;
+        const set = new Set();
+        for (const s of m.spots) {
+            const pz = placeOf(m, s);
+            if ([s.label, s.plate, s.personName, s.type, pz ? pz.name : ''].some((x) => x && x.toLowerCase().includes(t))) set.add(s.id);
+        }
+        return set;
+    }
+    function paintPlanState() {
+        const h = hits();
+        const hi = placeHi ? new Set(places(m).list.filter((p) => p.name === placeHi).flatMap((p) => p.spots.map((s) => s.id))) : h;
+        R.setState({ sel, hi: mode ? null : (placeHi ? null : hi), overlay, dueIds: new Set(m.spots.filter(isDue).map((s) => s.vehId)) });
+        svg.querySelectorAll('.pl-zone.is-hit').forEach((n) => n.classList.remove('is-hit'));
+        if (placeHi) { const z = m.zones.find((x) => x.name === placeHi && x.kind === 'stell'); if (z) { const n = svg.querySelector('[data-zone="' + z.id + '"]'); if (n) n.classList.add('is-hit'); } }
+        renderMode();
+    }
+    function paintTabs() {
+        const pl = places(m);
+        const T = [['plan', 'Im Plan', m.spots.length], ['frei', 'Nicht platziert', unplaced.length]];
+        if (pl.total) T.push(['plaetze', 'Plätze', pl.total - pl.occupied + ' frei']);
+        if (!T.some((x) => x[0] === tab)) tab = 'plan';
+        tabs.replaceChildren(...T.map(([k, lab, n]) => el('button', { type: 'button', role: 'tab', class: 'hv-tab' + (tab === k ? ' on' : ''), 'aria-selected': String(tab === k), onclick: () => { tab = k; mem.tab = k; paintTabs(); paintList(); } },
+            lab, el('span', { class: 'hv-tab-n' }, String(n)))));
+    }
+    const vehThumb = (v) => { const src = app.vehIcon(v); const i = el('span', { class: 'hv-thumb', 'aria-hidden': 'true' }); if (src) { const img = el('img', { src, alt: '', loading: 'lazy' }); img.addEventListener('error', () => img.remove()); i.append(img); } return i; };
+    function paintList() {
+        const t = q.trim().toLowerCase();
+        list.replaceChildren();
+        const empty = (text) => list.append(el('p', { class: 'hv-empty' }, text));
+        if (tab === 'plan') {
+            const h = hits();
+            let rows = m.spots.filter((s) => !h || h.has(s.id));
+            if (overlay === 'abholung') rows = rows.slice().sort((a, b) => (a.endDate || '9999').localeCompare(b.endDate || '9999'));
+            else rows = rows.slice().sort((a, b) => a.label.localeCompare(b.label, 'de', { numeric: true }));
+            if (!rows.length) { empty(t ? 'Kein Gefährt in dieser Halle passt zu „' + q.trim() + '“.' : 'In dieser Halle steht noch kein Gefährt.'); }
+            for (const s of rows) {
+                const pz = placeOf(m, s), d = dueDays(s.endDate);
+                const badges = [];
+                if (pz) badges.push(el('span', { class: 'hv-chip hv-chip-place' }, pz.name));
+                if (s.away) badges.push(el('span', { class: 'hv-chip' }, 'Kurz weg'));
+                if (conflicts.has(s.id)) badges.push(el('span', { class: 'hv-chip hv-chip-bad' }, 'Konflikt'));
+                if (overlay === 'strom' && s.needsPower) badges.push(el('span', { class: 'hv-chip ' + (inPower(m, s) || !hasPowerZones(m) ? 'hv-chip-ok' : 'hv-chip-bad') }, 'Strom'));
+                if (overlay === 'abholung' && s.endDate) badges.push(el('span', { class: 'hv-chip ' + (d != null && d <= 14 ? 'hv-chip-warn' : '') }, d != null && d < 0 ? 'überfällig' : app.fmtDate(s.endDate)));
+                list.append(el('button', { type: 'button', class: 'hv-row' + (s.id === sel ? ' on' : ''), 'data-spot': String(s.id), onclick: () => select(s.id, true) },
+                    vehThumb(s), el('span', { class: 'hv-row-main' }, el('strong', {}, s.label), el('span', { class: 'hv-row-sub' }, [s.personName, s.plate && s.plate !== s.label ? s.plate : ''].filter(Boolean).join(' · ') || s.type || ' ')),
+                    el('span', { class: 'hv-row-badges' }, ...badges)));
+            }
+        } else if (tab === 'frei') {
+            const rows = unplaced.filter((v) => !t || [v.label, v.plate, v.person_name, v.type].some((x) => x && x.toLowerCase().includes(t)));
+            if (!rows.length) empty(t ? 'Kein nicht platziertes Gefährt passt zu „' + q.trim() + '“.' : 'Alle Gefährte haben einen Stellplatz.');
+            if (canAct && !t && unplaced.length > 1) list.append(el('button', { type: 'button', class: 'btn btn-sm hv-all', title: 'Stellt alle nicht platzierten Gefährte so ein, dass jedes einen Weg zur Fahrstraße behält. Bereits platzierte bleiben stehen.', onclick: placeAll }, 'Alle automatisch einstellen'));
+            for (const v of rows) {
+                const dim = v.length_m && v.width_m ? fmtM(v.length_m) + ' × ' + fmtM(v.width_m) + ' m' : 'Maße offen';
+                const row = el(canAct ? 'button' : 'div', { class: 'hv-row', 'data-veh': String(v.id) },
+                    vehThumb({ type: v.type, symbol: v.planner_symbol }), el('span', { class: 'hv-row-main' }, el('strong', {}, v.label), el('span', { class: 'hv-row-sub' }, [v.person_name, dim].filter(Boolean).join(' · '))),
+                    el('span', { class: 'hv-row-badges' }, v.needs_power ? el('span', { class: 'hv-chip' }, 'Strom') : null, canAct ? el('span', { class: 'hv-row-go' }, 'Einstellen') : null));
+                if (canAct) { row.type = 'button'; row.addEventListener('click', () => startPlace(v)); }
+                list.append(row);
+            }
+        } else {
+            const pl = places(m);
+            const rows = pl.list.filter((p) => !t || p.name.toLowerCase().includes(t) || p.spots.some((s) => s.label.toLowerCase().includes(t)));
+            if (!rows.length) empty('Kein Platz passt zu „' + q.trim() + '“.');
+            for (const p of rows) {
+                const s = p.spots[0];
+                list.append(el('button', { type: 'button', class: 'hv-row hv-row-place' + (placeHi === p.name ? ' on' : ''), onclick: () => (s ? select(s.id, true) : showPlace(p.name, true)) },
+                    el('span', { class: 'hv-placeno' }, p.name),
+                    el('span', { class: 'hv-row-main' }, el('strong', {}, s ? s.label : 'frei'), el('span', { class: 'hv-row-sub' }, s ? (s.personName || ' ') : fmtM(Math.max(p.zone.w, p.zone.h)) + ' × ' + fmtM(Math.min(p.zone.w, p.zone.h)) + ' m')),
+                    el('span', { class: 'hv-row-badges' }, el('span', { class: 'hv-chip ' + (s ? '' : 'hv-chip-ok') }, s ? 'belegt' : 'frei'))));
+            }
+            if (pl.without.length) list.append(el('p', { class: 'hv-note' }, pl.without.length + (pl.without.length === 1 ? ' Gefährt steht' : ' Gefährte stehen') + ' außerhalb der nummerierten Plätze.'));
+        }
+    }
+
+    // ---------- selection and detail ----------
+    function select(id, fromList = false) {
+        if (mode) return;
+        sel = id; mem.sel = id; placeHi = null;
+        paintDetail(); paintPlanState();
+        list.querySelectorAll('.hv-row.on').forEach((n) => n.classList.remove('on'));
+        const row = id && list.querySelector('[data-spot="' + id + '"]');
+        if (row) { row.classList.add('on'); if (!fromList) row.scrollIntoView({ block: 'nearest' }); }
+        const s = id && vehOf(id);
+        if (s && fromList && isNarrow()) setPane('plan');
+        else if (s) requestAnimationFrame(() => cam.reveal(spotBox(s), pad()));
+    }
+    function showPlace(name, fromList = false) {
+        if (mode) return;
+        // A link or sign may carry the full name; a place is known by its identifier.
+        name = placeId(name);
+        const z = name && m.zones.find((x) => x.kind === 'stell' && x.name === name);
+        if (!z) return false;
+        sel = null; mem.sel = null; placeHi = name;
+        paintDetail(); paintPlanState(); paintList();
+        if (fromList && isNarrow()) setPane('plan');
+        requestAnimationFrame(() => cam.reveal(spotBox(z), pad()));
+        return true;
+    }
+    const btn = (label, fn, cls = '') => el('button', { type: 'button', class: 'btn btn-sm ' + cls, onclick: fn }, label);
+    const fact = (k, v, cls = '') => el('div', { class: 'hv-fact ' + cls }, el('dt', {}, k), el('dd', {}, v));
+    function paintDetail() {
+        detail.replaceChildren();
+        if (mode) { detail.hidden = false; paintModePanel(); }
+        else if (placeHi) paintPlaceDetail();
+        else paintVehDetail();
+        root.classList.toggle('has-detail', !detail.hidden);
+    }
+    function paintVehDetail() {
+        const s = sel && vehOf(sel);
+        detail.hidden = !s;
+        if (!s) return;
+        const pz = placeOf(m, s), d = dueDays(s.endDate);
+        const warns = [];
+        if (conflicts.has(s.id)) warns.push('Steht ungültig: ' + conflicts.get(s.id) + '.');
+        if (!heightOK(m, s)) warns.push('Höher als das Tor (' + fmtM(s.H) + ' m, Tor ' + fmtM(m.tor) + ' m).');
+        if (!weightOK(m, s)) warns.push('Schwerer als die Bodenlast (' + fmtM(s.t) + ' t, erlaubt ' + fmtM(m.load) + ' t).');
+        if (s.needsPower && hasPowerZones(m) && !inPower(m, s)) warns.push('Braucht Strom, steht aber außerhalb des Strombereichs.');
+        const dims = s.L && s.W ? fmtM(s.L) + ' × ' + fmtM(s.W) + (s.H ? ' × ' + fmtM(s.H) : '') + ' m' : 'offen';
+        put(detail,
+            el('div', { class: 'hv-d-head' },
+                vehThumb(s),
+                el('div', { class: 'hv-d-title' }, el('h3', {}, s.label), el('p', {}, [s.type, s.plate && s.plate !== s.label ? s.plate : ''].filter(Boolean).join(' · ') || ' ')),
+                el('button', { type: 'button', class: 'hv-ibtn hv-d-close', 'aria-label': 'Auswahl schließen', onclick: () => select(null) }, '×')),
+            warns.length ? el('ul', { class: 'hv-warns' }, ...warns.map((w) => el('li', {}, w))) : null,
+            el('dl', { class: 'hv-facts' },
+                fact('Platz', pz ? pz.name : (places(m).total ? 'ohne Platznummer' : 'frei gestellt')),
+                fact('Person', s.personName ? el('a', { href: '#/persons/' + s.personId }, s.personName) : '–'),
+                fact('Maße', dims),
+                s.t ? fact('Gewicht', fmtM(s.t) + ' t') : null,
+                fact('Zeitraum', s.endDate ? (s.startDate ? app.fmtDate(s.startDate) + ' bis ' : 'bis ') + app.fmtDate(s.endDate) : (s.startDate ? (s.startDate > app.today() ? 'ab ' : 'seit ') + app.fmtDate(s.startDate) : 'offen'), d != null && d <= 14 ? 'is-due' : ''),
+                s.away ? fact('Zurzeit', 'kurz weg – der Platz ist gehalten') : null,
+                s.needsPower ? fact('Strom', 'wird gebraucht') : null));
+        const acts = el('div', { class: 'hv-acts' });
+        if (canAct) {
+            acts.append(btn('Umsetzen', () => startMove(s), 'btn-primary hv-act-move'));
+            if (s.vehId) acts.append(btn('Übergabe', () => handover(s)));
+            if (s.vehId) acts.append(s.pauseId ? btn('Wieder da', () => comeBack(s)) : btn('Kurz weg', () => app.pauseSheet({ id: s.vehId, label: s.label, license_plate: s.plate })));
+            if (s.vehId) acts.append(btn('Maße', () => dimForm(s)));
+        }
+        if (s.vehId) acts.append(el('a', { class: 'btn btn-sm', href: '/api/vehicles/' + s.vehId + '/label', target: '_blank', rel: 'noopener' }, 'Etikett'));
+        if (s.vehId) acts.append(btn('Gefährt öffnen', () => app.navigate('vehicles/' + s.vehId)));
+        detail.append(acts);
+        if (canAct) {
+            const seg = el('div', { class: 'hv-statseg', role: 'group', 'aria-label': 'Status des Stellplatzes' });
+            Object.entries(STATUS).forEach(([k, lab]) => seg.append(el('button', { type: 'button', class: 'hv-seg-btn' + (s.status === k ? ' on' : ''), 'aria-pressed': String(s.status === k), onclick: () => (s.status === k ? null : saveSpot(s, { status: k })) }, lab)));
+            detail.append(el('div', { class: 'hv-d-sec' }, el('span', { class: 'hv-d-lab' }, 'Stellplatz'), seg));
+            if (m.settings.buffer) detail.append(el('label', { class: 'hv-check' }, (() => { const c = el('input', { type: 'checkbox' }); c.checked = !!s.noBuf; c.addEventListener('change', () => saveSpot(s, { noBuf: c.checked })); return c; })(), ' ohne Abstand zu den Nachbarn'));
+            const more = el('div', { class: 'hv-acts hv-acts-quiet' });
+            if (halls.length > 1) more.append(btn('In andere Halle', () => toOtherHall(s), 'btn-ghost'));
+            more.append(btn('Aus dem Plan nehmen', () => removeSpot(s), 'btn-ghost hv-act-remove'));
+            detail.append(more);
+        }
+    }
+    function paintPlaceDetail() {
+        const p = places(m).list.find((x) => x.name === placeHi);
+        detail.hidden = !p;
+        if (!p) return;
+        const z = p.zone, free = !p.spots.length;
+        detail.append(
+            el('div', { class: 'hv-d-head' }, el('span', { class: 'hv-placeno hv-placeno-lg' }, p.name),
+                el('div', { class: 'hv-d-title' }, el('h3', {}, 'Platz ' + p.name), el('p', {}, free ? 'frei' : 'belegt: ' + p.spots.map((s) => s.label).join(', '))),
+                el('button', { type: 'button', class: 'hv-ibtn hv-d-close', 'aria-label': 'Auswahl schließen', onclick: () => { placeHi = null; paintDetail(); paintPlanState(); paintList(); } }, '×')),
+            el('dl', { class: 'hv-facts' }, fact('Größe', fmtM(Math.max(z.w, z.h)) + ' × ' + fmtM(Math.min(z.w, z.h)) + ' m'),
+                fact('Strom', m.zones.some((x) => x.kind === 'power' && pointInBlock(centre(z).x, centre(z).y, x)) ? 'ja' : 'nein')));
+        const acts = el('div', { class: 'hv-acts' });
+        if (free && canAct && unplaced.length) acts.append(btn('Gefährt hier einstellen', () => pickForPlace(p), 'btn-primary'));
+        if (!free) acts.append(btn('Gefährt zeigen', () => select(p.spots[0].id)));
+        acts.append(el('a', { class: 'btn btn-sm', href: '/api/halls/' + hallId + '/place-labels?platz=' + encodeURIComponent(p.name), target: '_blank', rel: 'noopener' }, 'Platzschild'));
+        detail.append(acts);
+    }
+    async function pickForPlace(p) {
+        const fitting = unplaced.filter((v) => { const f = app.catFoot(v.type); return fitInZone(p.zone, v.length_m || f[0], v.width_m || f[1]).fits; });
+        const pool = fitting.length ? fitting : unplaced;
+        let chosen = null;
+        await app.formModal({
+            title: 'Platz ' + p.name + ' belegen', submitLabel: 'Weiter',
+            fields: [{ name: 'veh', label: fitting.length ? 'Gefährt (passt auf den Platz)' : 'Gefährt (keines passt genau)', type: 'select', value: String(pool[0].id), options: pool.map((v) => ({ value: String(v.id), label: v.label + (v.person_name ? ' · ' + v.person_name : '') })) }],
+            save: async (d) => { chosen = unplaced.find((v) => String(v.id) === d.veh); },
+        });
+        if (chosen) startPlace(chosen, p);
+    }
+
+    // ---------- modes: einstellen, umsetzen, aus anderer Halle ----------
+    const footOf = (v) => { const f = app.catFoot(v.type); return { w: v.length_m || f[0], h: v.width_m || f[1] }; };
+    function snapCand(c) {
+        // Flush to walls, areas and neighbours first; an axis that catches nothing lands on
+        // a 5 cm raster. A catch that would make the position invalid is not taken.
+        const reach = Math.max(0.15, Math.min(0.6, 14 / cam.k));
+        const d = magnet(m, c, mode.selfId, wallsC, reach), rnd = (n) => Math.round(n * 20) / 20;
+        const at = (dx, dy) => ({ ...c, x: dx ? c.x + dx : rnd(c.x), y: dy ? c.y + dy : rnd(c.y) });
+        const tries = [[d.dx, d.dy], [d.dx, 0], [0, d.dy], [0, 0]].map(([dx, dy]) => at(dx, dy));
+        const out = tries.find((t) => checkPlacement(m, t, mode.selfId, wallsC).ok) || tries[0];
+        // A named place pulls the vehicle in when it fits: that is what the number is for.
+        const cc = centre(out), z = m.zones.find((x) => x.kind === 'stell' && x.name && pointInBlock(cc.x, cc.y, x));
+        if (z) { const f = fitInZone(z, out.w, out.h); if (f.fits && places(m).list.find((p) => p.zone === z).spots.every((s) => s.id === mode.selfId)) return { ...out, x: f.x, y: f.y, rot: f.rot }; }
+        return out;
+    }
+    function enter(next) {
+        mode = next;
+        mode.cx = exitContext(window.PG, m, wallsC);
+        mode.sugg = suggest(m, mode.cand.w, mode.cand.h, { limit: 4, needsPower: mode.needsPower, selfId: mode.selfId, PG: window.PG, urgency: mode.urgency || 0 });
+        if (!mode.keep && mode.sugg.length) mode.cand = { ...mode.cand, ...pick(mode.sugg[0]) };
+        root.classList.add('in-mode');
+        if (isNarrow()) setPane('plan');
+        paintDetail(); paintPlanState();
+        requestAnimationFrame(() => { if (mode) cam.reveal(spotBox(mode.cand), pad()); });
+    }
+    const pick = (sg) => ({ x: sg.x, y: sg.y, rot: sg.rot });
+    function leave() { mode = null; root.classList.remove('in-mode'); banner.hidden = true; pointer.cancelDrag(); paintDetail(); paintPlanState(); }
+    function startPlace(v, place = null) {
+        const f = footOf(v), c0 = cam.toWorld(cam.vw / 2, cam.vh / 2);
+        let cand = { x: r2(c0.x - f.w / 2), y: r2(c0.y - f.h / 2), w: f.w, h: f.h, rot: 0 };
+        let keep = false;
+        if (place) { const z = fitInZone(place.zone, f.w, f.h); cand = { ...cand, x: z.x, y: z.y, rot: z.rot }; keep = true; }
+        sel = null; placeHi = null;
+        enter({ type: 'place', title: v.label + ' einstellen', veh: v, cand, keep, selfId: null, needsPower: !!v.needs_power, urgency: urgencyOf(v.end_date), okLabel: 'Hier einstellen' });
+    }
+    // 0 = stays long, 1 = is collected soon: early pick-ups go near the gate.
+    function urgencyOf(end) { const d = dueDays(end ? String(end).slice(0, 10) : null); return d == null || !Number.isFinite(d) ? 0 : Math.max(0, Math.min(1, 1 - (d - 30) / 150)); }
+    function startMove(s, dragging = false) {
+        enter({ type: 'move', urgency: urgencyOf(s.endDate), title: s.label + ' umsetzen', spot: s, cand: { x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot, noBuf: s.noBuf }, keep: true, selfId: s.id, needsPower: s.needsPower, okLabel: 'Hier abstellen', dragging });
+    }
+    function setCand(c, light = false) {
+        if (!mode) return;
+        mode.cand = { ...mode.cand, x: c.x, y: c.y, rot: c.rot == null ? mode.cand.rot : c.rot };
+        mode.touched = true; mode.light = light; mode.chk = null;
+        renderMode();
+        if (!light) { paintModePanel(); cam.reveal(spotBox(mode.cand), pad()); }
+    }
+    function modeCheck() {
+        const c = checkPlacement(m, mode.cand, mode.selfId, wallsC);
+        if (!c.ok) return c;
+        const pz = m.zones.find((z) => z.kind === 'stell' && z.name && pointInBlock(centre(mode.cand).x, centre(mode.cand).y, z));
+        const res = { ok: true, place: pz ? pz.name : null, power: inPower(m, mode.cand) };
+        // Way out: allowed either way, but said. Skipped while the pointer is still dragging.
+        if (!mode.light && mode.cx && mode.cx.on) {
+            const others = m.spots.filter((s) => s.id !== mode.selfId), without = (s) => others.filter((o) => o !== s);
+            if (!canExit(mode.cx, mode.cand, others)) res.warn = 'von hier führt kein Weg zur Fahrstraße';
+            else {
+                if (!mode.free) mode.free = others.filter((s) => canExit(mode.cx, s, without(s)));
+                const shut = mode.free.filter((s) => !canExit(mode.cx, s, without(s).concat([mode.cand])));
+                if (shut.length) res.warn = (shut.length === 1 ? shut[0].label + ' wäre' : shut.length + ' Gefährte wären') + ' zugeparkt';
+            }
+        }
+        return res;
+    }
+    // Rotation handle above the short side's middle, a constant size on screen.
+    function knob(b) {
+        const c = centre(b), d = b.h / 2 + 26 / cam.k;
+        const g = svgEl('g', { class: 'pl-rot', 'data-rot': 1, transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (b.rot || 0) + ')' },
+            svgEl('line', { x1: 0, y1: -b.h / 2, x2: 0, y2: -d }),
+            svgEl('circle', { class: 'pl-rot-hit', cx: 0, cy: -d, r: 20 / cam.k }),
+            svgEl('circle', { class: 'pl-rot-dot', cx: 0, cy: -d, r: 8 / cam.k }));
+        const t = svgEl('title'); t.textContent = 'Drehen (15°-Schritte, frei mit Alt)'; g.append(t);
+        return g;
+    }
+    function renderMode() {
+        R.overlay.replaceChildren();
+        if (!mode) { const s = canAct && sel ? vehOf(sel) : null; if (s) R.overlay.append(knob(s)); return; }
+        mode.sugg.forEach((sg, i) => {
+            const c = centre({ ...mode.cand, x: sg.x, y: sg.y });
+            const g = svgEl('g', { class: 'pl-sugg', 'data-sugg': i, transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (sg.rot || 0) + ')' },
+                svgEl('rect', { x: -mode.cand.w / 2, y: -mode.cand.h / 2, width: mode.cand.w, height: mode.cand.h, rx: 0.2 }));
+            const t = svgEl('text', { x: c.x, y: c.y + 0.28, class: 'pl-sugg-n', 'text-anchor': 'middle', 'font-size': 0.8, 'data-sugg': i });
+            t.textContent = String(i + 1);
+            R.overlay.append(g, t);
+        });
+        const chk = mode.chk || (mode.chk = modeCheck()), c = centre(mode.cand);
+        const tone = chk.ok ? (chk.warn ? 'warn' : 'ok') : 'bad';
+        R.overlay.append(svgEl('g', { class: 'pl-ghost ' + tone, 'data-ghost': 1, transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (mode.cand.rot || 0) + ')' },
+            svgEl('rect', { x: -mode.cand.w / 2, y: -mode.cand.h / 2, width: mode.cand.w, height: mode.cand.h, rx: 0.2 }),
+            svgEl('path', { d: 'M' + (-mode.cand.w / 2 + 0.15) + ' 0l0.35 -0.3v0.6z', class: 'pl-ghost-front' })), knob(mode.cand));
+        banner.hidden = false;
+        banner.className = 'hv-banner ' + tone;
+        banner.textContent = chk.ok ? (chk.place ? 'Platz ' + chk.place + ' ist frei' : 'Hier ist frei') + (chk.warn ? ', aber ' + chk.warn + '.' : '.') : 'Hier geht es nicht: ' + chk.text + '.';
+        const ok = detail.querySelector('.hv-mode-ok');
+        if (ok) ok.disabled = !chk.ok;
+        const why = detail.querySelector('.hv-mode-why');
+        const turn = Math.round(mode.cand.rot || 0) % 90 ? ' · ' + Math.round(mode.cand.rot) + '°' : '';
+        if (why) { why.textContent = chk.ok ? (chk.place ? 'Platz ' + chk.place : 'Freie Fläche') + (mode.needsPower && hasPowerZones(m) ? (chk.power ? ' · mit Strom' : ' · ohne Strom') : '') + turn + (chk.warn ? ' · Achtung: ' + chk.warn : '') : 'Nicht möglich: ' + chk.text; why.className = 'hv-mode-why ' + tone; }
+    }
+    function paintModePanel() {
+        detail.replaceChildren();
+        detail.hidden = false;
+        const sugg = el('div', { class: 'hv-sugg' });
+        if (mode.sugg.length) mode.sugg.forEach((sg, i) => sugg.append(el('button', { type: 'button', class: 'hv-sugg-btn', 'aria-label': 'Vorschlag ' + (i + 1) + (sg.place ? ', Platz ' + sg.place : '') + (sg.power ? ', mit Strom' : ''), onclick: () => setCand(pick(sg)) },
+            el('span', { class: 'hv-sugg-no' }, String(i + 1)), el('span', { class: 'hv-sugg-txt' }, sg.place ? 'Platz ' + sg.place : ((sg.reasons || []).filter((r) => r !== 'Strom').join(' · ') || 'Freie Fläche')), sg.power ? el('span', { class: 'hv-chip hv-chip-ok' }, 'Strom') : null)));
+        else sugg.append(el('p', { class: 'hv-note' }, mode.cx && mode.cx.on ? 'Kein freier Vorschlag mit Weg zur Fahrstraße für diese Größe. Stelle auf dem Plan antippen.' : 'Kein freier Vorschlag für diese Größe. Stelle auf dem Plan antippen.'));
+        detail.append(
+            el('div', { class: 'hv-d-head' }, el('div', { class: 'hv-d-title' }, el('h3', {}, mode.title), el('p', {}, fmtM(mode.cand.w) + ' × ' + fmtM(mode.cand.h) + ' m' + (mode.from ? ' · aus ' + mode.from : '')))),
+            el('p', { class: 'hv-mode-why' }),
+            el('span', { class: 'hv-d-lab' }, 'Vorschläge'), sugg,
+            el('p', { class: 'hv-note hv-mode-hint' }, 'Oder die Stelle auf dem Plan antippen und das Gefährt dorthin ziehen. Es rastet an Wänden und Nachbarn ein; der runde Griff dreht es, auch schräg.'),
+            el('div', { class: 'hv-acts' },
+                btn(mode.okLabel, confirmMode, 'btn-primary hv-mode-ok'),
+                btn('Drehen', () => setCand({ ...mode.cand, rot: ((mode.cand.rot || 0) + 90) % 360 }), 'hv-mode-rot'),
+                btn('Abbrechen', cancelMode, 'btn-ghost hv-mode-cancel')));
+        renderMode();
+    }
+    function cancelMode() { if (mode && mode.type === 'incoming') incoming = null; leave(); }
+    async function confirmMode() {
+        if (!mode || !modeCheck().ok) return;
+        const md = mode, c = md.cand;
+        const geom = { x: r2(c.x), y: r2(c.y), w: r2(c.w), h: r2(c.h), rot: Math.round(c.rot || 0) };
+        // The layout the position was just checked against: the server refuses the write if this
+        // hall's layout is another one by now. For a vehicle from another hall that is this hall.
+        const rev = m.rev;
+        // What a move rests on: the spot as it was when the move began (`md.spot` is not replaced
+        // by a reload) and the vehicle standing on it, or that none does. Changed since, the server refuses.
+        const held = (s) => ({ expect_version: s.version || undefined, ...occupant(s) });
+        // The plan the position was checked against, for the way back of a move.
+        const lay = m, layWalls = wallsC;
+        if (md.type === 'place') {
+            leave();
+            const res = await act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: md.veh.id, geometry: { ...geom, status: 'busy' }, hall_rev: rev }), md.veh.label + ' steht im Plan');
+            if (res && res.id) { tab = 'plan'; paintTabs(); paintList(); select(res.id); }
+        } else if (md.type === 'move') {
+            const s = md.spot, before = { x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot, status: s.status, noBuf: s.noBuf || undefined };
+            leave();
+            const res = await act(() => api.post('/spots/' + s.id + '/move', { geometry: { ...geom, status: s.status, noBuf: s.noBuf || undefined }, ...held(s), hall_rev: rev }));
+            // Undo takes back this move only. The version the move answered with names this very
+            // write, so a vehicle moved away and back again is noticed too; an answer without one
+            // falls back to `expect`, where the move put the vehicle. If someone moved it again
+            // since, the server refuses and the plan is reloaded.
+            // The place it goes back to must be valid in the layout of the move, the one `rev` names:
+            // the plan may have been reloaded while the vehicle was being moved, with a wall where it
+            // stood. Then there is no way back to offer.
+            const mine = res && res.version != null ? { expect_version: res.version } : { expect: geom };
+            if (res && checkPlacement(lay, before, s.id, layWalls).ok) app.toastAction(s.label + ' umgesetzt', 'Rückgängig', () => act(() => api.post('/spots/' + s.id + '/move', { geometry: before, ...mine, ...occupant(s), hall_rev: rev })));
+            else if (res) toast(s.label + ' umgesetzt', 'success');
+        } else {
+            const s = md.spot;
+            leave(); incoming = null;
+            const res = await act(() => api.post('/spots/' + md.spotId + '/move', { hall_id: hallId, geometry: { ...geom, status: s.status, noBuf: s.noBuf || undefined }, ...held(s), hall_rev: rev }), s.label + ' steht jetzt in ' + m.name);
+            if (res && res.id) select(res.id);
+        }
+    }
+
+    // ---------- alle einstellen ----------
+    // Places every unplaced vehicle at once: free numbered places first, then the packer
+    // of the previous planner, which keeps a way out for every vehicle, the ones already
+    // standing included. A numbered place is taken under the same rule: not without a way
+    // out, and not if it shuts in a vehicle that can leave. Vehicles already on the plan
+    // are not moved.
+    let asking = false; // the question of this run is the one open in the app's confirm dialog
+    async function placeAll() {
+        const PG = window.PG;
+        if (!PG || busyAll || mode || !unplaced.length) return;
+        busyAll = true;
+        try {
+            const walls = wallsC, cx = exitContext(PG, m, walls), pad = m.settings.buffer ? m.settings.bufferM : 0.3;
+            // The layout this run is worked out for. The plan may be reloaded while the question
+            // is open; the positions stay those of this revision, and the server refuses them
+            // if the layout is another one by then.
+            const rev = m.rev;
+            const rect = (s) => ({ x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot || 0 });
+            const sim = { ...m, spots: m.spots.slice() }, plan = [];
+            const without = (s) => sim.spots.filter((o) => o !== s);
+            const free = cx.on ? sim.spots.filter((s) => canExit(cx, s, without(s))) : [];
+            const wayOut = (g) => !cx.on || (canExit(cx, g, sim.spots) && free.every((s) => canExit(cx, s, without(s).concat([g]))));
+            const take = (v, g) => { const s = { id: 'new' + v.id, label: v.label, ...g }; plan.push({ v, g }); sim.spots.push(s); if (cx.on) free.push(s); };
+            let rest = unplaced.map((v) => ({ v, f: footOf(v) }));
+            for (const p of places(m).list) {
+                if (p.spots.length) continue;
+                const i = rest.findIndex((it) => { const f = fitInZone(p.zone, it.f.w, it.f.h), g = { x: f.x, y: f.y, w: f.w, h: f.h, rot: f.rot }; return f.fits && checkPlacement(sim, g, null, walls).ok && wayOut(g); });
+                if (i < 0) continue;
+                const it = rest.splice(i, 1)[0], f = fitInZone(p.zone, it.f.w, it.f.h);
+                take(it.v, { x: f.x, y: f.y, w: r2(f.w), h: r2(f.h), rot: f.rot });
+            }
+            if (rest.length) {
+                const grown = (s) => ({ x: s.x - pad, y: s.y - pad, w: s.w + 2 * pad, h: s.h + 2 * pad, rot: s.rot || 0 });
+                const hard = routeBlocks(m, walls).concat(m.zones.filter((z) => z.kind === 'lane' || z.kind === 'maint' || z.kind === 'exit' || z.kind === 'gate' || z.kind === 'door' || z.kind === 'window').map(rect), sim.spots.map(grown));
+                // A vehicle that cannot leave as it stands (behind a wall, parked in by hand) must not
+                // veto every new place: it only stays in the way. The others must keep their way out.
+                const stuck = cx.on ? sim.spots.filter((s) => !free.includes(s)) : [];
+                const res = PG.packRects(rest.map((it) => ({ id: it.v.id, w: it.f.w, h: it.f.h })), hard, cx.bounds, m.floor,
+                    { margin: pad, gap: pad, gates: cx.targets, routeObstacles: cx.blocks.concat(stuck.map(rect)), allowBlocking: !cx.on, driveways: m.zones.filter((z) => z.kind === 'lane').map(rect), preplaced: (cx.on ? free : sim.spots).map(rect) });
+                const by = new Map(res.placements.map((p) => [p.id, p]));
+                for (const it of rest) {
+                    const p = by.get(it.v.id);
+                    if (!p || !p.ok) continue;
+                    const g = { x: r2(p.x), y: r2(p.y), w: r2(it.f.w), h: r2(it.f.h), rot: Math.round(p.rot || 0) };
+                    if (checkPlacement(sim, g, null, walls).ok) take(it.v, g);
+                }
+            }
+            if (!plan.length) { toast(cx.on ? 'Für kein Gefährt ist ein Platz mit Weg zur Fahrstraße frei.' : 'Für kein Gefährt ist ein Platz frei.', 'error'); return; }
+            const all = unplaced.length, n = plan.length;
+            const msg = (n === all ? (n === 1 ? 'Das Gefährt passt' : 'Alle ' + n + ' Gefährte passen') : n + ' von ' + all + ' Gefährten passen') + ' in die Halle.'
+                + (cx.on ? ' Jedes behält einen Weg zur Fahrstraße.' : ' Diese Halle hat keine Fahrstraße und kein Tor; ein Weg hinaus wird deshalb nicht geprüft.')
+                + ' Bereits platzierte Gefährte bleiben stehen.' + (n < all ? ' Die übrigen bleiben unter „Nicht platziert“.' : '');
+            // The question belongs to this view: left while it waits in the queue, it does not open;
+            // left while it is open, the cleanup closes it. Whatever it answers, a view that is
+            // gone writes nothing.
+            let ok = false;
+            try { ok = await app.confirmDialog('Alle automatisch einstellen', msg, 'Einstellen', { valid: () => (asking = alive) }); }
+            finally { asking = false; }
+            if (!ok || !alive) return;
+            const made = [];
+            let failed = 0, stopped = null;
+            for (const { v, g } of plan) {
+                // Left in the middle of the run: the request under way may finish, no further one
+                // starts. What was placed shows in the plan when the hall is opened again.
+                if (!alive) return;
+                // The version in the answer names this very write; Undo deletes on that condition only.
+                try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' }, hall_rev: rev }); if (r && r.id) made.push({ id: r.id, v, version: r.version }); }
+                catch (err) {
+                    // Any conflict means the plan is no longer the one this run was worked out for:
+                    // the rest of it is void. The code only chooses the words.
+                    if (err && err.status === 409) { stopped = conflictText(err) || 'Der Plan wurde inzwischen geändert'; break; }
+                    // No answer at all: the server may have stored this placement all the same. The
+                    // run stops here. Which write put a vehicle where the plan then shows it cannot
+                    // be told, so it is not counted and never Undo's to delete.
+                    if (!err || !err.status) { stopped = 'Keine Verbindung zum Server. ' + v.label + ' ist vielleicht trotzdem gespeichert, bitte im Plan prüfen'; break; }
+                    failed++;
+                }
+            }
+            const fresh = await refresh({ quiet: true });
+            if (!alive) return;
+            // What Undo may take back: the placements whose answer named their version. A spot
+            // someone changed since has another version by then, and the server refuses its delete.
+            const undo = made.filter((u) => u.version), skipped = made.length - undo.length;
+            tab = 'plan'; paintTabs(); paintList();
+            if (stopped) toast(stopped + '. ' + made.length + ' von ' + n + (n === 1 ? ' Gefährt' : ' Gefährten') + ' eingestellt' + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
+            if (failed) toast(failed + (failed === 1 ? ' Gefährt konnte' : ' Gefährte konnten') + ' nicht gespeichert werden', 'error');
+            const cannot = (k) => k + (k === 1 ? ' Gefährt konnte' : ' Gefährte konnten') + ' nicht zurückgenommen werden';
+            const done = made.length + (made.length === 1 ? ' Gefährt eingestellt' : ' Gefährte eingestellt')
+                + (!skipped ? '' : undo.length ? '. ' + skipped + ' davon ' + (skipped === 1 ? 'lässt' : 'lassen') + ' sich nicht zurücknehmen' : '. Zurücknehmen ist hier nicht möglich');
+            if (undo.length) app.toastAction(done, 'Rückgängig', async () => {
+                let kept = skipped;
+                // Deletes without an answer, or answered "no such spot": the server may have carried
+                // them out, or the vehicle was moved to another hall and its spot here went with it.
+                const open = [];
+                for (const u of undo) {
+                    // The app's toast outlives the view and cannot be taken down from here: once
+                    // the hall is left, its Undo does nothing, and a running one starts no further delete.
+                    if (!alive) return;
+                    try { await delSpot(u.id, u.version, u.v.id); }
+                    catch (err) { if (!err || !err.status || err.status === 404) open.push(u); else kept++; }
+                }
+                // The reload tells what became of those: taken back is only a vehicle whose spot is
+                // gone and which is unplaced again. Anything else stays open.
+                const now = await refresh({ quiet: true });
+                if (!alive) return;
+                const back = (u) => now && !vehOf(u.id) && unplaced.some((v) => v.id === u.v.id);
+                const unsure = open.filter((u) => !back(u)).length;
+                if (kept) toast(cannot(kept), 'error');
+                if (unsure) toast(unsure === 1 ? 'Bei 1 Gefährt ist offen, ob es zurückgenommen wurde – bitte im Plan prüfen' : 'Bei ' + unsure + ' Gefährten ist offen, ob sie zurückgenommen wurden – bitte im Plan prüfen', 'error');
+            }, 9000);
+            else if (made.length) toast(done, skipped ? '' : 'success');
+        } finally { busyAll = false; }
+    }
+
+    // ---------- actions ----------
+    const spotGeom = (s, patch = {}) => { const g = { x: r2(s.x), y: r2(s.y), w: r2(s.w), h: r2(s.h), rot: Math.round(s.rot || 0), status: s.status, noBuf: s.noBuf || undefined, ...patch }; if (!g.noBuf) delete g.noBuf; return g; };
+    // Status and "ohne Abstand" write the whole spot, its position included. So the write names
+    // what the panel shows: the spot's version, the layout revision and the vehicle on it. Moved,
+    // reassigned or a new layout since, the server refuses and act() reloads the plan and says so.
+    // The new version goes with the fields this write stored, never alone: should the reload
+    // fail, the next write sends the spot as saved, not the old status under the new version
+    // (which the server would accept and so take the saved change back).
+    const saveSpot = (s, patch) => act(async () => {
+        const g = spotGeom(s, patch);
+        const res = await api.put('/spots/' + s.id, { label: s.spotLabel || s.label, geometry: g, expect_version: s.version || undefined, hall_rev: m.rev, ...occupant(s) });
+        if (res && res.version) Object.assign(s, { version: res.version, x: g.x, y: g.y, w: g.w, h: g.h, rot: g.rot, status: g.status, noBuf: !!g.noBuf });
+        return res;
+    });
+    // Who stands on a spot as this view believes: the vehicle, or expressly nobody. A write that
+    // names neither would skip the server's check of the occupant.
+    const occupant = (s) => (s.vehId ? { vehicle_id: s.vehId } : { expect_empty: true });
+    // A delete names the stand of the spot it means (its version, where known, and its occupant):
+    // a spot someone else moved or assigned since is refused, not taken out of the plan.
+    function delSpot(id, version, vehId) {
+        const p = new URLSearchParams();
+        if (version) p.set('expect_version', version);
+        if (vehId) p.set('vehicle_id', String(vehId)); else p.set('expect_empty', '1');
+        return api.del('/spots/' + id + '?' + p);
+    }
+    async function removeSpot(s) {
+        const geom = spotGeom(s), rev = m.rev;
+        const ok = await act(() => delSpot(s.id, s.version, s.vehId));
+        if (!ok) return;
+        if (s.vehId) app.toastAction(s.label + ' aus dem Plan genommen', 'Rückgängig', () => act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: s.vehId, geometry: geom, hall_rev: rev, undo_of_spot: s.id })), 7000);
+        else toast('Stellplatz entfernt', 'success');
+    }
+    async function handover(s) { await app.handoverForm(s.vehId, { person_id: s.personId }, { rerender: false }); refresh({ quiet: true }); }
+    const comeBack = (s) => act(() => api.post('/vehicle-pauses/' + s.pauseId + '/return', {}), s.label + ' ist wieder da');
+    async function dimForm(s) {
+        const vf = [['length_m', 'Länge (m)', s.L], ['width_m', 'Breite (m)', s.W], ['height_m', 'Höhe (m)', s.H], ['weight_t', 'Gewicht (t)', s.t]];
+        // The stand the form was opened on, which the write names: the spot's version and the
+        // layout the new footprint is worked out against. Not m.rev at save time: a reload in
+        // between brings the newest layout, which this spot's position was never checked against.
+        const ver = s.version, rev = m.rev, lay = m;
+        // Why a write failed, in German; a refusal reloads the plan first, so the sentence is true.
+        const reason = async (err) => {
+            if (!(err && err.status === 409)) return (err && err.message) || 'Das hat nicht geklappt';
+            const fresh = await refresh({ quiet: true });
+            return (conflictText(err) || err.message || 'Inzwischen geändert') + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden');
+        };
+        await app.formModal({
+            title: 'Maße · ' + s.label, submitLabel: 'Speichern',
+            fields: vf.map(([name, label, v]) => ({ name, label, type: 'number', step: '0.01', min: 0, value: v != null ? v : '' })),
+            // Failures throw: the form stays open with the message and the values entered.
+            save: async (f) => {
+                const body = {}; vf.forEach(([n]) => { body[n] = f[n] === '' || f[n] == null ? null : Number(f[n]); });
+                // A new length or width moves the spot's footprint along, about the same centre.
+                // It goes in the same request as the dimensions: the server stores both or
+                // neither, so a lost answer or a closed page cannot leave them apart. Height or
+                // weight alone leave the spot as it stands, its own size included.
+                // The new footprint must stand where a placement may (floor, walls, blocking
+                // zones, other spots; the server checks the other spots again). If it does not,
+                // nothing is written: the plan persists a footprint only where it is valid, and
+                // dimensions without it would leave plan and vehicle apart. The form says so and
+                // stays open; the vehicle is moved first.
+                const L = body.length_m && r2(body.length_m), W = body.width_m && r2(body.width_m);
+                const resized = L && W && ver && (L !== s.L || W !== s.W);
+                const req = { ...body, expect_spot_version: ver || undefined };
+                if (resized) {
+                    const c = centre(s), g = spotGeom(s, { x: r2(c.x - L / 2), y: r2(c.y - W / 2), w: L, h: W });
+                    const fit = checkPlacement(lay, g, s.id);
+                    if (!fit.ok) throw new Error('Die neue Größe passt hier nicht (' + fit.text + '). Nichts gespeichert – bitte ' + s.label + ' zuerst an eine Stelle mit genug Platz umsetzen.');
+                    Object.assign(req, { spot_geometry: g, hall_rev: rev });
+                }
+                try { await api.put('/vehicles/' + s.vehId + '/dimensions', req); }
+                catch (err) { throw new Error(await reason(err)); }
+            },
+        });
+        refresh({ quiet: true });
+    }
+    async function toOtherHall(s) {
+        const others = halls.filter((h) => h.id !== hallId);
+        let target = null;
+        await app.formModal({
+            title: s.label + ' in eine andere Halle', submitLabel: 'Halle öffnen',
+            fields: [{ name: 'hall', label: 'Zielhalle', type: 'select', value: String(others[0].id), options: others.map((h) => ({ value: String(h.id), label: h.name })), help: 'Dort wählst du die Stelle. Bis dahin bleibt das Gefährt hier stehen.' }],
+            save: async (d) => { target = Number(d.hall); },
+        });
+        if (!target) return;
+        incoming = { spotId: s.id, from: m.name, target, s: { ...s } };
+        app.navigate('hall/' + target + '?ansicht=neu');
+    }
+    async function hallSettings() {
+        // The revision the form's values come from. The plan may be reloaded while the form is
+        // open; with the newer revision the server would take the old values for current ones.
+        if (m.foreign) return;
+        const st = m.settings, rev = m.rev;
+        await app.formModal({
+            title: 'Abstand zwischen Gefährten', submitLabel: 'Speichern',
+            fields: [
+                { name: 'buffer', label: 'Mindestabstand prüfen', type: 'checkbox', value: st.buffer, help: 'Gilt beim Einstellen und Umsetzen in dieser Halle, für alle Benutzer.' },
+                { name: 'bufferM', label: 'Abstand (m)', type: 'number', step: '0.1', min: 0, max: 5, value: st.bufferM },
+            ],
+            save: async (d) => {
+                // Only the two settings go to the server, which merges them into the stored plan:
+                // a copy of the plan from here could put back something changed since it was loaded.
+                try { await api.put('/halls/' + hallId + '/settings', { settings: { buffer: !!d.buffer, bufferM: Math.max(0, Math.min(5, Number(d.bufferM) || 0)) }, rev }); }
+                catch (err) {
+                    // Trying again from this form cannot work: it keeps the revision it opened with.
+                    if (err && err.status === 409) throw new Error(CONFLICT.layout_changed + '. Bitte abbrechen und neu öffnen.');
+                    throw err;
+                }
+            },
+        });
+        refresh({ quiet: true });
+    }
+
+    // ---------- scanner ----------
+    // Reads the QR of a vehicle label or a place sign with the device camera. Only
+    // routes of this app are followed (vehicles/<id>, hall/<id>), whatever host the
+    // code names; anything else is refused.
+    let stopScan = null, scanWait = false;
+    function openScanned(text) {
+        let u;
+        try { u = new URL(text); } catch (e) { return false; }
+        const h = u.hash.replace(/^#\/?/, '');
+        const mv = /^vehicles\/(\d+)$/.exec(h);
+        if (mv) {
+            const id = Number(mv[1]), s = m.spots.find((x) => x.vehId === id), free = unplaced.find((x) => x.id === id);
+            if (s) select(s.id, true);
+            else if (free && canAct) { tab = 'frei'; paintTabs(); paintList(); startPlace(free); }
+            else app.navigate('vehicles/' + id);
+            return true;
+        }
+        const mh = /^hall\/(\d+)(?:\?(.*))?$/.exec(h);
+        if (mh) {
+            const name = new URLSearchParams(mh[2] || '').get('platz');
+            if (Number(mh[1]) === hallId && name && showPlace(name, true)) return true;
+            // A place link opens in this view for this one navigation; the route does not store
+            // that as the browser's choice of view.
+            app.navigate('hall/' + mh[1] + (name ? '?platz=' + encodeURIComponent(name) : ''));
+            return true;
+        }
+        return false;
+    }
+    async function scan() {
+        if (stopScan || scanWait) return;
+        if (!('BarcodeDetector' in window) || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            toast('Dieser Browser kann im Programm nicht scannen. Die Kamera-App des Telefons öffnet die QR-Codes der Etiketten und Platzschilder genauso.', '');
+            return;
+        }
+        let stream;
+        scanWait = true;
+        try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false }); }
+        catch (err) { if (alive) toast(err && err.name === 'NotAllowedError' ? 'Die Kamera ist für diese Seite nicht freigegeben.' : 'Keine Kamera gefunden.', 'error'); return; }
+        finally { scanWait = false; }
+        // The permission may be answered after the view was left: its cleanup has run, so
+        // nobody would ever switch this camera off.
+        if (!alive) { stream.getTracks().forEach((t) => t.stop()); return; }
+        const video = el('video', { class: 'hv-scan-video', playsinline: '', 'aria-label': 'Kamerabild' });
+        video.muted = true; video.srcObject = stream;
+        const msg = el('p', { class: 'hv-note', role: 'status' }, 'QR-Code eines Etiketts oder Platzschilds vor die Kamera halten.');
+        const dlg = el('dialog', { class: 'he-dialog hv-scan', 'aria-labelledby': 'hv-scan-title' });
+        let on = true;
+        stopScan = () => { on = false; stopScan = null; stream.getTracks().forEach((t) => t.stop()); if (dlg.open) dlg.close(); dlg.remove(); };
+        dlg.append(el('h3', { id: 'hv-scan-title' }, 'Scannen'), video, msg, el('div', { class: 'he-dlg-acts' }, el('button', { type: 'button', class: 'btn', onclick: () => stopScan && stopScan() }, 'Schließen')));
+        dlg.addEventListener('cancel', () => stopScan && stopScan());
+        root.append(dlg);
+        dlg.showModal();
+        // Not awaited: a camera that is slow to deliver its first frame must not hold up the reading.
+        video.play().catch(() => { /* the stream still feeds the detector */ });
+        const det = new window.BarcodeDetector({ formats: ['qr_code'] });
+        const tick = async () => {
+            if (!on) return;
+            try {
+                const hit = (await det.detect(video)).map((c) => c.rawValue).find(Boolean);
+                if (hit && on) { if (openScanned(hit)) { if (stopScan) stopScan(); return; } msg.textContent = 'Dieser Code gehört nicht zu Parkrr.'; }
+            } catch (e) { /* frame not ready */ }
+            setTimeout(tick, 250);
+        };
+        tick();
+    }
+
+    // ---------- wiring ----------
+    search.addEventListener('input', () => { q = search.value; if (tab === 'plan' || tab === 'plaetze') paintPlanState(); paintList(); });
+    search.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter') return;
+        const first = list.querySelector('.hv-row');
+        if (first) first.click();
+    });
+    const onKey = (e) => {
+        if (!root.isConnected) return;
+        const typing = /^(INPUT|TEXTAREA|SELECT)$/.test((e.target && e.target.tagName) || '') || document.querySelector('dialog[open]');
+        if (e.key === 'Escape' && !document.querySelector('dialog[open]')) { if (mode) cancelMode(); else if (sel || placeHi) { placeHi = null; select(null); paintList(); } else if (e.target === search) { search.value = ''; q = ''; paint(); } return; }
+        if (typing) return;
+        if (e.key === '/') { e.preventDefault(); if (isNarrow()) setPane('list'); search.focus(); }
+        else if (e.key === '+' || e.key === '=') cam.zoomAt(cam.vw / 2, cam.vh / 2, 1.3);
+        else if (e.key === '-') cam.zoomAt(cam.vw / 2, cam.vh / 2, 1 / 1.3);
+        else if (e.key === '0') fit();
+        else if (mode && (e.key === 'r' || e.key === 'R')) setCand({ ...mode.cand, rot: ((mode.cand.rot || 0) + (e.shiftKey ? 15 : 90)) % 360 });
+        // Enter on a button or link belongs to that control ("Abbrechen" must cancel).
+        else if (mode && e.key === 'Enter') { if (!(e.target && e.target.closest && e.target.closest('button, a[href], summary, [role="button"], [contenteditable]'))) confirmMode(); }
+        else if (mode && e.key.startsWith('Arrow')) { e.preventDefault(); const st = e.shiftKey ? 0.5 : 0.1, d = { ArrowLeft: [-st, 0], ArrowRight: [st, 0], ArrowUp: [0, -st], ArrowDown: [0, st] }[e.key]; setCand({ ...mode.cand, x: r2(mode.cand.x + d[0]), y: r2(mode.cand.y + d[1]) }); }
+    };
+    document.addEventListener('keydown', onKey);
+    const onVisible = () => { if (document.visibilityState === 'visible' && !mode && !document.querySelector('dialog[open]')) refresh({ quiet: true }); };
+    document.addEventListener('visibilitychange', onVisible);
+    const onOnline = () => refresh({ quiet: true });
+    window.addEventListener('online', onOnline);
+    // A question of "Alle platzieren" still open is closed with the view, which answers it with no.
+    const closeAsk = () => { const c = asking && document.getElementById('confirm'); if (c && c.open) c.close(); };
+    app.setCleanup(() => { alive = false; closeAsk(); if (stopScan) stopScan(); ro.disconnect(); document.removeEventListener('keydown', onKey); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('online', onOnline); memo.set(hallId, { ...mem, sel, tab, overlay, pane: root.dataset.pane }); });
+    memo.set(hallId, mem);
+
+    // ---------- start ----------
+    apply(ctx.data, ctx.unplaced);
+    const start = ctx.start || {};
+    if (incoming && incoming.target === hallId && canAct) {
+        const s = incoming.s;
+        enter({ type: 'incoming', title: s.label + ' hierher umsetzen', spot: s, spotId: incoming.spotId, from: incoming.from, cand: { x: 1, y: 1, w: s.w, h: s.h, rot: 0, noBuf: s.noBuf }, keep: false, selfId: null, needsPower: s.needsPower, okLabel: 'Hier abstellen' });
+    } else {
+        incoming = null;
+        const byVeh = start.vehicle != null ? m.spots.find((s) => s.vehId === start.vehicle) : null;
+        const bySpot = start.spot != null ? vehOf(start.spot) : null;
+        const arm = start.arm != null ? unplaced.find((v) => v.id === start.arm) : (start.vehicle != null && !byVeh ? unplaced.find((v) => v.id === start.vehicle) : null);
+        if (byVeh || bySpot) { sel = null; requestAnimationFrame(() => select((byVeh || bySpot).id, true)); }
+        else if (arm && canAct) requestAnimationFrame(() => startPlace(arm));
+        else if (start.place && showPlace(start.place, true)) { /* shown */ }
+        else if (sel) requestAnimationFrame(() => select(sel));
+    }
+    return { refresh };
+}

@@ -1,6 +1,9 @@
 const { test, expect } = require('@playwright/test');
-const { mockUI, origin, persons } = require('./helpers/ui-fixture');
+const { mockUI, origin, persons, classicHallView } = require('./helpers/ui-fixture');
 const { overrides } = require('./helpers/overhaul-fixture');
+
+// Diese Datei prüft den bisherigen Planer; Standard ist inzwischen die neue Hallenansicht.
+test.beforeEach(async ({ page }) => { await classicHallView(page); });
 const truncatedPersons = route => route.fulfill({ json: persons, headers: { 'X-Total-Count': '3200' } });
 
 test('login defers route-only modules until a relevant page opens', async ({ page }) => {

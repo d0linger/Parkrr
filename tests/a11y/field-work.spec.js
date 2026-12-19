@@ -1,5 +1,5 @@
 const { test: base, expect } = require('@playwright/test');
-const { mockUI, origin } = require('./helpers/ui-fixture');
+const { mockUI, origin, classicHallView } = require('./helpers/ui-fixture');
 const { overrides } = require('./helpers/overhaul-fixture');
 
 // Arbeit am Gefährt und unterwegs: Vorschläge ohne Extratipp, Löschen mit Vorschau,
@@ -14,6 +14,8 @@ const test = base.extend({
 });
 test.use({ serviceWorkers: 'block', locale: 'de-DE', timezoneId: 'Europe/Vienna', reducedMotion: 'reduce' });
 test.beforeEach(async ({ page }) => {
+  // Diese Datei prüft den bisherigen Planer; Standard ist inzwischen die neue Hallenansicht.
+  await classicHallView(page);
   await page.clock.setFixedTime(new Date('2026-12-17T10:00:00Z'));
 });
 async function open(page, route) {
@@ -27,8 +29,7 @@ test('Planer: die Vorschläge stehen mit dem bereiten Gefährt da, ein Tipp legt
   const unassigned = overrides['/vehicles/unassigned'];
   let posted = null;
   await mockUI(page, { role: 'admin', overrides: { ...overrides,
-    '/halls/1/spots': route => { posted = bodyOf(route); return json({ id: 50, label: posted.label }, 201)(route); },
-    '/spots/50/vehicle': json({ ok: true }) } });
+    '/halls/1/placements': route => { posted = bodyOf(route); return json({ id: 50, label: 'Demo #2', version: 'v50' }, 201)(route); } } });
   await open(page, 'hall/1');
   await page.locator('.gp-vehc', { hasText: unassigned[0].label }).locator('.gp-vpick').click();
   // Kein Tipp auf „Platz vorschlagen“ dazwischen.
@@ -336,8 +337,14 @@ test('Planer: ein Übergabeprotokoll geht nicht mehr auf, wenn die Auswahl gewec
   await blocks.nth(0).click();
   // Der Knopf ist beschäftigt, solange das Öffnen läuft. Den Knopf selbst festhalten:
   // mit dem Aufheben der Auswahl verschwindet er aus der Seite, sein Zustand bleibt lesbar.
-  const first = await page.getByRole('button', { name: 'Übergabeprotokoll' }).elementHandle();
-  await first.click();
+  // Der Planer zeichnet nach der Auswahl noch einmal; ein Knopf von davor ist dann nicht
+  // mehr in der Seite. Ein Klick auf so einen Knopf scheitert, ohne etwas auszulösen,
+  // also wird mit dem Knopf von jetzt wiederholt.
+  let first;
+  await expect(async () => {
+    first = await page.getByRole('button', { name: 'Übergabeprotokoll' }).elementHandle({ timeout: 2000 });
+    await first.click({ timeout: 2000 });
+  }).toPass({ timeout: 15000 });
   await expect.poll(() => asked).toBe(1);
   expect(await first.getAttribute('aria-busy')).toBe('true');
   await page.keyboard.press('Escape'); // Auswahl aufheben; die Seite wird dabei nicht neu aufgebaut
