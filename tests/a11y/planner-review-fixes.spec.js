@@ -829,7 +829,9 @@ test('Planer: scheitert das Speichern vor dem Platzieren, geht das Platzieren ni
   const veh = overrides['/vehicles/unassigned'][0];
   await page.locator('.gp-vehc', { hasText: veh.label }).locator('.gp-vpick').click();
   await page.getByRole('button', { name: /^Vorschlag 1 übernehmen/ }).click();
-  await expect(page.locator('#toast')).toContainText('Erst speichern, dann platzieren – wird erneut versucht.');
+  // Die Meldungen stehen in einer Schlange (je mindestens 1,5 s sichtbar): vor dieser
+  // können „Verschoben“ und der Speicherfehler noch an der Reihe sein.
+  await expect(page.locator('#toast')).toContainText('Erst speichern, dann platzieren – wird erneut versucht.', { timeout: 15000 });
   expect(posted).toEqual([]);
   await expect(page.locator('.gp-vehc', { hasText: veh.label })).toHaveCount(1);
   // Das Speichern läuft weiter (mit wachsender Wartezeit).

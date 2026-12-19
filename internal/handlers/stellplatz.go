@@ -1500,6 +1500,15 @@ type vehicleDimsRequest struct {
 	// answer's spot_version would otherwise pass the client's next spot write
 	// although it never saw the spot as it stands.
 	ExpectSpotVersion *time.Time `json:"expect_spot_version"`
+	// SpotGeometry, when present, is the new geometry of the spot the vehicle
+	// stands on (its footprint following the new length and width). It is written
+	// in the same transaction as the dimensions, so both are stored or neither:
+	// a lost answer or a closed page cannot leave the dimensions saved and the
+	// spot at its old size. HallRev is the layout revision that footprint was
+	// worked out against (409 "layout_changed" when another stands now). Without
+	// a spot under the vehicle the request is refused (409 "changed").
+	SpotGeometry json.RawMessage `json:"spot_geometry"`
+	HallRev      *int            `json:"hall_rev"`
 }
 
 // dimPos validates an optional length/width/height (meters): nil is ok (unknown,
@@ -1549,12 +1558,34 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "dimension out of range")
 		return
 	}
+	var spotGeom json.RawMessage
+	withSpot := len(req.SpotGeometry) > 0 && string(req.SpotGeometry) != "null"
+	if withSpot {
+		// The footprint is for the spot the client saw under the vehicle: without
+		// that spot's version it could land on a spot the vehicle moved to since.
+		if req.ExpectSpotVersion == nil {
+			writeError(w, http.StatusBadRequest, "spot_geometry needs expect_spot_version")
+			return
+		}
+		g, ok := normalizeGeometry(req.SpotGeometry)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
+			return
+		}
+		spotGeom = g
+	}
 	ctx := r.Context()
 	// spotVersion is the new version of the spot the vehicle stands on, when its
 	// footprint changed: the writer's next conditional write of that spot needs it.
 	var spotVersion *time.Time
+	// spotAudit is the footprint write, audited after the commit like UpdateSpot's.
+	var spotAudit *struct {
+		id     int64
+		label  string
+		before []byte
+	}
 	write := func(tx pgx.Tx) error {
-		spotVersion = nil
+		spotVersion, spotAudit = nil, nil
 		// The spot is locked before the vehicle, as every spot writer locks them:
 		// its hall, the spot, then the vehicle. Which spot that is, is read without
 		// a lock and checked again once the vehicle row is locked.
@@ -1564,7 +1595,10 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		resized := !sameDim(l0, req.LengthM) || !sameDim(w0, req.WidthM)
-		if spotID != nil && (resized || req.ExpectSpotVersion != nil) {
+		if withSpot && spotID == nil {
+			return changedConflict("the vehicle no longer stands on a spot")
+		}
+		if spotID != nil && (resized || req.ExpectSpotVersion != nil || withSpot) {
 			locked, err := lockSpotInHalls(ctx, tx, *spotID, 0)
 			if errors.Is(err, errSpotGone) {
 				// Deleted since the read: the vehicle stands nowhere now (the foreign
@@ -1577,7 +1611,31 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 			if !versionMatches(req.ExpectSpotVersion, locked.Version) {
 				return changedConflict("the spot was changed in the meantime")
 			}
-			if resized {
+			if withSpot {
+				if c := layoutConflict(req.HallRev, locked.ToRev); c != nil {
+					return c
+				}
+				var v time.Time
+				var label string
+				var before []byte
+				err := tx.QueryRow(ctx,
+					`WITH prev AS (SELECT label, geometry FROM spots WHERE id=$2)
+					 UPDATE spots SET geometry=$1, updated_at=now() WHERE id=$2
+					 RETURNING (SELECT label FROM prev), (SELECT geometry FROM prev), updated_at`,
+					spotGeom, *spotID).Scan(&label, &before, &v)
+				if errors.Is(err, pgx.ErrNoRows) {
+					return errVehicleMovedOn
+				}
+				if err != nil {
+					return err
+				}
+				spotVersion = &v
+				spotAudit = &struct {
+					id     int64
+					label  string
+					before []byte
+				}{*spotID, label, before}
+			} else if resized {
 				var v time.Time
 				err := tx.QueryRow(ctx, `UPDATE spots SET updated_at=now() WHERE id=$1 RETURNING updated_at`, *spotID).Scan(&v)
 				if errors.Is(err, pgx.ErrNoRows) {
@@ -1622,6 +1680,11 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusInternalServerError, "could not update dimensions")
 		return
+	}
+	if spotAudit != nil {
+		geomBefore, geomAfter := geometryAudit(spotAudit.before, spotGeom)
+		h.auditChange(r, "update", "spot", spotAudit.id, "updated spot "+spotAudit.label, diffFields(
+			map[string]any{"geometry": geomBefore}, map[string]any{"geometry": geomAfter}))
 	}
 	if spotVersion != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "spot_version": *spotVersion})

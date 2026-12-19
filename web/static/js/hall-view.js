@@ -756,23 +756,12 @@ export function mountHallView(page, ctx) {
     }
     async function handover(s) { await app.handoverForm(s.vehId, { person_id: s.personId }, { rerender: false }); refresh({ quiet: true }); }
     const comeBack = (s) => act(() => api.post('/vehicle-pauses/' + s.pauseId + '/return', {}), s.label + ' ist wieder da');
-    // Spots whose footprint is still owed: the dimensions saved, the spot write failed. Kept
-    // past the form, so closing and reopening it (or saving the same values again, which no
-    // longer moves the version) still finishes the footprint. Bound to the vehicle: another
-    // vehicle on the spot since drops the debt, its own size stays as it is.
-    const owedFoot = new Map();
     async function dimForm(s) {
         const vf = [['length_m', 'Länge (m)', s.L], ['width_m', 'Breite (m)', s.W], ['height_m', 'Höhe (m)', s.H], ['weight_t', 'Gewicht (t)', s.t]];
-        // The stand the form was opened on, which both writes name: the spot's version (moved on
-        // by a dimensions save that changed its footprint) and the layout the new footprint is
-        // worked out against. Not m.rev at save time: a reload in between brings the newest
-        // layout, which this spot's position was never checked against.
-        let ver = s.version;
-        const rev = m.rev;
-        // A footprint still to be written: the dimensions are saved, the spot was not adjusted.
-        const owed = owedFoot.get(s.id);
-        let footOwed = !!(owed && owed.vehId === s.vehId);
-        if (owed && !footOwed) owedFoot.delete(s.id);
+        // The stand the form was opened on, which the write names: the spot's version and the
+        // layout the new footprint is worked out against. Not m.rev at save time: a reload in
+        // between brings the newest layout, which this spot's position was never checked against.
+        const ver = s.version, rev = m.rev;
         // Why a write failed, in German; a refusal reloads the plan first, so the sentence is true.
         const reason = async (err) => {
             if (!(err && err.status === 409)) return (err && err.message) || 'Das hat nicht geklappt';
@@ -785,24 +774,19 @@ export function mountHallView(page, ctx) {
             // Failures throw: the form stays open with the message and the values entered.
             save: async (f) => {
                 const body = {}; vf.forEach(([n]) => { body[n] = f[n] === '' || f[n] == null ? null : Number(f[n]); });
-                let res;
-                try { res = await api.put('/vehicles/' + s.vehId + '/dimensions', { ...body, expect_spot_version: ver || undefined }); }
-                catch (err) { throw new Error(await reason(err)); }
-                // Only a save that changed length or width moves the spot on (spot_version). Height
-                // or weight alone leave the spot as it stands: no footprint write then, which would
-                // otherwise overwrite the spot's own size and centre it anew.
-                if (res && res.spot_version) { ver = res.spot_version; footOwed = true; owedFoot.set(s.id, { vehId: s.vehId }); }
-                if (!footOwed || !(body.length_m && body.width_m)) return;
-                // The footprint follows length and width, about the same centre.
-                const c = centre(s), L = r2(body.length_m), W = r2(body.width_m);
-                try {
-                    await api.put('/spots/' + s.id, { label: s.spotLabel || s.label, geometry: spotGeom(s, { x: r2(c.x - L / 2), y: r2(c.y - W / 2), w: L, h: W }), expect_version: ver || undefined, hall_rev: rev, ...occupant(s) });
-                } catch (err) {
-                    const why = await reason(err);
-                    if (!(err && err.status === 409)) await refresh({ quiet: true });
-                    throw new Error('Nur teilweise gespeichert: die Maße ja, der Platz nicht. ' + why);
+                // A new length or width moves the spot's footprint along, about the same centre.
+                // It goes in the same request as the dimensions: the server stores both or
+                // neither, so a lost answer or a closed page cannot leave them apart. Height or
+                // weight alone leave the spot as it stands, its own size included.
+                const L = body.length_m && r2(body.length_m), W = body.width_m && r2(body.width_m);
+                const resized = L && W && ver && (L !== s.L || W !== s.W);
+                const req = { ...body, expect_spot_version: ver || undefined };
+                if (resized) {
+                    const c = centre(s);
+                    Object.assign(req, { spot_geometry: spotGeom(s, { x: r2(c.x - L / 2), y: r2(c.y - W / 2), w: L, h: W }), hall_rev: rev });
                 }
-                footOwed = false; owedFoot.delete(s.id);
+                try { await api.put('/vehicles/' + s.vehId + '/dimensions', req); }
+                catch (err) { throw new Error(await reason(err)); }
             },
         });
         refresh({ quiet: true });

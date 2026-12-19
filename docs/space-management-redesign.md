@@ -897,5 +897,7 @@ The review rounds 6 to 13 patched the previous planner with client-side guards; 
 - The previous planner never saves a position it shows as invalid, whichever action triggers the write.
 
 - Unlinking a vehicle from its spot ("freigeben") advances the spot's version; the plan shows draft holder details to editors only.
+- **Dimensions and footprint are one write.** In the new hall view a new length or width goes to the server together with the spot's new footprint (`spot_geometry`, with the spot's version and the layout revision). The server stores both or neither, so a lost answer or a closed page can no longer leave the dimensions saved and the spot at its old size. Height or weight alone leave the spot as it stands. The client-side "footprint still owed" bookkeeping is removed.
+- Known limit: a printed place sign names its hall and place number. If a place is retired and its number reused for another zone in the same hall, an old sign leads to the new zone; replace the sign when reusing a number.
 
 Known limits: vehicle edits other than dimensions, collection and the end of a pause do not advance a spot's version; occupant changes are guarded by naming the vehicle (`vehicle_id`) or an empty spot (`expect_empty`) instead.

@@ -432,8 +432,8 @@ test('status: when the reload after a save fails, the next write sends the saved
   expect(w.puts[1]).toMatchObject({ geometry: { status: 'resv', noBuf: true }, expect_version: '2026-12-10T12:00:01.5Z' });
 });
 
-// Maße: a failure reaches the form, which stays open with the values entered. Both writes name
-// the stand: the dimensions the spot's version, the footprint the version that save answered.
+// Maße: a failure reaches the form, which stays open with the values entered. The dimensions
+// and a new footprint go in one request that names the spot's version and the layout revision.
 async function openDims(page, w, { dims, spotPut }) {
   w.dims = []; w.puts = [];
   w.overrides['/vehicles/1/dimensions'] = (route) => { const b = route.request().postDataJSON(); w.dims.push(b); return dims(route, b); };
@@ -455,15 +455,17 @@ test('Maße: a refused value keeps the form open with the message, and nothing e
   expect(w.dims).toEqual([{ length_m: 0, width_m: 2.2, height_m: 2.6, weight_t: null, expect_spot_version: V0 }]);
   expect(w.puts).toEqual([]);
 });
-test('Maße: the footprint write names the version the dimensions save answered, on the layout the form opened with', async ({ page }) => {
+test('Maße: a new length goes with the spot\'s footprint in one request, on the stand the form opened with', async ({ page }) => {
   const w = world();
-  const dlg = await openDims(page, w, { dims: (route) => w.json(route, 200, { status: 'ok', spot_version: V1 }), spotPut: (route) => w.json(route, 200, { id: 11, version: V1 }) });
+  const dlg = await openDims(page, w, { dims: (route) => w.json(route, 200, { status: 'ok', spot_version: V1 }), spotPut: (route) => w.json(route, 200, {}) });
   w.hall.rev = 4; // a layout published while the form is open: the footprint was not checked against it
   await dlg.getByLabel('Länge (m)').fill('7');
   await dlg.getByRole('button', { name: 'Speichern' }).click();
   await expect(dlg).toBeHidden();
-  expect(w.dims[0]).toMatchObject({ length_m: 7, expect_spot_version: V0 });
-  expect(w.puts).toEqual([{ label: 'Demo Hobby #1', geometry: { x: 0.5, y: 1, w: 7, h: 2.2, rot: 0, status: 'busy' }, expect_version: V1, hall_rev: 3, vehicle_id: 1 }]);
+  expect(w.dims).toEqual([{ length_m: 7, width_m: 2.2, height_m: 2.6, weight_t: null, expect_spot_version: V0,
+    spot_geometry: { x: 0.5, y: 1, w: 7, h: 2.2, rot: 0, status: 'busy' }, hall_rev: 3 }]);
+  await page.waitForTimeout(300);
+  expect(w.puts, 'no separate spot write').toEqual([]);
 });
 test('Maße: height alone leaves the spot as it stands', async ({ page }) => {
   const w = world();
@@ -472,89 +474,38 @@ test('Maße: height alone leaves the spot as it stands', async ({ page }) => {
   await dlg.getByRole('button', { name: 'Speichern' }).click();
   await expect(dlg).toBeHidden();
   expect(w.dims).toHaveLength(1);
+  expect(w.dims[0].spot_geometry).toBeUndefined();
   await page.waitForTimeout(300);
   expect(w.puts).toEqual([]);
 });
-test('Maße: dimensions saved but the spot refused says the save was partial, reloads, and a retry finishes it', async ({ page }) => {
+// Nothing is stored when the server refuses: the form stays open, and a retry sends the same
+// single request again.
+test('Maße: a failed save keeps the form open, and a retry sends the footprint again', async ({ page }) => {
   const w = world();
-  let refuse = true;
+  let fail = true;
   const dlg = await openDims(page, w, {
-    // The second attempt changes no length or width any more: no new version, the known one stands.
-    dims: (route) => w.json(route, 200, w.dims.length === 1 ? { status: 'ok', spot_version: V1 } : { status: 'ok' }),
-    spotPut: (route) => (refuse ? w.json(route, 503, { error: 'Server nicht erreichbar' }) : w.json(route, 200, { id: 11, version: '2026-12-10T12:00:03Z' })),
+    dims: (route) => (fail ? w.json(route, 503, { error: 'Server nicht erreichbar' }) : w.json(route, 200, { status: 'ok', spot_version: V1 })),
+    spotPut: (route) => w.json(route, 200, {}),
   });
   await dlg.getByLabel('Länge (m)').fill('7');
   await dlg.getByRole('button', { name: 'Speichern' }).click();
-  await expect(dlg.locator('.form-error')).toHaveText('Nur teilweise gespeichert: die Maße ja, der Platz nicht. Server nicht erreichbar');
+  await expect(dlg.locator('.form-error')).toHaveText('Server nicht erreichbar');
   await expect(dlg).toBeVisible();
-  expect(w.puts).toHaveLength(1);
-  expect(w.puts[0]).toMatchObject({ expect_version: V1, hall_rev: 3 });
-  refuse = false;
+  fail = false;
   await dlg.getByRole('button', { name: 'Speichern' }).click();
   await expect(dlg).toBeHidden();
-  expect(w.dims[1]).toMatchObject({ length_m: 7, expect_spot_version: V1 });
-  expect(w.puts).toHaveLength(2);
-  expect(w.puts[1]).toMatchObject({ geometry: { w: 7, h: 2.2 }, expect_version: V1, hall_rev: 3 });
-});
-// Closed after the partial save and opened again: the same length no longer moves the spot's
-// version, yet the footprint is still owed and goes out.
-test('Maße: an owed footprint survives closing the form', async ({ page }) => {
-  const w = world();
-  let refuse = true;
-  const dlg = await openDims(page, w, {
-    dims: (route) => w.json(route, 200, w.dims.length === 1 ? { status: 'ok', spot_version: V1 } : { status: 'ok' }),
-    spotPut: (route) => (refuse ? w.json(route, 503, { error: 'Server nicht erreichbar' }) : w.json(route, 200, { id: 11, version: '2026-12-10T12:00:03Z' })),
-  });
-  await dlg.getByLabel('Länge (m)').fill('7');
-  await dlg.getByRole('button', { name: 'Speichern' }).click();
-  await expect(dlg.locator('.form-error')).toContainText('Nur teilweise gespeichert');
-  await page.keyboard.press('Escape');
-  await page.locator('#confirm-ok').click(); // „Eingaben verwerfen?“
-  await expect(page.locator('#modal')).toBeHidden();
-  refuse = false;
-  await page.locator('.hv-detail button', { hasText: /^Maße$/ }).click();
-  const again = page.locator('dialog[open]');
-  await again.getByLabel('Länge (m)').fill('7');
-  await again.getByRole('button', { name: 'Speichern' }).click();
-  await expect(again).toBeHidden();
   expect(w.dims).toHaveLength(2);
-  expect(w.puts).toHaveLength(2);
-  expect(w.puts[1]).toMatchObject({ geometry: { w: 7, h: 2.2 } });
+  expect(w.dims[1]).toMatchObject({ length_m: 7, expect_spot_version: V0, spot_geometry: { w: 7, h: 2.2 }, hall_rev: 3 });
+  expect(w.puts).toEqual([]);
 });
-// The debt belongs to the vehicle: another vehicle on the spot since keeps its own size.
-test('Maße: an owed footprint is dropped when another vehicle stands on the spot', async ({ page }) => {
+test('Maße: a refusal names the conflict and the reload', async ({ page }) => {
   const w = world();
-  const other = [];
-  w.overrides['/vehicles/9/dimensions'] = (route) => { other.push(route.request().postDataJSON()); return w.json(route, 200, { status: 'ok' }); };
-  const dlg = await openDims(page, w, {
-    dims: (route) => w.json(route, 200, { status: 'ok', spot_version: V1 }),
-    spotPut: (route) => w.json(route, 503, { error: 'Server nicht erreichbar' }),
-  });
-  await dlg.getByLabel('Länge (m)').fill('7');
-  await dlg.getByRole('button', { name: 'Speichern' }).click();
-  await expect(dlg.locator('.form-error')).toContainText('Nur teilweise gespeichert');
-  // Meanwhile someone else put vehicle 9 on spot 11.
-  w.spots[0] = { ...w.spots[0], vehicle_id: 9 };
-  await page.keyboard.press('Escape');
-  await page.locator('#confirm-ok').click();
-  await expect(page.locator('#modal')).toBeHidden();
-  await page.locator('.hv-detail button', { hasText: /^Maße$/ }).click();
-  const again = page.locator('#modal');
-  await expect(again).toBeVisible();
-  await again.getByLabel('Höhe (m)').fill('2.9');
-  await again.getByRole('button', { name: 'Speichern' }).click();
-  await expect(again).toBeHidden();
-  await expect.poll(() => other.length, 'the save goes to the vehicle now on the spot').toBe(1);
-  await page.waitForTimeout(300);
-  expect(w.puts, 'no footprint write for vehicle 9').toHaveLength(1);
-});
-test('Maße: a footprint refused by the server names the conflict and the reload', async ({ page }) => {
-  const w = world();
-  const dlg = await openDims(page, w, { dims: (route) => w.json(route, 200, { status: 'ok', spot_version: V1 }), spotPut: (route) => w.json(route, 409, { error: 'the spot was changed in the meantime', code: 'changed' }) });
+  const dlg = await openDims(page, w, { dims: (route) => w.json(route, 409, { error: 'the spot was changed in the meantime', code: 'changed' }), spotPut: (route) => w.json(route, 200, {}) });
   await dlg.getByLabel('Breite (m)').fill('2.5');
   await dlg.getByRole('button', { name: 'Speichern' }).click();
-  await expect(dlg.locator('.form-error')).toHaveText('Nur teilweise gespeichert: die Maße ja, der Platz nicht. Der Stellplatz wurde inzwischen geändert – Plan neu geladen');
+  await expect(dlg.locator('.form-error')).toHaveText('Der Stellplatz wurde inzwischen geändert – Plan neu geladen');
   await expect(dlg).toBeVisible();
+  expect(w.puts).toEqual([]);
 });
 
 test('a reader sees the plan but no action that writes', async ({ page }) => {
