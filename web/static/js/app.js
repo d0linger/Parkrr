@@ -12108,11 +12108,17 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             const baseObs = wallRects().concat(P.excl.filter((e) => !isZoneKind(e.kind))).concat(doorZones)
                 .concat(held.map((b) => ({ kind: 'held', x: b.x, y: b.y, w: b.w, h: b.h, rot: b.rot || 0 })));
             const gates = routeGates();
-            // Ein gehaltener Platz bekommt sein Gefährt zurück: der Weg zur Fahrstraße führt nicht hindurch.
-            const routeObs = wallRects().concat(P.excl.filter((e) => EXCL[e.kind] && EXCL[e.kind].cat === 'wall')) // path can cross lanes, not walls/columns
-                .concat(held.map((b) => ({ x: b.x, y: b.y, w: b.w, h: b.h, rot: b.rot || 0 })));
+            const routeObs = wallRects().concat(P.excl.filter((e) => EXCL[e.kind] && EXCL[e.kind].cat === 'wall')); // path can cross lanes, not walls/columns
             const driveways = P.excl.filter((e) => e.kind === 'lane').map((e) => ({ x: e.x, y: e.y, w: e.w, h: e.h, rot: e.rot || 0 })); // comb reference
-            const bb = floorBB(), opts = { margin: pad, gap: pad, gates, routeObstacles: routeObs, allowBlocking: !!P.allowBlocking, driveways };
+            const bb = floorBB();
+            // Ein gehaltener Platz bekommt sein Gefährt zurück. Er zählt wie ein schon stehendes
+            // Gefährt (preplaced): niemand wird ihm in den Weg gestellt, und der Weg der anderen
+            // führt nicht hindurch. Hat er auch ohne die anderen Gefährte keinen Weg hinaus (Wände,
+            // andere gehaltene Plätze), zählt er nur als Hindernis; sonst würde er jede Platzierung ablehnen.
+            const heldRects = held.map((b) => ({ x: b.x, y: b.y, w: b.w, h: b.h, rot: b.rot || 0 }));
+            const routeOn = !P.allowBlocking && gates && gates.length;
+            const heldFree = heldRects.filter((r) => !routeOn || PG.hasExitPath(r, routeObs.concat(heldRects.filter((x) => x !== r)), gates, bb, { clearance: Math.min(r.w, r.h) / 2 + 0.15, exitTol: pad + 0.5 }));
+            const opts = { margin: pad, gap: pad, gates, routeObstacles: routeObs.concat(heldRects.filter((r) => !heldFree.includes(r))), preplaced: heldFree, allowBlocking: !!P.allowBlocking, driveways };
 
             // One item set — spots ('s'+id) and palette ('p'+id) together → a single overlap-free pack.
             const palFoot = (p) => { const d = catFoot(p.type); return { w: num(p.length_m, d[0]), h: num(p.width_m, d[1]) }; };

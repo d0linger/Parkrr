@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -46,16 +47,21 @@ func TestLayoutShiftNumericStringPositions(t *testing.T) {
 	if x != 5.2 || y != 4 || kind != "number" {
 		t.Fatalf("string position after the shift: %v|%v (%s), want 5.2|4 as number", x, y, kind)
 	}
-	// A position the shift cannot read refuses the whole save: no spot moves, the
-	// layout keeps its revision.
-	odd := testSpot(t, h, f.hall, "O", `{"x":"links","y":1,"w":2,"h":5,"rot":0}`)
-	before := f.state(t, h)
-	w := callJSONRaw(h, h.UpdateHall, http.MethodPut, "/api/halls/x", hall, strings.Replace(shift, `"rev":0`, `"rev":1`, 1))
-	wantConflict(t, "an unreadable position", w, "changed")
-	if !strings.Contains(w.Body.String(), `"id":`+idStr(odd)) {
-		t.Fatalf("refusal does not name the spot: %s", w.Body.String())
-	}
-	if after := f.state(t, h); after != before || hallRev(t, h, f.hall) != 1 {
-		t.Fatalf("refused shift wrote something (rev %d)", hallRev(t, h, f.hall))
+	// A position the shift cannot read, or a missing coordinate, refuses the whole
+	// save: no spot moves, the layout keeps its revision.
+	for i, geom := range []string{`{"x":"links","y":1,"w":2,"h":5,"rot":0}`, `{"x":5,"w":2,"h":5,"rot":0}`, `{"y":5,"w":2,"h":5,"rot":0}`, `{"x":5,"y":null,"w":2,"h":5,"rot":0}`} {
+		odd := testSpot(t, h, f.hall, fmt.Sprintf("O%d", i), geom)
+		before := f.state(t, h)
+		w := callJSONRaw(h, h.UpdateHall, http.MethodPut, "/api/halls/x", hall, strings.Replace(shift, `"rev":0`, `"rev":1`, 1))
+		wantConflict(t, "an unreadable position "+geom, w, "changed")
+		if !strings.Contains(w.Body.String(), `"id":`+idStr(odd)) {
+			t.Fatalf("refusal of %s does not name the spot: %s", geom, w.Body.String())
+		}
+		if after := f.state(t, h); after != before || hallRev(t, h, f.hall) != 1 {
+			t.Fatalf("refused shift of %s wrote something (rev %d)", geom, hallRev(t, h, f.hall))
+		}
+		if _, err := h.Pool.Exec(ctx, `DELETE FROM spots WHERE id=$1`, odd); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

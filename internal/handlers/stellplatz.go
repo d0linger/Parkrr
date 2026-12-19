@@ -1995,7 +1995,7 @@ func shiftableCoord(key string) string {
 // shiftHallSpotsTx moves every spot of the hall by the shift: x and y of its
 // geometry (in decimal arithmetic, so 1.1 + 0.2 stays 1.3), and a new version,
 // because the spot stands elsewhere in the stored frame. A geometry without
-// x or y that is neither a JSON number nor a numeric string refuses the whole
+// x or y that is missing, or neither a JSON number nor a numeric string, refuses the whole
 // shift: the spot would keep its place in the old frame. A numeric string is
 // stored as a number afterwards. locked holds every spot of the hall with the
 // version it had; res gets the new and the previous version of each.
@@ -2008,7 +2008,7 @@ func (h *Handler) shiftHallSpotsTx(ctx context.Context, tx pgx.Tx, r *http.Reque
 	if err := tx.QueryRow(ctx,
 		`SELECT min(id) FROM spots
 		  WHERE hall_id = $1
-		    AND NOT (`+shiftableCoord("x")+` AND `+shiftableCoord("y")+`)`, hallID).Scan(&stray); err != nil {
+		    AND (`+shiftableCoord("x")+` AND `+shiftableCoord("y")+`) IS NOT TRUE`, hallID).Scan(&stray); err != nil {
 		return err
 	}
 	if stray != nil {

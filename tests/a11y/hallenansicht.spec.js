@@ -521,6 +521,33 @@ test('Maße: an owed footprint survives closing the form', async ({ page }) => {
   expect(w.puts).toHaveLength(2);
   expect(w.puts[1]).toMatchObject({ geometry: { w: 7, h: 2.2 } });
 });
+// The debt belongs to the vehicle: another vehicle on the spot since keeps its own size.
+test('Maße: an owed footprint is dropped when another vehicle stands on the spot', async ({ page }) => {
+  const w = world();
+  const other = [];
+  w.overrides['/vehicles/9/dimensions'] = (route) => { other.push(route.request().postDataJSON()); return w.json(route, 200, { status: 'ok' }); };
+  const dlg = await openDims(page, w, {
+    dims: (route) => w.json(route, 200, { status: 'ok', spot_version: V1 }),
+    spotPut: (route) => w.json(route, 503, { error: 'Server nicht erreichbar' }),
+  });
+  await dlg.getByLabel('Länge (m)').fill('7');
+  await dlg.getByRole('button', { name: 'Speichern' }).click();
+  await expect(dlg.locator('.form-error')).toContainText('Nur teilweise gespeichert');
+  // Meanwhile someone else put vehicle 9 on spot 11.
+  w.spots[0] = { ...w.spots[0], vehicle_id: 9 };
+  await page.keyboard.press('Escape');
+  await page.locator('#confirm-ok').click();
+  await expect(page.locator('#modal')).toBeHidden();
+  await page.locator('.hv-detail button', { hasText: /^Maße$/ }).click();
+  const again = page.locator('#modal');
+  await expect(again).toBeVisible();
+  await again.getByLabel('Höhe (m)').fill('2.9');
+  await again.getByRole('button', { name: 'Speichern' }).click();
+  await expect(again).toBeHidden();
+  await expect.poll(() => other.length, 'the save goes to the vehicle now on the spot').toBe(1);
+  await page.waitForTimeout(300);
+  expect(w.puts, 'no footprint write for vehicle 9').toHaveLength(1);
+});
 test('Maße: a footprint refused by the server names the conflict and the reload', async ({ page }) => {
   const w = world();
   const dlg = await openDims(page, w, { dims: (route) => w.json(route, 200, { status: 'ok', spot_version: V1 }), spotPut: (route) => w.json(route, 409, { error: 'the spot was changed in the meantime', code: 'changed' }) });
