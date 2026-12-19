@@ -2,11 +2,13 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"math/big"
 	"mime"
 	"net/http"
 	"reflect"
@@ -358,6 +360,86 @@ func blobState(b []byte) string {
 		return "leer"
 	}
 	return "gesetzt (" + strconv.Itoa(len(b)) + " B)"
+}
+
+// geometryAudit gives the trail's before and after for a geometry blob (a floor
+// plan, a spot's geometry). Whether it changed is decided on the decoded
+// documents, not on their size or spelling: JSONB stores keys in its own order and
+// without spaces, a request sends them as it likes, and {"w":3} becomes {"w":2}
+// without a byte more or less. Unchanged, both values are the same and diffFields
+// leaves the field out; changed, the after side says so, still without the payload.
+func geometryAudit(prev, next []byte) (before, after string) {
+	if sameJSONDocument(prev, next) {
+		s := blobState(next)
+		return s, s
+	}
+	if len(next) == 0 {
+		return blobState(prev), blobState(next)
+	}
+	return blobState(prev), "geändert (" + strconv.Itoa(len(next)) + " B)"
+}
+
+// exactNumbers replaces every json.Number in a decoded document by its exact
+// value in lowest terms, so equal numbers compare equal however they are spelled.
+func exactNumbers(v any) (any, bool) {
+	switch t := v.(type) {
+	case json.Number:
+		r, ok := new(big.Rat).SetString(string(t))
+		if !ok {
+			return nil, false
+		}
+		return "#" + r.RatString(), true
+	case map[string]any:
+		for k, e := range t {
+			n, ok := exactNumbers(e)
+			if !ok {
+				return nil, false
+			}
+			t[k] = n
+		}
+	case []any:
+		for i, e := range t {
+			n, ok := exactNumbers(e)
+			if !ok {
+				return nil, false
+			}
+			t[i] = n
+		}
+	case string:
+		// Kept apart from the numbers' "#…" form.
+		return "$" + t, true
+	}
+	return v, true
+}
+
+// sameJSONDocument reports whether two JSON texts hold the same value: objects
+// compare by key, numbers by value. Absent and null count as the same. A text
+// that does not decode compares by its bytes.
+func sameJSONDocument(a, b []byte) bool {
+	decode := func(raw []byte) (any, bool) {
+		var v any
+		if len(raw) == 0 {
+			return nil, true
+		}
+		// Numbers as written, then by their exact value: float64 would make
+		// 9007199254740992 and …993 the same, while 2 and 2.0 are.
+		d := json.NewDecoder(bytes.NewReader(raw))
+		d.UseNumber()
+		if err := d.Decode(&v); err != nil {
+			return nil, false
+		}
+		if _, err := d.Token(); err != io.EOF {
+			return nil, false
+		}
+		v, ok := exactNumbers(v)
+		return v, ok
+	}
+	av, aok := decode(a)
+	bv, bok := decode(b)
+	if !aok || !bok {
+		return string(a) == string(b)
+	}
+	return reflect.DeepEqual(av, bv)
 }
 
 // auditSnapshot renders values as {field: {old: null, new: v}} — "this is what it

@@ -60,7 +60,7 @@ async function openSeededPlanner(page) {
   track(page, csrf, '/api/halls/' + hall.id);
 
   // Open the planner for that hall.
-  await page.goto('/#/hall/' + hall.id);
+  await page.goto('/#/hall/' + hall.id + '?ansicht=alt');
   await expect(page.getByRole('button', { name: 'Garagenplaner' })).toBeVisible({ timeout: 15000 });
 }
 
@@ -102,7 +102,7 @@ test('measure tool: arm + two canvas clicks render a ruler with no errors (UX2 +
   track(page, csrf, '/api/garages/' + g.id);
   const h = await (await post(`/api/garages/${g.id}/halls`, { name: 'E2E MHalle' })).json();
   track(page, csrf, '/api/halls/' + h.id);
-  await page.goto('/#/hall/' + h.id);
+  await page.goto('/#/hall/' + h.id + '?ansicht=alt');
   await expect(page.locator('svg.gp-floor')).toBeVisible({ timeout: 15000 });
 
   // The planner opens in "Stellplätze" (manage) mode; switch to Garagenplaner (plan) so the
@@ -161,7 +161,7 @@ test('auto-arrange: the button opens the confirm dialog (regression: event passe
   expect(vRes.ok(), 'seed vehicle ' + vRes.status()).toBeTruthy();
   track(page, csrf, '/api/vehicles/' + (await vRes.json()).id);
 
-  await page.goto('/#/hall/' + h.id); // opens in "Stellplätze" (manage) mode; the unassigned vehicle populates the palette
+  await page.goto('/#/hall/' + h.id + '?ansicht=alt'); // opens in "Stellplätze" (manage) mode; the unassigned vehicle populates the palette
   const btn = page.locator('button', { hasText: 'Nicht platzierte' }); // INCLUDE_UNASSIGNED button (only the palette has a vehicle)
   await expect(btn).toBeVisible({ timeout: 15000 });
   await btn.click();
@@ -198,7 +198,7 @@ test('dxf import: uploading a .dxf renders a vector underlay (FE3 vector)', asyn
   track(page, csrf, '/api/garages/' + g.id);
   const h = await (await post(`/api/garages/${g.id}/halls`, { name: 'E2E DHalle' })).json();
   track(page, csrf, '/api/halls/' + h.id);
-  await page.goto('/#/hall/' + h.id);
+  await page.goto('/#/hall/' + h.id + '?ansicht=alt');
   await page.getByRole('button', { name: 'Garagenplaner' }).click();
 
   const dxf = '0\nSECTION\n2\nENTITIES\n'

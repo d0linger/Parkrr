@@ -2,14 +2,19 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
+	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/preining/parkrr/internal/auth"
 	"github.com/preining/parkrr/internal/models"
 )
 
@@ -181,7 +186,7 @@ func (h *Handler) ListHalls(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows, err := h.Pool.Query(r.Context(),
-		`SELECT h.id, h.garage_id, h.name, h.geometry, h.sort_order, h.created_at, h.updated_at,
+		`SELECT h.id, h.garage_id, h.name, h.geometry, h.sort_order, h.created_at, h.updated_at, h.rev,
 		        (SELECT count(*) FROM spots WHERE hall_id = h.id)
 		   FROM halls h
 		  WHERE h.garage_id = $1
@@ -195,7 +200,7 @@ func (h *Handler) ListHalls(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var hl models.Hall
 		if err := rows.Scan(&hl.ID, &hl.GarageID, &hl.Name, &hl.Geometry, &hl.SortOrder,
-			&hl.CreatedAt, &hl.UpdatedAt, &hl.SpotCount); err != nil {
+			&hl.CreatedAt, &hl.UpdatedAt, &hl.Rev, &hl.SpotCount); err != nil {
 			writeError(w, http.StatusInternalServerError, "scan failed")
 			return
 		}
@@ -212,6 +217,9 @@ type hallRequest struct {
 	Name      string          `json:"name"`
 	Geometry  json.RawMessage `json:"geometry"`
 	SortOrder int             `json:"sort_order"`
+	// Rev is the revision the client loaded. Absent (a browser tab that still runs
+	// an older script) means "do not check"; present and stale is answered with 409.
+	Rev *int `json:"rev"`
 }
 
 // CreateHall adds a hall to a garage (editor).
@@ -263,14 +271,354 @@ func (h *Handler) CreateHall(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, hl)
 }
 
-// UpdateHall edits a hall's name, floor geometry and order (editor).
+// UpdateHall edits a hall's floor geometry and order (editor).
+//
+// A request that carries rev is a layout save of the planner or the Hallenansicht.
+// It leaves the name alone: the client sends the name it loaded, and a rename by
+// another session does not advance rev, so writing that name would undo the
+// rename. Renaming is RenameHall. Only a request without rev (a browser tab that
+// still runs an older script) also writes the name, as before.
+//
+// A layout save may carry "spots": spots of the hall moved together with the
+// layout. They are written in the same transaction with the checks of the
+// batch's "spots" entries; any refusal answers 409 with its code and nothing is
+// saved. It may also carry "shift": {dx, dy}, the previous planner moving its
+// origin. Then every spot of the hall moves by it in the same transaction, the
+// ones the client never saw included, so the floor and its spots stay in one
+// coordinate frame; the "spots" entries are in the new frame.
 func (h *Handler) UpdateHall(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
-	var req hallRequest
+	var req struct {
+		hallRequest
+		Spots *[]spotBatchMove `json:"spots"`
+		Shift *spotShift       `json:"shift"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	req.Name = trim(req.Name)
+	if req.Rev == nil {
+		if req.Name == "" {
+			writeError(w, http.StatusBadRequest, "name is required")
+			return
+		}
+		if !validNameLength(req.Name) {
+			writeError(w, http.StatusBadRequest, "name is too long")
+			return
+		}
+	}
+	geom, ok := normalizeGeometry(req.Geometry)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
+		return
+	}
+	if req.Spots != nil || req.Shift != nil {
+		var moves []spotBatchMove
+		if req.Spots != nil {
+			moves = *req.Spots
+		}
+		h.updateHallWithSpots(w, r, id, req.hallRequest, geom, moves, req.Shift)
+		return
+	}
+	// `prev` returns the pre-update values atomically with the write (see UpdateGarage).
+	var prevName, newName string
+	var prevSort int
+	var prevGeom []byte
+	var newRev int
+	err := h.Pool.QueryRow(r.Context(),
+		`WITH prev AS (SELECT name, sort_order, geometry FROM halls WHERE id=$4)
+		 UPDATE halls SET name=CASE WHEN $5::int IS NULL THEN $1 ELSE name END,
+		        geometry=$2, sort_order=$3, rev=rev+1, updated_at=now()
+		  WHERE id=$4 AND ($5::int IS NULL OR rev=$5)
+		 RETURNING (SELECT name FROM prev), (SELECT sort_order FROM prev), (SELECT geometry FROM prev), rev, name`,
+		req.Name, geom, req.SortOrder, id, req.Rev).Scan(&prevName, &prevSort, &prevGeom, &newRev, &newName)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Either the hall is gone or another session saved first.
+			var cur int
+			if h.Pool.QueryRow(r.Context(), `SELECT rev FROM halls WHERE id=$1`, id).Scan(&cur) == nil {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "the hall layout was changed in the meantime", "rev": cur})
+				return
+			}
+			writeError(w, http.StatusNotFound, "hall not found")
+			return
+		}
+		if isUniqueViolation(err) {
+			writeError(w, http.StatusConflict, "a hall with that name already exists in this garage")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "could not update hall")
+		return
+	}
+	// A layout save cannot change the name. The name read as "before" may be older
+	// than the row lock (a rename that committed while this write waited), and the
+	// trail must not put that rename down to this save.
+	if req.Rev != nil {
+		prevName = newName
+	}
+	planBefore, planAfter := geometryAudit(prevGeom, geom)
+	changes := diffFields(
+		hallSaveAudit{Name: prevName, SortOrder: prevSort, FloorPlanOf: planBefore},
+		hallSaveAudit{Name: newName, SortOrder: req.SortOrder, FloorPlanOf: planAfter})
+	h.auditChange(r, "update", "hall", id, "updated hall "+newName, changes)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "rev": newRev})
+}
+
+// hallSaveAudit is what the trail records of a hall save. The floor plan is a
+// large opaque blob — a full before/after would drown the trail, so record only
+// THAT it changed alongside the readable fields.
+type hallSaveAudit struct {
+	Name        string `json:"name"`
+	SortOrder   int    `json:"sort_order"`
+	FloorPlanOf string `json:"floor_plan"`
+}
+
+// spotShift is the origin shift of a layout save: every spot of the hall moves
+// by dx, dy meters.
+type spotShift struct {
+	DX float64 `json:"dx"`
+	DY float64 `json:"dy"`
+}
+
+// maxShiftMetres bounds an origin shift; the planner grows its canvas by a few
+// meters at a time.
+const maxShiftMetres = 100000
+
+// maxLayoutSaveSpots bounds the "spots" of one layout save. It is not the
+// auto-arrange cap (maxBatchSpots): an origin shift no longer lists the spots it
+// moves, so the entries are the spots edited since the last save, and a hall
+// would need thousands of them for this to apply.
+const maxLayoutSaveSpots = 5000
+
+// updateHallWithSpots is a layout save with "spots" and/or "shift": the layout
+// and the spots in one transaction, so that a reload never shows the floor in one
+// coordinate frame and its spots in another. Locks as the batch takes them: the
+// hall row (which every layout save, placement and move locks first), then the
+// spots (with a shift: all of the hall's), then their vehicles. The answer adds
+// "versions", the new version of every written spot by id; with a shift that is
+// every spot of the hall, and "prev_versions" holds the version each had before,
+// so the client adopts a new version only for a spot it knew in that state.
+func (h *Handler) updateHallWithSpots(w http.ResponseWriter, r *http.Request, id int64, req hallRequest, geom json.RawMessage, moves []spotBatchMove, shift *spotShift) {
+	// The spots were computed against the layout this save replaces; without its
+	// revision nothing says they still fit it.
+	if req.Rev == nil {
+		writeError(w, http.StatusBadRequest, "spots need rev")
+		return
+	}
+	if shift != nil && (math.Abs(shift.DX) > maxShiftMetres || math.Abs(shift.DY) > maxShiftMetres) {
+		writeError(w, http.StatusBadRequest, "invalid shift")
+		return
+	}
+	if len(moves) > maxLayoutSaveSpots {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "too many spots in one layout save",
+			"code": "too_many_spots", "count": len(moves), "limit": maxLayoutSaveSpots})
+		return
+	}
+	batch, bad := parseSpotBatch(moves, nil, nil, maxLayoutSaveSpots)
+	if bad != nil {
+		bad.write(w)
+		return
+	}
+	batch.shift = shift
+	ctx := r.Context()
+	var newRev int
+	var res spotBatchResult
+	err := pgx.BeginFunc(ctx, h.Pool, func(tx pgx.Tx) error {
+		rev, found, err := lockHallPlacements(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return &spotConflict{status: http.StatusNotFound, msg: "hall not found"}
+		}
+		// The answer of a stale save without spots: {"error", "rev"}, no code.
+		if rev != *req.Rev {
+			return &spotConflict{status: http.StatusConflict, msg: "the hall layout was changed in the meantime", rev: &rev}
+		}
+		var name string
+		var prevSort int
+		var prevGeom []byte
+		if err := tx.QueryRow(ctx,
+			`WITH prev AS (SELECT sort_order, geometry FROM halls WHERE id=$3)
+			 UPDATE halls SET geometry=$1, sort_order=$2, rev=rev+1, updated_at=now() WHERE id=$3
+			 RETURNING (SELECT sort_order FROM prev), (SELECT geometry FROM prev), rev, name`,
+			geom, req.SortOrder, id).Scan(&prevSort, &prevGeom, &newRev, &name); err != nil {
+			return err
+		}
+		if res, err = h.applySpotBatchTx(ctx, tx, r, id, newRev, batch); err != nil {
+			return err
+		}
+		planBefore, planAfter := geometryAudit(prevGeom, geom)
+		return h.auditChangeTx(ctx, tx, r, "update", "hall", id, "updated hall "+name, diffFields(
+			hallSaveAudit{Name: name, SortOrder: prevSort, FloorPlanOf: planBefore},
+			hallSaveAudit{Name: name, SortOrder: req.SortOrder, FloorPlanOf: planAfter}))
+	})
+	if writeSpotBatchError(w, r, err, "could not update hall") {
+		return
+	}
+	out := map[string]any{"status": "ok", "rev": newRev, "versions": res.versions}
+	if shift != nil {
+		out["prev_versions"] = res.prevVersions
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// hallSettingsPatch holds the hall settings the "Abstand" dialog of the
+// Hallenansicht writes. A key that is absent stays as stored.
+type hallSettingsPatch struct {
+	Buffer  *bool    `json:"buffer,omitempty"`
+	BufferM *float64 `json:"bufferM,omitempty"`
+}
+
+// UnmarshalJSON reads the two keys and passes over any other setting: a client
+// that sends the whole settings object still changes only these.
+func (p *hallSettingsPatch) UnmarshalJSON(b []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	*p = hallSettingsPatch{}
+	if v, ok := raw["buffer"]; ok {
+		if err := json.Unmarshal(v, &p.Buffer); err != nil {
+			return err
+		}
+	}
+	if v, ok := raw["bufferM"]; ok {
+		if err := json.Unmarshal(v, &p.BufferM); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// UpdateHallSettings merges those settings into geometry.settings:
+// PUT /api/halls/{id}/settings. Everything else in the stored geometry stays as it
+// is, in particular geometry.park, which the classic planner rewrites without a
+// new revision (SetHallParkArea): a full layout save from a plan loaded before
+// that would put the older value back. Same revision check and answer as the
+// layout save (UpdateHall), and it advances rev like one.
+func (h *Handler) UpdateHallSettings(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	var req struct {
+		Settings hallSettingsPatch `json:"settings"`
+		Rev      *int              `json:"rev"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.Rev == nil {
+		writeError(w, http.StatusBadRequest, "rev is required")
+		return
+	}
+	if req.Settings.Buffer == nil && req.Settings.BufferM == nil {
+		writeError(w, http.StatusBadRequest, "settings is empty")
+		return
+	}
+	if m := req.Settings.BufferM; m != nil && (math.IsNaN(*m) || *m < 0 || *m > 5) {
+		writeError(w, http.StatusBadRequest, "bufferM must be between 0 and 5")
+		return
+	}
+	patch, err := json.Marshal(req.Settings)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not update hall")
+		return
+	}
+	ctx := r.Context()
+	tx, err := h.Pool.Begin(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not update hall")
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var rev int
+	var name string
+	var isObject bool
+	var prevSettings []byte
+	// An empty list or null is the layout of a hall from before layouts were
+	// objects. The plan draws it as the default hall and offers the dialog, so it
+	// counts as {} here.
+	err = tx.QueryRow(ctx,
+		`SELECT rev, name, jsonb_typeof(geometry) = 'object' OR geometry IN ('[]'::jsonb, 'null'::jsonb),
+		        CASE WHEN jsonb_typeof(geometry->'settings') = 'object' THEN geometry->'settings' ELSE '{}'::jsonb END
+		   FROM halls WHERE id=$1 FOR UPDATE`, id).Scan(&rev, &name, &isObject, &prevSettings)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "hall not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "could not update hall")
+		return
+	}
+	if rev != *req.Rev {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "the hall layout was changed in the meantime", "rev": rev})
+		return
+	}
+	if !isObject {
+		writeError(w, http.StatusBadRequest, "the hall has no layout to carry settings")
+		return
+	}
+	var newSettings, merged []byte
+	if err := tx.QueryRow(ctx,
+		`UPDATE halls SET geometry = jsonb_set(CASE WHEN jsonb_typeof(geometry) = 'object' THEN geometry ELSE '{}'::jsonb END,
+		                                       '{settings}', $1::jsonb || $2::jsonb),
+		        rev=rev+1, updated_at=now()
+		  WHERE id=$3 RETURNING geometry->'settings', geometry`, prevSettings, patch, id).Scan(&newSettings, &merged); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not update hall")
+		return
+	}
+	// The cap of a layout save holds for the merged layout too. It is measured as a
+	// save measures it, without the blanks the database prints between the parts.
+	// Returning here rolls the write back: no new revision, no trail entry.
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, merged); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not update hall")
+		return
+	}
+	if compact.Len() > maxGeometryLen {
+		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
+		return
+	}
+	// Only the two keys of the dialog go into the trail, before and after.
+	var before, after map[string]any
+	_ = json.Unmarshal(prevSettings, &before)
+	_ = json.Unmarshal(newSettings, &after)
+	pick := func(m map[string]any) map[string]any {
+		return map[string]any{"buffer": m["buffer"], "buffer_m": m["bufferM"]}
+	}
+	if err := h.auditChangeTx(ctx, tx, r, "update", "hall", id, "updated spacing of hall "+name,
+		diffFields(pick(before), pick(after))); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not update hall")
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not update hall")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "rev": rev + 1})
+}
+
+// RenameHall changes only a hall's name (editor). The floor plan is not part of
+// the request, so a rename can neither reset nor overwrite a plan that another
+// session changed in the meantime.
+func (h *Handler) RenameHall(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
@@ -284,20 +632,11 @@ func (h *Handler) UpdateHall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "name is too long")
 		return
 	}
-	geom, ok := normalizeGeometry(req.Geometry)
-	if !ok {
-		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
-		return
-	}
-	// `prev` returns the pre-update values atomically with the write (see UpdateGarage).
 	var prevName string
-	var prevSort int
-	var prevGeom []byte
 	err := h.Pool.QueryRow(r.Context(),
-		`WITH prev AS (SELECT name, sort_order, geometry FROM halls WHERE id=$4)
-		 UPDATE halls SET name=$1, geometry=$2, sort_order=$3, updated_at=now() WHERE id=$4
-		 RETURNING (SELECT name FROM prev), (SELECT sort_order FROM prev), (SELECT geometry FROM prev)`,
-		req.Name, geom, req.SortOrder, id).Scan(&prevName, &prevSort, &prevGeom)
+		`WITH prev AS (SELECT name FROM halls WHERE id=$2)
+		 UPDATE halls SET name=$1, updated_at=now() WHERE id=$2
+		 RETURNING (SELECT name FROM prev)`, req.Name, id).Scan(&prevName)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "hall not found")
@@ -307,20 +646,14 @@ func (h *Handler) UpdateHall(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "a hall with that name already exists in this garage")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not update hall")
+		writeError(w, http.StatusInternalServerError, "could not rename hall")
 		return
 	}
-	// The floor plan is a large opaque blob — a full before/after would drown the
-	// trail, so record only THAT it changed alongside the readable fields.
-	type hallAudit struct {
-		Name        string `json:"name"`
-		SortOrder   int    `json:"sort_order"`
-		FloorPlanOf string `json:"floor_plan"`
+	type hallName struct {
+		Name string `json:"name"`
 	}
-	changes := diffFields(
-		hallAudit{Name: prevName, SortOrder: prevSort, FloorPlanOf: blobState(prevGeom)},
-		hallAudit{Name: req.Name, SortOrder: req.SortOrder, FloorPlanOf: blobState(geom)})
-	h.auditChange(r, "update", "hall", id, "updated hall "+req.Name, changes)
+	h.auditChange(r, "update", "hall", id, "renamed hall "+req.Name,
+		diffFields(hallName{Name: prevName}, hallName{Name: req.Name}))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -349,8 +682,8 @@ func (h *Handler) DeleteHall(w http.ResponseWriter, r *http.Request) {
 // --- Spots ---
 
 // spotsOfHall loads a hall's spots with the Gefährt (if any) currently on each.
-func (h *Handler) spotsOfHall(r *http.Request, hallID int64) ([]models.Spot, error) {
-	rows, err := h.Pool.Query(r.Context(),
+func spotsOfHall(ctx context.Context, q dbQuerier, hallID int64) ([]models.Spot, error) {
+	rows, err := q.Query(ctx,
 		`SELECT s.id, s.hall_id, s.label, s.geometry, s.created_at, s.updated_at,
 		        v.id,
 		        COALESCE(NULLIF(v.label,''), NULLIF(v.license_plate,''), cat.name, 'Gefährt'),
@@ -366,7 +699,15 @@ func (h *Handler) spotsOfHall(r *http.Request, hallID int64) ([]models.Spot, err
 		        COALESCE(v.needs_power, false),
 		        v.planner_symbol,
 		        (SELECT vp.id FROM vehicle_photos vp WHERE vp.vehicle_id = v.id AND vp.handover_id IS NULL ORDER BY vp.sort_order, vp.created_at DESC, vp.id LIMIT 1),
-		        EXISTS (SELECT 1 FROM vehicle_pauses pz WHERE pz.vehicle_id = v.id AND NOT pz.ended AND pz.start_date <= CURRENT_DATE)
+		        EXISTS (SELECT 1 FROM vehicle_pauses pz WHERE pz.vehicle_id = v.id AND NOT pz.ended AND pz.start_date <= CURRENT_DATE),
+		        -- Hallenansicht: Kennzeichen für die Suche, Status und Vertragsende für
+		        -- "Abholung in N Tagen", die laufende Ruhezeit für "Wieder da". Keine Beträge.
+		        COALESCE(v.license_plate, ''), COALESCE(v.status, ''),
+		        to_char(v.start_date, 'YYYY-MM-DD'), to_char(v.end_date, 'YYYY-MM-DD'),
+		        (SELECT pz.id FROM vehicle_pauses pz WHERE pz.vehicle_id = v.id AND NOT pz.ended AND pz.start_date <= CURRENT_DATE ORDER BY pz.start_date DESC, pz.id DESC LIMIT 1),
+		        -- Held: an unended pause will bring its vehicle back here. The server refuses to
+		        -- delete such a spot, so a planner keeps it fixed instead of planning its removal.
+		        EXISTS (SELECT 1 FROM vehicle_pauses pz WHERE pz.prev_spot_id = s.id AND NOT pz.ended)
 		   FROM spots s
 		   LEFT JOIN vehicles   v   ON v.spot_id = s.id
 		   LEFT JOIN categories cat ON cat.id = v.category_id
@@ -384,7 +725,8 @@ func (h *Handler) spotsOfHall(r *http.Request, hallID int64) ([]models.Spot, err
 		var vehLabel, vehType, personName *string
 		if err := rows.Scan(&s.ID, &s.HallID, &s.Label, &s.Geometry, &s.CreatedAt, &s.UpdatedAt,
 			&vehID, &vehLabel, &vehType, &personID, &personName,
-			&s.LengthM, &s.WidthM, &s.HeightM, &s.WeightT, &s.NeedsPower, &s.PlannerSymbol, &s.PhotoID, &s.Away); err != nil {
+			&s.LengthM, &s.WidthM, &s.HeightM, &s.WeightT, &s.NeedsPower, &s.PlannerSymbol, &s.PhotoID, &s.Away,
+			&s.LicensePlate, &s.VehicleStatus, &s.StartDate, &s.EndDate, &s.PauseID, &s.Held); err != nil {
 			return nil, err
 		}
 		if vehID != nil {
@@ -393,6 +735,8 @@ func (h *Handler) spotsOfHall(r *http.Request, hallID int64) ([]models.Spot, err
 			s.VehicleType = derefStr(vehType, "")
 			s.PersonID = personID
 			s.PersonName = derefStr(personName, "")
+		} else {
+			s.LicensePlate, s.VehicleStatus, s.StartDate, s.EndDate, s.PauseID = "", "", nil, nil, nil
 		}
 		out = append(out, s)
 	}
@@ -408,12 +752,28 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var hl models.Hall
-	var garageName string
-	err := h.Pool.QueryRow(r.Context(),
-		`SELECT h.id, h.garage_id, h.name, h.geometry, h.sort_order, h.created_at, h.updated_at, g.name
+	var garageName, draftName string
+	var hasDraft bool
+	var draftBy *int64
+	var draftAt *time.Time
+	var draftBase *int
+	// The hall and its spots from one snapshot: read one after the other, a layout
+	// save with an origin shift committing in between would hand out the floor in
+	// one coordinate frame and the spots in the other, with their versions.
+	ctx := r.Context()
+	tx, err := h.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	err = tx.QueryRow(ctx,
+		`SELECT h.id, h.garage_id, h.name, h.geometry, h.sort_order, h.created_at, h.updated_at, g.name,
+		        h.rev, h.draft_geometry IS NOT NULL, h.draft_by, h.draft_by_name, h.draft_at, h.draft_base_rev
 		   FROM halls h JOIN garages g ON g.id = h.garage_id
 		  WHERE h.id=$1`, id,
-	).Scan(&hl.ID, &hl.GarageID, &hl.Name, &hl.Geometry, &hl.SortOrder, &hl.CreatedAt, &hl.UpdatedAt, &garageName)
+	).Scan(&hl.ID, &hl.GarageID, &hl.Name, &hl.Geometry, &hl.SortOrder, &hl.CreatedAt, &hl.UpdatedAt, &garageName,
+		&hl.Rev, &hasDraft, &draftBy, &draftName, &draftAt, &draftBase)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "hall not found")
@@ -422,7 +782,22 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
 	}
-	spots, err := h.spotsOfHall(r, id)
+	// Who holds an open draft, since when and on which revision is the editors'
+	// business, as the draft itself is: other roles get the plan without it.
+	if hasDraft && mayEditLayout(r) {
+		info := hallDraftInfo{ByName: draftName}
+		if draftBy != nil {
+			info.ByID = *draftBy
+		}
+		if draftAt != nil {
+			info.At = *draftAt
+		}
+		if draftBase != nil {
+			info.BaseRev = *draftBase
+		}
+		hl.Draft = info
+	}
+	spots, err := spotsOfHall(ctx, tx, id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
@@ -437,6 +812,10 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 type spotRequest struct {
 	Label    string          `json:"label"`
 	Geometry json.RawMessage `json:"geometry"`
+	// HallRev, when present, is the revision of the hall's layout the client
+	// checked the position against (the previous planner sends it). The write then
+	// runs under the hall lock and is refused when another layout stands by now.
+	HallRev *int `json:"hall_rev"`
 }
 
 // CreateSpot adds a Stellplatz to a hall (editor).
@@ -465,8 +844,31 @@ func (h *Handler) CreateSpot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
 		return
 	}
+	ctx := r.Context()
+	// The insert runs under the hall lock: with a layout revision, so that no
+	// layout save slips in between the comparison and the write; and always, so
+	// that a layout save that shifts the origin (and with it every spot of the
+	// hall) sees this spot or runs after it, never next to it.
+	tx, err := h.Pool.Begin(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not create spot")
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rev, found, err := lockHallPlacements(ctx, tx, hallID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not create spot")
+		return
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "hall not found")
+		return
+	}
+	if layoutMoved(w, req.HallRev, rev) {
+		return
+	}
 	var s models.Spot
-	err := h.Pool.QueryRow(r.Context(),
+	err = tx.QueryRow(ctx,
 		`INSERT INTO spots (hall_id, label, geometry) VALUES ($1,$2,$3)
 		 RETURNING id, hall_id, label, geometry, created_at, updated_at`,
 		hallID, req.Label, geom,
@@ -483,19 +885,36 @@ func (h *Handler) CreateSpot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not create spot")
 		return
 	}
+	if err := tx.Commit(ctx); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not create spot")
+		return
+	}
 	h.auditCreated(r, "spot", s.ID, "created spot "+s.Label,
 		map[string]any{"label": s.Label, "hall_id": s.HallID})
 	writeJSON(w, http.StatusCreated, s)
 }
 
-// UpdateSpot edits a spot's label and geometry (editor).
+// UpdateSpot edits a spot's label and geometry (editor). The answer carries the
+// spot's new version.
 func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
-	var req spotRequest
+	var req struct {
+		spotRequest
+		// ExpectVersion, when present, is the spot's version the client edited
+		// (the plan's updated_at or a write's "version"); another one by now is
+		// 409 "changed" and nothing is written.
+		ExpectVersion *time.Time `json:"expect_version"`
+		// VehicleID or ExpectEmpty, when present, is who the client believes
+		// stands on the spot; anyone else by now is 409 "changed". A spot without a
+		// size of its own is drawn with its vehicle's, so a write computed from a
+		// former occupant would store that one's footprint.
+		VehicleID   *int64 `json:"vehicle_id"`
+		ExpectEmpty bool   `json:"expect_empty"`
+	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
@@ -514,13 +933,61 @@ func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
 		return
 	}
+	ctx := r.Context()
+	var q rowQuerier = h.Pool
+	var tx pgx.Tx
+	// With preconditions: the footprint before the write and the spot's hall,
+	// for the overlap check after it (spotStaysClear).
+	var footBefore footprint
+	var hallOf int64
+	if req.HallRev != nil || req.ExpectVersion != nil || req.VehicleID != nil || req.ExpectEmpty {
+		// With a precondition the write runs under the locks of a move (hall,
+		// spot, then its vehicle), so that no layout save or other write slips in
+		// between the comparison and the write.
+		var err error
+		if tx, err = h.Pool.Begin(ctx); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not update spot")
+			return
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		locked, err := lockSpotInHalls(ctx, tx, id, 0)
+		if errors.Is(err, errSpotGone) {
+			writeError(w, http.StatusNotFound, "spot not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not update spot")
+			return
+		}
+		if layoutMoved(w, req.HallRev, locked.ToRev) {
+			return
+		}
+		if !versionMatches(req.ExpectVersion, locked.Version) {
+			writeConflict(w, "changed", "the spot was changed in the meantime")
+			return
+		}
+		if c, err := occupantConflict(ctx, tx, id, req.VehicleID, req.ExpectEmpty); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not update spot")
+			return
+		} else if c != nil {
+			c.write(w)
+			return
+		}
+		if footBefore, err = storedSpotFootprint(ctx, tx, id); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not update spot")
+			return
+		}
+		hallOf = locked.FromHall
+		q = tx
+	}
 	var prevLabel string
 	var prevGeom []byte
-	err := h.Pool.QueryRow(r.Context(),
+	var version time.Time
+	err := q.QueryRow(ctx,
 		`WITH prev AS (SELECT label, geometry FROM spots WHERE id=$3)
 		 UPDATE spots SET label=$1, geometry=$2, updated_at=now() WHERE id=$3
-		 RETURNING (SELECT label FROM prev), (SELECT geometry FROM prev)`,
-		req.Label, geom, id).Scan(&prevLabel, &prevGeom)
+		 RETURNING (SELECT label FROM prev), (SELECT geometry FROM prev), updated_at`,
+		req.Label, geom, id).Scan(&prevLabel, &prevGeom, &version)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "spot not found")
@@ -533,18 +1000,174 @@ func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not update spot")
 		return
 	}
-	// Geometry is an opaque blob — record its state, not the payload (as for halls).
+	if tx != nil {
+		if clear, err := spotStaysClear(ctx, tx, hallOf, id, footBefore); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not update spot")
+			return
+		} else if !clear {
+			errSpotCovers.write(w)
+			return
+		}
+		if err := tx.Commit(ctx); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not update spot")
+			return
+		}
+	}
+	// Geometry is an opaque blob — record whether it changed, not the payload (as for halls).
+	geomBefore, geomAfter := geometryAudit(prevGeom, geom)
 	h.auditChange(r, "update", "spot", id, "updated spot "+req.Label, diffFields(
-		map[string]any{"label": prevLabel, "geometry": blobState(prevGeom)},
-		map[string]any{"label": req.Label, "geometry": blobState(geom)}))
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		map[string]any{"label": prevLabel, "geometry": geomBefore},
+		map[string]any{"label": req.Label, "geometry": geomAfter}))
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": version})
+}
+
+// spotDeleteExpect is what a client believes about the spot it deletes, from the
+// query of DELETE /api/spots/{id}: expect_version (the spot's version as the
+// plan or a move gave it) and vehicle_id or expect_empty=1 (who stands on it).
+// Undo of a placement sends them, so it does not take away a placement another
+// operator has moved or re-assigned since. hall_rev is the layout revision of the
+// spot's hall the client decided against: the previous planner's auto-arrange
+// sends it, so a delete does not go through when the batch it prepares would be
+// refused for a layout that changed.
+type spotDeleteExpect struct {
+	Version   *time.Time
+	VehicleID *int64
+	Empty     bool
+	HallRev   *int
+}
+
+func (e spotDeleteExpect) any() bool {
+	return e.Version != nil || e.VehicleID != nil || e.Empty || e.HallRev != nil
+}
+
+// parseSpotDeleteExpect reads the preconditions; ok is false for a value that
+// cannot be read. An unreadable precondition must not count as none, and a key
+// that is there with a blank value is one: only a query without any of the
+// four keys asks for an unconditional delete.
+func parseSpotDeleteExpect(q url.Values) (e spotDeleteExpect, ok bool) {
+	if q.Has("expect_version") {
+		t, err := time.Parse(time.RFC3339Nano, q.Get("expect_version"))
+		if err != nil {
+			return e, false
+		}
+		e.Version = &t
+	}
+	if q.Has("vehicle_id") {
+		id, err := strconv.ParseInt(q.Get("vehicle_id"), 10, 64)
+		if err != nil {
+			return e, false
+		}
+		e.VehicleID = &id
+	}
+	if q.Has("hall_rev") {
+		rev, err := strconv.Atoi(q.Get("hall_rev"))
+		if err != nil {
+			return e, false
+		}
+		e.HallRev = &rev
+	}
+	if q.Has("expect_empty") {
+		empty, err := strconv.ParseBool(q.Get("expect_empty"))
+		if err != nil {
+			return e, false
+		}
+		e.Empty = empty
+		// expect_empty=0 alone states nothing to check.
+		if !e.any() {
+			return e, false
+		}
+	}
+	return e, true
+}
+
+// deleteSpotIfUnchanged deletes the spot only when it is still the one the client
+// saw. Locks as a move takes them: the hall, then the spot, then the vehicle.
+func (h *Handler) deleteSpotIfUnchanged(w http.ResponseWriter, r *http.Request, id int64, expect spotDeleteExpect) {
+	ctx := r.Context()
+	tx, err := h.Pool.Begin(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not delete spot")
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	locked, err := lockSpotInHalls(ctx, tx, id, 0)
+	if errors.Is(err, errSpotGone) {
+		writeError(w, http.StatusNotFound, "spot not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not delete spot")
+		return
+	}
+	err = h.removeSpotTx(ctx, tx, r, id, locked, expect)
+	var refused *spotConflict
+	if errors.As(err, &refused) {
+		refused.write(w)
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not delete spot")
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not delete spot")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+// removeSpotTx deletes a spot the caller has locked (its hall, then the spot)
+// when the client's preconditions still hold, and writes the audit entry. It
+// refuses with a *spotConflict ("changed", or "layout_changed" for expect.HallRev)
+// and also when a running pause names the spot as the place its vehicle returns
+// to. The batch of the previous planner uses it for its removes as well.
+func (h *Handler) removeSpotTx(ctx context.Context, tx pgx.Tx, r *http.Request, id int64, locked lockedSpot, expect spotDeleteExpect) error {
+	if !versionMatches(expect.Version, locked.Version) {
+		return changedConflict("the spot was moved again in the meantime")
+	}
+	// Assigning a vehicle writes the vehicle, not the spot: the version alone
+	// does not notice another occupant.
+	if c, err := occupantConflict(ctx, tx, id, expect.VehicleID, expect.Empty); err != nil {
+		return err
+	} else if c != nil {
+		return c
+	}
+	// The hall row is locked, so its revision is the one this delete commits under.
+	if c := layoutConflict(expect.HallRev, locked.ToRev); c != nil {
+		return c
+	}
+	// A vehicle that is "kurz weg" returns to this spot. Version and occupant do
+	// not show that, and the delete would clear the pause's reference to it.
+	if held, err := pauseHoldsSpot(ctx, tx, id); err != nil {
+		return err
+	} else if held {
+		return changedConflict("a paused vehicle returns to this spot")
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM spots WHERE id=$1`, id); err != nil {
+		return err
+	}
+	return h.auditDeletedTx(ctx, tx, r, "spot", id, "deleted spot "+locked.Label,
+		map[string]any{"label": locked.Label, "hall_id": locked.FromHall})
 }
 
 // DeleteSpot removes a spot; a vehicle standing on it is freed (SET NULL).
+// With preconditions in the query (spotDeleteExpect) it answers 409 "changed"
+// and deletes nothing when the spot is no longer the one the client saw or a
+// running pause names it as the place its vehicle returns to, and
+// 409 "layout_changed" when the hall's layout is not the one it named.
 func (h *Handler) DeleteSpot(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	expect, ok := parseSpotDeleteExpect(r.URL.Query())
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid precondition")
+		return
+	}
+	if expect.any() {
+		h.deleteSpotIfUnchanged(w, r, id, expect)
 		return
 	}
 	var delLabel string
@@ -568,11 +1191,31 @@ func (h *Handler) DeleteSpot(w http.ResponseWriter, r *http.Request) {
 
 type assignRequest struct {
 	VehicleID int64 `json:"vehicle_id"`
+	// HallRev, when present, is the layout revision of the spot's hall the client
+	// checked the placement against: another one by now is 409 "layout_changed".
+	HallRev *int `json:"hall_rev"`
+	// ExpectVersion, when present, is the spot's version the client saw: another
+	// one by now is 409 "changed".
+	ExpectVersion *time.Time `json:"expect_version"`
+	// ExpectEmpty says the client believes nobody stands on the spot: a vehicle
+	// there by now (this one included) is 409 "changed".
+	ExpectEmpty bool `json:"expect_empty"`
+	// Geometry and Label, when present, are written to the spot in the same
+	// transaction, after the checks and before the link: the previous planner
+	// cuts the spot to the vehicle's footprint as it places it, and a cut without
+	// the link (or the other way round) is not what the operator did.
+	Geometry json.RawMessage `json:"geometry"`
+	Label    *string         `json:"label"`
 }
 
 // AssignSpotVehicle places a Gefährt on a spot (editor). The link is 1:1: the
 // partial unique index rejects a second Gefährt on the same spot (409). Moving a
 // Gefährt that already stands elsewhere simply frees its previous spot.
+//
+// It takes the locks of a move (the hall, the spot, then the vehicles) so that
+// the optional preconditions hold until the write commits, and advances the
+// spot's version: who stands on a spot is part of what a client saw of it. The
+// answer carries the new version.
 func (h *Handler) AssignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 	spotID, ok := pathID(r)
 	if !ok {
@@ -588,20 +1231,129 @@ func (h *Handler) AssignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "vehicle_id is required")
 		return
 	}
-	// Guard the spot's existence explicitly so a bad spot id is a clean 404 rather
-	// than a silent no-op (the UPDATE targets the vehicle, not the spot).
-	var exists bool
-	if err := h.Pool.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM spots WHERE id=$1)`, spotID).Scan(&exists); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+	// The spot edit that goes with the link, checked as UpdateSpot checks it.
+	var geom json.RawMessage
+	if s := bytes.TrimSpace(req.Geometry); len(s) > 0 && string(s) != "null" {
+		var gok bool
+		if geom, gok = normalizeGeometry(req.Geometry); !gok {
+			writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
+			return
+		}
+	}
+	var label *string
+	if req.Label != nil {
+		l := trim(*req.Label)
+		if l == "" {
+			writeError(w, http.StatusBadRequest, "label is required")
+			return
+		}
+		if !validNameLength(l) {
+			writeError(w, http.StatusBadRequest, "label is too long")
+			return
+		}
+		label = &l
+	}
+	ctx := r.Context()
+	tx, err := h.Pool.Begin(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
 		return
 	}
-	if !exists {
+	defer func() { _ = tx.Rollback(ctx) }()
+	// Locking the spot also guards its existence: a bad spot id is a clean 404
+	// rather than a silent no-op (the UPDATE below targets the vehicle).
+	locked, err := lockSpotInHalls(ctx, tx, spotID, 0)
+	if errors.Is(err, errSpotGone) {
 		writeError(w, http.StatusNotFound, "spot not found")
 		return
 	}
-	ct, err := h.Pool.Exec(r.Context(),
-		`UPDATE vehicles SET spot_id=$1, updated_at=now() WHERE id=$2`, spotID, req.VehicleID)
 	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		return
+	}
+	if layoutMoved(w, req.HallRev, locked.ToRev) {
+		return
+	}
+	if !versionMatches(req.ExpectVersion, locked.Version) {
+		writeConflict(w, "changed", "the spot was changed in the meantime")
+		return
+	}
+	// The vehicle and whoever stands on the spot, locked in id order.
+	rows, err := tx.Query(ctx,
+		`SELECT id, spot_id FROM vehicles WHERE id=$1 OR spot_id=$2 ORDER BY id FOR UPDATE`, req.VehicleID, spotID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		return
+	}
+	var found, taken bool
+	// Who stood here before? Claiming nil would assert the spot was empty even when
+	// another Gefaehrt was displaced by this assignment.
+	var prevOccupant *int64
+	for rows.Next() {
+		var id int64
+		var on *int64
+		if err := rows.Scan(&id, &on); err != nil {
+			rows.Close()
+			writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+			return
+		}
+		found = found || id == req.VehicleID
+		if on != nil && *on == spotID {
+			taken = true
+			if id != req.VehicleID {
+				prevOccupant = &id
+			}
+		}
+	}
+	rows.Close()
+	if rows.Err() != nil {
+		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		return
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "vehicle not found")
+		return
+	}
+	if req.ExpectEmpty && taken {
+		writeConflict(w, "changed", "another vehicle stands on the spot by now")
+		return
+	}
+	// The footprint before: a new geometry, or the new vehicle's size on a spot
+	// without one of its own, must not reach into another spot.
+	footBefore, err := storedSpotFootprint(ctx, tx, spotID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		return
+	}
+	if geom != nil || label != nil {
+		var newLabel string
+		var newGeom []byte
+		var geomArg *string // NULL keeps the stored geometry
+		if geom != nil {
+			g := string(geom)
+			geomArg = &g
+		}
+		err := tx.QueryRow(ctx,
+			`UPDATE spots SET label=COALESCE($1, label), geometry=COALESCE($2::jsonb, geometry) WHERE id=$3
+			 RETURNING label, geometry`, label, geomArg, spotID).Scan(&newLabel, &newGeom)
+		if err != nil {
+			if isUniqueViolation(err) {
+				writeError(w, http.StatusConflict, "a spot with that label already exists in this hall")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+			return
+		}
+		// The entry UpdateSpot writes for the same edit.
+		geomBefore, geomAfter := geometryAudit(locked.Geometry, newGeom)
+		if err := h.auditChangeTx(ctx, tx, r, "update", "spot", spotID, "updated spot "+newLabel, diffFields(
+			map[string]any{"label": locked.Label, "geometry": geomBefore},
+			map[string]any{"label": newLabel, "geometry": geomAfter})); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+			return
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE vehicles SET spot_id=$1, updated_at=now() WHERE id=$2`, spotID, req.VehicleID); err != nil {
 		if isUniqueViolation(err) {
 			writeError(w, http.StatusConflict, "this spot is already occupied")
 			return
@@ -609,18 +1361,28 @@ func (h *Handler) AssignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
 		return
 	}
-	if ct.RowsAffected() == 0 {
-		writeError(w, http.StatusNotFound, "vehicle not found")
+	if clear, err := spotStaysClear(ctx, tx, locked.FromHall, spotID, footBefore); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		return
+	} else if !clear {
+		errSpotCovers.write(w)
 		return
 	}
-	// Who stood here before? Claiming nil would assert the spot was empty even when
-	// another Gefaehrt was displaced by this assignment.
-	var prevOccupant *int64
-	_ = h.Pool.QueryRow(r.Context(),
-		`SELECT id FROM vehicles WHERE spot_id=$1 AND id <> $2`, spotID, req.VehicleID).Scan(&prevOccupant)
-	h.auditChange(r, "update", "spot", spotID, "assigned vehicle to spot",
-		diffFields(map[string]any{"vehicle_id": prevOccupant}, map[string]any{"vehicle_id": req.VehicleID}))
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	var version time.Time
+	if err := tx.QueryRow(ctx, `UPDATE spots SET updated_at=now() WHERE id=$1 RETURNING updated_at`, spotID).Scan(&version); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		return
+	}
+	if err := h.auditChangeTx(ctx, tx, r, "update", "spot", spotID, "assigned vehicle to spot",
+		diffFields(map[string]any{"vehicle_id": prevOccupant}, map[string]any{"vehicle_id": req.VehicleID})); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": version})
 }
 
 // UnassignSpotVehicle frees whichever Gefährt currently stands on the spot (editor).
@@ -631,21 +1393,42 @@ func (h *Handler) UnassignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// RETURNING names which Gefährt was freed; "freed spot" alone loses that.
+	// The spot is locked before its vehicle, as every spot write does, and gets a
+	// new version: a spot without its own size takes the vehicle's, so freeing it
+	// changes its footprint, and a layout reviewed against it must notice.
 	var freed []int64
-	rows, err := h.Pool.Query(r.Context(),
-		`UPDATE vehicles SET spot_id=NULL, updated_at=now() WHERE spot_id=$1 RETURNING id`, spotID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not unassign vehicle")
-		return
-	}
-	for rows.Next() {
-		var vid int64
-		if rows.Scan(&vid) == nil {
+	err := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
+		freed = nil
+		var one int
+		if err := tx.QueryRow(r.Context(), `SELECT 1 FROM spots WHERE id=$1 FOR UPDATE`, spotID).Scan(&one); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		rows, err := tx.Query(r.Context(),
+			`UPDATE vehicles SET spot_id=NULL, updated_at=now() WHERE spot_id=$1 RETURNING id`, spotID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var vid int64
+			if err := rows.Scan(&vid); err != nil {
+				rows.Close()
+				return err
+			}
 			freed = append(freed, vid)
 		}
-	}
-	rows.Close()
-	if rows.Err() != nil {
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(freed) > 0 {
+			_, err = tx.Exec(r.Context(), `UPDATE spots SET updated_at=now() WHERE id=$1`, spotID)
+		}
+		return err
+	})
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not unassign vehicle")
 		return
 	}
@@ -658,8 +1441,11 @@ func (h *Handler) UnassignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 // carries the physical dimensions so the planner can draw the footprint and run
 // its fit checks the moment a Gefährt is dragged onto the floor.
 type unassignedVehicle struct {
-	ID         int64    `json:"id"`
-	Label      string   `json:"label"`
+	ID    int64  `json:"id"`
+	Label string `json:"label"`
+	// Plate on its own: Label is the plate only when the Gefährt has no name, and
+	// the search of the Hallenansicht promises to find a Kennzeichen either way.
+	Plate      string   `json:"plate"`
 	Type       string   `json:"type"`
 	PersonID   *int64   `json:"person_id,omitempty"`
 	PersonName string   `json:"person_name"`
@@ -680,11 +1466,15 @@ type unassignedVehicle struct {
 }
 
 // ListUnassignedVehicles returns active Gefährte that stand on no spot yet — the
-// candidates for the "nicht platziert" palette, with dimensions.
+// candidates for the "nicht platziert" palette, with dimensions. Only stored and
+// reserved ones: a collected Gefährt loses its spot and stays unarchived while it
+// is unpaid, but it has left the hall and must not be offered for placing
+// (PlaceVehicle refuses it as well).
 func (h *Handler) ListUnassignedVehicles(w http.ResponseWriter, r *http.Request) {
 	rows, err := h.Pool.Query(r.Context(),
 		`SELECT v.id,
 		        COALESCE(NULLIF(v.label,''), NULLIF(v.license_plate,''), cat.name, 'Gefährt'),
+		        COALESCE(v.license_plate, ''),
 		        COALESCE(cat.name, ''),
 		        v.person_id, trim(p.first_name || ' ' || p.last_name),
 		        COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m),
@@ -701,8 +1491,9 @@ func (h *Handler) ListUnassignedVehicles(w http.ResponseWriter, r *http.Request)
 		         WHERE soh.vehicle_id = v.id OR soh.vehicle_id = v.copied_from
 		         ORDER BY soh.started_at DESC, soh.id DESC
 		         LIMIT 1) prev ON true
-		  WHERE v.spot_id IS NULL AND NOT v.archived
-		  ORDER BY lower(COALESCE(NULLIF(v.label,''), NULLIF(v.license_plate,''), cat.name, 'Gefährt'))`)
+		  WHERE v.spot_id IS NULL AND NOT v.archived AND v.status IN ($1, $2)
+		  ORDER BY lower(COALESCE(NULLIF(v.label,''), NULLIF(v.license_plate,''), cat.name, 'Gefährt'))`,
+		models.StatusStored, models.StatusReserved)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
@@ -711,7 +1502,7 @@ func (h *Handler) ListUnassignedVehicles(w http.ResponseWriter, r *http.Request)
 	out := []unassignedVehicle{}
 	for rows.Next() {
 		var uv unassignedVehicle
-		if err := rows.Scan(&uv.ID, &uv.Label, &uv.Type, &uv.PersonID, &uv.PersonName,
+		if err := rows.Scan(&uv.ID, &uv.Label, &uv.Plate, &uv.Type, &uv.PersonID, &uv.PersonName,
 			&uv.LengthM, &uv.WidthM, &uv.HeightM, &uv.WeightT, &uv.NeedsPower, &uv.EndDate,
 			&uv.PrevSpotID, &uv.PrevHallID, &uv.PrevSpotLabel, &uv.PrevFromCopy); err != nil {
 			writeError(w, http.StatusInternalServerError, "scan failed")
@@ -734,6 +1525,20 @@ type vehicleDimsRequest struct {
 	WidthM  *float64 `json:"width_m"`
 	HeightM *float64 `json:"height_m"`
 	WeightT *float64 `json:"weight_t"`
+	// ExpectSpotVersion, when present, is the version of the spot the vehicle
+	// stands on as the client loaded it. Another one by now is 409 "changed": the
+	// answer's spot_version would otherwise pass the client's next spot write
+	// although it never saw the spot as it stands.
+	ExpectSpotVersion *time.Time `json:"expect_spot_version"`
+	// SpotGeometry, when present, is the new geometry of the spot the vehicle
+	// stands on (its footprint following the new length and width). It is written
+	// in the same transaction as the dimensions, so both are stored or neither:
+	// a lost answer or a closed page cannot leave the dimensions saved and the
+	// spot at its old size. HallRev is the layout revision that footprint was
+	// worked out against (409 "layout_changed" when another stands now). Without
+	// a spot under the vehicle the request is refused (409 "changed").
+	SpotGeometry json.RawMessage `json:"spot_geometry"`
+	HallRev      *int            `json:"hall_rev"`
 }
 
 // dimPos validates an optional length/width/height (meters): nil is ok (unknown,
@@ -750,7 +1555,23 @@ func dimInRange(v *float64, max float64) bool {
 	return v == nil || (*v >= 0 && *v <= max)
 }
 
+// errVehicleMovedOn: the vehicle changed its spot or its size between the unlocked
+// read and the lock in SetVehicleDimensions; the write starts over.
+var errVehicleMovedOn = errors.New("vehicle changed while its dimensions were set")
+
+func sameDim(a, b *float64) bool {
+	return (a == nil) == (b == nil) && (a == nil || *a == *b)
+}
+
 // SetVehicleDimensions updates a Gefährt's length/width/height/weight (editor).
+//
+// Length and width are the footprint of a spot whose geometry carries no size of
+// its own, so changing them counts as a write of the spot the vehicle stands on:
+// the spot's updated_at moves with it. A move with expect_version and a layout
+// publication with spots_seen then notice it, and the publication, which holds
+// the hall's spots FOR SHARE, keeps this write out until it is committed. With
+// expect_spot_version the edit is refused (409 "changed") when that spot is no
+// longer the version the client loaded.
 func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
@@ -767,22 +1588,160 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "dimension out of range")
 		return
 	}
+	var spotGeom json.RawMessage
+	withSpot := len(req.SpotGeometry) > 0 && string(req.SpotGeometry) != "null"
+	if withSpot {
+		// The footprint is for the spot the client saw under the vehicle: without
+		// that spot's version it could land on a spot the vehicle moved to since.
+		if req.ExpectSpotVersion == nil {
+			writeError(w, http.StatusBadRequest, "spot_geometry needs expect_spot_version")
+			return
+		}
+		g, ok := normalizeGeometry(req.SpotGeometry)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
+			return
+		}
+		spotGeom = g
+	}
 	ctx := r.Context()
-	err := pgx.BeginFunc(ctx, h.Pool, func(tx pgx.Tx) error {
+	// spotVersion is the new version of the spot the vehicle stands on, when its
+	// footprint changed: the writer's next conditional write of that spot needs it.
+	var spotVersion *time.Time
+	// spotAudit is the footprint write, audited after the commit like UpdateSpot's.
+	var spotAudit *struct {
+		id     int64
+		label  string
+		before []byte
+	}
+	write := func(tx pgx.Tx) error {
+		spotVersion, spotAudit = nil, nil
+		// The spot is locked before the vehicle, as every spot writer locks them:
+		// its hall, the spot, then the vehicle. Which spot that is, is read without
+		// a lock and checked again once the vehicle row is locked.
+		var spotID, pSpot *int64
+		var l0, w0 *float64
+		if err := tx.QueryRow(ctx, `SELECT spot_id, length_m, width_m FROM vehicles WHERE id=$1`, id).Scan(&spotID, &l0, &w0); err != nil {
+			return err
+		}
+		resized := !sameDim(l0, req.LengthM) || !sameDim(w0, req.WidthM)
+		if withSpot && spotID == nil {
+			return changedConflict("the vehicle no longer stands on a spot")
+		}
+		if spotID != nil && (resized || req.ExpectSpotVersion != nil || withSpot) {
+			locked, err := lockSpotInHalls(ctx, tx, *spotID, 0)
+			if errors.Is(err, errSpotGone) {
+				// Deleted since the read: the vehicle stands nowhere now (the foreign
+				// key cleared it). Start over rather than answer "vehicle not found".
+				return errVehicleMovedOn
+			}
+			if err != nil {
+				return err
+			}
+			if !versionMatches(req.ExpectSpotVersion, locked.Version) {
+				return changedConflict("the spot was changed in the meantime")
+			}
+			if withSpot {
+				if c := layoutConflict(req.HallRev, locked.ToRev); c != nil {
+					return c
+				}
+				// The new footprint is checked like a placement or a move, under the
+				// hall lock just taken: one that reaches into another spot refuses the
+				// dimensions as well.
+				// Sizes the geometry leaves out come from the new dimensions, then the
+				// category's defaults, as the plan draws the spot.
+				var typ string
+				var defL, defW *float64
+				if err := tx.QueryRow(ctx,
+					`SELECT COALESCE(cat.name, ''), cat.default_length_m, cat.default_width_m
+					   FROM vehicles v LEFT JOIN categories cat ON cat.id = v.category_id WHERE v.id=$1`,
+					id).Scan(&typ, &defL, &defW); err != nil {
+					return err
+				}
+				footL, footW := req.LengthM, req.WidthM
+				if footL == nil {
+					footL = defL
+				}
+				if footW == nil {
+					footW = defW
+				}
+				if taken, err := footprintOccupied(ctx, tx, locked.FromHall, *spotID, spotFootprintOf(spotGeom, footL, footW, typ)); err != nil {
+					return err
+				} else if taken {
+					return &spotConflict{status: http.StatusConflict, code: "occupied", msg: "the new size reaches into another spot"}
+				}
+				var v time.Time
+				var label string
+				var before []byte
+				err := tx.QueryRow(ctx,
+					`WITH prev AS (SELECT label, geometry FROM spots WHERE id=$2)
+					 UPDATE spots SET geometry=$1, updated_at=now() WHERE id=$2
+					 RETURNING (SELECT label FROM prev), (SELECT geometry FROM prev), updated_at`,
+					spotGeom, *spotID).Scan(&label, &before, &v)
+				if errors.Is(err, pgx.ErrNoRows) {
+					return errVehicleMovedOn
+				}
+				if err != nil {
+					return err
+				}
+				spotVersion = &v
+				spotAudit = &struct {
+					id     int64
+					label  string
+					before []byte
+				}{*spotID, label, before}
+			} else if resized {
+				// A dimensions-only write never moves a plan footprint, whichever
+				// client sends it: a spot without a size of its own is drawn with its
+				// vehicle's, so it keeps the size it had (stored now, unchecked as it
+				// stands) instead of growing into its neighbors unchecked.
+				keep := []byte("{}")
+				if !hasOwnSize(locked.Geometry) {
+					fp, err := storedSpotFootprint(ctx, tx, *spotID)
+					if err != nil {
+						return err
+					}
+					if keep, err = json.Marshal(map[string]float64{"w": math.Round(fp.W*100) / 100, "h": math.Round(fp.H*100) / 100}); err != nil {
+						return err
+					}
+				}
+				var v time.Time
+				err := tx.QueryRow(ctx, `UPDATE spots SET geometry = geometry || $2::jsonb, updated_at=now() WHERE id=$1 RETURNING updated_at`, *spotID, keep).Scan(&v)
+				if errors.Is(err, pgx.ErrNoRows) {
+					return errVehicleMovedOn
+				}
+				if err != nil {
+					return err
+				}
+				spotVersion = &v
+			}
+		}
 		var pL, pW, pH, pT *float64
 		err := tx.QueryRow(ctx,
-			`WITH prev AS (SELECT id, length_m, width_m, height_m, weight_t FROM vehicles WHERE id=$5 FOR UPDATE)
+			`WITH prev AS (SELECT id, spot_id, length_m, width_m, height_m, weight_t FROM vehicles WHERE id=$5 FOR UPDATE)
 			 UPDATE vehicles v SET length_m=$1, width_m=$2, height_m=$3, weight_t=$4, updated_at=now()
-			 FROM prev WHERE v.id=prev.id RETURNING prev.length_m, prev.width_m, prev.height_m, prev.weight_t`,
-			req.LengthM, req.WidthM, req.HeightM, req.WeightT, id).Scan(&pL, &pW, &pH, &pT)
+			 FROM prev WHERE v.id=prev.id RETURNING prev.spot_id, prev.length_m, prev.width_m, prev.height_m, prev.weight_t`,
+			req.LengthM, req.WidthM, req.HeightM, req.WeightT, id).Scan(&pSpot, &pL, &pW, &pH, &pT)
 		if err != nil {
 			return err
+		}
+		if (pSpot == nil) != (spotID == nil) || (pSpot != nil && *pSpot != *spotID) || !sameDim(pL, l0) || !sameDim(pW, w0) {
+			return errVehicleMovedOn
 		}
 		return h.auditChangeTx(ctx, tx, r, "update", "vehicle", id, "updated dimensions", diffFields(
 			map[string]any{"length_m": pL, "width_m": pW, "height_m": pH, "weight_t": pT},
 			map[string]any{"length_m": req.LengthM, "width_m": req.WidthM,
 				"height_m": req.HeightM, "weight_t": req.WeightT}))
-	})
+	}
+	err := pgx.BeginFunc(ctx, h.Pool, write)
+	for try := 0; errors.Is(err, errVehicleMovedOn) && try < 2; try++ {
+		err = pgx.BeginFunc(ctx, h.Pool, write)
+	}
+	var refused *spotConflict
+	if errors.As(err, &refused) {
+		refused.write(w)
+		return
+	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "vehicle not found")
@@ -791,7 +1750,15 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not update dimensions")
 		return
 	}
-
+	if spotAudit != nil {
+		geomBefore, geomAfter := geometryAudit(spotAudit.before, spotGeom)
+		h.auditChange(r, "update", "spot", spotAudit.id, "updated spot "+spotAudit.label, diffFields(
+			map[string]any{"geometry": geomBefore}, map[string]any{"geometry": geomAfter}))
+	}
+	if spotVersion != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "spot_version": *spotVersion})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -801,9 +1768,19 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 // und ein Abbruch in der Mitte hinterließ eine halb angeordnete Halle. Hier gilt
 // alles-oder-nichts — genau das, was eine berechnete Anordnung braucht.
 //
-// Bewusst NUR Geometrie, keine Labels: das Anordnen benennt nichts um, und ohne
+// Bewusst keine Umbenennungen: das Anordnen benennt nichts um, und ohne
 // Label-Schreiben kann der Batch nicht in die Hallen-Eindeutigkeit
 // (uq_spots_hall_label) laufen. Einzel-Umbenennungen bleiben bei UpdateSpot.
+//
+// The previous planner sends its whole auto-arrange as this one request: "remove"
+// takes away the spots that no longer fit (each with the checks of a conditional
+// DELETE, the pause reference included), "spots" moves the others (each with an
+// optional expect_version and expected occupant), "place" puts staged vehicles on
+// new spots (each with the checks of PlaceVehicle, against the hall as this
+// transaction has changed it so far). Any refusal answers with the code of that
+// check and names the entry ("id" or "vehicle_id"); nothing of the batch is
+// written. Locks: the hall, then every spot named, then every vehicle involved,
+// each in id order.
 func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request) {
 	hallID, ok := pathID(r)
 	if !ok {
@@ -811,88 +1788,429 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var req struct {
-		Spots []struct {
-			ID       int64           `json:"id"`
-			Geometry json.RawMessage `json:"geometry"`
-		} `json:"spots"`
+		Spots  []spotBatchMove   `json:"spots"`
+		Remove []spotBatchRemove `json:"remove"`
+		Place  []spotBatchPlace  `json:"place"`
+		// HallRev: der Grundriss-Stand, gegen den der Client die Positionen geprüft
+		// hat (optional). Weicht er vom Stand der Halle ab, wird nichts geschrieben.
+		HallRev *int `json:"hall_rev"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	if len(req.Spots) == 0 {
+	if len(req.Spots)+len(req.Remove)+len(req.Place) == 0 {
 		writeError(w, http.StatusBadRequest, "spots is empty")
 		return
 	}
-	// Dieselbe Obergrenze wie maxWallTemplates-artige Deckel anderswo: der Batch
-	// ist für EINE Halle gedacht, nicht als Massen-Schreib-API.
-	const maxBatchSpots = 500
-	if len(req.Spots) > maxBatchSpots {
-		writeError(w, http.StatusBadRequest, "too many spots in one batch")
+	batch, bad := parseSpotBatch(req.Spots, req.Remove, req.Place, maxBatchSpots)
+	if bad != nil {
+		bad.write(w)
 		return
-	}
-	type upd struct {
-		id   int64
-		geom json.RawMessage
-	}
-	updates := make([]upd, 0, len(req.Spots))
-	seen := make(map[int64]bool, len(req.Spots))
-	for _, s := range req.Spots {
-		if s.ID <= 0 {
-			writeError(w, http.StatusBadRequest, "invalid spot id")
-			return
-		}
-		if seen[s.ID] {
-			writeError(w, http.StatusBadRequest, "duplicate spot id in batch")
-			return
-		}
-		seen[s.ID] = true
-		geom, gok := normalizeGeometry(s.Geometry)
-		if !gok {
-			writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
-			return
-		}
-		updates = append(updates, upd{id: s.ID, geom: geom})
 	}
 
-	var missing []int64
-	txErr := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
-		for _, u := range updates {
-			// hall_id in der WHERE-Klausel: der Batch darf nur Plätze SEINER Halle
-			// bewegen — eine fremde id ist "nicht gefunden", nicht "auch erledigt".
-			ct, err := tx.Exec(r.Context(),
-				`UPDATE spots SET geometry=$1, updated_at=now() WHERE id=$2 AND hall_id=$3`,
-				u.geom, u.id, hallID)
-			if err != nil {
-				return err
+	ctx := r.Context()
+	var res spotBatchResult
+	txErr := pgx.BeginFunc(ctx, h.Pool, func(tx pgx.Tx) error {
+		// Halle zuerst sperren (vor den Plätzen, wie jeder Schreiber): solange die
+		// Sperre steht, kann kein Grundriss und keine Platzierung dazwischen kommen.
+		rev, found, err := lockHallPlacements(ctx, tx, hallID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			if len(batch.spotIDs) > 0 {
+				return errBatchSpotMissing
 			}
-			if ct.RowsAffected() == 0 {
-				missing = append(missing, u.id)
-			}
+			return &spotConflict{status: http.StatusNotFound, msg: "hall not found"}
 		}
-		if len(missing) > 0 {
-			// Alles-oder-nichts: ein Rollback statt einer halb angewandten Anordnung.
-			return errBatchSpotMissing
+		if c := layoutConflict(req.HallRev, rev); c != nil {
+			return c
 		}
-		// EIN Audit-Eintrag für den ganzen Batch statt fünfzig einzelner: die
-		// Anordnung ist EINE Handlung des Benutzers.
-		ids := make([]any, 0, len(updates))
-		for _, u := range updates {
-			ids = append(ids, u.id)
-		}
-		return h.auditChangeTx(r.Context(), tx, r, "update", "hall", hallID,
-			fmt.Sprintf("%d Stellplätze angeordnet (Batch)", len(updates)),
-			auditSnapshot(map[string]any{"spot_ids": ids, "count": len(updates)}))
+		res, err = h.applySpotBatchTx(ctx, tx, r, hallID, rev, batch)
+		return err
 	})
-	switch {
-	case errors.Is(txErr, errBatchSpotMissing):
-		writeError(w, http.StatusNotFound, "spot not found in this hall")
-		return
-	case txErr != nil:
-		serverError(w, r, "could not update spots", txErr)
+	if writeSpotBatchError(w, r, txErr, "could not update spots") {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"updated": len(updates)})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"updated":  len(batch.updates),
+		"removed":  len(batch.removes),
+		"placed":   res.placed,
+		"versions": res.versions,
+	})
+}
+
+// spotBatchMove is a "spots" entry of the batch (and of a layout save): a spot
+// of the hall that gets a new geometry.
+type spotBatchMove struct {
+	ID       int64           `json:"id"`
+	Geometry json.RawMessage `json:"geometry"`
+	// ExpectVersion: the spot's version the arrangement was computed from.
+	ExpectVersion *time.Time `json:"expect_version"`
+	// VehicleID or ExpectEmpty: who the client saw on the spot. A spot without a
+	// size of its own is drawn with its occupant's; a move computed from a former
+	// occupant would store that one's footprint, and freeing a spot does not
+	// change its version.
+	VehicleID   *int64 `json:"vehicle_id"`
+	ExpectEmpty bool   `json:"expect_empty"`
+}
+
+// spotBatchRemove is a "remove" entry: a spot taken away with the checks of a
+// conditional DELETE.
+type spotBatchRemove struct {
+	ID            int64      `json:"id"`
+	VehicleID     *int64     `json:"vehicle_id"`
+	ExpectEmpty   bool       `json:"expect_empty"`
+	ExpectVersion *time.Time `json:"expect_version"`
+}
+
+// spotBatchPlace is a "place" entry: a vehicle put on a new spot.
+type spotBatchPlace struct {
+	VehicleID int64           `json:"vehicle_id"`
+	Geometry  json.RawMessage `json:"geometry"`
+	// Label is the base of the new spot's label; without it the vehicle's own, as
+	// PlaceVehicle writes it.
+	Label string `json:"label"`
+}
+
+// maxBatchSpots: dieselbe Obergrenze wie maxWallTemplates-artige Deckel anderswo:
+// der Batch ist für EINE Halle gedacht, nicht als Massen-Schreib-API.
+const maxBatchSpots = 500
+
+// spotBatch is a validated batch: what to remove, move and place, and the ids of
+// the spots and vehicles it locks. shift (layout saves only) moves every spot of
+// the hall before the updates are written.
+type spotBatch struct {
+	removes    []spotBatchRemove
+	updates    []spotBatchMove
+	places     []spotBatchPlace
+	spotIDs    []int64
+	vehicleIDs []int64
+	shift      *spotShift
+}
+
+// parseSpotBatch checks the entries before anything is locked: a spot is either
+// removed or moved, once; a vehicle is placed once; geometries and labels are
+// what a single write would accept; at most limit entries. The refusal is a 400.
+func parseSpotBatch(moves []spotBatchMove, removes []spotBatchRemove, places []spotBatchPlace, limit int) (spotBatch, *spotConflict) {
+	bad := func(msg string) *spotConflict { return &spotConflict{status: http.StatusBadRequest, msg: msg} }
+	if len(moves)+len(removes)+len(places) > limit {
+		return spotBatch{}, bad("too many spots in one batch")
+	}
+	b := spotBatch{
+		removes: removes,
+		updates: make([]spotBatchMove, 0, len(moves)),
+		places:  make([]spotBatchPlace, 0, len(places)),
+		spotIDs: make([]int64, 0, len(moves)+len(removes)),
+	}
+	// A spot is either removed or moved, once: a second entry for it has no
+	// defined meaning.
+	seen := make(map[int64]bool, len(moves)+len(removes))
+	takeSpot := func(id int64) *spotConflict {
+		if id <= 0 {
+			return bad("invalid spot id")
+		}
+		if seen[id] {
+			return bad("duplicate spot id in batch")
+		}
+		seen[id] = true
+		b.spotIDs = append(b.spotIDs, id)
+		return nil
+	}
+	for _, s := range removes {
+		if c := takeSpot(s.ID); c != nil {
+			return spotBatch{}, c
+		}
+	}
+	for _, s := range moves {
+		if c := takeSpot(s.ID); c != nil {
+			return spotBatch{}, c
+		}
+		geom, gok := normalizeGeometry(s.Geometry)
+		if !gok {
+			return spotBatch{}, bad("geometry is invalid or too large")
+		}
+		s.Geometry = geom
+		b.updates = append(b.updates, s)
+	}
+	seenVehicle := make(map[int64]bool, len(places))
+	for _, p := range places {
+		if p.VehicleID <= 0 {
+			return spotBatch{}, bad("vehicle_id is required")
+		}
+		if seenVehicle[p.VehicleID] {
+			return spotBatch{}, bad("duplicate vehicle id in batch")
+		}
+		seenVehicle[p.VehicleID] = true
+		geom, gok := normalizeGeometry(p.Geometry)
+		if !gok {
+			return spotBatch{}, bad("geometry is invalid or too large")
+		}
+		p.Geometry = geom
+		p.Label = trim(p.Label)
+		if !validNameLength(p.Label) {
+			return spotBatch{}, bad("label is too long")
+		}
+		b.places = append(b.places, p)
+		b.vehicleIDs = append(b.vehicleIDs, p.VehicleID)
+	}
+	return b, nil
+}
+
+// spotBatchResult is what a batch wrote: the placements and the new version of
+// every moved spot (by spot id as a string, the JSON object key). With a shift,
+// versions holds every spot of the hall and prevVersions the version each had
+// before the shift.
+type spotBatchResult struct {
+	placed       []placedVehicle
+	versions     map[string]time.Time
+	prevVersions map[string]time.Time
+}
+
+// applySpotBatchTx writes a batch in the caller's transaction. The caller holds
+// the hall lock (lockHallPlacements, or the layout save's row lock) and has
+// checked the layout revision; rev is that revision. It locks every spot named
+// (with a shift: every spot of the hall), then every vehicle on the named spots
+// or to be placed, each in id order, and then runs removes, the checks of every
+// move, the shift, the moves and places in that order. The moves are checked
+// before the shift, against the versions the client saw. A refusal is a
+// *spotConflict naming the entry; the caller rolls back.
+func (h *Handler) applySpotBatchTx(ctx context.Context, tx pgx.Tx, r *http.Request, hallID int64, rev int, b spotBatch) (spotBatchResult, error) {
+	res := spotBatchResult{placed: make([]placedVehicle, 0, len(b.places)), versions: make(map[string]time.Time, len(b.updates))}
+	// Every spot named, in id order. hall_id: the batch moves and removes only
+	// spots of ITS hall; another hall's id counts as missing. A shift moves all of
+	// the hall's spots: all of them are locked, so none is written in between.
+	// Every insert of a spot takes the hall lock this transaction holds, so the
+	// set is complete until it commits.
+	locked := make(map[int64]lockedSpot, len(b.spotIDs))
+	rows, err := tx.Query(ctx,
+		`SELECT id, label, geometry, updated_at FROM spots WHERE hall_id=$2 AND ($3 OR id = ANY($1)) ORDER BY id FOR UPDATE`,
+		b.spotIDs, hallID, b.shift != nil)
+	if err != nil {
+		return res, err
+	}
+	for rows.Next() {
+		var id int64
+		s := lockedSpot{FromHall: hallID, ToHall: hallID, ToRev: rev}
+		if err := rows.Scan(&id, &s.Label, &s.Geometry, &s.Version); err != nil {
+			rows.Close()
+			return res, err
+		}
+		locked[id] = s
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return res, err
+	}
+	// Then the vehicles on those spots and the ones to place, in id order. Who
+	// stands where is read with the lock, for the occupant checks of the moves.
+	occupant := make(map[int64]int64, len(b.spotIDs))
+	rows, err = tx.Query(ctx,
+		`SELECT id, spot_id FROM vehicles WHERE spot_id = ANY($1) OR id = ANY($2) ORDER BY id FOR UPDATE`,
+		b.spotIDs, b.vehicleIDs)
+	if err != nil {
+		return res, err
+	}
+	for rows.Next() {
+		var id int64
+		var on *int64
+		if err := rows.Scan(&id, &on); err != nil {
+			rows.Close()
+			return res, err
+		}
+		if on != nil {
+			occupant[*on] = id
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return res, err
+	}
+
+	for _, rm := range b.removes {
+		s, ok := locked[rm.ID]
+		if !ok {
+			// Gone, or in another hall: not the spot the client decided to remove.
+			return res, changedConflict("the spot is gone").naming("id", rm.ID)
+		}
+		expect := spotDeleteExpect{Version: rm.ExpectVersion, VehicleID: rm.VehicleID, Empty: rm.ExpectEmpty}
+		if err := h.removeSpotTx(ctx, tx, r, rm.ID, s, expect); err != nil {
+			var c *spotConflict
+			if errors.As(err, &c) {
+				return res, c.naming("id", rm.ID)
+			}
+			return res, err
+		}
+	}
+	for _, u := range b.updates {
+		s, ok := locked[u.ID]
+		if !ok {
+			if u.ExpectVersion != nil || u.VehicleID != nil || u.ExpectEmpty {
+				return res, changedConflict("the spot is gone").naming("id", u.ID)
+			}
+			return res, errBatchSpotMissing
+		}
+		if !versionMatches(u.ExpectVersion, s.Version) {
+			return res, changedConflict("the spot was changed in the meantime").naming("id", u.ID)
+		}
+		var on *int64
+		if v, ok := occupant[u.ID]; ok {
+			on = &v
+		}
+		if !occupantMatches(u.VehicleID, u.ExpectEmpty, on) {
+			return res, changedConflict("another vehicle stands on the spot by now").naming("id", u.ID)
+		}
+	}
+	if b.shift != nil {
+		if err := h.shiftHallSpotsTx(ctx, tx, r, hallID, *b.shift, locked, &res); err != nil {
+			return res, err
+		}
+	}
+	for _, u := range b.updates {
+		var v time.Time
+		if err := tx.QueryRow(ctx,
+			`UPDATE spots SET geometry=$1, updated_at=now() WHERE id=$2 AND hall_id=$3 RETURNING updated_at`,
+			u.Geometry, u.ID, hallID).Scan(&v); err != nil {
+			return res, err
+		}
+		res.versions[strconv.FormatInt(u.ID, 10)] = v
+	}
+	// After all moves: each spot the request moves explicitly, where it stands
+	// now, against every other spot of the hall as it stands now (the other moved
+	// ones included). A vehicle placed after the client loaded its plan changes
+	// neither the layout revision nor the versions of the spots named. Spots only
+	// translated by a shift keep their relative positions.
+	for _, u := range b.updates {
+		fp, err := storedSpotFootprint(ctx, tx, u.ID)
+		if err != nil {
+			return res, err
+		}
+		if taken, err := footprintOccupied(ctx, tx, hallID, u.ID, fp); err != nil {
+			return res, err
+		} else if taken {
+			return res, (&spotConflict{status: http.StatusConflict, code: "occupied", msg: "another vehicle stands there by now"}).naming("id", u.ID)
+		}
+	}
+	if len(b.updates) > 0 {
+		// EIN Audit-Eintrag für alle Verschiebungen statt fünfzig einzelner: die
+		// Anordnung ist EINE Handlung des Benutzers.
+		ids := make([]any, 0, len(b.updates))
+		for _, u := range b.updates {
+			ids = append(ids, u.ID)
+		}
+		if err := h.auditChangeTx(ctx, tx, r, "update", "hall", hallID,
+			fmt.Sprintf("%d Stellplätze angeordnet (Batch)", len(b.updates)),
+			auditSnapshot(map[string]any{"spot_ids": ids, "count": len(b.updates)})); err != nil {
+			return res, err
+		}
+	}
+	// Places last: their overlap test sees the hall without the removed spots
+	// and with the moved ones where they stand now.
+	for _, p := range b.places {
+		pv, err := h.placeVehicleTx(ctx, tx, r, hallID, p.VehicleID, p.Geometry, p.Label)
+		if err != nil {
+			var c *spotConflict
+			if errors.As(err, &c) {
+				if c.status == http.StatusNotFound {
+					// A vehicle deleted since cannot be placed: a refusal like any
+					// other, so the planner stops instead of retrying.
+					c = &spotConflict{status: http.StatusConflict, code: "not_eligible", msg: "the vehicle is gone"}
+				}
+				return res, c.naming("vehicle_id", p.VehicleID)
+			}
+			return res, err
+		}
+		res.placed = append(res.placed, pv)
+	}
+	return res, nil
+}
+
+// mayEditLayout reports whether the caller holds a role the draft endpoints
+// accept (admin or editor).
+func mayEditLayout(r *http.Request) bool {
+	u, ok := auth.UserFrom(r.Context())
+	return ok && u != nil && (u.IsAdmin || u.Role == models.RoleEditor)
+}
+
+// shiftableCoord is the SQL condition that a geometry key holds a position the
+// shift can move: a JSON number, or a string that spells a decimal number (the
+// planner reads both).
+func shiftableCoord(key string) string {
+	return `(jsonb_typeof(geometry->'` + key + `') = 'number' OR (jsonb_typeof(geometry->'` + key + `') = 'string' AND trim(geometry->>'` + key + `') ~ '^[-+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][-+]?[0-9]+)?$'))`
+}
+
+// shiftHallSpotsTx moves every spot of the hall by the shift: x and y of its
+// geometry (in decimal arithmetic, so 1.1 + 0.2 stays 1.3), and a new version,
+// because the spot stands elsewhere in the stored frame. A geometry without
+// x or y that is missing, or neither a JSON number nor a numeric string, refuses the whole
+// shift: the spot would keep its place in the old frame. A numeric string is
+// stored as a number afterwards. locked holds every spot of the hall with the
+// version it had; res gets the new and the previous version of each.
+func (h *Handler) shiftHallSpotsTx(ctx context.Context, tx pgx.Tx, r *http.Request, hallID int64, shift spotShift, locked map[int64]lockedSpot, res *spotBatchResult) error {
+	res.prevVersions = make(map[string]time.Time, len(locked))
+	for id, s := range locked {
+		res.prevVersions[strconv.FormatInt(id, 10)] = s.Version
+	}
+	var stray *int64
+	if err := tx.QueryRow(ctx,
+		`SELECT min(id) FROM spots
+		  WHERE hall_id = $1
+		    AND (`+shiftableCoord("x")+` AND `+shiftableCoord("y")+`) IS NOT TRUE`, hallID).Scan(&stray); err != nil {
+		return err
+	}
+	if stray != nil {
+		c := changedConflict("a spot of this hall has no position the shift can move")
+		c.field, c.fieldID = "id", *stray
+		return c
+	}
+	rows, err := tx.Query(ctx,
+		`UPDATE spots SET geometry = geometry || jsonb_build_object(
+		            'x', trim(geometry->>'x')::numeric + $1::numeric,
+		            'y', trim(geometry->>'y')::numeric + $2::numeric),
+		        updated_at = now()
+		  WHERE hall_id = $3
+		 RETURNING id, updated_at`, shift.DX, shift.DY, hallID)
+	if err != nil {
+		return err
+	}
+	n := 0
+	for rows.Next() {
+		var id int64
+		var v time.Time
+		if err := rows.Scan(&id, &v); err != nil {
+			rows.Close()
+			return err
+		}
+		res.versions[strconv.FormatInt(id, 10)] = v
+		n++
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	// One entry for the whole shift, as for an arrangement: one act of the user.
+	return h.auditChangeTx(ctx, tx, r, "update", "hall", hallID,
+		fmt.Sprintf("Ursprung verschoben: %d Stellplätze um %g | %g m", n, shift.DX, shift.DY),
+		auditSnapshot(map[string]any{"dx": shift.DX, "dy": shift.DY, "count": n}))
+}
+
+// writeSpotBatchError answers a failed batch transaction and reports whether
+// there was anything to answer: the refusal of an entry, a spot that is not in
+// the hall (404), or a server error.
+func writeSpotBatchError(w http.ResponseWriter, r *http.Request, err error, msg string) bool {
+	var refused *spotConflict
+	switch {
+	case err == nil:
+		return false
+	case errors.As(err, &refused):
+		refused.write(w)
+	case errors.Is(err, errBatchSpotMissing):
+		writeError(w, http.StatusNotFound, "spot not found in this hall")
+	default:
+		serverError(w, r, msg, err)
+	}
+	return true
 }
 
 // errBatchSpotMissing bricht die Batch-Transaktion ab, wenn eine id nicht zur

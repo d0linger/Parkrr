@@ -1,0 +1,159 @@
+'use strict';
+// Hallenansicht: Weg zur Fahrstraße, Vorschläge und Einrasten (plan-core.js), mit der
+// echten Geometrie-Bibliothek (geometry.js), wie der Browser sie lädt.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const PG = require('../../web/static/js/geometry.js');
+
+const core = () => import(pathToFileURL(path.join(__dirname, '../../web/static/js/plan-core.js')).href);
+
+// 20 × 12 m, Fahrstraße quer in der Mitte. Zwei Gefährte schließen oben links eine
+// Tasche ein (x 0–5, y 0–3): rechts steht A, darunter B.
+const geometry = (settings) => ({
+  Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 3, load: 5, settings,
+  excl: [{ kind: 'lane', x: 0, y: 5, w: 20, h: 2, rot: 0 }],
+});
+const spots = () => [
+  { id: 1, label: 'A', x: 5, y: 0, w: 2, h: 5, rot: 0 },
+  { id: 2, label: 'B', x: 0, y: 3, w: 5, h: 2, rot: 0 },
+];
+const inPocket = (c) => c.x + c.w / 2 < 5 && c.y + c.h / 2 < 3;
+
+test('way out: a vehicle in an enclosed pocket cannot leave, one beside the lane can', async () => {
+  const { parseLayout, exitContext, canExit } = await core();
+  const m = { ...parseLayout(geometry()), spots: spots() };
+  const cx = exitContext(PG, m);
+  assert.equal(cx.on, true);
+  assert.equal(canExit(cx, { x: 0.5, y: 0.5, w: 4, h: 1.8, rot: 0 }, m.spots), false);
+  assert.equal(canExit(cx, { x: 10, y: 1, w: 4, h: 1.8, rot: 0 }, m.spots), true);
+  // Ohne B ist die Tasche nach unten offen.
+  assert.equal(canExit(cx, { x: 0.5, y: 0.5, w: 4, h: 1.8, rot: 0 }, m.spots.slice(0, 1)), true);
+});
+
+test('way out: a wall between a vehicle and the nearby lane shuts it in', async () => {
+  const { parseLayout, exitContext, canExit } = await core();
+  // Das Gefährt endet 0,4 m vor der Fahrstraße (y 5); die Wand steht genau dazwischen.
+  const car = { x: 8, y: 2.8, w: 4, h: 1.8, rot: 0 };
+  const open = { ...parseLayout(geometry()), spots: [] };
+  assert.equal(canExit(exitContext(PG, open), car, []), true);
+  const g = geometry(); g.excl.push({ kind: 'wall', x: 0, y: 4.65, w: 20, h: 0.3, rot: 0 });
+  const shut = { ...parseLayout(g), spots: [] };
+  assert.equal(canExit(exitContext(PG, shut), car, []), false);
+  // Mit einem Tor in der Wand (hier: die Wand endet bei x 14) führt ein Weg außen herum.
+  const h = geometry(); h.excl.push({ kind: 'wall', x: 0, y: 4.65, w: 14, h: 0.3, rot: 0 });
+  assert.equal(canExit(exitContext(PG, { ...parseLayout(h), spots: [] }), car, []), true);
+});
+
+test('way out: no lane and no gate means no rule; a gate in a wall is a target', async () => {
+  const { parseLayout, exitContext, exitTargets } = await core();
+  const bare = { ...parseLayout({ ...geometry(), excl: [] }), spots: [] };
+  assert.equal(exitContext(PG, bare).on, false);
+  const walled = parseLayout({ ...geometry(), excl: [], walls: { nodes: [{ x: 0, y: 12 }, { x: 20, y: 12 }], edges: [{ a: 0, b: 1, kind: 'wall_ext', thick: 0.3, ops: [{ kind: 'gate', c: 0.5, w: 3.5 }] }] } });
+  const t = exitTargets({ ...walled, spots: [] });
+  assert.equal(t.length, 1);
+  assert.ok(Math.abs(t[0].x + t[0].w / 2 - 10) < 1e-6 && Math.abs(t[0].w - 3.5) < 1e-6);
+});
+
+test('suggestions: never the pocket, and nobody who can leave today gets parked in', async () => {
+  const { parseLayout, suggest, exitContext, canExit, checkPlacement } = await core();
+  const m = { ...parseLayout(geometry()), spots: spots() };
+  const got = suggest(m, 4, 1.8, { limit: 4, PG });
+  assert.ok(got.length > 0);
+  const cx = exitContext(PG, m);
+  for (const s of got) {
+    assert.equal(inPocket(s), false, 'suggested the enclosed pocket: ' + JSON.stringify(s));
+    assert.equal(checkPlacement(m, s).ok, true);
+    assert.equal(canExit(cx, s, m.spots), true);
+    for (const o of m.spots) assert.equal(canExit(cx, o, m.spots.filter((x) => x !== o).concat([s])), true);
+  }
+  // Gegenprobe: ist Zuparken erlaubt, ist die Tasche der dichteste Platz und wird angeboten.
+  const loose = { ...parseLayout(geometry({ allowBlocking: true })), spots: spots() };
+  assert.ok(suggest(loose, 4, 1.8, { limit: 4, PG }).some(inPocket));
+});
+
+test('magnet: flush to a neighbour and to the floor edge, with the minimum distance when it is on', async () => {
+  const { parseLayout, magnet } = await core();
+  const m = { ...parseLayout(geometry()), spots: spots() };
+  const d = magnet(m, { x: 7.2, y: 0.1, w: 4, h: 1.8, rot: 0 }, null, null, 0.4);
+  assert.ok(Math.abs(d.dx + 0.2) < 1e-9 && Math.abs(d.dy + 0.1) < 1e-9, JSON.stringify(d));
+  // Außer Reichweite: keine Verschiebung.
+  assert.deepEqual(magnet(m, { x: 12.3, y: 1.2, w: 4, h: 1.8, rot: 0 }, null, null, 0.4), { dx: 0, dy: 0 });
+  // Mit Mindestabstand 1 m rastet die Kante einen Meter neben dem Nachbarn ein.
+  const buf = { ...parseLayout(geometry({ buffer: true, bufferM: 1 })), spots: spots() };
+  const g = magnet(buf, { x: 8.15, y: 1.2, w: 4, h: 1.8, rot: 0 }, null, null, 0.4);
+  assert.ok(Math.abs(g.dx + 0.15) < 1e-9, JSON.stringify(g));
+});
+
+test('suggestions: a numbered place without a way out is not suggested, a manual check still allows it', async () => {
+  const { parseLayout, suggest, checkPlacement } = await core();
+  // Ein nummerierter Platz genau in der Tasche: das Gefährt passt hinein, kommt aber nicht heraus.
+  const pocket = (settings) => { const g = geometry(settings); g.excl.push({ kind: 'stell', x: 0, y: 0, w: 5, h: 3, rot: 0, zid: 'zp1', name: 'P1' }); return g; };
+  const m = { ...parseLayout(pocket()), spots: spots() };
+  const got = suggest(m, 4, 1.8, { limit: 4, PG });
+  assert.ok(got.length > 0);
+  assert.deepEqual(got.filter((s) => s.place === 'P1' || inPocket(s)), []);
+  // Von Hand bleibt der Platz wählbar: die Prüfung der Stelle kennt keinen Weg hinaus.
+  assert.equal(checkPlacement(m, { x: 0.5, y: 0.6, w: 4, h: 1.8, rot: 0 }).ok, true);
+  // Gegenprobe: ist Zuparken erlaubt, steht der Platz an erster Stelle.
+  const loose = { ...parseLayout(pocket({ allowBlocking: true })), spots: spots() };
+  assert.equal(suggest(loose, 4, 1.8, { limit: 4, PG })[0].place, 'P1');
+  // Ein Platz an der Fahrstraße wird weiter vorgeschlagen.
+  const g2 = geometry(); g2.excl.push({ kind: 'stell', x: 10, y: 7.5, w: 5, h: 3, rot: 0, zid: 'zp2', name: 'P2' });
+  assert.equal(suggest({ ...parseLayout(g2), spots: spots() }, 4, 1.8, { limit: 4, PG })[0].place, 'P2');
+});
+
+test('plan: a spot keeps its version exactly as the server sent it', async () => {
+  const { parseHall } = await core();
+  const at = '2026-12-10T12:00:00.123456Z';
+  const m = parseHall({ hall: { id: 1, geometry: geometry(), rev: 4 }, spots: [{ id: 1, label: 'A', geometry: { x: 5, y: 0, w: 2, h: 5 }, updated_at: at }, { id: 2, label: 'B', geometry: {} }] });
+  // Mikrosekunden bleiben: der Server vergleicht die Version auf den Zeitpunkt genau.
+  assert.equal(m.spots[0].version, at);
+  assert.equal(m.spots[1].version, null);
+  assert.equal(m.rev, 4);
+});
+
+test('layout: wall blocks typed by the previous planner keep their type', async () => {
+  const { parseLayout, layoutOut, checkPlacement } = await core();
+  const g = geometry({ buffer: false, bufferM: 1, extra: 'x' });
+  g.excl.push({ kind: 'wall_fire', x: 10, y: 0, w: 5, h: 0.3, rot: 0, label: 'Brandwand', mat: 'stahlbeton', note: 'F90' });
+  const m = { ...parseLayout(g), spots: [] };
+  // In dieser Ansicht ein gewöhnlicher, sperrender Wandblock …
+  assert.equal(m.zones[1].kind, 'wall');
+  assert.equal(checkPlacement(m, { x: 10, y: 0, w: 4, h: 1.8, rot: 0 }).why, 'zone');
+  // … der beim Speichern seine Art behält, solange er ein Wandblock bleibt.
+  const out = layoutOut(m).excl[1];
+  assert.equal(out.kind, 'wall_fire');
+  assert.equal(out.label, 'Brandwand');
+  assert.equal(parseLayout(layoutOut(m)).zones[1].src.kind, 'wall_fire');
+  m.zones[1].kind = 'column';
+  assert.equal(layoutOut(m).excl[1].kind, 'column');
+});
+
+test('place: the identifier is the first 40 characters of the trimmed name, counted in code points', async () => {
+  const { parseLayout, placeId } = await core();
+  assert.equal(placeId('  A1 '), 'A1');
+  assert.equal(placeId('x'.repeat(45)), 'x'.repeat(40));
+  // Ein Zeichen außerhalb der Grundebene zählt als eines und wird nicht halbiert.
+  const long = 'P' + '\u{1F697}'.repeat(45);
+  assert.equal(placeId(long), 'P' + '\u{1F697}'.repeat(39));
+  assert.equal(placeId(null), '');
+  const m = parseLayout({ ...geometry(), excl: [{ kind: 'stell', x: 1, y: 8, w: 7, h: 3, name: ' ' + long }] });
+  assert.equal(m.zones[0].name, placeId(long));
+});
+
+test('plan: a stored layout that is neither an object nor empty is marked, an empty one is not', async () => {
+  const { parseHall } = await core();
+  const of = (g) => parseHall({ hall: { id: 1, geometry: g, rev: 1 }, spots: [] }).foreign;
+  assert.equal(of(geometry()), false);
+  assert.equal(of({}), false);
+  assert.equal(of([]), false);
+  assert.equal(of(null), false);
+  assert.equal(of(undefined), false);
+  assert.equal(of([1]), true);
+  assert.equal(of(7), true);
+  assert.equal(of('text'), true);
+  // Gezeichnet wird trotzdem die Standardhalle.
+  assert.equal(parseHall({ hall: { id: 1, geometry: [1], rev: 1 }, spots: [] }).Wm, 14);
+});

@@ -202,7 +202,23 @@ func (h *Handler) createPauseTx(ctx context.Context, tx pgx.Tx, vehicleID int64,
 		start    time.Time
 		end      *time.Time
 		spotID   *int64
+		heldSpot *int64
 	)
+	if !hold {
+		// Giving the spot up names it in the pause (a foreign key on the spot): lock
+		// it before the vehicle. Which spot that is, is read without a lock and
+		// checked again once the vehicle is locked.
+		if err := tx.QueryRow(ctx, `SELECT spot_id FROM vehicles WHERE id = $1`, vehicleID).Scan(&spotID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return vehiclePause{}, errPauseRule{http.StatusNotFound, "Gefährt nicht gefunden"}
+			}
+			return vehiclePause{}, err
+		}
+		var err error
+		if heldSpot, err = lockPauseSpot(ctx, tx, spotID); err != nil {
+			return vehiclePause{}, err
+		}
+	}
 	if err := lockFinancialSourceTx(ctx, tx, "vehicle", vehicleID, 0); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return vehiclePause{}, errPauseRule{http.StatusNotFound, "Gefährt nicht gefunden"}
@@ -215,6 +231,9 @@ func (h *Handler) createPauseTx(ctx context.Context, tx pgx.Tx, vehicleID int64,
 			return vehiclePause{}, errPauseRule{http.StatusNotFound, "Gefährt nicht gefunden"}
 		}
 		return vehiclePause{}, err
+	}
+	if !hold && !sameSpotID(spotID, heldSpot) {
+		return vehiclePause{}, errPauseSpotMoved
 	}
 	if archived || status != models.StatusStored {
 		return vehiclePause{}, errPauseRule{http.StatusConflict, "Nur ein eingelagertes Gefährt kann kurz weg sein"}
@@ -246,6 +265,11 @@ func (h *Handler) createPauseTx(ctx context.Context, tx pgx.Tx, vehicleID int64,
 	if !hold && spotID != nil {
 		prev = spotID
 		if _, err := tx.Exec(ctx, `UPDATE vehicles SET spot_id = NULL, updated_at = now() WHERE id = $1`, vehicleID); err != nil {
+			return vehiclePause{}, err
+		}
+		// The spot loses its occupant, and with it the size it may have taken from
+		// the vehicle: a new version, as when the vehicle comes back.
+		if err := touchPauseSpot(ctx, tx, *spotID); err != nil {
 			return vehiclePause{}, err
 		}
 	}
@@ -287,7 +311,7 @@ func (h *Handler) StartPause(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var p vehiclePause
-	err := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
+	err := h.pauseTx(r.Context(), func(tx pgx.Tx) error {
 		var err error
 		p, err = h.createPauseTx(r.Context(), tx, id, in, "betreiber", actor(r))
 		return err
@@ -397,10 +421,17 @@ func (h *Handler) ReturnFromPause(w http.ResponseWriter, r *http.Request) {
 	var p vehiclePause
 	var removed, relinked bool
 	var newPaid *time.Time
-	err := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
-		var err error
+	err := h.pauseTx(r.Context(), func(tx pgx.Tx) error {
+		p, removed, relinked, newPaid = vehiclePause{}, false, false, nil
+		returnSpot, err := h.lockPauseReturnSpot(r.Context(), tx, id)
+		if err != nil {
+			return err
+		}
 		if p, err = h.loadPause(r.Context(), tx, id); err != nil {
 			return err
+		}
+		if !sameSpotID(p.PrevSpotID, returnSpot) {
+			return errPauseSpotMoved
 		}
 		if p.Ended {
 			return errPauseRule{http.StatusConflict, "Die Ruhezeit ist schon beendet"}
@@ -464,13 +495,8 @@ func (h *Handler) ReturnFromPause(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if p.PrevSpotID != nil {
-			ct, err := tx.Exec(r.Context(),
-				`UPDATE vehicles SET spot_id = $2, updated_at = now() WHERE id = $1 AND spot_id IS NULL
-				   AND NOT EXISTS (SELECT 1 FROM vehicles o WHERE o.spot_id = $2)`, p.VehicleID, *p.PrevSpotID)
-			if err != nil {
-				return err
-			}
-			relinked = ct.RowsAffected() == 1
+			relinked, err = relinkPausedVehicle(r.Context(), tx, p.VehicleID, *p.PrevSpotID)
+			return err
 		}
 		return nil
 	})
@@ -572,10 +598,16 @@ func (h *Handler) DeletePause(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var p vehiclePause
-	err := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
-		var err error
+	err := h.pauseTx(r.Context(), func(tx pgx.Tx) error {
+		returnSpot, err := h.lockPauseReturnSpot(r.Context(), tx, id)
+		if err != nil {
+			return err
+		}
 		if p, err = h.loadPause(r.Context(), tx, id); err != nil {
 			return err
+		}
+		if !sameSpotID(p.PrevSpotID, returnSpot) {
+			return errPauseSpotMoved
 		}
 		locked, err := h.pauseLockedThrough(r.Context(), tx, p.VehicleID)
 		if err != nil {
@@ -614,11 +646,8 @@ func (h *Handler) DeletePause(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		if p.PrevSpotID != nil {
-			if _, err := tx.Exec(r.Context(),
-				`UPDATE vehicles SET spot_id = $2, updated_at = now() WHERE id = $1 AND spot_id IS NULL
-				   AND NOT EXISTS (SELECT 1 FROM vehicles o WHERE o.spot_id = $2)`, p.VehicleID, *p.PrevSpotID); err != nil {
-				return err
-			}
+			_, err := relinkPausedVehicle(r.Context(), tx, p.VehicleID, *p.PrevSpotID)
+			return err
 		}
 		return nil
 	})
@@ -744,4 +773,85 @@ func (h *Handler) PausesDue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// touchPauseSpot advances the version of the spot a pause frees or a returning
+// vehicle takes again. A spot stored without its own size takes it from the
+// vehicle on it, so either change can alter what the layout editor's review
+// showed; apply (spots_seen) and moves (expect_version) then notice it. The
+// caller holds the spot already (lockPauseSpot).
+func touchPauseSpot(ctx context.Context, tx pgx.Tx, spotID int64) error {
+	_, err := tx.Exec(ctx, `UPDATE spots SET updated_at = now() WHERE id = $1`, spotID)
+	return err
+}
+
+// errPauseSpotMoved: the spot a pause gives up or takes back is not the one read
+// before the locks; the write starts over.
+var errPauseSpotMoved = errors.New("pause spot changed while it was locked")
+
+// lockPauseSpot takes the locks a pause needs before it locks the vehicle, in the
+// order every spot writer uses: the spot's hall, then the spot (lockSpotInHalls).
+// An assignment or the planner's batch holds both when it asks for the vehicle;
+// a pause holding the vehicle while it waits for the spot (the foreign key of
+// vehicles.spot_id or vehicle_pauses.prev_spot_id) would deadlock with it. nil:
+// no spot to lock. A spot deleted in the meantime is no error: its references
+// are gone with it, and the caller's re-check under the locks sees that.
+func lockPauseSpot(ctx context.Context, tx pgx.Tx, spotID *int64) (*int64, error) {
+	if spotID == nil {
+		return nil, nil
+	}
+	if _, err := lockSpotInHalls(ctx, tx, *spotID, 0); err != nil {
+		if errors.Is(err, errSpotGone) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return spotID, nil
+}
+
+// lockPauseReturnSpot locks the spot pause id gives back ("Ist zurück", deleting
+// the pause), before loadPause locks the vehicle. The caller compares the result
+// with the pause's prev_spot_id once that is locked. A pause that does not exist
+// is left to loadPause (404).
+func (h *Handler) lockPauseReturnSpot(ctx context.Context, tx pgx.Tx, id int64) (*int64, error) {
+	var prev *int64
+	err := tx.QueryRow(ctx, `SELECT prev_spot_id FROM vehicle_pauses WHERE id = $1`, id).Scan(&prev)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return lockPauseSpot(ctx, tx, prev)
+}
+
+// relinkPausedVehicle puts a returning vehicle back on the spot it gave up, if the
+// vehicle still stands nowhere and nobody else stands there. The caller holds the
+// spot (lockPauseSpot) and the vehicle: no assignment can slip in between this
+// check and the write.
+func relinkPausedVehicle(ctx context.Context, tx pgx.Tx, vehicleID, spotID int64) (bool, error) {
+	ct, err := tx.Exec(ctx,
+		`UPDATE vehicles SET spot_id = $2, updated_at = now() WHERE id = $1 AND spot_id IS NULL
+		   AND NOT EXISTS (SELECT 1 FROM vehicles o WHERE o.spot_id = $2)`, vehicleID, spotID)
+	if err != nil || ct.RowsAffected() != 1 {
+		return false, err
+	}
+	return true, touchPauseSpot(ctx, tx, spotID)
+}
+
+func sameSpotID(a, b *int64) bool {
+	return (a == nil) == (b == nil) && (a == nil || *a == *b)
+}
+
+// pauseTx runs write in a transaction and starts over, at most three times in
+// all, while the spot it locked turns out not to be the pause's any more.
+func (h *Handler) pauseTx(ctx context.Context, write func(tx pgx.Tx) error) error {
+	err := pgx.BeginFunc(ctx, h.Pool, write)
+	for try := 0; errors.Is(err, errPauseSpotMoved) && try < 2; try++ {
+		err = pgx.BeginFunc(ctx, h.Pool, write)
+	}
+	if errors.Is(err, errPauseSpotMoved) {
+		return errPauseRule{http.StatusConflict, "Der Platz wurde gerade geändert – bitte neu laden"}
+	}
+	return err
 }
