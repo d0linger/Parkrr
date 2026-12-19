@@ -517,7 +517,7 @@ test('Planer: Rückgängig legt ein Gefährt ohne Puffer wieder dicht neben das 
   await removeFirst(page);
   await page.locator('#toast').getByRole('button', { name: 'Rückgängig' }).click();
   await expect.poll(() => posted.length).toBe(1);
-  expect(posted[0], 'Gefährt, Lage und Revision, kein Label').toEqual({ vehicle_id: 1, geometry: { x: 1, y: 1, w: 6, h: 2.4, rot: 0, status: 'busy', noBuf: true }, hall_rev: 0 });
+  expect(posted[0], 'Gefährt, Lage, Revision und die Entfernung, die es zurücknimmt, kein Label').toEqual({ vehicle_id: 1, geometry: { x: 1, y: 1, w: 6, h: 2.4, rot: 0, status: 'busy', noBuf: true }, hall_rev: 0, undo_of_spot: 1 });
   await expect(page.locator('.gp-block.veh')).toHaveCount(2);
   await expect(page.locator('.gp-block.veh[data-id="50"]')).toHaveCount(1);
 });
@@ -811,10 +811,12 @@ test('Planer: Maße nennen den Stand des Platzes, und ohne neuen Stand bleibt de
   await page.getByLabel('Höhe (m)').fill('2.9');
   await page.locator('dialog[open]').getByRole('button', { name: 'Speichern' }).click();
   await expect.poll(() => dims.length).toBe(1);
-  expect(dims[0]).toEqual({ length_m: 6, width_m: 2.4, height_m: 2.9, weight_t: null, expect_spot_version: 'v1' });
-  // Länge und Breite stehen im Formular: der Platz wird neu gespeichert, auf dem bekannten Stand.
-  await expect.poll(() => saves.spot.length).toBe(1);
-  expect(saves.spot[0]).toMatchObject({ expect_version: 'v1', vehicle_id: 1, hall_rev: 4 });
+  // Länge und Breite stehen im Formular: die Grundfläche des Platzes geht im selben Request
+  // mit, auf dem bekannten Stand; kein eigenes Speichern des Platzes danach.
+  expect(dims[0]).toEqual({ length_m: 6, width_m: 2.4, height_m: 2.9, weight_t: null, expect_spot_version: 'v1',
+    spot_geometry: { x: 2, y: 2, w: 6, h: 2.4, rot: 0, status: 'busy' }, hall_rev: 4 });
+  await page.waitForTimeout(1500);
+  expect(saves.spot).toEqual([]);
 });
 
 // Ein Platzieren geht erst hinaus, wenn das Speichern davor gelungen ist: der Server prüft die

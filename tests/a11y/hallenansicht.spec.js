@@ -370,7 +370,7 @@ test('remove: one tap with undo, which places the vehicle where it stood', async
   await expect(page.locator('.pl-veh')).toHaveCount(1);
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
   await expect.poll(() => w.writes.some((x) => x[0] === 'place')).toBe(true);
-  expect(w.writes.find((x) => x[0] === 'place')[1]).toMatchObject({ vehicle_id: 1, geometry: { x: 1, y: 1, w: 6, h: 2.2 }, hall_rev: 3 });
+  expect(w.writes.find((x) => x[0] === 'place')[1]).toMatchObject({ vehicle_id: 1, geometry: { x: 1, y: 1, w: 6, h: 2.2 }, hall_rev: 3, undo_of_spot: 11 });
 });
 
 // Status and "ohne Abstand" write the whole spot, its position included: only on the stand the

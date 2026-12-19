@@ -1615,6 +1615,20 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 				if c := layoutConflict(req.HallRev, locked.ToRev); c != nil {
 					return c
 				}
+				// The new footprint is checked like a placement or a move, under the
+				// hall lock just taken: one that reaches into another spot refuses the
+				// dimensions as well.
+				var typ string
+				if err := tx.QueryRow(ctx,
+					`SELECT COALESCE(cat.name, '') FROM vehicles v LEFT JOIN categories cat ON cat.id = v.category_id WHERE v.id=$1`,
+					id).Scan(&typ); err != nil {
+					return err
+				}
+				if taken, err := footprintOccupied(ctx, tx, locked.FromHall, *spotID, spotFootprintOf(spotGeom, req.LengthM, req.WidthM, typ)); err != nil {
+					return err
+				} else if taken {
+					return &spotConflict{status: http.StatusConflict, code: "occupied", msg: "the new size reaches into another spot"}
+				}
 				var v time.Time
 				var label string
 				var before []byte

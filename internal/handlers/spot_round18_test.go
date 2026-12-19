@@ -84,9 +84,68 @@ func TestSetVehicleDimensionsWritesFootprintTogether(t *testing.T) {
 	if l := vehicleLength(t, h, vid); l != 6 {
 		t.Fatalf("refused write stored length %v", l)
 	}
+	// A footprint that reaches into another spot is refused like a placement, and
+	// the dimensions are not stored either.
+	testSpot(t, h, hall, "M2", `{"x":8,"y":1,"w":5,"h":2.5,"rot":0}`)
+	seen = planSpotVersion(t, h, hall, spot)
+	wantConflict(t, "footprint into another spot", dims(`{"length_m":9,"width_m":2.5,"expect_spot_version":"`+seen+`","hall_rev":`+rev+`,"spot_geometry":{"x":0.5,"y":1,"w":9,"h":2.5,"rot":0}}`), "occupied")
+	if l := vehicleLength(t, h, vid); l != 6 {
+		t.Fatalf("refused overlap stored length %v", l)
+	}
+	if fw, _ := storedSpotSize(t, h, spot); fw != 7 {
+		t.Fatalf("refused overlap stored footprint w=%v", fw)
+	}
+	before = seen
 	// A vehicle that stands nowhere has no footprint to write.
 	if _, err := h.Pool.Exec(context.Background(), `UPDATE vehicles SET spot_id=NULL WHERE id=$1`, vid); err != nil {
 		t.Fatal(err)
 	}
 	wantConflict(t, "no spot", dims(`{"length_m":5,"width_m":2,"expect_spot_version":"`+before+`",`+foot+`}`), "changed")
+}
+
+// Undo of a removal names the spot the vehicle was taken from. Once someone else
+// placed and removed the vehicle again, that removal governs: the old Undo is
+// refused instead of restoring the superseded position.
+func TestPlacementUndoBoundToItsRemoval(t *testing.T) {
+	h := testHandler(t)
+	garage, _ := testGarage(t, h)
+	hall := strconv.FormatInt(testHall(t, h, garage, "Undo", `{}`), 10)
+	_, vid, _ := seasonFixture(t, h, "")
+	place := func(x int, undo string) *httptest.ResponseRecorder {
+		body := `{"vehicle_id":` + idStr(vid) + `,"geometry":{"x":` + strconv.Itoa(x) + `,"y":1,"w":5,"h":2,"rot":0}`
+		if undo != "" {
+			body += `,"undo_of_spot":` + undo
+		}
+		return callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/api/halls/x/placements", hall, body+`}`)
+	}
+	placed := func(w *httptest.ResponseRecorder) string {
+		t.Helper()
+		var got struct {
+			ID int64 `json:"id"`
+		}
+		if w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &got) != nil {
+			t.Fatalf("place: %d %s", w.Code, w.Body.String())
+		}
+		return idStr(got.ID)
+	}
+	remove := func(spot string) {
+		t.Helper()
+		if c := callJSONRaw(h, h.DeleteSpot, http.MethodDelete, "/api/spots/x", spot, "").Code; c != http.StatusOK && c != http.StatusNoContent {
+			t.Fatalf("remove %s: %d", spot, c)
+		}
+	}
+	first := placed(place(1, ""))
+	remove(first)
+	// Someone else places the vehicle and removes it again.
+	second := placed(place(10, ""))
+	remove(second)
+	// The first Undo is refused; the vehicle stays unplaced.
+	wantConflict(t, "superseded undo", place(1, first), "changed")
+	// The Undo of the latest removal goes through.
+	placed(place(10, second))
+	// A vehicle that never stood anywhere has no removal to undo.
+	_, fresh, _ := seasonFixture(t, h, "")
+	w := callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/api/halls/x/placements", hall,
+		`{"vehicle_id":`+idStr(fresh)+`,"geometry":{"x":20,"y":1,"w":5,"h":2,"rot":0},"undo_of_spot":`+first+`}`)
+	wantConflict(t, "undo without a removal", w, "changed")
 }

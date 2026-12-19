@@ -11842,14 +11842,27 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         // tut das nur auf dem Stand des Platzes, den der Planer kennt (expect_spot_version),
         // und meldet dann den neuen. Ohne Meldung (nur Höhe oder Gewicht) bleibt der Platz,
         // wie er war, und mit ihm der bekannte Stand.
-        function putDims(vehId, body) {
-            let sp = null;
+        // size ({w, h}): die neue Grundfläche des Platzes. Sie geht im selben Request mit
+        // (spot_geometry), wenn sie gültig steht: der Server speichert Maße und Platz
+        // zusammen oder nichts davon, eine verlorene Antwort trennt sie nicht mehr. Steht sie
+        // ungültig, geht sie wie bisher später mit dem Speichern hinaus, sobald sie gültig ist.
+        // Liefert, ob der Platz mitgespeichert wurde.
+        function putDims(vehId, body, size) {
+            let sp = null, foot = false, ver = 0;
             return write(() => {
                 sp = P.spots.find((s) => s.vehId === vehId) || null;
-                return api.put('/vehicles/' + vehId + '/dimensions', sp && sp._version ? { ...body, expect_spot_version: sp._version } : body);
+                if (!(sp && sp._version)) return api.put('/vehicles/' + vehId + '/dimensions', body);
+                const req = { ...body, expect_spot_version: sp._version };
+                const cand = size && { ...sp, w: size.w, h: size.h };
+                foot = !!(cand && validVeh(cand, sp._id) && !P.spots.some((b) => b._id !== sp._id && PG.serverOverlap(geomOf(cand), b)));
+                if (foot) { ver = sp._ver || 0; Object.assign(req, { spot_geometry: toServer(geomOf(cand)), hall_rev: P.rev }); }
+                return api.put('/vehicles/' + vehId + '/dimensions', req);
             }).then((res) => {
                 if (sp && res && res.spot_version) sp._version = res.spot_version;
-                return res;
+                // Mitgespeichert: der Platz ist auf dem Stand der Antwort, solange er sich seither
+                // nicht weiter geändert hat.
+                if (foot && sp && (sp._ver || 0) === ver && sp.w === size.w && sp.h === size.h) sp._dirty = false;
+                return foot;
             });
         }
         // Persist a resized vehicle's footprint as its real Länge×Breite via the existing
@@ -11858,7 +11871,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             if (!b.vehId) return Promise.resolve();
             const body = { length_m: round2(b.w), width_m: round2(b.h), height_m: b.H == null ? null : b.H, weight_t: b.t == null ? null : b.t };
             const pl = P.palette.find((x) => x.id === b.vehId); if (pl) { pl.length_m = body.length_m; pl.width_m = body.width_m; }
-            return putDims(b.vehId, body).then(() => {}, (err) => writeFailed(err, 'Maße speichern fehlgeschlagen'));
+            return putDims(b.vehId, body, { w: b.w, h: b.h }).then(() => {}, (err) => writeFailed(err, 'Maße speichern fehlgeschlagen'));
         }
         function currentWalls() {
             return { nodes: P.walls.nodes.map((n) => ({ x: round2(n.x), y: round2(n.y) })), edges: P.walls.edges.map((e) => ({ a: e.a, b: e.b, kind: e.kind, thick: round2(e.thick), ops: (e.ops && e.ops.length) ? e.ops.map((o) => ({ c: round2(o.c), w: round2(o.w), kind: o.kind, side: o.side, hinge: o.hinge, frame: o.frame })) : undefined })) };
@@ -11989,14 +12002,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 fields: vf.map(([n, lab, key]) => ({ name: n, label: lab, type: 'number', step: '0.1', value: veh[key] != null ? veh[key] : '' })),
                 save: async (f) => {
                     const body = {}; vf.forEach(([n]) => { const v = f[n]; body[n] = (v === '' || v == null) ? null : Number(v); });
-                    await putDims(veh.id, body);
+                    // Scale the placed footprint to the real Länge×Breite (maßstabsgetreu); it goes
+                    // with the dimensions in one request.
+                    const size = body.length_m != null && body.width_m != null ? { w: body.length_m, h: body.width_m } : null;
+                    const stored = await putDims(veh.id, body, size);
                     const sp = P.spots.find((s) => s.vehId === veh.id);
                     if (sp) {
                         sp.L = body.length_m; sp.W = body.width_m; sp.H = body.height_m; sp.t = body.weight_t;
-                        // Scale the placed footprint to the real Länge×Breite (maßstabsgetreu).
-                        // Safe now: the .gp-rot class collision that caused the oval/no-click is
-                        // gone, and blocks are crisp rectangles (border-radius:3).
-                        if (body.length_m != null && body.width_m != null) { sp.w = body.length_m; sp.h = body.width_m; dirtySpot(sp); markDirty(); }
+                        if (size && (sp.w !== size.w || sp.h !== size.h || !stored)) { sp.w = size.w; sp.h = size.h; if (!stored) { dirtySpot(sp); markDirty(); } }
                     }
                     const pl = P.palette.find((x) => x.id === veh.id); if (pl) { pl.length_m = body.length_m; pl.width_m = body.width_m; pl.height_m = body.height_m; pl.weight_t = body.weight_t; }
                 } });
@@ -12476,7 +12489,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 const o0x = originX, o0y = originY;
                 if (b.vehId) toastAction((b.label || 'Gefährt') + ' aus dem Plan entfernt', 'Rückgängig', async () => {
                     if (plannerLeft()) return;
-                    const ok = await placeFromPalette(pv, { x: round2(b.x + originX - o0x), y: round2(b.y + originY - o0y), w: b.w, h: b.h, rot: b.rot || 0, noBuf: !!b.noBuf });
+                    const ok = await placeFromPalette(pv, { x: round2(b.x + originX - o0x), y: round2(b.y + originY - o0y), w: b.w, h: b.h, rot: b.rot || 0, noBuf: !!b.noBuf }, b._id);
                     const nb = ok && P.spots.find((x) => x.vehId === b.vehId);
                     if (nb && b.status !== 'busy') { nb.status = b.status; dirtySpot(nb); markDirty(); draw(); }
                 }, 7000);
@@ -12937,7 +12950,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             if (P.spots.some((b) => b._id !== selfId && PG.serverOverlap(g, b))) { toast(NO_ROOM, 'warn'); return false; }
             return true;
         }
-        async function placeFromPalette(p, pc) {
+        // undoOf: the spot an Undo of „Entfernen“ restores. The server refuses it once the
+        // vehicle was placed or removed again since, so an old Undo cannot bring back a
+        // position that a later removal superseded.
+        async function placeFromPalette(p, pc, undoOf) {
             const rot = pc.rot || 0, cand = { kind: 'veh', x: pc.x, y: pc.y, w: pc.w, h: pc.h, rot, noBuf: !!pc.noBuf };
             if (!inside(cand)) { toast('Außerhalb der Hallenfläche — bleibt in „Nicht platziert"', 'warn'); return false; }
             if (collide(cand, null)) { toast(NO_ROOM, 'warn'); return false; }
@@ -12945,7 +12961,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             if (!(await readyToPlace(g, null))) return false;
             try {
                 // Anlegen und Verknüpfen in einem Request; das Label wählt der Server.
-                const r = await write(() => api.post('/halls/' + P.hallId + '/placements', { vehicle_id: p.id, geometry: toServer(g), hall_rev: P.rev }));
+                const r = await write(() => api.post('/halls/' + P.hallId + '/placements', { vehicle_id: p.id, geometry: toServer(g), hall_rev: P.rev, undo_of_spot: undoOf || undefined }));
                 const nb = addPlaced(p, r, g);
                 P.sel = nb._id;
                 if ((nb.H != null && nb.H > P.tor) || (nb.t != null && nb.t > P.load)) toast('⚠ ' + p.label + ' platziert · Höhe/Gewicht', 'warn'); else toast('✓ ' + p.label + ' platziert', 'ok');
