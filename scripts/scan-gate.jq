@@ -7,11 +7,12 @@
 # acceptance: jq exits non-zero and the gate fails.
 def valid_entry:
   type == "object"
-  and (.id | type == "string" and test("^CVE-[0-9]{4}-[0-9]{4,}$|^GHSA(-[23456789cfghjmpqrvwx]{4}){3}$"))
+  and (.id | type == "string" and test("\\A(CVE-[0-9]{4}-[0-9]{4,}|GHSA(-[23456789cfghjmpqrvwx]{4}){3})\\z"))
   and (.arch == "amd64" or .arch == "arm64")
   # Package names as Alpine and Trivy write them: no blanks, nothing empty.
-  and (.packages | type == "array" and length > 0 and all(.[]; type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._+-]*$")))
-  and (.until | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$"))
+  # \A and \z anchor the whole string: $ alone would let a final newline through.
+  and (.packages | type == "array" and length > 0 and all(.[]; type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9._+-]*\\z")))
+  and (.until | type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}\\z"))
   # A real calendar date: 2027-02-31 would otherwise roll over into March.
   and ((.until + "T00:00:00Z" | fromdateiso8601 | strftime("%Y-%m-%d")) == .until)
   and (.reason | type == "string" and length > 0);

@@ -59,7 +59,8 @@ test('release scan exceptions are narrow, dated and applied only where they matc
   // A malformed file is an error, never an acceptance: jq exits non-zero.
   for (const [why, bad] of [['an impossible date', { ...entry, until: '2999-02-31' }], ['packages as text', { ...entry, packages: 'busybox-binsh' }],
     ['no packages', { ...entry, packages: [] }], ['a blank package name', { ...entry, packages: [' '] }],
-    ['an incomplete advisory ID', { ...entry, id: 'CVE-' }], ['a GHSA ID of the wrong shape', { ...entry, id: 'GHSA-1' }], ['no reason', { ...entry, reason: undefined }], ['another architecture name', { ...entry, arch: 'x86_64' }]]) {
+    ['an incomplete advisory ID', { ...entry, id: 'CVE-' }], ['an ID with a final newline', { ...entry, id: 'CVE-2026-0001\n' }],
+    ['a package with a final newline', { ...entry, packages: ['busybox\n'] }], ['a date with a final newline', { ...entry, until: '2999-01-01\n' }], ['a GHSA ID of the wrong shape', { ...entry, id: 'GHSA-1' }], ['no reason', { ...entry, reason: undefined }], ['another architecture name', { ...entry, arch: 'x86_64' }]]) {
     assert.throws(() => run('arm64', [bad]), /malformed entry/, why);
   }
   assert.throws(() => run('arm64', entry), /one JSON array/, 'an object instead of a list');

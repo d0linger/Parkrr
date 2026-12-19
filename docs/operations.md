@@ -82,7 +82,15 @@ and architecture until its date; accepted findings are logged and kept with the
 evidence (`*-accepted.json`). Such an entry is a reviewed change with a reason
 and an end date, for a fix that is not published yet for one architecture; once
 the date passes the finding stops the run again, and promotion refuses to move
-any tag of a run that relied on it. A malformed entry fails the scan. It then signs the build provenance of the image and attests a
+any tag of a run that relied on it (checked once before the first tag
+moves, with an hour to spare). A malformed entry fails the scan. Promotion
+reads the scan records of exactly the digests it moves from the run's
+artifacts, which GitHub keeps for 30 days; re-running only the promotion
+cannot recreate them, so after that re-run the scan jobs or start a new run.
+If a promotion stops after the database tags moved but before the app tags,
+retry it before the exception's date; afterwards renew the entry in a reviewed
+change or release a new commit, and deploy a matching digest pair meanwhile.
+It then signs the build provenance of the image and attests a
 CycloneDX SBOM to each platform image. Tags move only after you approve the job
 *Promote the verified digests* in the `release` environment (Actions → the run →
 *Review deployments*). Until then `latest`, `main` and `db18-latest` stay on the
