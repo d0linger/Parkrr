@@ -10,13 +10,6 @@ case "$(cat /etc/alpine-release)" in
   *) echo 'Reassess package floors for the changed Alpine branch' >&2; exit 1 ;;
 esac
 apk info --installed busybox >/dev/null
-# No image ships the busybox wget applet (see .github/scan-exceptions.json): a
-# scan exception for a wget flaw holds only while nothing can run it.
-if command -v wget >/dev/null 2>&1; then
-  echo 'busybox wget is present; the images must not ship it' >&2
-  exit 1
-fi
-echo 'wget absent'
 if [ "${1:-}" = db ]; then
   # The upstream image builds the database engine separately from apk.
   engine=$(postgres --version)

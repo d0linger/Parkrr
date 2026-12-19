@@ -81,7 +81,8 @@ entry in `.github/scan-exceptions.json` accepts exactly that advisory, package
 and architecture until its date; accepted findings are logged and kept with the
 evidence (`*-accepted.json`). Such an entry is a reviewed change with a reason
 and an end date, for a fix that is not published yet for one architecture; once
-the date passes the finding stops the run again. It then signs the build provenance of the image and attests a
+the date passes the finding stops the run again, and promotion refuses to move
+any tag of a run that relied on it. A malformed entry fails the scan. It then signs the build provenance of the image and attests a
 CycloneDX SBOM to each platform image. Tags move only after you approve the job
 *Promote the verified digests* in the `release` environment (Actions → the run →
 *Review deployments*). Until then `latest`, `main` and `db18-latest` stay on the

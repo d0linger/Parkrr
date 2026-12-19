@@ -40,13 +40,13 @@ test('release scan exceptions are narrow, dated and applied only where they matc
   const report = path.join(dir, 'report.json');
   fs.writeFileSync(report, JSON.stringify({ Results: [{ Vulnerabilities: [
     vuln('CVE-1', 'busybox'), vuln('CVE-1', 'ssl_client'), vuln('CVE-2', 'zlib', 'MEDIUM'), vuln('CVE-3', 'musl', 'CRITICAL', '')] }] }));
-  const gate = (arch, entries) => {
+  const run = (arch, entries) => {
     const file = path.join(dir, 'exceptions.json');
     fs.writeFileSync(file, JSON.stringify(entries));
-    const out = execFileSync('jq', ['--arg', 'arch', arch, '--slurpfile', 'exceptions', file, '-f', path.join(root, 'scripts/scan-gate.jq'), report], { encoding: 'utf8' });
-    return JSON.parse(out).map((f) => f.package + ':' + f.accepted);
+    return JSON.parse(execFileSync('jq', ['--arg', 'arch', arch, '--slurpfile', 'exceptions', file, '-f', path.join(root, 'scripts/scan-gate.jq'), report], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
   };
-  const entry = { id: 'CVE-1', arch: 'arm64', packages: ['busybox', 'ssl_client'], until: '2999-01-01' };
+  const gate = (arch, entries) => run(arch, entries).map((f) => f.package + ':' + f.accepted);
+  const entry = { id: 'CVE-1', arch: 'arm64', packages: ['busybox', 'ssl_client'], until: '2999-01-01', reason: 'not published for this architecture yet' };
   // MEDIUM and unfixed findings are not gated; both HIGH ones are, and accepted.
   assert.deepEqual(gate('arm64', [entry]), ['busybox:true', 'ssl_client:true']);
   assert.deepEqual(gate('amd64', [entry]), ['busybox:false', 'ssl_client:false'], 'another architecture');
@@ -54,4 +54,12 @@ test('release scan exceptions are narrow, dated and applied only where they matc
   assert.deepEqual(gate('arm64', [{ ...entry, id: 'CVE-9' }]), ['busybox:false', 'ssl_client:false'], 'another advisory');
   assert.deepEqual(gate('arm64', [{ ...entry, until: '2000-01-01' }]), ['busybox:false', 'ssl_client:false'], 'an expired entry');
   assert.deepEqual(gate('arm64', []), ['busybox:false', 'ssl_client:false']);
+  // An accepted finding carries the date promotion enforces again.
+  assert.deepEqual(run('arm64', [entry]).map((f) => f.until), ['2999-01-01', '2999-01-01']);
+  // A malformed file is an error, never an acceptance: jq exits non-zero.
+  for (const [why, bad] of [['an impossible date', { ...entry, until: '2999-02-31' }], ['packages as text', { ...entry, packages: 'busybox-binsh' }],
+    ['no packages', { ...entry, packages: [] }], ['no reason', { ...entry, reason: undefined }], ['another architecture name', { ...entry, arch: 'x86_64' }]]) {
+    assert.throws(() => run('arm64', [bad]), /malformed entry/, why);
+  }
+  assert.throws(() => run('arm64', entry), /one JSON array/, 'an object instead of a list');
 });

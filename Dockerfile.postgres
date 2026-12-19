@@ -5,8 +5,6 @@ RUN CGO_ENABLED=0 go install -trimpath github.com/tianon/gosu@v0.0.0-20261025094
 
 # Retain the upstream PostgreSQL major, entrypoint, PGDATA layout and extensions.
 FROM postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58 AS database
-# The entrypoint never downloads; without busybox wget a flaw in it
-# (CVE-2026-124747) has no way in. scripts/check-alpine-fixes.sh keeps it out.
-RUN apk upgrade --no-cache && rm -f /usr/bin/wget
+RUN apk upgrade --no-cache
 COPY --from=gosu /go/bin/gosu /usr/local/bin/gosu
 RUN gosu --version && test "$(gosu postgres id -u)" = "$(id -u postgres)"

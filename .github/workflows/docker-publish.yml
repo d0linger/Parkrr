@@ -352,7 +352,7 @@ jobs:
           accepted="$out/$COMPONENT-$ARCH-accepted.json"
           jq --arg arch "$ARCH" --slurpfile exceptions .github/scan-exceptions.json \
             -f scripts/scan-gate.jq "$report" > "$accepted"
-          jq -r '.[] | select(.accepted) | "accepted by .github/scan-exceptions.json: \(.id) \(.package) \(.installed) (fixed in \(.fixed))"' "$accepted"
+          jq -r '.[] | select(.accepted) | "accepted by .github/scan-exceptions.json until \(.until): \(.id) \(.package) \(.installed) (fixed in \(.fixed))"' "$accepted"
           jq -r '.[] | select(.accepted | not) | "::error::\(.id) \(.package) \(.installed), fixed in \(.fixed)"' "$accepted"
           jq -e 'all(.accepted)' "$accepted" >/dev/null || status=1
           docker run --rm --interactive --platform "linux/$ARCH" --read-only --network none \
@@ -438,6 +438,7 @@ jobs:
       contents: read
       packages: write
       checks: read
+      actions: read # the scan evidence of this run (accepted findings and their dates)
     steps:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
@@ -488,6 +489,32 @@ jobs:
           echo "::error::Not promoted: checks were still running after 15 minutes. Re-run this job once they finish."
           printf '%s\n' "$pending"
           exit 1
+
+      # A scan may have passed through an entry of .github/scan-exceptions.json.
+      # Such an entry ends on a date, and it ends for promotion too: the earliest
+      # date any accepted finding of this run relies on is enforced again right
+      # before every tag write below. Missing evidence refuses the promotion.
+      - name: Read the dates the scans relied on
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/scan-evidence"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --pattern "release-verification-*-$GITHUB_SHA-*" --dir "$dir"
+          shopt -s nullglob
+          files=("$dir"/*/*-accepted.json)
+          if ((${#files[@]} < 4)); then
+            echo "::error::Not promoted: the scan evidence of this run is incomplete (${#files[@]} of 4 accepted-findings files)."
+            exit 1
+          fi
+          until=$(jq -rs '[.[][] | select(.accepted) | .until] | min // ""' "${files[@]}")
+          if [[ -n $until ]]; then
+            [[ $until =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+            jq -r '.[] | select(.accepted) | "Relies on a scan exception until \(.until): \(.id) \(.package)"' "${files[@]}"
+          fi
+          echo "EXCEPTION_UNTIL=$until" >> "$GITHUB_ENV"
 
       - name: Promote only what main still points at
         shell: bash
@@ -541,6 +568,11 @@ jobs:
             local prefix=$1 digest=$2 name
             shift 2
             (($# > 0)) || return 0
+            # Checked at every tag write: the promotion may wait long after the scan.
+            if [[ -n ${EXCEPTION_UNTIL:-} && ! $(date -u +%F) < $EXCEPTION_UNTIL ]]; then
+              echo "::error::Not promoted: a scan exception this run relies on ended on $EXCEPTION_UNTIL. Rebuild once the fix is published, or renew the entry in a reviewed change."
+              exit 1
+            fi
             local args=()
             for name in "$@"; do args+=(--tag "$REPOSITORY:$prefix$name"); done
             docker buildx imagetools create "${args[@]}" "$REPOSITORY@$digest"
