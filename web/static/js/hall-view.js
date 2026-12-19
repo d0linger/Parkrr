@@ -751,7 +751,7 @@ export function mountHallView(page, ctx) {
         const geom = spotGeom(s), rev = m.rev;
         const ok = await act(() => delSpot(s.id, s.version, s.vehId));
         if (!ok) return;
-        if (s.vehId) app.toastAction(s.label + ' aus dem Plan genommen', 'Rückgängig', () => act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: s.vehId, geometry: geom, hall_rev: rev })), 7000);
+        if (s.vehId) app.toastAction(s.label + ' aus dem Plan genommen', 'Rückgängig', () => act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: s.vehId, geometry: geom, hall_rev: rev, undo_of_spot: s.id })), 7000);
         else toast('Stellplatz entfernt', 'success');
     }
     async function handover(s) { await app.handoverForm(s.vehId, { person_id: s.personId }, { rerender: false }); refresh({ quiet: true }); }
