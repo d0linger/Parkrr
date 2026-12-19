@@ -11853,6 +11853,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         }
         // Mehrere Plätze in einem Request (PUT /halls/{id}/spots/geometry), mit denselben
         // Bedingungen je Platz wie persistSpot (Stand, Gefährt oder leer, Revision).
+        const MAX_SPOT_BATCH = 500; // maxBatchSpots am Server
         function persistSpots(list) {
             let sent = [];
             return write(() => {
@@ -11998,8 +11999,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 // Mehrere Plätze gehen zusammen hinaus, in einem Request, den der Server ganz oder
                 // gar nicht schreibt: er prüft jeden an seiner neuen Stelle gegen die neuen Stellen
                 // der anderen. Einzeln geschickt träfe der erste die alte Stelle des zweiten.
+                // Nie in Teilen: ein Teil träfe Plätze, die erst ein späterer Teil räumt. Mehr als
+                // der Server in einem Request nimmt (500), bleibt ungespeichert, mit Meldung.
+                if (go.length > MAX_SPOT_BATCH) {
+                    P.dirty = true; renderToolbar();
+                    if (!silent) toast(go.length + ' geänderte Plätze sind zu viele für ein Speichern (höchstens ' + MAX_SPOT_BATCH + '). Bitte neu laden und in kleineren Schritten ändern.', 'error');
+                    return false;
+                }
                 if (go.length === 1) await persistSpot(go[0]);
-                else for (let i = 0; i < go.length && !halted; i += 500) await persistSpots(go.slice(i, i + 500));
+                else if (go.length) await persistSpots(go);
                 if (go.length) wrote = true;
                 if (halted) { P.dirty = true; renderToolbar(); return false; }
                 // A failed spot write re-flags P.dirty (persistSpot); reschedule instead of
