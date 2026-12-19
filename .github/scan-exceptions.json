@@ -1,0 +1,9 @@
+[
+  {
+    "id": "CVE-2026-124747",
+    "arch": "arm64",
+    "packages": ["busybox", "busybox-binsh", "ssl_client"],
+    "until": "2027-01-15",
+    "reason": "Heap overflow in busybox wget when resuming an FTP download. Alpine published the fix (1.38.0-r12 and later) for x86_64 only; aarch64 still ships 1.38.0-r9 on every branch (checked 2026-12-19). Both images remove the wget applet and scripts/check-alpine-fixes.sh fails if it returns, so the flaw is unreachable. Remove this entry once aarch64 has the fix; it stops applying on the date above either way."
+  }
+]

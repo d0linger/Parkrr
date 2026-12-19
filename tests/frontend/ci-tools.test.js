@@ -17,3 +17,41 @@ test('CI and publishing download and verify the same pinned Trivy archive', () =
   assert.ok(publish.includes(url), 'publishing must download the CI-pinned Trivy archive');
   assert.ok(publish.includes(`'${checksum}'`), 'publishing must verify the same archive checksum');
 });
+
+// The release gate (scripts/scan-gate.jq) accepts a fixable HIGH/CRITICAL finding
+// only through an active entry of .github/scan-exceptions.json: same ID, same
+// architecture, the package listed, before its date. Anything else fails it.
+test('release scan exceptions are narrow, dated and applied only where they match', (t) => {
+  const { execFileSync } = require('node:child_process');
+  const os = require('node:os');
+  const root = path.join(__dirname, '../..');
+  const exceptions = JSON.parse(fs.readFileSync(path.join(root, '.github/scan-exceptions.json'), 'utf8'));
+  assert.ok(Array.isArray(exceptions));
+  for (const e of exceptions) {
+    assert.match(e.id, /^(CVE|GHSA)-/, 'an exception names one advisory');
+    assert.ok(['amd64', 'arm64'].includes(e.arch), 'an exception names one architecture');
+    assert.ok(Array.isArray(e.packages) && e.packages.length > 0 && e.packages.every((p) => typeof p === 'string' && p));
+    assert.match(e.until, /^\d{4}-\d{2}-\d{2}$/, 'an exception ends on a date');
+    assert.ok(typeof e.reason === 'string' && e.reason.length > 40, 'an exception says why');
+  }
+  try { execFileSync('jq', ['--version']); } catch { t.skip('jq not installed'); return; }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scan-gate-'));
+  const vuln = (id, pkg, severity = 'HIGH', fixed = '2') => ({ VulnerabilityID: id, PkgName: pkg, InstalledVersion: '1', FixedVersion: fixed, Severity: severity });
+  const report = path.join(dir, 'report.json');
+  fs.writeFileSync(report, JSON.stringify({ Results: [{ Vulnerabilities: [
+    vuln('CVE-1', 'busybox'), vuln('CVE-1', 'ssl_client'), vuln('CVE-2', 'zlib', 'MEDIUM'), vuln('CVE-3', 'musl', 'CRITICAL', '')] }] }));
+  const gate = (arch, entries) => {
+    const file = path.join(dir, 'exceptions.json');
+    fs.writeFileSync(file, JSON.stringify(entries));
+    const out = execFileSync('jq', ['--arg', 'arch', arch, '--slurpfile', 'exceptions', file, '-f', path.join(root, 'scripts/scan-gate.jq'), report], { encoding: 'utf8' });
+    return JSON.parse(out).map((f) => f.package + ':' + f.accepted);
+  };
+  const entry = { id: 'CVE-1', arch: 'arm64', packages: ['busybox', 'ssl_client'], until: '2999-01-01' };
+  // MEDIUM and unfixed findings are not gated; both HIGH ones are, and accepted.
+  assert.deepEqual(gate('arm64', [entry]), ['busybox:true', 'ssl_client:true']);
+  assert.deepEqual(gate('amd64', [entry]), ['busybox:false', 'ssl_client:false'], 'another architecture');
+  assert.deepEqual(gate('arm64', [{ ...entry, packages: ['busybox'] }]), ['busybox:true', 'ssl_client:false'], 'a package not listed');
+  assert.deepEqual(gate('arm64', [{ ...entry, id: 'CVE-9' }]), ['busybox:false', 'ssl_client:false'], 'another advisory');
+  assert.deepEqual(gate('arm64', [{ ...entry, until: '2000-01-01' }]), ['busybox:false', 'ssl_client:false'], 'an expired entry');
+  assert.deepEqual(gate('arm64', []), ['busybox:false', 'ssl_client:false']);
+});

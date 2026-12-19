@@ -48,7 +48,10 @@ RUN apk upgrade --no-cache \
     && adduser -D -H -u 10001 parkrr \
     # Default backup directory, owned by the app user so a named volume mounted
     # here (docker-compose) inherits writable ownership for the non-root process.
-    && mkdir -p /backups && chown parkrr /backups
+    && mkdir -p /backups && chown parkrr /backups \
+    # Parkrr never downloads with busybox wget; without the applet a flaw in it
+    # (CVE-2026-124747) has no way in. scripts/check-alpine-fixes.sh keeps it out.
+    && rm -f /usr/bin/wget
 
 WORKDIR /app
 COPY --from=build /out/parkrr /app/parkrr

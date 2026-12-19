@@ -76,7 +76,12 @@ the new data and reconcile those transactions before any reversal.
 images as candidates under tags no host follows. One job per image and
 architecture scans the pushed digest and keeps its evidence for 30 days: the
 package report, the Alpine version checks and, for the app, the binary
-advisory report. It then signs the build provenance of the image and attests a
+advisory report. A fixable HIGH or CRITICAL finding stops the run, unless an
+entry in `.github/scan-exceptions.json` accepts exactly that advisory, package
+and architecture until its date; accepted findings are logged and kept with the
+evidence (`*-accepted.json`). Such an entry is a reviewed change with a reason
+and an end date, for a fix that is not published yet for one architecture; once
+the date passes the finding stops the run again. It then signs the build provenance of the image and attests a
 CycloneDX SBOM to each platform image. Tags move only after you approve the job
 *Promote the verified digests* in the `release` environment (Actions → the run →
 *Review deployments*). Until then `latest`, `main` and `db18-latest` stay on the

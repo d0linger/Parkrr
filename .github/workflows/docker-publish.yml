@@ -345,9 +345,16 @@ jobs:
           report="$out/$COMPONENT-$ARCH-packages.json"
           "$trivy" image --image-src remote --platform "linux/$ARCH" --scanners vuln \
             --list-all-pkgs --format json --output "$report" "$ref"
-          jq -e '[.Results[]?.Vulnerabilities[]? |
-            select((.FixedVersion // "") != "" and (.Severity == "HIGH" or .Severity == "CRITICAL"))] |
-            length == 0' "$report" >/dev/null || status=1
+          # A fixable HIGH or CRITICAL finding fails the gate unless an entry in
+          # .github/scan-exceptions.json names its ID, this architecture and the
+          # package, and its date has not passed. Accepted findings are logged
+          # and kept with the evidence; an expired entry fails the gate again.
+          accepted="$out/$COMPONENT-$ARCH-accepted.json"
+          jq --arg arch "$ARCH" --slurpfile exceptions .github/scan-exceptions.json \
+            -f scripts/scan-gate.jq "$report" > "$accepted"
+          jq -r '.[] | select(.accepted) | "accepted by .github/scan-exceptions.json: \(.id) \(.package) \(.installed) (fixed in \(.fixed))"' "$accepted"
+          jq -r '.[] | select(.accepted | not) | "::error::\(.id) \(.package) \(.installed), fixed in \(.fixed)"' "$accepted"
+          jq -e 'all(.accepted)' "$accepted" >/dev/null || status=1
           docker run --rm --interactive --platform "linux/$ARCH" --read-only --network none \
             --entrypoint /bin/sh "$ref" -s -- "$COMPONENT" < scripts/check-alpine-fixes.sh |
             tee "$out/$COMPONENT-$ARCH-version-checks.txt" || status=1
