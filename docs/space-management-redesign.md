@@ -896,4 +896,6 @@ The review rounds 6 to 13 patched the previous planner with client-side guards; 
 - **Pause-held spots are fixed.** The plan marks a spot an unended pause will return its vehicle to (`held`). Auto-arrange packs around it and never moves or removes it. A pause that frees its spot advances the spot's version.
 - The previous planner never saves a position it shows as invalid, whichever action triggers the write.
 
-Known limits (unchanged): unlinking a vehicle, vehicle edits other than dimensions, collection and the end of a pause do not advance a spot's version; occupant changes are guarded by naming the vehicle (`vehicle_id`) or an empty spot (`expect_empty`) instead.
+- Unlinking a vehicle from its spot ("freigeben") advances the spot's version; the plan shows draft holder details to editors only.
+
+Known limits: vehicle edits other than dimensions, collection and the end of a pause do not advance a spot's version; occupant changes are guarded by naming the vehicle (`vehicle_id`) or an empty spot (`expect_empty`) instead.

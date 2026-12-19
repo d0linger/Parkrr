@@ -756,6 +756,10 @@ export function mountHallView(page, ctx) {
     }
     async function handover(s) { await app.handoverForm(s.vehId, { person_id: s.personId }, { rerender: false }); refresh({ quiet: true }); }
     const comeBack = (s) => act(() => api.post('/vehicle-pauses/' + s.pauseId + '/return', {}), s.label + ' ist wieder da');
+    // Spots whose footprint is still owed: the dimensions saved, the spot write failed. Kept
+    // past the form, so closing and reopening it (or saving the same values again, which no
+    // longer moves the version) still finishes the footprint.
+    const owedFoot = new Set();
     async function dimForm(s) {
         const vf = [['length_m', 'Länge (m)', s.L], ['width_m', 'Breite (m)', s.W], ['height_m', 'Höhe (m)', s.H], ['weight_t', 'Gewicht (t)', s.t]];
         // The stand the form was opened on, which both writes name: the spot's version (moved on
@@ -765,7 +769,7 @@ export function mountHallView(page, ctx) {
         let ver = s.version;
         const rev = m.rev;
         // A footprint still to be written: the dimensions are saved, the spot was not adjusted.
-        let footOwed = false;
+        let footOwed = owedFoot.has(s.id);
         // Why a write failed, in German; a refusal reloads the plan first, so the sentence is true.
         const reason = async (err) => {
             if (!(err && err.status === 409)) return (err && err.message) || 'Das hat nicht geklappt';
@@ -784,7 +788,7 @@ export function mountHallView(page, ctx) {
                 // Only a save that changed length or width moves the spot on (spot_version). Height
                 // or weight alone leave the spot as it stands: no footprint write then, which would
                 // otherwise overwrite the spot's own size and centre it anew.
-                if (res && res.spot_version) { ver = res.spot_version; footOwed = true; }
+                if (res && res.spot_version) { ver = res.spot_version; footOwed = true; owedFoot.add(s.id); }
                 if (!footOwed || !(body.length_m && body.width_m)) return;
                 // The footprint follows length and width, about the same centre.
                 const c = centre(s), L = r2(body.length_m), W = r2(body.width_m);
@@ -795,7 +799,7 @@ export function mountHallView(page, ctx) {
                     if (!(err && err.status === 409)) await refresh({ quiet: true });
                     throw new Error('Nur teilweise gespeichert: die Maße ja, der Platz nicht. ' + why);
                 }
-                footOwed = false;
+                footOwed = false; owedFoot.delete(s.id);
             },
         });
         refresh({ quiet: true });

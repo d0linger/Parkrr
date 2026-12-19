@@ -12108,7 +12108,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             const baseObs = wallRects().concat(P.excl.filter((e) => !isZoneKind(e.kind))).concat(doorZones)
                 .concat(held.map((b) => ({ kind: 'held', x: b.x, y: b.y, w: b.w, h: b.h, rot: b.rot || 0 })));
             const gates = routeGates();
-            const routeObs = wallRects().concat(P.excl.filter((e) => EXCL[e.kind] && EXCL[e.kind].cat === 'wall')); // path can cross lanes, not walls/columns
+            // Ein gehaltener Platz bekommt sein Gefährt zurück: der Weg zur Fahrstraße führt nicht hindurch.
+            const routeObs = wallRects().concat(P.excl.filter((e) => EXCL[e.kind] && EXCL[e.kind].cat === 'wall')) // path can cross lanes, not walls/columns
+                .concat(held.map((b) => ({ x: b.x, y: b.y, w: b.w, h: b.h, rot: b.rot || 0 })));
             const driveways = P.excl.filter((e) => e.kind === 'lane').map((e) => ({ x: e.x, y: e.y, w: e.w, h: e.h, rot: e.rot || 0 })); // comb reference
             const bb = floorBB(), opts = { margin: pad, gap: pad, gates, routeObstacles: routeObs, allowBlocking: !!P.allowBlocking, driveways };
 
@@ -12124,6 +12126,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             // alles oder nichts, und jeden nur, solange er noch der ist, den der Planer kennt.
             // Der Plan hier ändert sich erst mit der Antwort.
             const moved = [], removed = [], placed = [];
+            // Die Lagen des Packens gelten im Rahmen von jetzt. „Passen“ kann den Ursprung
+            // verschieben, solange der Request wartet: dann rechnet jede Verwendung um den
+            // Versatz seitdem um (beim Senden wie bei der Antwort).
+            const ox0 = originX, oy0 = originY;
+            const since = () => ({ dx: originX - ox0, dy: originY - oy0 });
+            const now = (g) => { const d = since(); return { ...g, x: round2(g.x + d.dx), y: round2(g.y + d.dy) }; };
             for (const it of items) {
                 const pl = by.get(it.key), fits = !!(pl && pl.ok);
                 if (it.spot && fits) moved.push({ b: it.spot, x: pl.x, y: pl.y, rot: pl.rot });
@@ -12149,26 +12157,28 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             let vers = [], ans = {};
             try {
                 if (entries) ans = await write(() => {
-                    vers = moved.map((m) => [m.b._ver || 0, m.b.x, m.b.y, m.b.rot]);
+                    vers = moved.map((m) => [m.b._ver || 0, m.b.x, m.b.y, m.b.rot, originX, originY]);
                     return api.put('/halls/' + P.hallId + '/spots/geometry', { hall_rev: P.rev,
-                        spots: moved.map((m) => spotEntry({ ...m.b, x: m.x, y: m.y, rot: m.rot })),
+                        spots: moved.map((m) => spotEntry({ ...m.b, ...now({ x: m.x, y: m.y }), rot: m.rot })),
                         remove: removed.map((b) => ({ id: b._id, vehicle_id: b.vehId || undefined, expect_empty: b.vehId ? undefined : true, expect_version: b._version })),
-                        place: placed.map((q) => ({ vehicle_id: q.p.id, geometry: toServer(q.g) })) });
+                        place: placed.map((q) => ({ vehicle_id: q.p.id, geometry: toServer(now(q.g)) })) });
                 });
             } catch (err) { writeFailed(err, 'Anordnung speichern fehlgeschlagen'); return; }
             if (plannerLeft()) return;
             const versions = (ans && ans.versions) || {};
             moved.forEach((m, i) => {
-                const b = m.b, [ver, x, y, rot] = vers[i];
+                const b = m.b, [ver, x, y, rot, ox, oy] = vers[i];
                 if (versions[b._id]) b._version = versions[b._id];
                 // Während des Requests von Hand verschoben: diese Lage gilt und geht mit dem
                 // nächsten Speichern hinaus. Jede Änderung währenddessen bleibt zu speichern.
-                if (b.x === x && b.y === y && b.rot === rot) { b.x = m.x; b.y = m.y; b.rot = m.rot; b._invalid = false; }
+                // Verglichen wird im selben Rahmen: ein „Passen“ seitdem verschiebt alles.
+                const same = Math.abs(b.x - (x + originX - ox)) < 1e-6 && Math.abs(b.y - (y + originY - oy)) < 1e-6 && b.rot === rot;
+                if (same) { const g = now({ x: m.x, y: m.y }); b.x = g.x; b.y = g.y; b.rot = m.rot; b._invalid = false; }
                 if ((b._ver || 0) === ver) b._dirty = false;
             });
             P.spots = P.spots.filter((x) => !removed.includes(x));
             removed.forEach((b) => { if (b.vehId) P.palette.push(palOf(b)); if (P.sel === b._id) P.sel = null; });
-            ((ans && ans.placed) || []).forEach((r) => { const q = placed.find((x) => x.p.id === r.vehicle_id); if (q) addPlaced(q.p, r, q.g); });
+            ((ans && ans.placed) || []).forEach((r) => { const q = placed.find((x) => x.p.id === r.vehicle_id); if (q) addPlaced(q.p, r, now(q.g)); });
             markDirty(); pushUndo(); draw(); renderRail();
             const parts = [(moved.length + placed.length) + ' angeordnet'];
             const inQueue = removed.length + (pals.length - placed.length);

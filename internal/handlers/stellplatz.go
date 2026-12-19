@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/preining/parkrr/internal/auth"
 	"github.com/preining/parkrr/internal/models"
 )
 
@@ -378,14 +379,14 @@ type hallSaveAudit struct {
 }
 
 // spotShift is the origin shift of a layout save: every spot of the hall moves
-// by dx, dy metres.
+// by dx, dy meters.
 type spotShift struct {
 	DX float64 `json:"dx"`
 	DY float64 `json:"dy"`
 }
 
 // maxShiftMetres bounds an origin shift; the planner grows its canvas by a few
-// metres at a time.
+// meters at a time.
 const maxShiftMetres = 100000
 
 // maxLayoutSaveSpots bounds the "spots" of one layout save. It is not the
@@ -781,7 +782,9 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
 	}
-	if hasDraft {
+	// Who holds an open draft, since when and on which revision is the editors'
+	// business, as the draft itself is: other roles get the plan without it.
+	if hasDraft && mayEditLayout(r) {
 		info := hallDraftInfo{ByName: draftName}
 		if draftBy != nil {
 			info.ByID = *draftBy
@@ -1360,21 +1363,42 @@ func (h *Handler) UnassignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// RETURNING names which Gefährt was freed; "freed spot" alone loses that.
+	// The spot is locked before its vehicle, as every spot write does, and gets a
+	// new version: a spot without its own size takes the vehicle's, so freeing it
+	// changes its footprint, and a layout reviewed against it must notice.
 	var freed []int64
-	rows, err := h.Pool.Query(r.Context(),
-		`UPDATE vehicles SET spot_id=NULL, updated_at=now() WHERE spot_id=$1 RETURNING id`, spotID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not unassign vehicle")
-		return
-	}
-	for rows.Next() {
-		var vid int64
-		if rows.Scan(&vid) == nil {
+	err := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
+		freed = nil
+		var one int
+		if err := tx.QueryRow(r.Context(), `SELECT 1 FROM spots WHERE id=$1 FOR UPDATE`, spotID).Scan(&one); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		rows, err := tx.Query(r.Context(),
+			`UPDATE vehicles SET spot_id=NULL, updated_at=now() WHERE spot_id=$1 RETURNING id`, spotID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var vid int64
+			if err := rows.Scan(&vid); err != nil {
+				rows.Close()
+				return err
+			}
 			freed = append(freed, vid)
 		}
-	}
-	rows.Close()
-	if rows.Err() != nil {
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(freed) > 0 {
+			_, err = tx.Exec(r.Context(), `UPDATE spots SET updated_at=now() WHERE id=$1`, spotID)
+		}
+		return err
+	})
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not unassign vehicle")
 		return
 	}
@@ -1954,21 +1978,48 @@ func (h *Handler) applySpotBatchTx(ctx context.Context, tx pgx.Tx, r *http.Reque
 	return res, nil
 }
 
+// mayEditLayout reports whether the caller holds a role the draft endpoints
+// accept (admin or editor).
+func mayEditLayout(r *http.Request) bool {
+	u, ok := auth.UserFrom(r.Context())
+	return ok && u != nil && (u.IsAdmin || u.Role == models.RoleEditor)
+}
+
+// shiftableCoord is the SQL condition that a geometry key holds a position the
+// shift can move: a JSON number, or a string that spells a decimal number (the
+// planner reads both).
+func shiftableCoord(key string) string {
+	return `(jsonb_typeof(geometry->'` + key + `') = 'number' OR (jsonb_typeof(geometry->'` + key + `') = 'string' AND trim(geometry->>'` + key + `') ~ '^[-+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][-+]?[0-9]+)?$'))`
+}
+
 // shiftHallSpotsTx moves every spot of the hall by the shift: x and y of its
 // geometry (in decimal arithmetic, so 1.1 + 0.2 stays 1.3), and a new version,
 // because the spot stands elsewhere in the stored frame. A geometry without
-// numeric x and y keeps its value. locked holds every spot of the hall with the
+// x or y that is neither a JSON number nor a numeric string refuses the whole
+// shift: the spot would keep its place in the old frame. A numeric string is
+// stored as a number afterwards. locked holds every spot of the hall with the
 // version it had; res gets the new and the previous version of each.
 func (h *Handler) shiftHallSpotsTx(ctx context.Context, tx pgx.Tx, r *http.Request, hallID int64, shift spotShift, locked map[int64]lockedSpot, res *spotBatchResult) error {
 	res.prevVersions = make(map[string]time.Time, len(locked))
 	for id, s := range locked {
 		res.prevVersions[strconv.FormatInt(id, 10)] = s.Version
 	}
+	var stray *int64
+	if err := tx.QueryRow(ctx,
+		`SELECT min(id) FROM spots
+		  WHERE hall_id = $1
+		    AND NOT (`+shiftableCoord("x")+` AND `+shiftableCoord("y")+`)`, hallID).Scan(&stray); err != nil {
+		return err
+	}
+	if stray != nil {
+		c := changedConflict("a spot of this hall has no position the shift can move")
+		c.field, c.fieldID = "id", *stray
+		return c
+	}
 	rows, err := tx.Query(ctx,
-		`UPDATE spots SET geometry = CASE
-		        WHEN jsonb_typeof(geometry->'x') = 'number' AND jsonb_typeof(geometry->'y') = 'number'
-		        THEN geometry || jsonb_build_object('x', (geometry->>'x')::numeric + $1::numeric, 'y', (geometry->>'y')::numeric + $2::numeric)
-		        ELSE geometry END,
+		`UPDATE spots SET geometry = geometry || jsonb_build_object(
+		            'x', trim(geometry->>'x')::numeric + $1::numeric,
+		            'y', trim(geometry->>'y')::numeric + $2::numeric),
 		        updated_at = now()
 		  WHERE hall_id = $3
 		 RETURNING id, updated_at`, shift.DX, shift.DY, hallID)

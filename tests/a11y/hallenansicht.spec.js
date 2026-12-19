@@ -496,6 +496,31 @@ test('Maße: dimensions saved but the spot refused says the save was partial, re
   expect(w.puts).toHaveLength(2);
   expect(w.puts[1]).toMatchObject({ geometry: { w: 7, h: 2.2 }, expect_version: V1, hall_rev: 3 });
 });
+// Closed after the partial save and opened again: the same length no longer moves the spot's
+// version, yet the footprint is still owed and goes out.
+test('Maße: an owed footprint survives closing the form', async ({ page }) => {
+  const w = world();
+  let refuse = true;
+  const dlg = await openDims(page, w, {
+    dims: (route) => w.json(route, 200, w.dims.length === 1 ? { status: 'ok', spot_version: V1 } : { status: 'ok' }),
+    spotPut: (route) => (refuse ? w.json(route, 503, { error: 'Server nicht erreichbar' }) : w.json(route, 200, { id: 11, version: '2026-12-10T12:00:03Z' })),
+  });
+  await dlg.getByLabel('Länge (m)').fill('7');
+  await dlg.getByRole('button', { name: 'Speichern' }).click();
+  await expect(dlg.locator('.form-error')).toContainText('Nur teilweise gespeichert');
+  await page.keyboard.press('Escape');
+  await page.locator('#confirm-ok').click(); // „Eingaben verwerfen?“
+  await expect(page.locator('#modal')).toBeHidden();
+  refuse = false;
+  await page.locator('.hv-detail button', { hasText: /^Maße$/ }).click();
+  const again = page.locator('dialog[open]');
+  await again.getByLabel('Länge (m)').fill('7');
+  await again.getByRole('button', { name: 'Speichern' }).click();
+  await expect(again).toBeHidden();
+  expect(w.dims).toHaveLength(2);
+  expect(w.puts).toHaveLength(2);
+  expect(w.puts[1]).toMatchObject({ geometry: { w: 7, h: 2.2 } });
+});
 test('Maße: a footprint refused by the server names the conflict and the reload', async ({ page }) => {
   const w = world();
   const dlg = await openDims(page, w, { dims: (route) => w.json(route, 200, { status: 'ok', spot_version: V1 }), spotPut: (route) => w.json(route, 409, { error: 'the spot was changed in the meantime', code: 'changed' }) });

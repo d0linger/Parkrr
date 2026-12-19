@@ -11,6 +11,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/preining/parkrr/internal/auth"
+	"github.com/preining/parkrr/internal/models"
 )
 
 // Umbenennen fasst den Grundriss nicht an: der alte Weg schickte die Geometrie mit
@@ -377,11 +380,26 @@ func TestHallDraftLifecycle(t *testing.T) {
 	if w := call(h.GetHallDraft, http.MethodGet, ""); !strings.Contains(w.Body.String(), `"geometry":null`) {
 		t.Fatalf("draft after discard: %s", w.Body.String())
 	}
-	// Der Plan nennt den Halter eines Entwurfs und die Revision.
+	// Der Plan nennt Bearbeitern den Halter eines Entwurfs und die Revision; anderen
+	// Rollen nur den Plan.
 	_ = call(h.SaveHallDraft, http.MethodPut, `{"geometry":{"Wm":41},"base_rev":2}`)
-	w = callJSONRaw(h, h.GetHallPlan, http.MethodGet, "/api/halls/x/plan", id, "")
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"rev":2`) || !strings.Contains(w.Body.String(), `"base_rev":2`) {
-		t.Fatalf("plan: %d %s", w.Code, w.Body.String())
+	planAs := func(u *models.User) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "/api/halls/x/plan", nil)
+		r.SetPathValue("id", id)
+		r = r.WithContext(auth.ContextWithUser(r.Context(), u))
+		rec := httptest.NewRecorder()
+		h.GetHallPlan(rec, r)
+		return rec
+	}
+	for _, u := range []*models.User{{ID: 1, Role: models.RoleEditor}, {ID: 2, IsAdmin: true}} {
+		w = planAs(u)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"rev":2`) || !strings.Contains(w.Body.String(), `"base_rev":2`) {
+			t.Fatalf("plan for %+v: %d %s", u, w.Code, w.Body.String())
+		}
+	}
+	w = planAs(&models.User{ID: 3, Role: models.RoleHall})
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"rev":2`) || strings.Contains(w.Body.String(), `"base_rev"`) || strings.Contains(w.Body.String(), `"draft"`) {
+		t.Fatalf("plan for the hall role names the draft: %d %s", w.Code, w.Body.String())
 	}
 }
 

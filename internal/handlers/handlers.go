@@ -2,11 +2,13 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"math/big"
 	"mime"
 	"net/http"
 	"reflect"
@@ -377,6 +379,39 @@ func geometryAudit(prev, next []byte) (before, after string) {
 	return blobState(prev), "geändert (" + strconv.Itoa(len(next)) + " B)"
 }
 
+// exactNumbers replaces every json.Number in a decoded document by its exact
+// value in lowest terms, so equal numbers compare equal however they are spelled.
+func exactNumbers(v any) (any, bool) {
+	switch t := v.(type) {
+	case json.Number:
+		r, ok := new(big.Rat).SetString(string(t))
+		if !ok {
+			return nil, false
+		}
+		return "#" + r.RatString(), true
+	case map[string]any:
+		for k, e := range t {
+			n, ok := exactNumbers(e)
+			if !ok {
+				return nil, false
+			}
+			t[k] = n
+		}
+	case []any:
+		for i, e := range t {
+			n, ok := exactNumbers(e)
+			if !ok {
+				return nil, false
+			}
+			t[i] = n
+		}
+	case string:
+		// Kept apart from the numbers' "#…" form.
+		return "$" + t, true
+	}
+	return v, true
+}
+
 // sameJSONDocument reports whether two JSON texts hold the same value: objects
 // compare by key, numbers by value. Absent and null count as the same. A text
 // that does not decode compares by its bytes.
@@ -386,10 +421,18 @@ func sameJSONDocument(a, b []byte) bool {
 		if len(raw) == 0 {
 			return nil, true
 		}
-		if err := json.Unmarshal(raw, &v); err != nil {
+		// Numbers as written, then by their exact value: float64 would make
+		// 9007199254740992 and …993 the same, while 2 and 2.0 are.
+		d := json.NewDecoder(bytes.NewReader(raw))
+		d.UseNumber()
+		if err := d.Decode(&v); err != nil {
 			return nil, false
 		}
-		return v, true
+		if _, err := d.Token(); err != io.EOF {
+			return nil, false
+		}
+		v, ok := exactNumbers(v)
+		return v, ok
 	}
 	av, aok := decode(a)
 	bv, bok := decode(b)

@@ -53,12 +53,16 @@ func TestUpdateSpotChecksOccupant(t *testing.T) {
 	if spotX(t, h, taken) != 3 || spotX(t, h, free) != 12 {
 		t.Fatalf("after the current writes: x %v and %v", spotX(t, h, taken), spotX(t, h, free))
 	}
-	// Freeing the spot keeps its version: the occupant check still notices it.
+	// Freeing the spot gives it a new version (its footprint may have followed the
+	// vehicle); a writer on the old stand is refused either way.
 	v = planSpotVersion(t, h, hall, taken)
 	if c := callJSONRaw(h, h.UnassignSpotVehicle, http.MethodDelete, "/api/spots/x/vehicle", idStr(taken), "").Code; c != http.StatusOK {
 		t.Fatalf("unassign: %d", c)
 	}
-	refused("the occupant left, version unchanged", update(taken, "T", 5, `,"expect_version":"`+v+`","vehicle_id":`+idStr(vidA)), taken, 3)
+	if planSpotVersion(t, h, hall, taken) == v {
+		t.Fatal("unassign kept the spot's version")
+	}
+	refused("the occupant left", update(taken, "T", 5, `,"expect_version":"`+v+`","expect_empty":true`), taken, 3)
 }
 
 func TestBatchMoveChecksOccupant(t *testing.T) {
