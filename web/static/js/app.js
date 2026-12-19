@@ -12000,10 +12000,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 // gar nicht schreibt: er prüft jeden an seiner neuen Stelle gegen die neuen Stellen
                 // der anderen. Einzeln geschickt träfe der erste die alte Stelle des zweiten.
                 // Nie in Teilen: ein Teil träfe Plätze, die erst ein späterer Teil räumt. Mehr als
-                // der Server in einem Request nimmt (500), bleibt ungespeichert, mit Meldung.
+                // der Server in einem Request nimmt (500), bleibt ungespeichert, mit Meldung auch
+                // beim automatischen Speichern: ein Wiederholen hilft nicht (wie too_many_spots).
                 if (go.length > MAX_SPOT_BATCH) {
                     P.dirty = true; renderToolbar();
-                    if (!silent) toast(go.length + ' geänderte Plätze sind zu viele für ein Speichern (höchstens ' + MAX_SPOT_BATCH + '). Bitte neu laden und in kleineren Schritten ändern.', 'error');
+                    toast(go.length + ' geänderte Plätze sind zu viele für ein Speichern (höchstens ' + MAX_SPOT_BATCH + '). Bitte neu laden und in kleineren Schritten ändern.', 'error');
                     return false;
                 }
                 if (go.length === 1) await persistSpot(go[0]);
