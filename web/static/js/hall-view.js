@@ -727,9 +727,13 @@ export function mountHallView(page, ctx) {
     // Status and "ohne Abstand" write the whole spot, its position included. So the write names
     // what the panel shows: the spot's version, the layout revision and the vehicle on it. Moved,
     // reassigned or a new layout since, the server refuses and act() reloads the plan and says so.
+    // The new version goes with the fields this write stored, never alone: should the reload
+    // fail, the next write sends the spot as saved, not the old status under the new version
+    // (which the server would accept and so take the saved change back).
     const saveSpot = (s, patch) => act(async () => {
-        const res = await api.put('/spots/' + s.id, { label: s.spotLabel || s.label, geometry: spotGeom(s, patch), expect_version: s.version || undefined, hall_rev: m.rev, ...occupant(s) });
-        if (res && res.version) s.version = res.version;
+        const g = spotGeom(s, patch);
+        const res = await api.put('/spots/' + s.id, { label: s.spotLabel || s.label, geometry: g, expect_version: s.version || undefined, hall_rev: m.rev, ...occupant(s) });
+        if (res && res.version) Object.assign(s, { version: res.version, x: g.x, y: g.y, w: g.w, h: g.h, rot: g.rot, status: g.status, noBuf: !!g.noBuf });
         return res;
     });
     // Who stands on a spot as this view believes: the vehicle, or expressly nobody. A write that
@@ -754,21 +758,44 @@ export function mountHallView(page, ctx) {
     const comeBack = (s) => act(() => api.post('/vehicle-pauses/' + s.pauseId + '/return', {}), s.label + ' ist wieder da');
     async function dimForm(s) {
         const vf = [['length_m', 'Länge (m)', s.L], ['width_m', 'Breite (m)', s.W], ['height_m', 'Höhe (m)', s.H], ['weight_t', 'Gewicht (t)', s.t]];
+        // The stand the form was opened on, which both writes name: the spot's version (moved on
+        // by a dimensions save that changed its footprint) and the layout the new footprint is
+        // worked out against. Not m.rev at save time: a reload in between brings the newest
+        // layout, which this spot's position was never checked against.
+        let ver = s.version;
+        const rev = m.rev;
+        // A footprint still to be written: the dimensions are saved, the spot was not adjusted.
+        let footOwed = false;
+        // Why a write failed, in German; a refusal reloads the plan first, so the sentence is true.
+        const reason = async (err) => {
+            if (!(err && err.status === 409)) return (err && err.message) || 'Das hat nicht geklappt';
+            const fresh = await refresh({ quiet: true });
+            return (conflictText(err) || err.message || 'Inzwischen geändert') + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden');
+        };
         await app.formModal({
             title: 'Maße · ' + s.label, submitLabel: 'Speichern',
             fields: vf.map(([name, label, v]) => ({ name, label, type: 'number', step: '0.01', min: 0, value: v != null ? v : '' })),
+            // Failures throw: the form stays open with the message and the values entered.
             save: async (f) => {
                 const body = {}; vf.forEach(([n]) => { body[n] = f[n] === '' || f[n] == null ? null : Number(f[n]); });
-                // Both writes name the spot state the form was opened on: the dimensions
-                // save checks it and answers the spot's new version, the footprint write
-                // then names that one, so another session's move in between is refused.
-                const res = await act(() => api.put('/vehicles/' + s.vehId + '/dimensions', { ...body, expect_spot_version: s.version || undefined }));
-                if (!res) return;
+                let res;
+                try { res = await api.put('/vehicles/' + s.vehId + '/dimensions', { ...body, expect_spot_version: ver || undefined }); }
+                catch (err) { throw new Error(await reason(err)); }
+                // Only a save that changed length or width moves the spot on (spot_version). Height
+                // or weight alone leave the spot as it stands: no footprint write then, which would
+                // otherwise overwrite the spot's own size and centre it anew.
+                if (res && res.spot_version) { ver = res.spot_version; footOwed = true; }
+                if (!footOwed || !(body.length_m && body.width_m)) return;
                 // The footprint follows length and width, about the same centre.
-                if (body.length_m && body.width_m) {
-                    const c = centre(s);
-                    await act(() => api.put('/spots/' + s.id, { label: s.spotLabel || s.label, geometry: spotGeom(s, { x: r2(c.x - body.length_m / 2), y: r2(c.y - body.width_m / 2), w: body.length_m, h: body.width_m }), expect_version: res.spot_version || s.version || undefined, hall_rev: m.rev, ...occupant(s) }));
+                const c = centre(s), L = r2(body.length_m), W = r2(body.width_m);
+                try {
+                    await api.put('/spots/' + s.id, { label: s.spotLabel || s.label, geometry: spotGeom(s, { x: r2(c.x - L / 2), y: r2(c.y - W / 2), w: L, h: W }), expect_version: ver || undefined, hall_rev: rev, ...occupant(s) });
+                } catch (err) {
+                    const why = await reason(err);
+                    if (!(err && err.status === 409)) await refresh({ quiet: true });
+                    throw new Error('Nur teilweise gespeichert: die Maße ja, der Platz nicht. ' + why);
                 }
+                footOwed = false;
             },
         });
         refresh({ quiet: true });

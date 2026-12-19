@@ -446,12 +446,22 @@
         for (const t of targets) { const a = _aabb(t);
             const dx = Math.max(a.x - (fa.x + fa.w), fa.x - (a.x + a.w), 0), dy = Math.max(a.y - (fa.y + fa.h), fa.y - (a.y + a.h), 0);
             if (Math.hypot(dx, dy) > exitTol) continue;
-            // Touching or standing on the target: out. Across a gap, only if the strip between the two
-            // is free; a wall or another vehicle in it leaves the question to the stages below.
+            // Touching or standing on the target: out. Across a gap, only if the whole vehicle can cross
+            // it: the target spans the vehicle's full width across the gap, and the vehicle-wide strip
+            // between the two is free. A narrow clear fragment (an opening in a wall smaller than the
+            // vehicle) is no exit, and a corner-to-corner gap is never a straight crossing: those cases
+            // go to the stages below, which model the whole body.
             if (dx <= _EPS && dy <= _EPS) return true;
-            const gx0 = dx > _EPS ? Math.min(fa.x + fa.w, a.x + a.w) : Math.max(fa.x, a.x), gx1 = dx > _EPS ? Math.max(fa.x, a.x) : Math.min(fa.x + fa.w, a.x + a.w);
-            const gy0 = dy > _EPS ? Math.min(fa.y + fa.h, a.y + a.h) : Math.max(fa.y, a.y), gy1 = dy > _EPS ? Math.max(fa.y, a.y) : Math.min(fa.y + fa.h, a.y + a.h);
-            if (!hits({ x: gx0, y: gy0, w: gx1 - gx0, h: gy1 - gy0 })) return true;
+            if (dx > _EPS && dy > _EPS) continue;
+            if (dy > _EPS) {
+                if (a.x > fa.x + _EPS || a.x + a.w < fa.x + fa.w - _EPS) continue;
+                const gy0 = Math.min(fa.y + fa.h, a.y + a.h), gy1 = Math.max(fa.y, a.y);
+                if (!hits({ x: fa.x, y: gy0, w: fa.w, h: gy1 - gy0 })) return true;
+            } else {
+                if (a.y > fa.y + _EPS || a.y + a.h < fa.y + fa.h - _EPS) continue;
+                const gx0 = Math.min(fa.x + fa.w, a.x + a.w), gx1 = Math.max(fa.x, a.x);
+                if (!hits({ x: gx0, y: fa.y, w: gx1 - gx0, h: fa.h })) return true;
+            }
         }
         // Stage 2 — straight manoeuvring CORRIDOR to a target, across free (unoccupied) parking area.
         for (const t of targets) {

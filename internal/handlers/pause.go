@@ -267,6 +267,11 @@ func (h *Handler) createPauseTx(ctx context.Context, tx pgx.Tx, vehicleID int64,
 		if _, err := tx.Exec(ctx, `UPDATE vehicles SET spot_id = NULL, updated_at = now() WHERE id = $1`, vehicleID); err != nil {
 			return vehiclePause{}, err
 		}
+		// The spot loses its occupant, and with it the size it may have taken from
+		// the vehicle: a new version, as when the vehicle comes back.
+		if err := touchPauseSpot(ctx, tx, *spotID); err != nil {
+			return vehiclePause{}, err
+		}
 	}
 	return scanPause(tx.QueryRow(ctx,
 		`INSERT INTO vehicle_pauses (vehicle_id, start_date, until, hold_spot, prev_spot_id, note, source, created_by)
@@ -770,12 +775,12 @@ func (h *Handler) PausesDue(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// touchReturnedSpot advances the version of the spot a vehicle returned to from a
-// pause. A spot stored without its own size takes it from the vehicle on it, so
-// the return can change what the layout editor's review showed; apply
-// (spots_seen) and moves (expect_version) then notice it. The caller holds the
-// spot already (lockPauseSpot).
-func touchReturnedSpot(ctx context.Context, tx pgx.Tx, spotID int64) error {
+// touchPauseSpot advances the version of the spot a pause frees or a returning
+// vehicle takes again. A spot stored without its own size takes it from the
+// vehicle on it, so either change can alter what the layout editor's review
+// showed; apply (spots_seen) and moves (expect_version) then notice it. The
+// caller holds the spot already (lockPauseSpot).
+func touchPauseSpot(ctx context.Context, tx pgx.Tx, spotID int64) error {
 	_, err := tx.Exec(ctx, `UPDATE spots SET updated_at = now() WHERE id = $1`, spotID)
 	return err
 }
@@ -831,7 +836,7 @@ func relinkPausedVehicle(ctx context.Context, tx pgx.Tx, vehicleID, spotID int64
 	if err != nil || ct.RowsAffected() != 1 {
 		return false, err
 	}
-	return true, touchReturnedSpot(ctx, tx, spotID)
+	return true, touchPauseSpot(ctx, tx, spotID)
 }
 
 func sameSpotID(a, b *int64) bool {

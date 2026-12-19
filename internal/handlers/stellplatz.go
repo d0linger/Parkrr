@@ -279,9 +279,12 @@ func (h *Handler) CreateHall(w http.ResponseWriter, r *http.Request) {
 // still runs an older script) also writes the name, as before.
 //
 // A layout save may carry "spots": spots of the hall moved together with the
-// layout (the previous planner shifts its origin and with it every spot). They
-// are written in the same transaction with the checks of the batch's "spots"
-// entries; any refusal answers 409 with its code and nothing is saved.
+// layout. They are written in the same transaction with the checks of the
+// batch's "spots" entries; any refusal answers 409 with its code and nothing is
+// saved. It may also carry "shift": {dx, dy}, the previous planner moving its
+// origin. Then every spot of the hall moves by it in the same transaction, the
+// ones the client never saw included, so the floor and its spots stay in one
+// coordinate frame; the "spots" entries are in the new frame.
 func (h *Handler) UpdateHall(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
@@ -291,6 +294,7 @@ func (h *Handler) UpdateHall(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		hallRequest
 		Spots *[]spotBatchMove `json:"spots"`
+		Shift *spotShift       `json:"shift"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -312,8 +316,12 @@ func (h *Handler) UpdateHall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
 		return
 	}
-	if req.Spots != nil {
-		h.updateHallWithSpots(w, r, id, req.hallRequest, geom, *req.Spots)
+	if req.Spots != nil || req.Shift != nil {
+		var moves []spotBatchMove
+		if req.Spots != nil {
+			moves = *req.Spots
+		}
+		h.updateHallWithSpots(w, r, id, req.hallRequest, geom, moves, req.Shift)
 		return
 	}
 	// `prev` returns the pre-update values atomically with the write (see UpdateGarage).
@@ -352,9 +360,10 @@ func (h *Handler) UpdateHall(w http.ResponseWriter, r *http.Request) {
 	if req.Rev != nil {
 		prevName = newName
 	}
+	planBefore, planAfter := geometryAudit(prevGeom, geom)
 	changes := diffFields(
-		hallSaveAudit{Name: prevName, SortOrder: prevSort, FloorPlanOf: blobState(prevGeom)},
-		hallSaveAudit{Name: newName, SortOrder: req.SortOrder, FloorPlanOf: blobState(geom)})
+		hallSaveAudit{Name: prevName, SortOrder: prevSort, FloorPlanOf: planBefore},
+		hallSaveAudit{Name: newName, SortOrder: req.SortOrder, FloorPlanOf: planAfter})
 	h.auditChange(r, "update", "hall", id, "updated hall "+newName, changes)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "rev": newRev})
 }
@@ -368,24 +377,53 @@ type hallSaveAudit struct {
 	FloorPlanOf string `json:"floor_plan"`
 }
 
-// updateHallWithSpots is a layout save with "spots": the layout and the moved
-// spots in one transaction, so that a reload never shows the floor in one
+// spotShift is the origin shift of a layout save: every spot of the hall moves
+// by dx, dy metres.
+type spotShift struct {
+	DX float64 `json:"dx"`
+	DY float64 `json:"dy"`
+}
+
+// maxShiftMetres bounds an origin shift; the planner grows its canvas by a few
+// metres at a time.
+const maxShiftMetres = 100000
+
+// maxLayoutSaveSpots bounds the "spots" of one layout save. It is not the
+// auto-arrange cap (maxBatchSpots): an origin shift no longer lists the spots it
+// moves, so the entries are the spots edited since the last save, and a hall
+// would need thousands of them for this to apply.
+const maxLayoutSaveSpots = 5000
+
+// updateHallWithSpots is a layout save with "spots" and/or "shift": the layout
+// and the spots in one transaction, so that a reload never shows the floor in one
 // coordinate frame and its spots in another. Locks as the batch takes them: the
 // hall row (which every layout save, placement and move locks first), then the
-// spots, then their vehicles. The answer adds "versions", the new version of
-// every moved spot by id.
-func (h *Handler) updateHallWithSpots(w http.ResponseWriter, r *http.Request, id int64, req hallRequest, geom json.RawMessage, moves []spotBatchMove) {
+// spots (with a shift: all of the hall's), then their vehicles. The answer adds
+// "versions", the new version of every written spot by id; with a shift that is
+// every spot of the hall, and "prev_versions" holds the version each had before,
+// so the client adopts a new version only for a spot it knew in that state.
+func (h *Handler) updateHallWithSpots(w http.ResponseWriter, r *http.Request, id int64, req hallRequest, geom json.RawMessage, moves []spotBatchMove, shift *spotShift) {
 	// The spots were computed against the layout this save replaces; without its
 	// revision nothing says they still fit it.
 	if req.Rev == nil {
 		writeError(w, http.StatusBadRequest, "spots need rev")
 		return
 	}
-	batch, bad := parseSpotBatch(moves, nil, nil)
+	if shift != nil && (math.Abs(shift.DX) > maxShiftMetres || math.Abs(shift.DY) > maxShiftMetres) {
+		writeError(w, http.StatusBadRequest, "invalid shift")
+		return
+	}
+	if len(moves) > maxLayoutSaveSpots {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "too many spots in one layout save",
+			"code": "too_many_spots", "count": len(moves), "limit": maxLayoutSaveSpots})
+		return
+	}
+	batch, bad := parseSpotBatch(moves, nil, nil, maxLayoutSaveSpots)
 	if bad != nil {
 		bad.write(w)
 		return
 	}
+	batch.shift = shift
 	ctx := r.Context()
 	var newRev int
 	var res spotBatchResult
@@ -414,14 +452,19 @@ func (h *Handler) updateHallWithSpots(w http.ResponseWriter, r *http.Request, id
 		if res, err = h.applySpotBatchTx(ctx, tx, r, id, newRev, batch); err != nil {
 			return err
 		}
+		planBefore, planAfter := geometryAudit(prevGeom, geom)
 		return h.auditChangeTx(ctx, tx, r, "update", "hall", id, "updated hall "+name, diffFields(
-			hallSaveAudit{Name: name, SortOrder: prevSort, FloorPlanOf: blobState(prevGeom)},
-			hallSaveAudit{Name: name, SortOrder: req.SortOrder, FloorPlanOf: blobState(geom)}))
+			hallSaveAudit{Name: name, SortOrder: prevSort, FloorPlanOf: planBefore},
+			hallSaveAudit{Name: name, SortOrder: req.SortOrder, FloorPlanOf: planAfter}))
 	})
 	if writeSpotBatchError(w, r, err, "could not update hall") {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "rev": newRev, "versions": res.versions})
+	out := map[string]any{"status": "ok", "rev": newRev, "versions": res.versions}
+	if shift != nil {
+		out["prev_versions"] = res.prevVersions
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // hallSettingsPatch holds the hall settings the "Abstand" dialog of the
@@ -638,8 +681,8 @@ func (h *Handler) DeleteHall(w http.ResponseWriter, r *http.Request) {
 // --- Spots ---
 
 // spotsOfHall loads a hall's spots with the Gefährt (if any) currently on each.
-func (h *Handler) spotsOfHall(r *http.Request, hallID int64) ([]models.Spot, error) {
-	rows, err := h.Pool.Query(r.Context(),
+func spotsOfHall(ctx context.Context, q dbQuerier, hallID int64) ([]models.Spot, error) {
+	rows, err := q.Query(ctx,
 		`SELECT s.id, s.hall_id, s.label, s.geometry, s.created_at, s.updated_at,
 		        v.id,
 		        COALESCE(NULLIF(v.label,''), NULLIF(v.license_plate,''), cat.name, 'Gefährt'),
@@ -660,7 +703,10 @@ func (h *Handler) spotsOfHall(r *http.Request, hallID int64) ([]models.Spot, err
 		        -- "Abholung in N Tagen", die laufende Ruhezeit für "Wieder da". Keine Beträge.
 		        COALESCE(v.license_plate, ''), COALESCE(v.status, ''),
 		        to_char(v.start_date, 'YYYY-MM-DD'), to_char(v.end_date, 'YYYY-MM-DD'),
-		        (SELECT pz.id FROM vehicle_pauses pz WHERE pz.vehicle_id = v.id AND NOT pz.ended AND pz.start_date <= CURRENT_DATE ORDER BY pz.start_date DESC, pz.id DESC LIMIT 1)
+		        (SELECT pz.id FROM vehicle_pauses pz WHERE pz.vehicle_id = v.id AND NOT pz.ended AND pz.start_date <= CURRENT_DATE ORDER BY pz.start_date DESC, pz.id DESC LIMIT 1),
+		        -- Held: an unended pause will bring its vehicle back here. The server refuses to
+		        -- delete such a spot, so a planner keeps it fixed instead of planning its removal.
+		        EXISTS (SELECT 1 FROM vehicle_pauses pz WHERE pz.prev_spot_id = s.id AND NOT pz.ended)
 		   FROM spots s
 		   LEFT JOIN vehicles   v   ON v.spot_id = s.id
 		   LEFT JOIN categories cat ON cat.id = v.category_id
@@ -679,7 +725,7 @@ func (h *Handler) spotsOfHall(r *http.Request, hallID int64) ([]models.Spot, err
 		if err := rows.Scan(&s.ID, &s.HallID, &s.Label, &s.Geometry, &s.CreatedAt, &s.UpdatedAt,
 			&vehID, &vehLabel, &vehType, &personID, &personName,
 			&s.LengthM, &s.WidthM, &s.HeightM, &s.WeightT, &s.NeedsPower, &s.PlannerSymbol, &s.PhotoID, &s.Away,
-			&s.LicensePlate, &s.VehicleStatus, &s.StartDate, &s.EndDate, &s.PauseID); err != nil {
+			&s.LicensePlate, &s.VehicleStatus, &s.StartDate, &s.EndDate, &s.PauseID, &s.Held); err != nil {
 			return nil, err
 		}
 		if vehID != nil {
@@ -710,7 +756,17 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 	var draftBy *int64
 	var draftAt *time.Time
 	var draftBase *int
-	err := h.Pool.QueryRow(r.Context(),
+	// The hall and its spots from one snapshot: read one after the other, a layout
+	// save with an origin shift committing in between would hand out the floor in
+	// one coordinate frame and the spots in the other, with their versions.
+	ctx := r.Context()
+	tx, err := h.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	err = tx.QueryRow(ctx,
 		`SELECT h.id, h.garage_id, h.name, h.geometry, h.sort_order, h.created_at, h.updated_at, g.name,
 		        h.rev, h.draft_geometry IS NOT NULL, h.draft_by, h.draft_by_name, h.draft_at, h.draft_base_rev
 		   FROM halls h JOIN garages g ON g.id = h.garage_id
@@ -738,7 +794,7 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 		}
 		hl.Draft = info
 	}
-	spots, err := h.spotsOfHall(r, id)
+	spots, err := spotsOfHall(ctx, tx, id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
@@ -786,33 +842,30 @@ func (h *Handler) CreateSpot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	var q rowQuerier = h.Pool
-	var tx pgx.Tx
-	if req.HallRev != nil {
-		// With a layout revision the insert runs under the hall lock, so that no
-		// layout save slips in between the comparison and the write.
-		var err error
-		if tx, err = h.Pool.Begin(ctx); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not create spot")
-			return
-		}
-		defer func() { _ = tx.Rollback(ctx) }()
-		rev, found, err := lockHallPlacements(ctx, tx, hallID)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "could not create spot")
-			return
-		}
-		if !found {
-			writeError(w, http.StatusNotFound, "hall not found")
-			return
-		}
-		if layoutMoved(w, req.HallRev, rev) {
-			return
-		}
-		q = tx
+	// The insert runs under the hall lock: with a layout revision, so that no
+	// layout save slips in between the comparison and the write; and always, so
+	// that a layout save that shifts the origin (and with it every spot of the
+	// hall) sees this spot or runs after it, never next to it.
+	tx, err := h.Pool.Begin(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not create spot")
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rev, found, err := lockHallPlacements(ctx, tx, hallID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not create spot")
+		return
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "hall not found")
+		return
+	}
+	if layoutMoved(w, req.HallRev, rev) {
+		return
 	}
 	var s models.Spot
-	err := q.QueryRow(ctx,
+	err = tx.QueryRow(ctx,
 		`INSERT INTO spots (hall_id, label, geometry) VALUES ($1,$2,$3)
 		 RETURNING id, hall_id, label, geometry, created_at, updated_at`,
 		hallID, req.Label, geom,
@@ -829,11 +882,9 @@ func (h *Handler) CreateSpot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not create spot")
 		return
 	}
-	if tx != nil {
-		if err := tx.Commit(ctx); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not create spot")
-			return
-		}
+	if err := tx.Commit(ctx); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not create spot")
+		return
 	}
 	h.auditCreated(r, "spot", s.ID, "created spot "+s.Label,
 		map[string]any{"label": s.Label, "hall_id": s.HallID})
@@ -943,10 +994,11 @@ func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// Geometry is an opaque blob — record its state, not the payload (as for halls).
+	// Geometry is an opaque blob — record whether it changed, not the payload (as for halls).
+	geomBefore, geomAfter := geometryAudit(prevGeom, geom)
 	h.auditChange(r, "update", "spot", id, "updated spot "+req.Label, diffFields(
-		map[string]any{"label": prevLabel, "geometry": blobState(prevGeom)},
-		map[string]any{"label": req.Label, "geometry": blobState(geom)}))
+		map[string]any{"label": prevLabel, "geometry": geomBefore},
+		map[string]any{"label": req.Label, "geometry": geomAfter}))
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": version})
 }
 
@@ -1267,9 +1319,10 @@ func (h *Handler) AssignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// The entry UpdateSpot writes for the same edit.
+		geomBefore, geomAfter := geometryAudit(locked.Geometry, newGeom)
 		if err := h.auditChangeTx(ctx, tx, r, "update", "spot", spotID, "updated spot "+newLabel, diffFields(
-			map[string]any{"label": locked.Label, "geometry": blobState(locked.Geometry)},
-			map[string]any{"label": newLabel, "geometry": blobState(newGeom)})); err != nil {
+			map[string]any{"label": locked.Label, "geometry": geomBefore},
+			map[string]any{"label": newLabel, "geometry": geomAfter})); err != nil {
 			writeError(w, http.StatusInternalServerError, "could not assign vehicle")
 			return
 		}
@@ -1594,7 +1647,7 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "spots is empty")
 		return
 	}
-	batch, bad := parseSpotBatch(req.Spots, req.Remove, req.Place)
+	batch, bad := parseSpotBatch(req.Spots, req.Remove, req.Place, maxBatchSpots)
 	if bad != nil {
 		bad.write(w)
 		return
@@ -1670,21 +1723,23 @@ type spotBatchPlace struct {
 const maxBatchSpots = 500
 
 // spotBatch is a validated batch: what to remove, move and place, and the ids of
-// the spots and vehicles it locks.
+// the spots and vehicles it locks. shift (layout saves only) moves every spot of
+// the hall before the updates are written.
 type spotBatch struct {
 	removes    []spotBatchRemove
 	updates    []spotBatchMove
 	places     []spotBatchPlace
 	spotIDs    []int64
 	vehicleIDs []int64
+	shift      *spotShift
 }
 
 // parseSpotBatch checks the entries before anything is locked: a spot is either
 // removed or moved, once; a vehicle is placed once; geometries and labels are
-// what a single write would accept. The refusal is a 400.
-func parseSpotBatch(moves []spotBatchMove, removes []spotBatchRemove, places []spotBatchPlace) (spotBatch, *spotConflict) {
+// what a single write would accept; at most limit entries. The refusal is a 400.
+func parseSpotBatch(moves []spotBatchMove, removes []spotBatchRemove, places []spotBatchPlace, limit int) (spotBatch, *spotConflict) {
 	bad := func(msg string) *spotConflict { return &spotConflict{status: http.StatusBadRequest, msg: msg} }
-	if len(moves)+len(removes)+len(places) > maxBatchSpots {
+	if len(moves)+len(removes)+len(places) > limit {
 		return spotBatch{}, bad("too many spots in one batch")
 	}
 	b := spotBatch{
@@ -1748,26 +1803,34 @@ func parseSpotBatch(moves []spotBatchMove, removes []spotBatchRemove, places []s
 }
 
 // spotBatchResult is what a batch wrote: the placements and the new version of
-// every moved spot (by spot id as a string, the JSON object key).
+// every moved spot (by spot id as a string, the JSON object key). With a shift,
+// versions holds every spot of the hall and prevVersions the version each had
+// before the shift.
 type spotBatchResult struct {
-	placed   []placedVehicle
-	versions map[string]time.Time
+	placed       []placedVehicle
+	versions     map[string]time.Time
+	prevVersions map[string]time.Time
 }
 
 // applySpotBatchTx writes a batch in the caller's transaction. The caller holds
 // the hall lock (lockHallPlacements, or the layout save's row lock) and has
-// checked the layout revision; rev is that revision. It locks every spot named,
-// then every vehicle on them or to be placed, each in id order, and then runs
-// removes, moves and places in that order. A refusal is a *spotConflict naming
-// the entry; the caller rolls back.
+// checked the layout revision; rev is that revision. It locks every spot named
+// (with a shift: every spot of the hall), then every vehicle on the named spots
+// or to be placed, each in id order, and then runs removes, the checks of every
+// move, the shift, the moves and places in that order. The moves are checked
+// before the shift, against the versions the client saw. A refusal is a
+// *spotConflict naming the entry; the caller rolls back.
 func (h *Handler) applySpotBatchTx(ctx context.Context, tx pgx.Tx, r *http.Request, hallID int64, rev int, b spotBatch) (spotBatchResult, error) {
 	res := spotBatchResult{placed: make([]placedVehicle, 0, len(b.places)), versions: make(map[string]time.Time, len(b.updates))}
 	// Every spot named, in id order. hall_id: the batch moves and removes only
-	// spots of ITS hall; another hall's id counts as missing.
+	// spots of ITS hall; another hall's id counts as missing. A shift moves all of
+	// the hall's spots: all of them are locked, so none is written in between.
+	// Every insert of a spot takes the hall lock this transaction holds, so the
+	// set is complete until it commits.
 	locked := make(map[int64]lockedSpot, len(b.spotIDs))
 	rows, err := tx.Query(ctx,
-		`SELECT id, label, geometry, updated_at FROM spots WHERE id = ANY($1) AND hall_id=$2 ORDER BY id FOR UPDATE`,
-		b.spotIDs, hallID)
+		`SELECT id, label, geometry, updated_at FROM spots WHERE hall_id=$2 AND ($3 OR id = ANY($1)) ORDER BY id FOR UPDATE`,
+		b.spotIDs, hallID, b.shift != nil)
 	if err != nil {
 		return res, err
 	}
@@ -1842,6 +1905,13 @@ func (h *Handler) applySpotBatchTx(ctx context.Context, tx pgx.Tx, r *http.Reque
 		if !occupantMatches(u.VehicleID, u.ExpectEmpty, on) {
 			return res, changedConflict("another vehicle stands on the spot by now").naming("id", u.ID)
 		}
+	}
+	if b.shift != nil {
+		if err := h.shiftHallSpotsTx(ctx, tx, r, hallID, *b.shift, locked, &res); err != nil {
+			return res, err
+		}
+	}
+	for _, u := range b.updates {
 		var v time.Time
 		if err := tx.QueryRow(ctx,
 			`UPDATE spots SET geometry=$1, updated_at=now() WHERE id=$2 AND hall_id=$3 RETURNING updated_at`,
@@ -1882,6 +1952,48 @@ func (h *Handler) applySpotBatchTx(ctx context.Context, tx pgx.Tx, r *http.Reque
 		res.placed = append(res.placed, pv)
 	}
 	return res, nil
+}
+
+// shiftHallSpotsTx moves every spot of the hall by the shift: x and y of its
+// geometry (in decimal arithmetic, so 1.1 + 0.2 stays 1.3), and a new version,
+// because the spot stands elsewhere in the stored frame. A geometry without
+// numeric x and y keeps its value. locked holds every spot of the hall with the
+// version it had; res gets the new and the previous version of each.
+func (h *Handler) shiftHallSpotsTx(ctx context.Context, tx pgx.Tx, r *http.Request, hallID int64, shift spotShift, locked map[int64]lockedSpot, res *spotBatchResult) error {
+	res.prevVersions = make(map[string]time.Time, len(locked))
+	for id, s := range locked {
+		res.prevVersions[strconv.FormatInt(id, 10)] = s.Version
+	}
+	rows, err := tx.Query(ctx,
+		`UPDATE spots SET geometry = CASE
+		        WHEN jsonb_typeof(geometry->'x') = 'number' AND jsonb_typeof(geometry->'y') = 'number'
+		        THEN geometry || jsonb_build_object('x', (geometry->>'x')::numeric + $1::numeric, 'y', (geometry->>'y')::numeric + $2::numeric)
+		        ELSE geometry END,
+		        updated_at = now()
+		  WHERE hall_id = $3
+		 RETURNING id, updated_at`, shift.DX, shift.DY, hallID)
+	if err != nil {
+		return err
+	}
+	n := 0
+	for rows.Next() {
+		var id int64
+		var v time.Time
+		if err := rows.Scan(&id, &v); err != nil {
+			rows.Close()
+			return err
+		}
+		res.versions[strconv.FormatInt(id, 10)] = v
+		n++
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	// One entry for the whole shift, as for an arrangement: one act of the user.
+	return h.auditChangeTx(ctx, tx, r, "update", "hall", hallID,
+		fmt.Sprintf("Ursprung verschoben: %d Stellplätze um %g | %g m", n, shift.DX, shift.DY),
+		auditSnapshot(map[string]any{"dx": shift.DX, "dy": shift.DY, "count": n}))
 }
 
 // writeSpotBatchError answers a failed batch transaction and reports whether

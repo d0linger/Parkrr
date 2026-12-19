@@ -210,9 +210,9 @@ for (const inFlight of [false, true]) {
 // hängt daran nicht: der Grundriss geht dann gar nicht mit. Ist er aber geändert und der
 // Server lehnt ihn ab, hält das Speichern an, bis neu geladen wird.
 const VEH = '.gp-block.veh';
-async function openWithSaves(page, wallNodes, layoutStatus, hold, { rev, spotAnswer, layoutAnswer, more = {} } = {}) {
+async function openWithSaves(page, wallNodes, layoutStatus, hold, { rev, spotAnswer, layoutAnswer, more = {}, spots = [spot(1, 2, 2)], prev = {} } = {}) {
   const saves = { layout: [], spot: [] };
-  const data = plan({ geometry: { walls: { ...walls, nodes: wallNodes } }, spots: [spot(1, 2, 2)] });
+  const data = plan({ geometry: { walls: { ...walls, nodes: wallNodes } }, spots });
   await open(page, {
     '/halls/1/plan': rev == null ? data : { ...data, hall: { ...data.hall, rev } },
     '/halls/1': async route => {
@@ -221,9 +221,14 @@ async function openWithSaves(page, wallNodes, layoutStatus, hold, { rev, spotAns
       saves.layout.push(sent);
       if (hold) await hold;
       if (layoutAnswer) return layoutAnswer(sent)(route);
-      // Wie der Server: die neue Revision und den neuen Stand jedes mitgeschickten Platzes.
-      return layoutStatus === 409 ? json({ error: 'layout changed', rev: 7 }, 409)(route)
-        : json({ rev: (rev || 0) + saves.layout.length, versions: Object.fromEntries((sent.spots || []).map(s => [s.id, 'L' + s.id + '-' + saves.layout.length])) })(route);
+      if (layoutStatus === 409) return json({ error: 'layout changed', rev: 7 }, 409)(route);
+      // Wie der Server: die neue Revision und den neuen Stand jedes mitgeschickten Platzes;
+      // mit shift den neuen Stand JEDES Platzes der Halle und den, den er vorher hatte
+      // (prev: ein Platz, den eine andere Sitzung inzwischen geändert hat).
+      const n = saves.layout.length, ids = sent.shift ? spots.map(s => s.id) : (sent.spots || []).map(s => s.id);
+      const answer = { rev: (rev || 0) + n, versions: Object.fromEntries(ids.map(id => [id, 'L' + id + '-' + n])) };
+      if (sent.shift) answer.prev_versions = Object.fromEntries(spots.map(s => [s.id, prev[s.id] || s.updated_at]));
+      return json(answer)(route);
     },
     '/spots/1': async route => { saves.spot.push(bodyOf(route)); return (spotAnswer ? await spotAnswer(saves.spot.length) : json({ ok: true }))(route); }, ...more });
   await settle(page, VEH);
@@ -317,22 +322,75 @@ test('Planer: der Platz trägt die Revision des Grundrisses und seinen Stand mit
   expect(saves.layout).toEqual([]);
 });
 
-// Das Einpassen beim Öffnen verschiebt den Ursprung: Grundriss und Plätze stehen damit in
-// einem neuen Rahmen. Beide gehen in EINEM Request hinaus (spots), damit der Server sie
-// zusammen schreibt oder gar nicht; danach tragen Platz und Grundriss die neuen Stände.
-test('Planer: ein verschobener Grundriss nimmt seine Plätze im selben Request mit', async ({ page }) => {
-  const saves = await openWithSaves(page, walls.nodes.map(n => ({ x: n.x + 0.2, y: n.y + 0.2 })), 200, null, { rev: 4 });
+// Das Einpassen beim Öffnen verschiebt den Ursprung (diese Wände um 0,5 | 0,5 m): Grundriss
+// und Plätze stehen damit in einem neuen Rahmen. Die Verschiebung geht mit dem Grundriss als
+// shift hinaus, der Server verschiebt damit jeden Platz der Halle. Als Eintrag (spots, im
+// neuen Rahmen) geht nur der Platz mit, der aus anderem Grund geändert ist; danach tragen
+// Platz und Grundriss die neuen Stände.
+const shiftedWalls = walls.nodes.map(n => ({ x: n.x + 0.2, y: n.y + 0.2 }));
+test('Planer: ein verschobener Ursprung geht als shift mit, nur der geänderte Platz als Eintrag', async ({ page }) => {
+  const saves = await openWithSaves(page, shiftedWalls, 200, null, { rev: 4 });
   await dragVehicle(page, 90);
   await expect.poll(() => saves.layout.length).toBe(1);
   expect(saves.layout[0].rev).toBe(4);
-  expect(saves.layout[0].spots, 'der Platz im neuen Rahmen, mit Stand und Gefährt').toEqual([
-    { id: 1, geometry: expect.objectContaining({ w: 6, h: 2.4 }), expect_version: 'v1', vehicle_id: 1 }]);
+  expect(saves.layout[0].shift, 'die Verschiebung des Ursprungs').toEqual({ dx: 0.5, dy: 0.5 });
+  expect(saves.layout[0].spots, 'der gezogene Platz im neuen Rahmen, mit Stand und Gefährt').toEqual([
+    { id: 1, geometry: expect.objectContaining({ y: 2.5, w: 6, h: 2.4 }), expect_version: 'v1', vehicle_id: 1 }]);
   await expect(page.locator('.gp button', { hasText: '✓ Gespeichert' })).toBeVisible();
   expect(saves.spot, 'kein eigener PUT für den Platz').toEqual([]);
-  // Die nächste Änderung am Platz trägt die Revision und den Stand aus der Antwort.
+  // Die nächste Änderung am Platz trägt die Revision und den Stand aus der Antwort, und sie
+  // steht im Rahmen, den der Server jetzt hat.
   await dragVehicle(page, -60);
   await expect.poll(() => saves.spot.length).toBe(1);
-  expect(saves.spot[0]).toMatchObject({ hall_rev: 5, expect_version: 'L1-1', vehicle_id: 1 });
+  expect(saves.spot[0]).toMatchObject({ hall_rev: 5, expect_version: 'L1-1', vehicle_id: 1, geometry: expect.objectContaining({ y: 2.5 }) });
+  expect(saves.layout.length, 'die Verschiebung geht nur einmal hinaus').toBe(1);
+});
+
+// Ein Platz, den nur die Verschiebung bewegt hat, geht nicht als Eintrag hinaus. Seinen neuen
+// Stand übernimmt er aus der Antwort nur, wenn er vorher auf dem Stand war, den der Planer
+// kennt; hat eine andere Sitzung ihn inzwischen geändert, bleibt der alte, und sein nächster
+// Schreibzugriff nennt ihn (der Server lehnt ihn dann ab).
+for (const [name, prev2, want] of [['übernimmt ein nur verschobener Platz den neuen Stand', 'v2', 'L2-1'],
+  ['behält ein inzwischen anderswo geänderter Platz seinen Stand', 'v2-anderswo', 'v2']]) {
+  test('Planer: nach der Verschiebung des Ursprungs ' + name, async ({ page }) => {
+    const put2 = [];
+    const saves = await openWithSaves(page, shiftedWalls, 200, null, { rev: 4, spots: [spot(1, 2, 2), spot(2, 2, 5.5)], prev: { 2: prev2 },
+      more: { '/spots/2': route => { put2.push(bodyOf(route)); return json({ ok: true, version: 'v2-neu' })(route); } } });
+    await dragVehicle(page, 90);
+    await expect.poll(() => saves.layout.length).toBe(1);
+    expect(saves.layout[0].shift).toEqual({ dx: 0.5, dy: 0.5 });
+    expect(saves.layout[0].spots.map(s => s.id), 'Platz 2 hat nur die Verschiebung bewegt').toEqual([1]);
+    await expect(page.locator('.gp button', { hasText: '✓ Gespeichert' })).toBeVisible();
+    await page.locator('.gp-block.veh[data-id="2"]').click();
+    await page.locator('.gp button', { hasText: 'Pufferzone:' }).click();
+    await expect.poll(() => put2.length).toBe(1);
+    expect(put2[0]).toMatchObject({ hall_rev: 5, expect_version: want, geometry: expect.objectContaining({ x: 2.5, y: 6 }) });
+  });
+}
+
+// Bevor das Speichern des Grundrisses die Verschiebung hinausgetragen hat, steht der Server
+// noch im alten Rahmen: ein Platz, der vorher hinausgeht, nennt seine Lage dort. Sonst
+// verschöbe ihn der shift danach ein zweites Mal.
+test('Planer: ein Platz vor dem Speichern der Verschiebung geht im Rahmen des Servers hinaus', async ({ page }) => {
+  const saves = await openWithSaves(page, shiftedWalls, 200, null, { rev: 4 });
+  await page.locator(VEH).evaluate(n => n.scrollIntoView({ block: 'center', inline: 'center' }));
+  await page.locator(VEH).click();
+  await page.locator('.gp button', { hasText: 'Pufferzone:' }).click();
+  await expect.poll(() => saves.spot.length).toBe(1);
+  expect(saves.layout, 'der Grundriss ist noch nicht gespeichert').toEqual([]);
+  expect(saves.spot[0].geometry, 'die Lage, wie der Server sie hat').toMatchObject({ x: 2, y: 2 });
+});
+
+// Mehr Einträge, als ein Speichern des Grundrisses annimmt: der Planer sagt, was zu tun ist,
+// statt den Bauplan zu verdächtigen, und versucht es nicht endlos wieder.
+test('Planer: zu viele Plätze für ein Speichern des Grundrisses sagt der Planer klar', async ({ page }) => {
+  const saves = await openWithSaves(page, shiftedWalls, 200, null,
+    { rev: 4, layoutAnswer: () => json({ error: 'too many spots in one layout save', code: 'too_many_spots', count: 5001, limit: 5000 }, 400) });
+  await dragVehicle(page, 90);
+  await expect.poll(() => saves.layout.length).toBe(1);
+  await expect(page.locator('#toast')).toContainText('Zu viele geänderte Plätze für ein Speichern (5001, höchstens 5000)');
+  await page.waitForTimeout(2500); // deutlich länger als die Entprellung (0,8 s)
+  expect(saves.layout.length, 'kein erneuter Versuch').toBe(1);
 });
 
 test('Planer: lehnt der Server einen mitgeschickten Platz ab, gilt auch der Grundriss nicht und das Speichern hält an', async ({ page }) => {
@@ -429,20 +487,24 @@ async function removeFirst(page) {
 const placements = (into) => route => { into.push(bodyOf(route)); return json({ id: 50, label: 'Demo #1', hall_id: 1, version: 'v50' }, 201)(route); };
 
 test('Planer: Rückgängig nach „Entfernen“ trifft dieselbe Stelle, auch wenn „Passen“ den Ursprung verschoben hat', async ({ page }) => {
-  const posted = [], deleted = [];
+  const posted = [], deleted = [], layout = [];
   await open(page, {
     '/halls/1/plan': plan({ spots: [spot(1, 1, 1), spot(2, 2, 4)] }),
+    '/halls/1': route => { if (route.request().method() === 'PUT') layout.push(bodyOf(route)); return json({ rev: 1 })(route); },
     '/spots/1': route => { deleted.push(route.request().method() + ' ' + new URL(route.request().url()).search); return json({ ok: true })(route); },
     '/halls/1/placements': placements(posted) });
   await removeFirst(page);
   // Gelöscht wird nur, solange auf dem Platz noch steht, was der Planer zeigt.
   expect(deleted).toEqual(['DELETE ?expect_version=v1&vehicle_id=1']);
   // Ohne Wände richtet sich „Passen“ nach dem verbliebenen Gefährt (2 | 4) und rückt es
-  // auf 0,4 m an den Rand: alles wandert um −1,6 | −3,6, auch die gemerkte Stelle.
+  // auf 0,4 m an den Rand: alles wandert um −1,6 | −3,6, auch die gemerkte Stelle. Solange
+  // der Grundriss diese Verschiebung nicht gespeichert hat, steht der Server im alten Rahmen:
+  // dort ist die Stelle weiter 1 | 1.
   await page.locator('[title^="Einpassen"]').first().click();
   await page.locator('#toast').getByRole('button', { name: 'Rückgängig' }).click();
   await expect.poll(() => posted.length).toBe(1);
-  expect([posted[0].geometry.x, posted[0].geometry.y]).toEqual([-0.6, -2.6]);
+  expect(layout, 'die Verschiebung ist noch nicht gespeichert').toEqual([]);
+  expect([posted[0].geometry.x, posted[0].geometry.y]).toEqual([1, 1]);
 });
 
 test('Planer: Rückgängig legt ein Gefährt ohne Puffer wieder dicht neben das andere', async ({ page }) => {
@@ -549,6 +611,20 @@ test('Planer: Auto-Anordnen schickt Entfernen und Verschieben in einem Request u
   await expect.poll(() => (bodies['PUT /spots/3'] || []).map(b => b.expect_version)).toEqual(['v3-neu']);
 });
 
+// Ein Platz, auf den eine laufende Ruhezeit ihr Gefährt zurückbringt, ist für die Anordnung
+// fest: der Server nimmt ihn nicht heraus. Er geht weder als Entfernen noch als Verschieben
+// hinaus, auch wenn er (wie hier, 20 m lang) sonst keinen Platz fände.
+test('Planer: Auto-Anordnen lässt einen von einer Ruhezeit gehaltenen Platz stehen', async ({ page }) => {
+  const heldSpot = { ...spot(1, 0, 0, { w: 20 }), vehicle_id: null, vehicle_label: null, person_id: null, held: true };
+  const { calls, bodies } = await openArrange(page, () => json({ updated: 1, removed: 1, placed: [], versions: { 3: 'v3-neu' } }),
+    { spots: [spot(3, 1, 6), heldSpot, spot(2, 0, 3, { w: 20 })] });
+  await expect(page.locator('#toast')).toContainText('angeordnet');
+  expect(calls).toEqual([BATCH]);
+  const sent = bodies[BATCH][0];
+  expect(sent.remove.map(r => r.id), 'nur der nicht gehaltene zu lange Platz').toEqual([2]);
+  expect(sent.spots.map(r => r.id)).toEqual([3]);
+});
+
 test('Planer: Auto-Anordnen legt „Nicht platzierte“ im selben Request an, ohne Label', async ({ page }) => {
   const { calls, bodies } = await openArrange(page, route => {
     const sent = bodyOf(route);
@@ -578,6 +654,31 @@ for (const [name, answer, message] of [['einen geänderten Platz', changed, CHAN
     await saveByHand(page, message, () => calls.length);
   });
 }
+
+// „Pufferzone“ an einem ungültig stehenden Gefährt (hier: es steht in einem anderen) schreibt
+// den Platz nicht: dieselbe Regel wie beim automatischen Speichern. Der Platz bleibt zu
+// speichern, ohne Meldung.
+test('Planer: „Pufferzone“ an einem ungültig stehenden Gefährt schickt nichts, der Platz bleibt zu speichern', async ({ page }) => {
+  const calls = [];
+  const note = route => { calls.push([route.request().method() + ' ' + new URL(route.request().url()).pathname.slice(4), bodyOf(route)]); return json({ ok: true })(route); };
+  await open(page, { '/halls/1/plan': plan({ spots: [spot(1, 1, 1), spot(2, 3, 1)] }), '/spots/1': note, '/spots/2': note });
+  await settle(page, VEH);
+  await toggleBuffer(page, 2);
+  await expect(page.locator('.gp button', { hasText: 'Pufferzone:' })).toContainText('Pufferzone: aus');
+  await page.waitForTimeout(1500); // länger als die Entprellung (0,8 s)
+  expect(calls, 'kein Schreibzugriff auf einen ungültigen Platz').toEqual([]);
+  await expect(page.locator('#toast')).not.toContainText('fehlgeschlagen');
+  // Geprüft wird, wenn der Request an der Reihe ist: steht das Gefährt wieder gültig (das andere
+  // ist weg), geht derselbe Schalter hinaus.
+  await page.keyboard.press('Escape');
+  await page.locator('.gp-block.veh[data-id="1"]').click({ position: { x: 6, y: 6 } }); // links, wo das andere nicht darüber liegt
+  await page.getByRole('button', { name: 'Entfernen', exact: true }).click();
+  await expect.poll(() => calls.map(c => c[0])).toEqual(['DELETE /spots/1']);
+  await page.keyboard.press('Escape');
+  await toggleBuffer(page, 2);
+  await expect.poll(() => calls.map(c => c[0])).toEqual(['DELETE /spots/1', 'PUT /spots/2']);
+  expect(calls[1][1]).toMatchObject({ geometry: { x: 3, y: 1 }, expect_version: 'v2', vehicle_id: 2 });
+});
 
 // Ein Server- oder Netzfehler ist keine Ablehnung: der Plan bleibt, und das Speichern läuft
 // weiter.

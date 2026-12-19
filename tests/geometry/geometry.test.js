@@ -342,6 +342,23 @@ test('hasExitPath 1-step — a wall in the gap to the driveway is no exit, a cle
     assert.equal(PG.hasExitPath(car, [{ x: 8, y: 0, w: 0.3, h: 6, rot: 0 }, { x: 0, y: 3.9, w: 10, h: 0.3, rot: 0 }], [side], bounds, o), false);
 });
 
+// The gap shortcut needs room for the whole vehicle, not only where vehicle and target overlap.
+test('hasExitPath 1-step — a clear sliver of the gap narrower than the vehicle is no exit', () => {
+    const bounds = { minX: 0, minY: 0, maxX: 10, maxY: 6 };
+    const car = { x: 4, y: 1.9, w: 4, h: 2, rot: 0 }; // ends at y3.9, 0.4 m before the lane
+    const lane = { x: 7.8, y: 4.3, w: 2.2, h: 1.7, rot: 0 }; // only 0.2 m of it lies under the car
+    const walls = [{ x: 0, y: 4, w: 7.8, h: 0.3, rot: 0 }, { x: 8.2, y: 4, w: 1.8, h: 0.3, rot: 0 }]; // 0.4 m opening
+    assert.equal(PG.hasExitPath(car, walls, [lane], bounds, { exitTol: 0.5 }), false, 'the 2 m car does not pass the 0.4 m opening');
+    // The same opening, but the lane spans the car and the opening is wider than the car: out.
+    const wide = { x: 0, y: 4.3, w: 10, h: 1.7, rot: 0 };
+    assert.equal(PG.hasExitPath(car, [{ x: 0, y: 4, w: 3.9, h: 0.3, rot: 0 }, { x: 8.1, y: 4, w: 1.9, h: 0.3, rot: 0 }], [wide], bounds, { exitTol: 0.5 }), true);
+    // Sideways: a lane right of the car, a wall with a 0.4 m opening between them.
+    const tall = { x: 1, y: 1, w: 2, h: 4, rot: 0 }; // ends at x3, 0.4 m before the lane
+    const side = { x: 3.4, y: 4.6, w: 2, h: 1.4, rot: 0 };
+    const post = [{ x: 3.1, y: 0, w: 0.3, h: 4.6, rot: 0 }, { x: 3.1, y: 5, w: 0.3, h: 1, rot: 0 }];
+    assert.equal(PG.hasExitPath(tall, post, [side], bounds, { exitTol: 0.5 }), false, 'sideways the same rule');
+});
+
 test('hasExitPath 1-step — touching or standing on the driveway needs no gap check', () => {
     const bounds = { minX: 0, minY: 0, maxX: 10, maxY: 6 };
     const lane = { x: 0, y: 4, w: 10, h: 2, rot: 0 };

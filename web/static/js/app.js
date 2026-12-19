@@ -9995,7 +9995,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             spots: (data.spots || []).map((s) => { const g = asObj(s.geometry); return {
                 _id: s.id, kind: 'veh', label: s.vehicle_label || s.label, spotLabel: s.label, type: s.vehicle_type || '', vehId: s.vehicle_id || null,
                 personId: s.person_id || null, personName: s.person_name || '',
-                L: s.length_m, W: s.width_m, H: s.height_m, t: s.weight_t, needsPower: !!s.needs_power, away: !!s.away,
+                L: s.length_m, W: s.width_m, H: s.height_m, t: s.weight_t, needsPower: !!s.needs_power, away: !!s.away, held: !!s.held,
                 plannerSymbol: s.planner_symbol || null, photoUrl: s.photo_id ? '/api/photos/' + s.photo_id : null,
                 x: num(g.x, 1), y: num(g.y, 1), w: num(g.w, s.length_m || catFoot(s.vehicle_type)[0]), h: num(g.h, s.width_m || catFoot(s.vehicle_type)[1]), rot: num(g.rot, 0), status: g.status || 'busy', noBuf: !!g.noBuf, _dirty: false,
                 // Stand des Platzes am Server: jeder Schreibzugriff nennt ihn (expect_version).
@@ -10116,6 +10116,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         // Summe aller Ursprungsverschiebungen (shiftWorld, refit). Wer sich eine Lage merkt,
         // die nicht mehr in P.spots steht (Rückgängig nach „Entfernen“), rechnet sie damit um.
         let originX = 0, originY = 0;
+        // Wie weit davon der Server schon verschoben ist. Den Rest (pendingShift) schickt das
+        // Speichern des Grundrisses als shift mit: der Server verschiebt damit ALLE Plätze der
+        // Halle, auch die, die dieser Planer nicht kennt. Bis dahin steht der Server im alten
+        // Rahmen, und jeder andere Schreibzugriff rechnet seine Lage dorthin zurück (toServer).
+        let savedOX = 0, savedOY = 0;
+        const round6 = (v) => Math.round(v * 1e6) / 1e6;
+        const pendingShift = () => ({ dx: round6(originX - savedOX), dy: round6(originY - savedOY) });
         // FE4 — multi-select of the CURRENT subsystem's objects only: zones in the Garagenmanager
         // (plan), vehicles in the Stellplatzsystem (manage) — mirroring interactive(b). selSet holds
         // their ids; a marquee drag on empty floor fills it; group move/delete act on it.
@@ -10293,7 +10300,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         }
         // After a free floor edit, re-home the polygon into [0,Wm]×[0,Hm]: shift any
         // negative coords to origin and grow Wm/Hm to fit, so enlarging an edge works.
-        function refit() { let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity; P.floor.forEach(([x, y]) => { minX = Math.min(minX, x); minY = Math.min(minY, y); maxX = Math.max(maxX, x); maxY = Math.max(maxY, y); }); const dx = minX < 0 ? -minX : 0, dy = minY < 0 ? -minY : 0; if (dx || dy) { originX += dx; originY += dy; P.floor = P.floor.map(([x, y]) => [x + dx, y + dy]); P.excl.forEach((e) => { e.x += dx; e.y += dy; }); P.spots.forEach((s) => { s.x += dx; s.y += dy; dirtySpot(s); }); maxX += dx; maxY += dy; } P.Wm = Math.max(6, Math.ceil(maxX - 1e-6)); P.Hm = Math.max(5, Math.ceil(maxY - 1e-6)); clampAll(); }
+        function refit() { let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity; P.floor.forEach(([x, y]) => { minX = Math.min(minX, x); minY = Math.min(minY, y); maxX = Math.max(maxX, x); maxY = Math.max(maxY, y); }); const dx = minX < 0 ? -minX : 0, dy = minY < 0 ? -minY : 0; if (dx || dy) { originX += dx; originY += dy; P.floor = P.floor.map(([x, y]) => [x + dx, y + dy]); P.excl.forEach((e) => { e.x += dx; e.y += dy; }); P.spots.forEach((s) => { s.x += dx; s.y += dy; }); maxX += dx; maxY += dy; } P.Wm = Math.max(6, Math.ceil(maxX - 1e-6)); P.Hm = Math.max(5, Math.ceil(maxY - 1e-6)); clampAll(); }
 
         // ---- undo/redo (index-based history over hall geometry + placement
         // geometry, not existence). The current state always lives at hist[hpos];
@@ -11217,7 +11224,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             originX += dx; originY += dy;
             P.walls.nodes.forEach((n) => { n.x = round2(n.x + dx); n.y = round2(n.y + dy); });
             P.excl.forEach((e) => { e.x += dx; e.y += dy; });
-            P.spots.forEach((s) => { s.x += dx; s.y += dy; dirtySpot(s); });
+            P.spots.forEach((s) => { s.x += dx; s.y += dy; });
             P.floor = P.floor.map(([x, y]) => [round2(x + dx), round2(y + dy)]);
             if (P.plan) { P.plan.x += dx; P.plan.y += dy; }
             // A drag in progress remembers where it started (for resize/rotate and for the
@@ -11802,11 +11809,21 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         // Ein Platz, wie er JETZT ist, mit dem Stand, auf dem er beruht. Erst gebaut, wenn der
         // Request an der Reihe ist: wartete er hinter einem anderen (etwa der Anordnung), trägt
         // er dessen Ergebnis und Stand, nicht eine alte Lage mit neuem Stand.
-        const spotEntry = (b) => ({ id: b._id, geometry: geomOf(b), expect_version: b._version, ...occupantOf(b) });
+        // Die Lage im Rahmen des Servers: ohne die Verschiebung des Ursprungs, die er noch nicht
+        // hat. Nur das Speichern des Grundrisses schickt Plätze im neuen Rahmen (mit shift).
+        const NO_SHIFT = { dx: 0, dy: 0 };
+        const toServer = (g, s = pendingShift()) => (s.dx || s.dy ? { ...g, x: round2(g.x - s.dx), y: round2(g.y - s.dy) } : g);
+        const spotEntry = (b, s) => ({ id: b._id, geometry: toServer(geomOf(b), s), expect_version: b._version, ...occupantOf(b) });
         function persistSpot(b) {
             let ver = 0;
             return write(() => {
                 ver = b._ver || 0;
+                // Dieselbe Regel wie beim automatischen Speichern, geprüft, wenn der Request an
+                // der Reihe ist: eine ungültige Lage (Fahrstraße, Kollision, außerhalb) geht nicht
+                // hinaus, auch nicht über „Pufferzone“. Der Platz bleibt zu speichern (SKIPPED:
+                // ohne Meldung) und geht mit, sobald er wieder gültig steht.
+                if (!validVeh(b, b._id)) { b._invalid = true; throw SKIPPED; }
+                b._invalid = false;
                 // Persist the SPOT's own unique label (hall-unique, uq_spots_hall_label), NOT
                 // the vehicle display label.
                 const { id, ...entry } = spotEntry(b);
@@ -11881,33 +11898,42 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 // nur Gefährte. Bisher scheiterte sein Speichern hier mit 403, bevor ein Platz
                 // geschrieben war. Die Plätze danach tragen die Revision aus seiner Antwort.
                 // Die zu speichernden Plätze gehen im selben Request mit (spots): der Server
-                // schreibt Grundriss und Plätze zusammen oder nichts davon. Sonst stünde nach
-                // einem abgelehnten Platz der verschobene Grundriss (Ursprung, „Passen“) über
-                // Plätzen im alten Rahmen. Gebaut erst, wenn der Request an der Reihe ist.
+                // schreibt Grundriss und Plätze zusammen oder nichts davon. Eine Verschiebung des
+                // Ursprungs (Einpassen, „Passen“, wachsende Zeichenfläche) geht als shift mit:
+                // der Server verschiebt damit alle Plätze der Halle, auch die, die eine andere
+                // Sitzung inzwischen angelegt hat; die Plätze hier stehen im neuen Rahmen.
+                // Gebaut erst, wenn der Request an der Reihe ist.
                 if (canManage()) {
                     let sent = null;
                     const saved = await write(() => {
-                        const geometry = currentGeometry(), key = layoutKey(geometry);
-                        if (key === layoutSaved) return null;
+                        const geometry = currentGeometry(), key = layoutKey(geometry), shift = pendingShift();
+                        const moved = !!(shift.dx || shift.dy);
+                        if (key === layoutSaved && !moved) return null;
                         sent = { geometry, key, spots: [] };
                         for (const b of P.spots) {
                             if (!b._dirty) continue;
                             if (!validVeh(b, b._id)) { b._invalid = true; continue; }
                             b._invalid = false;
-                            sent.spots.push({ b, ver: b._ver || 0, entry: spotEntry(b) });
+                            sent.spots.push({ b, ver: b._ver || 0, entry: spotEntry(b, NO_SHIFT) });
                         }
                         const body = { name: P.hallName, geometry, rev: P.rev };
+                        if (moved) body.shift = shift;
                         if (sent.spots.length) body.spots = sent.spots.map((s) => s.entry);
-                        return api.put('/halls/' + P.hallId, body);
+                        // Der Server hat die Verschiebung, bevor der nächste Request gebaut wird.
+                        return api.put('/halls/' + P.hallId, body).then((res) => { savedOX += shift.dx; savedOY += shift.dy; return res; });
                     }, { afterLeave: true, layout: true });
                     if (sent) {
                         if (saved && typeof saved.rev === 'number') P.rev = saved.rev;
                         P.storedPark = sent.geometry.park;
                         layoutSaved = sent.key; wrote = true;
-                        // Als gespeichert gilt ein Platz erst mit seinem neuen Stand aus der
-                        // Antwort; ohne ihn (ein Server, der spots nicht kennt) geht er gleich
-                        // unten einzeln hinaus.
-                        const versions = (saved && saved.versions) || {};
+                        // Nach einer Verschiebung hat jeder Platz der Halle einen neuen Stand. Ein
+                        // Platz übernimmt ihn nur, wenn er vorher auf dem Stand war, den der Planer
+                        // kennt; hat ihn eine andere Sitzung geändert, bleibt der alte, und sein
+                        // nächster Schreibzugriff wird abgelehnt statt über die Änderung zu schreiben.
+                        const versions = (saved && saved.versions) || {}, prev = (saved && saved.prev_versions) || {};
+                        P.spots.forEach((b) => { if (versions[b._id] && prev[b._id] && prev[b._id] === b._version) b._version = versions[b._id]; });
+                        // Als gespeichert gilt ein mitgeschickter Platz erst mit seinem neuen Stand
+                        // aus der Antwort; ohne ihn geht er gleich unten einzeln hinaus.
                         sent.spots.forEach(({ b, ver }) => { if (!versions[b._id]) return; b._version = versions[b._id]; if ((b._ver || 0) === ver) b._dirty = false; });
                     }
                 }
@@ -11938,6 +11964,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 // A 400 means the geometry is rejected as-is (almost always: too large — a
                 // heavy Bauplan underlay). Retrying can't help, so surface it even on the
                 // silent auto-save path and DON'T reschedule an endless failing loop.
+                if (err.status === 400 && err.data && err.data.code === 'too_many_spots') { toast('Zu viele geänderte Plätze für ein Speichern (' + err.data.count + ', höchstens ' + err.data.limit + '). Nicht gespeichert – bitte neu laden und die Plätze in kleineren Schritten ändern.', 'error'); return false; }
                 if (err.status === 400) { toast('Grundriss zu groß zum Speichern — Bauplan verkleinern/entfernen', 'error'); return false; }
                 if (!silent) toast(err.message || 'Speichern fehlgeschlagen', 'error');
                 // Server-/Netzfehler: exponentiell länger warten (0,8 s … 60 s).
@@ -12057,7 +12084,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         async function runAutoArrange(padding, scope) {
             const pad = (typeof padding === 'number') ? padding : (P.buffer ? P.bufferM : 0); // allowZeroMargin: 0 ⇒ flush (ignore a stray event arg)
             const includeUnassigned = scope === 'INCLUDE_UNASSIGNED';
-            const spots = P.spots.slice(), pals = includeUnassigned ? P.palette.slice() : [];
+            // Ein Platz, auf den eine laufende Ruhezeit ihr Gefährt zurückbringt, bleibt, wo er ist:
+            // der Server nimmt ihn nicht heraus, also plant ihn die Anordnung weder um noch weg,
+            // sondern packt um ihn herum.
+            const held = P.spots.filter((b) => b.held);
+            const spots = P.spots.filter((b) => !b.held), pals = includeUnassigned ? P.palette.slice() : [];
             if (!spots.length && !pals.length) { toast(includeUnassigned ? 'Keine Gefährte zum Anordnen' : 'Keine platzierten Gefährte zum Anordnen', 'warn'); return; }
             const hasGate = P.excl.some((e) => e.kind === 'lane' || e.kind === 'exit') || P.walls.edges.some((e) => (e.ops || []).some((o) => o.kind === 'gate' || o.kind === 'door'));
             const routeNote = P.allowBlocking ? ' · Zuparken erlaubt' : (hasGate ? ' · mit Auspark-Pfad' : '');
@@ -12074,7 +12105,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 const xs = sw.map((p) => p[0]), ys = sw.map((p) => p[1]); // swing quad → AABB block for the packer
                 doorZones.push({ kind: 'doorswing', x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys), rot: 0 });
             }));
-            const baseObs = wallRects().concat(P.excl.filter((e) => !isZoneKind(e.kind))).concat(doorZones);
+            const baseObs = wallRects().concat(P.excl.filter((e) => !isZoneKind(e.kind))).concat(doorZones)
+                .concat(held.map((b) => ({ kind: 'held', x: b.x, y: b.y, w: b.w, h: b.h, rot: b.rot || 0 })));
             const gates = routeGates();
             const routeObs = wallRects().concat(P.excl.filter((e) => EXCL[e.kind] && EXCL[e.kind].cat === 'wall')); // path can cross lanes, not walls/columns
             const driveways = P.excl.filter((e) => e.kind === 'lane').map((e) => ({ x: e.x, y: e.y, w: e.w, h: e.h, rot: e.rot || 0 })); // comb reference
@@ -12102,7 +12134,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             // gegen die gerundete Endlage der anderen (PG.serverOverlap, dieselbe Regel). Was
             // dort nicht besteht, bleibt in „Nicht platziert“, statt die ganze Anordnung am
             // Server scheitern zu lassen.
-            const finals = moved.map((m) => geomOf({ ...m.b, x: m.x, y: m.y, rot: m.rot }));
+            const finals = moved.map((m) => geomOf({ ...m.b, x: m.x, y: m.y, rot: m.rot })).concat(held.map((b) => geomOf(b)));
             for (let i = 0; i < placed.length; i++) {
                 if (finals.some((f) => PG.serverOverlap(placed[i].g, f))) { placed.splice(i, 1); i--; continue; }
                 finals.push(placed[i].g);
@@ -12121,7 +12153,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                     return api.put('/halls/' + P.hallId + '/spots/geometry', { hall_rev: P.rev,
                         spots: moved.map((m) => spotEntry({ ...m.b, x: m.x, y: m.y, rot: m.rot })),
                         remove: removed.map((b) => ({ id: b._id, vehicle_id: b.vehId || undefined, expect_empty: b.vehId ? undefined : true, expect_version: b._version })),
-                        place: placed.map((q) => ({ vehicle_id: q.p.id, geometry: q.g })) });
+                        place: placed.map((q) => ({ vehicle_id: q.p.id, geometry: toServer(q.g) })) });
                 });
             } catch (err) { writeFailed(err, 'Anordnung speichern fehlgeschlagen'); return; }
             if (plannerLeft()) return;
@@ -12879,7 +12911,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         // als die 2 cm beim Ziehen) gegen jeden anderen Platz (selfId: der Platz, der belegt
         // wird). Liefert, ob das Platzieren hinausgehen darf; sonst hat es die Meldung gegeben.
         async function readyToPlace(g, selfId) {
-            // Auch Plätze, die nur „Passen“ verschoben hat (ohne P.dirty), gehen vorher hinaus.
+            // Auch geänderte Plätze ohne P.dirty gehen vorher hinaus.
             const unsaved = () => P.spots.some((b) => b._dirty && validVeh(b, b._id));
             while (saveRun) await saveRun;
             if ((P.dirty || unsaved()) && !halted) await doSaveGeom(true);
@@ -12897,7 +12929,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             if (!(await readyToPlace(g, null))) return false;
             try {
                 // Anlegen und Verknüpfen in einem Request; das Label wählt der Server.
-                const r = await write(() => api.post('/halls/' + P.hallId + '/placements', { vehicle_id: p.id, geometry: g, hall_rev: P.rev }));
+                const r = await write(() => api.post('/halls/' + P.hallId + '/placements', { vehicle_id: p.id, geometry: toServer(g), hall_rev: P.rev }));
                 const nb = addPlaced(p, r, g);
                 P.sel = nb._id;
                 if ((nb.H != null && nb.H > P.tor) || (nb.t != null && nb.t > P.load)) toast('⚠ ' + p.label + ' platziert · Höhe/Gewicht', 'warn'); else toast('✓ ' + p.label + ' platziert', 'ok');
@@ -12984,7 +13016,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             try {
                 // Zuschnitt und Verknüpfen in einem Request, nur auf dem Stand, den der Planer
                 // kennt: der Server schreibt beides oder nichts.
-                const link = await write(() => api.put('/spots/' + sp._id + '/vehicle', { vehicle_id: p.id, geometry, label: sp.spotLabel || sp.label, hall_rev: P.rev, expect_version: sp._version, expect_empty: true }));
+                const link = await write(() => api.put('/spots/' + sp._id + '/vehicle', { vehicle_id: p.id, geometry: toServer(geometry), label: sp.spotLabel || sp.label, hall_rev: P.rev, expect_version: sp._version, expect_empty: true }));
                 Object.assign(sp, { x: geometry.x, y: geometry.y, w: geometry.w, h: geometry.h, rot: geometry.rot, status: 'busy',
                     label: p.label, type: p.type || '', vehId: p.id, personId: p.person_id || null, personName: p.person_name || '',
                     L: p.length_m, W: p.width_m, H: p.height_m, t: p.weight_t, needsPower: !!p.needs_power, _dirty: false });

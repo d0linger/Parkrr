@@ -899,6 +899,8 @@ type Spot struct {
 	StartDate     *string `json:"start_date,omitempty"`
 	EndDate       *string `json:"end_date,omitempty"`
 	PauseID       *int64  `json:"pause_id,omitempty"`
+	// Held: an unended pause names this spot as the place its vehicle returns to.
+	Held bool `json:"held,omitempty"`
 }
 
 func maxTime(a, b time.Time) time.Time {

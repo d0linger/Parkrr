@@ -892,4 +892,8 @@ The review rounds 6 to 13 patched the previous planner with client-side guards; 
 - **One overlap rule.** Before sending, the previous planner checks placements with the server's rule (1 cm tolerance); a shared table of test cases (`tests/fixtures/overlap-cases.json`) is checked in Go and in the browser code. A placement is sent only after the pending position saves have succeeded. Auto-arrange with more than 500 changes is not sent; the message points to a smaller scope.
 - The new hall view's status, spacing and dimension changes name the spot version, layout revision and occupant as well.
 
+- **Moving the origin is one server operation.** When the previous planner widens the canvas to the left or top, the layout save carries the shift; the server moves every spot of the hall with it in the same transaction (also spots another session added meanwhile). Writes sent before that save use the server's coordinates.
+- **Pause-held spots are fixed.** The plan marks a spot an unended pause will return its vehicle to (`held`). Auto-arrange packs around it and never moves or removes it. A pause that frees its spot advances the spot's version.
+- The previous planner never saves a position it shows as invalid, whichever action triggers the write.
+
 Known limits (unchanged): unlinking a vehicle, vehicle edits other than dimensions, collection and the end of a pause do not advance a spot's version; occupant changes are guarded by naming the vehicle (`vehicle_id`) or an empty spot (`expect_empty`) instead.

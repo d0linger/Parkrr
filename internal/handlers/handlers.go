@@ -360,6 +360,45 @@ func blobState(b []byte) string {
 	return "gesetzt (" + strconv.Itoa(len(b)) + " B)"
 }
 
+// geometryAudit gives the trail's before and after for a geometry blob (a floor
+// plan, a spot's geometry). Whether it changed is decided on the decoded
+// documents, not on their size or spelling: JSONB stores keys in its own order and
+// without spaces, a request sends them as it likes, and {"w":3} becomes {"w":2}
+// without a byte more or less. Unchanged, both values are the same and diffFields
+// leaves the field out; changed, the after side says so, still without the payload.
+func geometryAudit(prev, next []byte) (before, after string) {
+	if sameJSONDocument(prev, next) {
+		s := blobState(next)
+		return s, s
+	}
+	if len(next) == 0 {
+		return blobState(prev), blobState(next)
+	}
+	return blobState(prev), "geändert (" + strconv.Itoa(len(next)) + " B)"
+}
+
+// sameJSONDocument reports whether two JSON texts hold the same value: objects
+// compare by key, numbers by value. Absent and null count as the same. A text
+// that does not decode compares by its bytes.
+func sameJSONDocument(a, b []byte) bool {
+	decode := func(raw []byte) (any, bool) {
+		var v any
+		if len(raw) == 0 {
+			return nil, true
+		}
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil, false
+		}
+		return v, true
+	}
+	av, aok := decode(a)
+	bv, bok := decode(b)
+	if !aok || !bok {
+		return string(a) == string(b)
+	}
+	return reflect.DeepEqual(av, bv)
+}
+
 // auditSnapshot renders values as {field: {old: null, new: v}} — "this is what it
 // became", with no claim about what it was before.
 //
