@@ -322,7 +322,7 @@ func TestSpotEditAndLinkCheckedForOverlap(t *testing.T) {
 // A coordinate stored as a string that spells a number is read as that number,
 // as the planners draw it: the overlap check does not put it at the default.
 func TestJsNumReadsNumericText(t *testing.T) {
-	for raw, want := range map[string]float64{`10`: 10, `"10"`: 10, `" 2.5 "`: 2.5, `"+.5"`: 0.5, `"1e1"`: 10, `null`: 0, `"x"`: -1, `"0x10"`: -1, `""`: -1, `[1]`: -1, ``: -1} {
+	for raw, want := range map[string]float64{`10`: 10, `"10"`: 10, `" 2.5 "`: 2.5, `"+.5"`: 0.5, `"1e1"`: 10, `null`: 0, `"x"`: -1, `"0x10"`: -1, `"\ufeff10"`: -1, `"\u008510"`: -1, `"\t10"`: -1, `""`: -1, `[1]`: -1, ``: -1} {
 		if got := jsNum([]byte(raw), -1); got != want {
 			t.Errorf("jsNum(%s) = %v, want %v", raw, got, want)
 		}

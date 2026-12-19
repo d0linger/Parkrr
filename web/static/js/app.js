@@ -9997,7 +9997,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 personId: s.person_id || null, personName: s.person_name || '',
                 L: s.length_m, W: s.width_m, H: s.height_m, t: s.weight_t, needsPower: !!s.needs_power, away: !!s.away, held: !!s.held,
                 plannerSymbol: s.planner_symbol || null, photoUrl: s.photo_id ? '/api/photos/' + s.photo_id : null,
-                x: num(g.x, 1), y: num(g.y, 1), w: num(g.w, s.length_m || catFoot(s.vehicle_type)[0]), h: num(g.h, s.width_m || catFoot(s.vehicle_type)[1]), rot: num(g.rot, 0), status: g.status || 'busy', noBuf: !!g.noBuf, _dirty: false,
+                x: PG.coordNum(g.x, 1), y: PG.coordNum(g.y, 1), w: PG.coordNum(g.w, s.length_m || catFoot(s.vehicle_type)[0]), h: PG.coordNum(g.h, s.width_m || catFoot(s.vehicle_type)[1]), rot: PG.coordNum(g.rot, 0), status: g.status || 'busy', noBuf: !!g.noBuf, _dirty: false,
                 // Stand des Platzes am Server: jeder Schreibzugriff nennt ihn (expect_version).
                 _version: s.updated_at || undefined }; }),
             palette, plannerIcons,
@@ -11803,8 +11803,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         // tolerance while dragging) and clear of every other spot by the server's own rule (1 cm,
         // PG.serverOverlap). The server checks moved spots against the hall as it stands; a
         // position between the two rules would be refused and stop saving, so it stays to save.
-        // Both sides as the server stores them (geomOf: rounded, rotation in whole degrees).
-        const savable = (b) => validVeh(b, b._id) && !P.spots.some((o) => o !== b && o._id !== b._id && PG.serverOverlap(geomOf(b), geomOf(o)));
+        // Both sides as the server will hold them: the spot written as it goes out (geomOf:
+        // rounded, rotation in whole degrees), another one written too (dirty) likewise, a
+        // clean one as stored (the server keeps geometry verbatim; after a save, adoptSent
+        // makes the local copy exactly what was sent).
+        const asStored = (o) => (o._dirty ? geomOf(o) : o);
+        const savable = (b) => validVeh(b, b._id) && !P.spots.some((o) => o !== b && o._id !== b._id && PG.serverOverlap(geomOf(b), asStored(o)));
+        // Nach einem gelungenen Schreibzugriff, der seither unverändert ist: der Platz nimmt
+        // genau die Werte an, die hinausgingen (gerundet), damit er wieder dem Server gleicht.
+        const adoptSent = (b) => { const g = geomOf(b); b.x = g.x; b.y = g.y; b.w = g.w; b.h = g.h; b.rot = g.rot; };
         const geomOf = (b) => ({ x: round2(b.x), y: round2(b.y), w: round2(b.w), h: round2(b.h), rot: Math.round(b.rot || 0), status: b.status, noBuf: b.noBuf || undefined });
         // Bedingungen eines Löschens: derselbe Stand, dasselbe Gefährt (oder keins).
         const spotCond = (b) => '?' + (b._version ? 'expect_version=' + encodeURIComponent(b._version) + '&' : '') + (b.vehId ? 'vehicle_id=' + encodeURIComponent(b.vehId) : 'expect_empty=1');
@@ -11838,7 +11845,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 // Nur zurücksetzen, wenn seit dem Schnappschuss keine neuere Änderung kam:
                 // sonst löschte ein spät fertiger PUT die Markierung einer Bewegung, die
                 // währenddessen passierte, und der Planer meldete "Gespeichert" (WEB-03).
-                .then((res) => { if (res && res.version) b._version = res.version; if ((b._ver || 0) === ver) b._dirty = false; }, (err) => {
+                .then((res) => { if (res && res.version) b._version = res.version; if ((b._ver || 0) === ver) { b._dirty = false; adoptSent(b); } }, (err) => {
                     b._dirty = true; P.dirty = true; renderToolbar();
                     if (err === SKIPPED || refused(err)) return;
                     spotErr = err; toast(err.message || 'Speichern fehlgeschlagen', 'error');
@@ -11855,7 +11862,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             }, { afterLeave: true })
                 .then((res) => {
                     const versions = (res && res.versions) || {};
-                    sent.forEach(({ b, ver }) => { if (versions[b._id]) b._version = versions[b._id]; if ((b._ver || 0) === ver) b._dirty = false; });
+                    sent.forEach(({ b, ver }) => { if (versions[b._id]) b._version = versions[b._id]; if ((b._ver || 0) === ver) { b._dirty = false; adoptSent(b); } });
                 }, (err) => {
                     list.forEach((b) => { b._dirty = true; }); P.dirty = true; renderToolbar();
                     if (err === SKIPPED || refused(err)) return;
@@ -11878,14 +11885,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 if (!(sp && sp._version)) return api.put('/vehicles/' + vehId + '/dimensions', body);
                 const req = { ...body, expect_spot_version: sp._version };
                 const cand = size && { ...sp, w: size.w, h: size.h };
-                foot = !!(cand && validVeh(cand, sp._id) && !P.spots.some((b) => b._id !== sp._id && PG.serverOverlap(geomOf(cand), geomOf(b))));
+                foot = !!(cand && validVeh(cand, sp._id) && !P.spots.some((b) => b._id !== sp._id && PG.serverOverlap(geomOf(cand), asStored(b))));
                 if (foot) { ver = sp._ver || 0; Object.assign(req, { spot_geometry: toServer(geomOf(cand)), hall_rev: P.rev }); }
                 return api.put('/vehicles/' + vehId + '/dimensions', req);
             }).then((res) => {
                 if (sp && res && res.spot_version) sp._version = res.spot_version;
                 // Mitgespeichert: der Platz ist auf dem Stand der Antwort, solange er sich seither
                 // nicht weiter geändert hat.
-                if (foot && sp && (sp._ver || 0) === ver && sp.w === size.w && sp.h === size.h) sp._dirty = false;
+                if (foot && sp && (sp._ver || 0) === ver && sp.w === size.w && sp.h === size.h) { sp._dirty = false; adoptSent(sp); }
                 return foot;
             });
         }
@@ -11947,7 +11954,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                         const moved = !!(shift.dx || shift.dy);
                         if (key === layoutSaved && !moved) return null;
                         sent = { geometry, key, spots: [] };
-                        for (const b of P.spots) {
+                        // Plätze gehen nur mit einer Verschiebung im selben Request mit: dann
+                        // stehen sie hier schon im neuen Rahmen und müssen mit ihr zusammen
+                        // hinaus. Sonst geht der Grundriss allein und die Plätze danach: ein
+                        // abgelehnter Platz kostet dann nicht die Arbeit am Grundriss.
+                        for (const b of (moved ? P.spots : [])) {
                             if (!b._dirty) continue;
                             if (!savable(b)) { b._invalid = true; continue; }
                             b._invalid = false;
@@ -11971,7 +11982,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                         P.spots.forEach((b) => { if (versions[b._id] && prev[b._id] && prev[b._id] === b._version) b._version = versions[b._id]; });
                         // Als gespeichert gilt ein mitgeschickter Platz erst mit seinem neuen Stand
                         // aus der Antwort; ohne ihn geht er gleich unten einzeln hinaus.
-                        sent.spots.forEach(({ b, ver }) => { if (!versions[b._id]) return; b._version = versions[b._id]; if ((b._ver || 0) === ver) b._dirty = false; });
+                        sent.spots.forEach(({ b, ver }) => { if (!versions[b._id]) return; b._version = versions[b._id]; if ((b._ver || 0) === ver) { b._dirty = false; adoptSent(b); } });
                     }
                 }
                 // Free placement: an invalid spot (outside / gate / lane / collision) is kept
@@ -12983,7 +12994,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             // seiner alten Stelle, die der Plan nicht mehr zeigt. Ein Platzieren dort würde
             // abgelehnt und hielte das Speichern an; deshalb erst jenen Platz korrigieren.
             if (P.spots.some((b) => b._dirty && b._id !== selfId && !savable(b))) { toast('Erst die ungültig stehenden Plätze korrigieren – bis dahin gilt am Server ihre alte Lage.', 'warn'); return false; }
-            if (P.spots.some((b) => b._id !== selfId && PG.serverOverlap(g, geomOf(b)))) { toast(NO_ROOM, 'warn'); return false; }
+            if (P.spots.some((b) => b._id !== selfId && PG.serverOverlap(g, asStored(b)))) { toast(NO_ROOM, 'warn'); return false; }
             return true;
         }
         // undoOf: the spot an Undo of „Entfernen“ restores. The server refuses it once the

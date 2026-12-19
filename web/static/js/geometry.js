@@ -616,7 +616,18 @@
         return out;
     }
 
-    const PG = { ringAreaS, pointInPoly, segCross, polySelfIntersects, insetRing, roomAreas, arcPts, parseDXF, rectsCollide, serverOverlap, packRects, hasExitPath, pointInBlock, blockCenter, suggestPlacements };
+    // A spot coordinate as the server (jsNum) and the new view (num in plan-core.js) read it:
+    // a number, or a string that spells a decimal number with spaces (U+0020 only) around it;
+    // null counts as 0; anything else takes the default. One rule, one place for the spot.
+    const COORD_TEXT = /^ *([-+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][-+]?[0-9]+)?) *$/;
+    function coordNum(v, d) {
+        if (typeof v === 'number') return Number.isFinite(v) ? v : d;
+        if (v === null) return 0;
+        const m = typeof v === 'string' ? COORD_TEXT.exec(v) : null;
+        const n = m ? Number(m[1]) : NaN;
+        return Number.isFinite(n) ? n : d;
+    }
+    const PG = { coordNum, ringAreaS, pointInPoly, segCross, polySelfIntersects, insetRing, roomAreas, arcPts, parseDXF, rectsCollide, serverOverlap, packRects, hasExitPath, pointInBlock, blockCenter, suggestPlacements };
     if (typeof module !== 'undefined' && module.exports) module.exports = PG;
     if (root) root.PG = PG;
 })(typeof window !== 'undefined' ? window : null);

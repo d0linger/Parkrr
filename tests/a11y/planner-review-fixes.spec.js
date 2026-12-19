@@ -405,6 +405,30 @@ test('Planer: lehnt der Server einen mitgeschickten Platz ab, gilt auch der Grun
   await saveByHand(page, CHANGED_MSG, () => [saves.layout.length, saves.spot.length]);
 });
 
+// Ohne Verschiebung des Ursprungs geht der Grundriss allein hinaus und die Plätze danach: lehnt
+// der Server einen Platz ab, ist die Arbeit am Grundriss trotzdem gespeichert.
+test('Planer: ein abgelehnter Platz kostet nicht die Änderung am Grundriss', async ({ page }) => {
+  // Der erste Schreibzugriff auf den Platz bleibt offen, bis Platz und Grundriss beide geändert
+  // sind; das nächste Speichern hat dann beides vor sich. Der zweite Platz-Request wird abgelehnt.
+  let release; const gate = new Promise(r => { release = r; });
+  const saves = await openWithSaves(page, still, 200, null, { rev: 4, spotAnswer: async n => {
+    if (n === 1) { await gate; return json({ ok: true, version: 'v1-1' }); }
+    return json({ error: 'another vehicle stands there by now', code: 'occupied', id: 1 }, 409);
+  } });
+  await dragVehicle(page, 90);
+  await expect.poll(() => saves.spot.length).toBe(1);
+  await dragVehicle(page, -60);
+  await page.getByRole('button', { name: 'Garagenplaner', exact: true }).click();
+  const tor = page.locator('.gp-field', { hasText: 'Torhöhe (m)' });
+  const before = Number(await tor.locator('input').inputValue());
+  await tor.getByRole('button', { name: '+' }).click();
+  release();
+  await expect.poll(() => saves.spot.length).toBe(2);
+  expect(saves.layout.length, 'der Grundriss ist gespeichert').toBe(1);
+  expect(saves.layout[0].geometry.tor).toBe(before + 0.5);
+  expect('spots' in saves.layout[0], 'ohne Plätze').toBe(false);
+});
+
 // Lehnt der Server einen Platz ab, gleich mit welchem Grund, hält das Speichern an: eine
 // Meldung je Grund, kein weiterer Request, „Speichern“ wiederholt nur die Meldung.
 for (const [name, answer, message] of [['ein überholter Grundriss', stale, LAYOUT], ['ein inzwischen geänderter Platz', changed, CHANGED_MSG]]) {

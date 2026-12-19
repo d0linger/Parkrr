@@ -54,7 +54,7 @@ func catFoot(typ string) [2]float64 {
 	return catDef["PKW"]
 }
 
-// numericText is a string that spells a decimal number, as the planners read it
+// numericText is a string that spells a decimal number, as the new view reads it
 // and the origin shift moves it (shiftableCoord).
 var numericText = regexp.MustCompile(`^[-+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][-+]?[0-9]+)?$`)
 
@@ -70,11 +70,13 @@ func jsNum(raw []byte, fallback float64) float64 {
 		return 0
 	}
 	if strings.HasPrefix(s, `"`) {
+		// Only U+0020 around the number, the rule of num() in plan-core.js and of the
+		// shift's trim(): one definition, so every reader puts the spot at one place.
 		var text string
-		if json.Unmarshal([]byte(s), &text) != nil || !numericText.MatchString(strings.TrimSpace(text)) {
+		if json.Unmarshal([]byte(s), &text) != nil || !numericText.MatchString(strings.Trim(text, " ")) {
 			return fallback
 		}
-		s = strings.TrimSpace(text)
+		s = strings.Trim(text, " ")
 	}
 	var v float64
 	if err := json.Unmarshal([]byte(s), &v); err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
