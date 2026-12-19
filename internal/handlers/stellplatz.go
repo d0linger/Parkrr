@@ -936,6 +936,10 @@ func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var q rowQuerier = h.Pool
 	var tx pgx.Tx
+	// With preconditions: the footprint before the write and the spot's hall,
+	// for the overlap check after it (spotStaysClear).
+	var footBefore footprint
+	var hallOf int64
 	if req.HallRev != nil || req.ExpectVersion != nil || req.VehicleID != nil || req.ExpectEmpty {
 		// With a precondition the write runs under the locks of a move (hall,
 		// spot, then its vehicle), so that no layout save or other write slips in
@@ -969,6 +973,11 @@ func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 			c.write(w)
 			return
 		}
+		if footBefore, err = storedSpotFootprint(ctx, tx, id); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not update spot")
+			return
+		}
+		hallOf = locked.FromHall
 		q = tx
 	}
 	var prevLabel string
@@ -992,6 +1001,13 @@ func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if tx != nil {
+		if clear, err := spotStaysClear(ctx, tx, hallOf, id, footBefore); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not update spot")
+			return
+		} else if !clear {
+			errSpotCovers.write(w)
+			return
+		}
 		if err := tx.Commit(ctx); err != nil {
 			writeError(w, http.StatusInternalServerError, "could not update spot")
 			return
@@ -1302,6 +1318,13 @@ func (h *Handler) AssignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 		writeConflict(w, "changed", "another vehicle stands on the spot by now")
 		return
 	}
+	// The footprint before: a new geometry, or the new vehicle's size on a spot
+	// without one of its own, must not reach into another spot.
+	footBefore, err := storedSpotFootprint(ctx, tx, spotID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		return
+	}
 	if geom != nil || label != nil {
 		var newLabel string
 		var newGeom []byte
@@ -1336,6 +1359,13 @@ func (h *Handler) AssignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		return
+	}
+	if clear, err := spotStaysClear(ctx, tx, locked.FromHall, spotID, footBefore); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		return
+	} else if !clear {
+		errSpotCovers.write(w)
 		return
 	}
 	var version time.Time
@@ -1661,8 +1691,22 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 					before []byte
 				}{*spotID, label, before}
 			} else if resized {
+				// A dimensions-only write never moves a plan footprint, whichever
+				// client sends it: a spot without a size of its own is drawn with its
+				// vehicle's, so it keeps the size it had (stored now, unchecked as it
+				// stands) instead of growing into its neighbors unchecked.
+				keep := []byte("{}")
+				if !hasOwnSize(locked.Geometry) {
+					fp, err := storedSpotFootprint(ctx, tx, *spotID)
+					if err != nil {
+						return err
+					}
+					if keep, err = json.Marshal(map[string]float64{"w": math.Round(fp.W*100) / 100, "h": math.Round(fp.H*100) / 100}); err != nil {
+						return err
+					}
+				}
 				var v time.Time
-				err := tx.QueryRow(ctx, `UPDATE spots SET updated_at=now() WHERE id=$1 RETURNING updated_at`, *spotID).Scan(&v)
+				err := tx.QueryRow(ctx, `UPDATE spots SET geometry = geometry || $2::jsonb, updated_at=now() WHERE id=$1 RETURNING updated_at`, *spotID, keep).Scan(&v)
 				if errors.Is(err, pgx.ErrNoRows) {
 					return errVehicleMovedOn
 				}
@@ -1783,7 +1827,6 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 		if c := layoutConflict(req.HallRev, rev); c != nil {
 			return c
 		}
-		batch.checkMoves = true
 		res, err = h.applySpotBatchTx(ctx, tx, r, hallID, rev, batch)
 		return err
 	})
@@ -1845,12 +1888,6 @@ type spotBatch struct {
 	spotIDs    []int64
 	vehicleIDs []int64
 	shift      *spotShift
-	// checkMoves: every moved spot is checked, where it ends up, against the
-	// hall's other spots (409 "occupied"). The batch endpoint sets it: an
-	// arrangement computed from a plan loaded earlier must not cover a vehicle
-	// placed since, which changes neither the layout revision nor the versions
-	// of the spots the batch names.
-	checkMoves bool
 }
 
 // parseSpotBatch checks the entries before anything is locked: a spot is either
@@ -2039,19 +2076,20 @@ func (h *Handler) applySpotBatchTx(ctx context.Context, tx pgx.Tx, r *http.Reque
 		}
 		res.versions[strconv.FormatInt(u.ID, 10)] = v
 	}
-	if b.checkMoves {
-		// After all moves: each moved spot where it stands now, against every
-		// other spot of the hall as it stands now (the other moved ones included).
-		for _, u := range b.updates {
-			fp, err := storedSpotFootprint(ctx, tx, u.ID)
-			if err != nil {
-				return res, err
-			}
-			if taken, err := footprintOccupied(ctx, tx, hallID, u.ID, fp); err != nil {
-				return res, err
-			} else if taken {
-				return res, (&spotConflict{status: http.StatusConflict, code: "occupied", msg: "another vehicle stands there by now"}).naming("id", u.ID)
-			}
+	// After all moves: each spot the request moves explicitly, where it stands
+	// now, against every other spot of the hall as it stands now (the other moved
+	// ones included). A vehicle placed after the client loaded its plan changes
+	// neither the layout revision nor the versions of the spots named. Spots only
+	// translated by a shift keep their relative positions.
+	for _, u := range b.updates {
+		fp, err := storedSpotFootprint(ctx, tx, u.ID)
+		if err != nil {
+			return res, err
+		}
+		if taken, err := footprintOccupied(ctx, tx, hallID, u.ID, fp); err != nil {
+			return res, err
+		} else if taken {
+			return res, (&spotConflict{status: http.StatusConflict, code: "occupied", msg: "another vehicle stands there by now"}).naming("id", u.ID)
 		}
 	}
 	if len(b.updates) > 0 {

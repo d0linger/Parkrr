@@ -11799,6 +11799,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             if (err === SKIPPED) { if (halted && !plannerLeft()) toast(halted, 'error'); }
             else if (!refused(err)) toast(err.message || msg, 'error');
         }
+        // Saved only where the server takes it: inside, clear of lanes and walls (validVeh, 2 cm
+        // tolerance while dragging) and clear of every other spot by the server's own rule (1 cm,
+        // PG.serverOverlap). The server checks moved spots against the hall as it stands; a
+        // position between the two rules would be refused and stop saving, so it stays to save.
+        const savable = (b) => validVeh(b, b._id) && !P.spots.some((o) => o !== b && o._id !== b._id && PG.serverOverlap(geomOf(b), o));
         const geomOf = (b) => ({ x: round2(b.x), y: round2(b.y), w: round2(b.w), h: round2(b.h), rot: Math.round(b.rot || 0), status: b.status, noBuf: b.noBuf || undefined });
         // Bedingungen eines Löschens: derselbe Stand, dasselbe Gefährt (oder keins).
         const spotCond = (b) => '?' + (b._version ? 'expect_version=' + encodeURIComponent(b._version) + '&' : '') + (b.vehId ? 'vehicle_id=' + encodeURIComponent(b.vehId) : 'expect_empty=1');
@@ -11822,7 +11827,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 // der Reihe ist: eine ungültige Lage (Fahrstraße, Kollision, außerhalb) geht nicht
                 // hinaus, auch nicht über „Pufferzone“. Der Platz bleibt zu speichern (SKIPPED:
                 // ohne Meldung) und geht mit, sobald er wieder gültig steht.
-                if (!validVeh(b, b._id)) { b._invalid = true; throw SKIPPED; }
+                if (!savable(b)) { b._invalid = true; throw SKIPPED; }
                 b._invalid = false;
                 // Persist the SPOT's own unique label (hall-unique, uq_spots_hall_label), NOT
                 // the vehicle display label.
@@ -11925,7 +11930,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                         sent = { geometry, key, spots: [] };
                         for (const b of P.spots) {
                             if (!b._dirty) continue;
-                            if (!validVeh(b, b._id)) { b._invalid = true; continue; }
+                            if (!savable(b)) { b._invalid = true; continue; }
                             b._invalid = false;
                             sent.spots.push({ b, ver: b._ver || 0, entry: spotEntry(b, NO_SHIFT) });
                         }
@@ -11955,7 +11960,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 let heldInvalid = 0;
                 for (const b of P.spots) {
                     if (!b._dirty) continue;
-                    if (!validVeh(b, b._id)) { b._invalid = true; heldInvalid++; continue; }
+                    if (!savable(b)) { b._invalid = true; heldInvalid++; continue; }
                     b._invalid = false;
                     await persistSpot(b);
                     if (halted) break;
@@ -12944,7 +12949,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         // wird). Liefert, ob das Platzieren hinausgehen darf; sonst hat es die Meldung gegeben.
         async function readyToPlace(g, selfId) {
             // Auch geänderte Plätze ohne P.dirty gehen vorher hinaus.
-            const unsaved = () => P.spots.some((b) => b._dirty && validVeh(b, b._id));
+            const unsaved = () => P.spots.some((b) => b._dirty && savable(b));
             while (saveRun) await saveRun;
             if ((P.dirty || unsaved()) && !halted) await doSaveGeom(true);
             while (saveRun) await saveRun;

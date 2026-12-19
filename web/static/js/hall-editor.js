@@ -732,7 +732,9 @@ export function mountHallEditor(page, ctx) {
         // The positions this review was made from; Apply names them, and the server
         // refuses when a vehicle was placed or moved since. Without a known version
         // the entry goes out blank, so the server refuses instead of skipping it.
-        const seen = m.spots.map((s) => ({ id: s.id, version: s.version || '' }));
+        // Each spot with the footprint the review drew: a spot sized by its vehicle changes when
+        // the vehicle leaves or is collected, which does not move its version.
+        const seen = m.spots.map((s) => ({ id: s.id, version: s.version || '', x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot || 0 }));
         return { errors, warns, notes, seen };
     }
     // Where the vehicles stand now. Placing or moving one does not advance the

@@ -284,3 +284,31 @@ func storedSpotFootprint(ctx context.Context, tx pgx.Tx, spotID int64) (footprin
 	}
 	return spotFootprintOf(geom, length, width, typ), nil
 }
+
+// hasOwnSize reports whether a spot geometry stores its width and length; a spot
+// without them is drawn with its vehicle's dimensions (spotFootprintOf).
+func hasOwnSize(geometry []byte) bool {
+	var g map[string]json.RawMessage
+	if json.Unmarshal(geometry, &g) != nil {
+		return false
+	}
+	return !math.IsNaN(jsNum(g["w"], math.NaN())) && !math.IsNaN(jsNum(g["h"], math.NaN()))
+}
+
+// errSpotCovers: a write left a spot's footprint over another spot of its hall.
+var errSpotCovers = &spotConflict{status: http.StatusConflict, code: "occupied", msg: "another vehicle stands there by now"}
+
+// spotStaysClear is the overlap check of every write that can change a spot's
+// footprint (its geometry, or the vehicle a spot without a size of its own is
+// drawn with): before is the footprint read before the write, under the same
+// locks. An unchanged footprint is not checked again, so a status edit of a spot
+// that already overlaps is not refused; a changed one must overlap no other spot
+// of the hall as this transaction sees them.
+func spotStaysClear(ctx context.Context, tx pgx.Tx, hallID, spotID int64, before footprint) (bool, error) {
+	after, err := storedSpotFootprint(ctx, tx, spotID)
+	if err != nil || after == before {
+		return err == nil, err
+	}
+	taken, err := footprintOccupied(ctx, tx, hallID, spotID, after)
+	return !taken, err
+}

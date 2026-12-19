@@ -1080,7 +1080,8 @@ test('the apply review reads the vehicle positions first, and apply names the on
   await dlg.locator('.he-apply-ok').click();
   await expect(page.locator('.hv')).toBeVisible();
   expect(w.applied).toHaveLength(1);
-  expect(w.applied[0].spots_seen).toEqual([{ id: 11, version: '2026-12-18T09:45:00.5Z' }]);
+  // With the footprint the review drew: a spot sized by its vehicle changes when the vehicle leaves.
+  expect(w.applied[0].spots_seen).toEqual([{ id: 11, version: '2026-12-18T09:45:00.5Z', x: 11, y: 8.5, w: 6, h: 2.2, rot: 0 }]);
   expect(w.hall.rev).toBe(4);
 });
 
@@ -1101,13 +1102,13 @@ test('a vehicle placed after the review: apply is refused and the review comes a
   // Nichts übernommen, der Entwurf liegt noch, und es wird nicht von selbst erneut gesendet.
   await page.waitForTimeout(300);
   expect(w.applied).toHaveLength(1);
-  expect(w.applied[0].spots_seen).toEqual([{ id: 11, version: w.spots[0].updated_at }]);
+  expect(w.applied[0].spots_seen).toEqual([expect.objectContaining({ id: 11, version: w.spots[0].updated_at })]);
   expect(w.hall.rev).toBe(3);
   expect(w.draft).not.toBeNull();
   await expect(dlg.locator('.he-apply-ok')).toBeEnabled();
   await dlg.locator('.he-apply-ok').click();
   await expect(page.locator('.hv')).toBeVisible();
-  expect(w.applied[1].spots_seen).toEqual([{ id: 11, version: w.spots[0].updated_at }, { id: 12, version: second.updated_at }]);
+  expect(w.applied[1].spots_seen).toEqual([expect.objectContaining({ id: 11, version: w.spots[0].updated_at }), expect.objectContaining({ id: 12, version: second.updated_at })]);
   expect(w.hall.rev).toBe(4);
 });
 
@@ -1118,7 +1119,7 @@ test('a spot without a known version goes out blank, so the server refuses inste
   await page.locator('.he-apply').click();
   await page.locator('.he-dialog .he-apply-ok').click();
   await expect(page.locator('#toast')).toContainText(MOVED);
-  expect(w.applied[0].spots_seen).toEqual([{ id: 11, version: '' }]);
+  expect(w.applied[0].spots_seen).toEqual([expect.objectContaining({ id: 11, version: '' })]);
   expect(w.hall.rev).toBe(3);
 });
 

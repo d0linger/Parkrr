@@ -762,7 +762,6 @@ export function mountHallView(page, ctx) {
         // layout the new footprint is worked out against. Not m.rev at save time: a reload in
         // between brings the newest layout, which this spot's position was never checked against.
         const ver = s.version, rev = m.rev, lay = m;
-        let kept = null;
         // Why a write failed, in German; a refusal reloads the plan first, so the sentence is true.
         const reason = async (err) => {
             if (!(err && err.status === 409)) return (err && err.message) || 'Das hat nicht geklappt';
@@ -781,23 +780,22 @@ export function mountHallView(page, ctx) {
                 // weight alone leave the spot as it stands, its own size included.
                 // The new footprint must stand where a placement may (floor, walls, blocking
                 // zones, other spots; the server checks the other spots again). If it does not,
-                // the dimensions are saved alone: they are the vehicle's real size. The spot keeps
-                // its size, and the view says that the vehicle needs another place.
+                // nothing is written: the plan persists a footprint only where it is valid, and
+                // dimensions without it would leave plan and vehicle apart. The form says so and
+                // stays open; the vehicle is moved first.
                 const L = body.length_m && r2(body.length_m), W = body.width_m && r2(body.width_m);
                 const resized = L && W && ver && (L !== s.L || W !== s.W);
                 const req = { ...body, expect_spot_version: ver || undefined };
-                kept = null;
                 if (resized) {
                     const c = centre(s), g = spotGeom(s, { x: r2(c.x - L / 2), y: r2(c.y - W / 2), w: L, h: W });
                     const fit = checkPlacement(lay, g, s.id);
-                    if (fit.ok) Object.assign(req, { spot_geometry: g, hall_rev: rev });
-                    else kept = fit.text;
+                    if (!fit.ok) throw new Error('Die neue Größe passt hier nicht (' + fit.text + '). Nichts gespeichert – bitte ' + s.label + ' zuerst an eine Stelle mit genug Platz umsetzen.');
+                    Object.assign(req, { spot_geometry: g, hall_rev: rev });
                 }
                 try { await api.put('/vehicles/' + s.vehId + '/dimensions', req); }
-                catch (err) { kept = null; throw new Error(await reason(err)); }
+                catch (err) { throw new Error(await reason(err)); }
             },
         });
-        if (kept) toast('Maße gespeichert. Die neue Größe passt hier nicht (' + kept + '), der Platz behält seine – ' + s.label + ' bitte umsetzen.', 'warn');
         refresh({ quiet: true });
     }
     async function toOtherHall(s) {

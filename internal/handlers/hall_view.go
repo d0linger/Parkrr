@@ -807,45 +807,98 @@ type applyDraftRequest struct {
 	SpotsSeen *[]seenSpot `json:"spots_seen"`
 }
 
-// seenSpot is one spot as the editor's plan carried it.
+// seenSpot is one spot as the editor's plan carried it: its version and, from
+// current clients, the footprint the plan drew (x, y, w, h, rot, sizes resolved
+// from the vehicle or its category where the spot stores none). A spot without a
+// size of its own changes its footprint when its vehicle leaves, is collected or
+// moves to another hall, none of which writes the spot: the version alone would
+// not notice, the footprint does.
 type seenSpot struct {
 	ID      int64     `json:"id"`
 	Version time.Time `json:"version"`
+	X       *float64  `json:"x"`
+	Y       *float64  `json:"y"`
+	W       *float64  `json:"w"`
+	H       *float64  `json:"h"`
+	Rot     *float64  `json:"rot"`
 }
 
 // maxSeenSpots bounds spots_seen. No hall holds anywhere near this many spots; a
 // longer list is not a plan.
 const maxSeenSpots = 5000
 
+// sameFootprint compares a footprint the plan drew with the one the spot has now,
+// to the centimeter the plan rounds to (rotation to half a degree). Fields the
+// client left out are not compared.
+func (s seenSpot) sameFootprint(f footprint) bool {
+	near := func(want *float64, got, tol float64) bool { return want == nil || math.Abs(*want-got) < tol }
+	return near(s.X, f.X, 0.006) && near(s.Y, f.Y, 0.006) && near(s.W, f.W, 0.006) && near(s.H, f.H, 0.006) && near(s.Rot, f.Rot, 0.5)
+}
+
 // spotsAsSeen reports whether the hall holds exactly the spots the editor saw,
-// each with the same last write. The caller holds the hall row FOR UPDATE, which
-// keeps out placing, moving and every insert of a spot (the foreign-key check on
-// the hall row). FOR SHARE on the spots keeps out the writes that do not lock
-// the hall, a plain update or delete of a spot, until the layout is published.
-// Hall before spots, as every writer locks.
+// each with the same last write and, where the client sent it, the same
+// footprint. The caller holds the hall row FOR UPDATE, which keeps out placing,
+// moving and every insert of a spot (the foreign-key check on the hall row). FOR
+// SHARE on the spots keeps out the writes that do not lock the hall, a plain
+// update or delete of a spot, until the layout is published; FOR SHARE on the
+// vehicles standing on them keeps out a collection or reassignment that would
+// change a footprint drawn with the vehicle's size. Hall, spots, then vehicles,
+// as every writer locks.
 func spotsAsSeen(ctx context.Context, tx pgx.Tx, hallID int64, seen []seenSpot) (bool, error) {
-	want := make(map[int64]time.Time, len(seen))
+	want := make(map[int64]seenSpot, len(seen))
 	for _, s := range seen {
-		want[s.ID] = s.Version
+		want[s.ID] = s
 	}
-	rows, err := tx.Query(ctx, `SELECT id, updated_at FROM spots WHERE hall_id=$1 FOR SHARE`, hallID)
+	rows, err := tx.Query(ctx, `SELECT id, updated_at FROM spots WHERE hall_id=$1 ORDER BY id FOR SHARE`, hallID)
 	if err != nil {
 		return false, err
 	}
-	defer rows.Close()
 	same, n := true, 0
 	for rows.Next() {
 		var id int64
 		var version time.Time
 		if err := rows.Scan(&id, &version); err != nil {
+			rows.Close()
 			return false, err
 		}
 		n++
-		if v, ok := want[id]; !ok || !v.Equal(version) {
+		if v, ok := want[id]; !ok || !v.Version.Equal(version) {
 			same = false
 		}
 	}
-	return same && n == len(want), rows.Err()
+	rows.Close()
+	if err := rows.Err(); err != nil || !same || n != len(want) {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx,
+		`SELECT 1 FROM vehicles WHERE spot_id IN (SELECT id FROM spots WHERE hall_id=$1) ORDER BY id FOR SHARE`, hallID); err != nil {
+		return false, err
+	}
+	rows, err = tx.Query(ctx,
+		`SELECT s.id, s.geometry,
+		        COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m),
+		        COALESCE(cat.name, '')
+		   FROM spots s
+		   LEFT JOIN vehicles   v   ON v.spot_id = s.id
+		   LEFT JOIN categories cat ON cat.id = v.category_id
+		  WHERE s.hall_id = $1`, hallID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var geom []byte
+		var length, width *float64
+		var typ string
+		if err := rows.Scan(&id, &geom, &length, &width, &typ); err != nil {
+			return false, err
+		}
+		if !want[id].sameFootprint(spotFootprintOf(geom, length, width, typ)) {
+			same = false
+		}
+	}
+	return same, rows.Err()
 }
 
 // ApplyHallDraft publishes the draft as the live layout: POST /api/halls/{id}/draft/apply.

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -187,7 +188,7 @@ func mustID(t *testing.T, s string) int64 {
 }
 
 // Sizes the footprint leaves out come from the category's defaults, as the plan
-// draws the spot: a short default length does not reach the neighbour.
+// draws the spot: a short default length does not reach the neighbor.
 func TestSetVehicleDimensionsFootprintUsesCategoryDefaults(t *testing.T) {
 	h := testHandler(t)
 	ctx := context.Background()
@@ -205,5 +206,115 @@ func TestSetVehicleDimensionsFootprintUsesCategoryDefaults(t *testing.T) {
 		`{"length_m":null,"width_m":2,"expect_spot_version":"`+seen+`","spot_geometry":{"x":1,"y":1,"h":2,"rot":0}}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("footprint from the category default: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// A dimensions-only write never moves a plan footprint: a spot without a size of
+// its own keeps the size it was drawn with, stored now, instead of following the
+// vehicle's new length into its neighbor unchecked.
+func TestSetVehicleDimensionsAloneKeepsFootprint(t *testing.T) {
+	h := testHandler(t)
+	_, spot, vid := dimsSpot(t, h) // spot {x:1,y:1} without size, vehicle 5 × 2
+	w := callJSONRaw(h, h.SetVehicleDimensions, http.MethodPut, "/api/vehicles/x/dimensions", idStr(vid), `{"length_m":8,"width_m":2}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("dimensions: %d %s", w.Code, w.Body.String())
+	}
+	if fw, fl := storedSpotSize(t, h, spot); fw != 5 || fl != 2 {
+		t.Fatalf("footprint after a dimensions-only write: %v×%v, want 5×2", fw, fl)
+	}
+	if l := vehicleLength(t, h, vid); l != 8 {
+		t.Fatalf("length %v", l)
+	}
+}
+
+// Apply compares the footprint the editor's review drew, not only the version:
+// a vehicle collected from a spot without a size of its own changes that spot's
+// footprint without writing the spot.
+func TestApplyHallDraftComparesFootprints(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	hall, spot, vid := dimsSpot(t, h)
+	id := strconv.FormatInt(hall, 10)
+	w := callJSONRaw(h, h.SaveHallDraft, http.MethodPut, "/api/halls/x/draft", id, `{"geometry":{"Wm":20},"base_rev":0}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("save draft: %d %s", w.Code, w.Body.String())
+	}
+	at := savedAt(t, w)
+	seen := `[{"id":` + idStr(spot) + `,"version":"` + planSpotVersion(t, h, hall, spot) + `","x":1,"y":1,"w":5,"h":2,"rot":0}]`
+	apply := func() *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/api/halls/x/draft/apply", id,
+			`{"geometry":{"Wm":20},"rev":0,"seen_at":"`+at+`","spots_seen":`+seen+`}`)
+	}
+	// Collected (the status path clears the assignment, not the spot).
+	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET spot_id=NULL WHERE id=$1`, vid); err != nil {
+		t.Fatal(err)
+	}
+	if w := apply(); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"spots_changed"`) {
+		t.Fatalf("apply after the footprint changed: %d %s, want 409 spots_changed", w.Code, w.Body.String())
+	}
+	// Back as the review drew it: the same version, the same footprint.
+	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET spot_id=$1 WHERE id=$2`, spot, vid); err != nil {
+		t.Fatal(err)
+	}
+	if w := apply(); w.Code != http.StatusOK {
+		t.Fatalf("apply with the footprint as seen: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// The layout save checks the spots it moves explicitly where they end up: a
+// vehicle placed after the editor loaded the plan is not covered.
+func TestLayoutSaveMoveCheckedForOverlap(t *testing.T) {
+	h := testHandler(t)
+	garage, _ := testGarage(t, h)
+	hall := testHall(t, h, garage, "Layout", `{"Wm":30}`)
+	id := strconv.FormatInt(hall, 10)
+	a := idStr(testSpot(t, h, hall, "A", `{"x":1,"y":1,"w":5,"h":2,"rot":0}`))
+	testSpot(t, h, hall, "B", `{"x":10,"y":1,"w":5,"h":2,"rot":0}`) // placed after the editor loaded
+	w := callJSONRaw(h, h.UpdateHall, http.MethodPut, "/api/halls/x", id,
+		`{"name":"Layout","geometry":{"Wm":30},"rev":`+strconv.Itoa(hallRevOf(t, h, hall))+`,"spots":[{"id":`+a+`,"geometry":{"x":11,"y":1,"w":5,"h":2,"rot":0}}]}`)
+	wantConflict(t, "layout save over a new placement", w, "occupied")
+	if fw, _ := storedSpotSize(t, h, mustID(t, a)); fw != 5 {
+		t.Fatalf("spot A changed: w=%v", fw)
+	}
+	w = callJSONRaw(h, h.UpdateHall, http.MethodPut, "/api/halls/x", id,
+		`{"name":"Layout","geometry":{"Wm":30},"rev":`+strconv.Itoa(hallRevOf(t, h, hall))+`,"spots":[{"id":`+a+`,"geometry":{"x":2,"y":1,"w":5,"h":2,"rot":0}}]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("layout save to a free position: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// A spot edit with preconditions and a link of a vehicle are checked for
+// overlap when they change the footprint; an edit that leaves it as it is (a
+// status change of a spot that already overlaps) is not refused.
+func TestSpotEditAndLinkCheckedForOverlap(t *testing.T) {
+	h := testHandler(t)
+	garage, _ := testGarage(t, h)
+	hall := testHall(t, h, garage, "Kante", `{"Wm":30}`)
+	a := testSpot(t, h, hall, "A", `{"x":1,"y":1,"w":5,"h":2,"rot":0}`)
+	testSpot(t, h, hall, "B", `{"x":10,"y":1,"w":5,"h":2,"rot":0}`)
+	edit := func(geom string) *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.UpdateSpot, http.MethodPut, "/api/spots/x", idStr(a),
+			`{"label":"A","geometry":`+geom+`,"expect_version":"`+planSpotVersion(t, h, hall, a)+`","expect_empty":true}`)
+	}
+	wantConflict(t, "edit into B", edit(`{"x":9,"y":1,"w":5,"h":2,"rot":0}`), "occupied")
+	if fw, _ := storedSpotSize(t, h, a); fw != 5 {
+		t.Fatalf("refused edit stored w=%v", fw)
+	}
+	// A spot that already overlaps (stored by an older client) keeps taking status edits.
+	if _, err := h.Pool.Exec(context.Background(), `UPDATE spots SET geometry='{"x":9,"y":1,"w":5,"h":2,"rot":0}' WHERE id=$1`, a); err != nil {
+		t.Fatal(err)
+	}
+	if w := edit(`{"x":9,"y":1,"w":5,"h":2,"rot":0,"status":"resv"}`); w.Code != http.StatusOK {
+		t.Fatalf("status edit of an overlapping spot: %d %s", w.Code, w.Body.String())
+	}
+	// Linking a vehicle with a geometry into B is refused.
+	c := testSpot(t, h, hall, "C", `{"x":1,"y":6,"w":5,"h":2,"rot":0}`)
+	_, vid, _ := seasonFixture(t, h, "")
+	w := callJSONRaw(h, h.AssignSpotVehicle, http.MethodPut, "/api/spots/x/vehicle", idStr(c),
+		`{"vehicle_id":`+idStr(vid)+`,"expect_version":"`+planSpotVersion(t, h, hall, c)+`","expect_empty":true,"geometry":{"x":10,"y":1.5,"w":5,"h":2,"rot":0}}`)
+	wantConflict(t, "link into B", w, "occupied")
+	var on *int64
+	if err := h.Pool.QueryRow(context.Background(), `SELECT spot_id FROM vehicles WHERE id=$1`, vid).Scan(&on); err != nil || on != nil {
+		t.Fatalf("refused link assigned the vehicle: %v %v", on, err)
 	}
 }
