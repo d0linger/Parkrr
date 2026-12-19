@@ -188,4 +188,4 @@ jobs:
       - name: Reject local-only screenshots, mockups and review artifacts
         run: node scripts/check-local-artifacts.cjs --index
       - name: Run frontend unit tests
-        run: node --test tests/geometry/geometry.test.js tests/frontend/*.test.js
+        run: node --test tests/geometry/*.test.js tests/frontend/*.test.js

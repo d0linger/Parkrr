@@ -345,9 +345,16 @@ jobs:
           report="$out/$COMPONENT-$ARCH-packages.json"
           "$trivy" image --image-src remote --platform "linux/$ARCH" --scanners vuln \
             --list-all-pkgs --format json --output "$report" "$ref"
-          jq -e '[.Results[]?.Vulnerabilities[]? |
-            select((.FixedVersion // "") != "" and (.Severity == "HIGH" or .Severity == "CRITICAL"))] |
-            length == 0' "$report" >/dev/null || status=1
+          # A fixable HIGH or CRITICAL finding fails the gate unless an entry in
+          # .github/scan-exceptions.json names its ID, this architecture and the
+          # package, and its date has not passed. Accepted findings are logged
+          # and kept with the evidence; an expired entry fails the gate again.
+          accepted="$out/$COMPONENT-$ARCH-accepted.json"
+          jq --arg arch "$ARCH" --slurpfile exceptions .github/scan-exceptions.json \
+            -f scripts/scan-gate.jq "$report" > "$accepted"
+          jq -r '.[] | select(.accepted) | "accepted by .github/scan-exceptions.json until \(.until): \(.id) \(.package) \(.installed) (fixed in \(.fixed))"' "$accepted"
+          jq -r '.[] | select(.accepted | not) | "::error::\(.id) \(.package) \(.installed), fixed in \(.fixed)"' "$accepted"
+          jq -e 'all(.accepted)' "$accepted" >/dev/null || status=1
           docker run --rm --interactive --platform "linux/$ARCH" --read-only --network none \
             --entrypoint /bin/sh "$ref" -s -- "$COMPONENT" < scripts/check-alpine-fixes.sh |
             tee "$out/$COMPONENT-$ARCH-version-checks.txt" || status=1
@@ -431,6 +438,7 @@ jobs:
       contents: read
       packages: write
       checks: read
+      actions: read # the scan evidence of this run (accepted findings and their dates)
     steps:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
@@ -481,6 +489,50 @@ jobs:
           echo "::error::Not promoted: checks were still running after 15 minutes. Re-run this job once they finish."
           printf '%s\n' "$pending"
           exit 1
+
+      # A scan may have passed through an entry of .github/scan-exceptions.json.
+      # Such an entry ends on a date, and it ends for promotion too. Only the
+      # evidence of the candidates promoted here counts: each scan records the
+      # image index it scanned, and every component and architecture must have
+      # one. An earlier attempt that scanned other digests neither helps nor
+      # blocks. Missing evidence refuses the promotion.
+      - name: Read the dates the scans of these candidates relied on
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ needs.build.outputs.repository }}
+          APP_DIGEST: ${{ needs.build.outputs.app }}
+          DB_DIGEST: ${{ needs.build.outputs.db }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/scan-evidence"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --pattern "release-verification-*-$GITHUB_SHA-*" --dir "$dir"
+          files=()
+          for pair in app:amd64 app:arm64 db:amd64 db:arm64; do
+            component=${pair%%:*} arch=${pair##*:}
+            digest=$APP_DIGEST
+            [[ $component == db ]] && digest=$DB_DIGEST
+            found=0
+            for record in "$dir"/release-verification-"$component-$arch"-*/"$component-$arch"-image.txt; do
+              [[ -f $record ]] || continue
+              grep -qxF "image=$REPOSITORY@$digest" "$record" || continue
+              accepted=$(dirname "$record")/$component-$arch-accepted.json
+              [[ -f $accepted ]] || continue
+              files+=("$accepted")
+              found=1
+            done
+            if ((found == 0)); then
+              echo "::error::Not promoted: no scan evidence of $component/$arch for $REPOSITORY@$digest in this run."
+              exit 1
+            fi
+          done
+          until=$(jq -rs '[.[][] | select(.accepted) | .until] | min // ""' "${files[@]}")
+          if [[ -n $until ]]; then
+            [[ $until =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+            jq -r '.[] | select(.accepted) | "Relies on a scan exception until \(.until): \(.id) \(.package)"' "${files[@]}"
+          fi
+          echo "EXCEPTION_UNTIL=$until" >> "$GITHUB_ENV"
 
       - name: Promote only what main still points at
         shell: bash
@@ -541,6 +593,13 @@ jobs:
               [[ $(docker buildx imagetools inspect "$REPOSITORY:$prefix$name" --format '{{.Manifest.Digest}}') == "$digest" ]]
             done
           }
+          # Checked once, before the first tag write, with an hour to spare: the
+          # promotion may wait long after the scan, and a check between the
+          # database and the app tags could leave the pair split at midnight.
+          if [[ -n ${EXCEPTION_UNTIL:-} && ! $(date -u -d '+1 hour' +%F) < $EXCEPTION_UNTIL ]]; then
+            echo "::error::Not promoted: a scan exception these candidates rely on ends on $EXCEPTION_UNTIL. Rebuild once the fix is published, or renew the entry in a reviewed change."
+            exit 1
+          fi
           retag db18- "$DB_DIGEST" "${fixed[@]}"
           retag "" "$APP_DIGEST" "${fixed[@]}"
           if ((${#moving[@]} > 0)) && ! main_is_here; then

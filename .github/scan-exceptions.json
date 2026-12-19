@@ -1,0 +1,9 @@
+[
+  {
+    "id": "CVE-2026-124747",
+    "arch": "arm64",
+    "packages": ["busybox", "busybox-binsh", "ssl_client"],
+    "until": "2027-01-15",
+    "reason": "Heap overflow in busybox wget when it resumes an FTP download from a malicious server. Alpine published the fix (1.38.0-r12 and later) for x86_64 only; aarch64 still ships 1.38.0-r9 on every branch, edge included (checked 2026-12-19). The applet stays in the arm64 images. Parkrr itself never runs wget: the container healthcheck is the binary, the database entrypoint downloads nothing, and the one documented use (scripts/check-deployed-image.sh) fetches http://127.0.0.1:8080 inside the app container, never FTP. Reaching the flaw needs code already running in a container plus an attacker's FTP server. Remove this entry once aarch64 has the fix; it stops applying on the date above either way, at scan and at promotion."
+  }
+]
