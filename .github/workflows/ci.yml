@@ -139,8 +139,8 @@ jobs:
       # ausgetauschtes Release-Asset fällt am Hash auf.
       - name: Scan image (Trivy, pinned + checksummed binary)
         run: |
-          TRIVY_VERSION=0.76.2
-          TRIVY_SHA256=bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+          TRIVY_VERSION=0.77.0
+          TRIVY_SHA256=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
           curl -sSfL -o trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
           echo "${TRIVY_SHA256}  trivy.tgz" | sha256sum -c -
           tar -xzf trivy.tgz trivy
