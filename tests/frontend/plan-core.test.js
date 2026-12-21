@@ -374,6 +374,27 @@ test('walls: a walled room left out of the floor is no hall; its wall stays out 
   }
 });
 
+test('walls: a floor with notches still takes in the room it covers', async () => {
+  const { parseLayout, wallBodies, checkPlacement } = await core();
+  // Raum 30 × 10, Innenkante; der Boden hat oben und unten bei x 14.5–15.5 eine 0.6 m tiefe Kerbe.
+  const floor = [[0, 0], [14.5, 0], [14.5, 0.6], [15.5, 0.6], [15.5, 0], [30, 0], [30, 10], [15.5, 10], [15.5, 9.4], [14.5, 9.4], [14.5, 10], [0, 10]];
+  const m = { ...parseLayout({ wallRef: 'inner', floor, walls: wallsOf([[0, 0], [30, 0], [30, 10], [0, 10]], [[0, 1], [1, 2], [2, 3], [3, 0]]) }), spots: [] };
+  assert.deepEqual(checkPlacement(m, { id: 'n', x: 1, y: 0, w: 5, h: 2.5, rot: 0 }, null, wallBodies(m)), { ok: true });
+});
+
+test('placement: shapes of no size overlap only where they meet', async () => {
+  const { quadsOverlap } = await core();
+  const pt = (x, y) => [[x, y], [x, y], [x, y], [x, y]];
+  assert.equal(quadsOverlap(pt(0, 0), pt(5, 5)), false);
+  assert.equal(quadsOverlap(pt(1, 1), pt(1, 1)), true);
+  assert.equal(quadsOverlap(pt(1, 1), [[0, 0], [2, 0], [2, 2], [0, 2]]), true);
+  assert.equal(quadsOverlap(pt(5, 1), [[0, 0], [2, 0], [2, 2], [0, 2]]), false);
+  // Eine Linie (Fläche 0) über ihr Ende hinaus trennt sich in ihrer eigenen Richtung.
+  const line = [[0, 0], [2, 0], [2, 0], [0, 0]];
+  assert.equal(quadsOverlap(line, [[3, -1], [4, -1], [4, 1], [3, 1]]), false);
+  assert.equal(quadsOverlap(line, [[1, -1], [1.5, -1], [1.5, 1], [1, 1]]), true);
+});
+
 test('placement: a cap cut through its own corner still blocks', async () => {
   const { quadsOverlap } = await core();
   // Ein Abschluss mit doppelt geführter Ecke (Seite der Länge 0) trennt nichts.

@@ -93,17 +93,26 @@ export function quadInPoly(q, pts) {
 }
 // Separating-axis test for two convex quads; touching edges do not overlap.
 export function quadsOverlap(q1, q2, eps = 0.01) {
+    // Separating axes: the normal of every side of either shape. A shape of no area (a
+    // line, or a point) adds its sides' own directions as well, so a line cannot hide
+    // behind its single normal; a side of no length (a corner kept twice) adds nothing.
+    const axes = [];
     for (const q of [q1, q2]) {
+        const flat = polyArea(q) < 1e-12;
         for (let i = 0; i < q.length; i++) {
-            const a = q[i], b = q[(i + 1) % q.length], nx = -(b[1] - a[1]), ny = b[0] - a[0];
-            let min1 = Infinity, max1 = -Infinity, min2 = Infinity, max2 = -Infinity;
-            for (const p of q1) { const d = p[0] * nx + p[1] * ny; if (d < min1) min1 = d; if (d > max1) max1 = d; }
-            for (const p of q2) { const d = p[0] * nx + p[1] * ny; if (d < min2) min2 = d; if (d > max2) max2 = d; }
-            const l = Math.hypot(nx, ny);
-            // A side of no length gives no axis to separate on (a corner kept twice).
+            const a = q[i], b = q[(i + 1) % q.length], dx = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dx, dy);
             if (l < 1e-12) continue;
-            if (max1 - min2 <= eps * l || max2 - min1 <= eps * l) return false;
+            axes.push([-dy / l, dx / l]);
+            if (flat) axes.push([dx / l, dy / l]);
         }
+    }
+    // Two points: they overlap where they coincide.
+    if (!axes.length) return Math.hypot(q1[0][0] - q2[0][0], q1[0][1] - q2[0][1]) <= eps;
+    for (const [nx, ny] of axes) {
+        let min1 = Infinity, max1 = -Infinity, min2 = Infinity, max2 = -Infinity;
+        for (const p of q1) { const d = p[0] * nx + p[1] * ny; if (d < min1) min1 = d; if (d > max1) max1 = d; }
+        for (const p of q2) { const d = p[0] * nx + p[1] * ny; if (d < min2) min2 = d; if (d > max2) max2 = d; }
+        if (max1 - min2 <= eps || max2 - min1 <= eps) return false;
     }
     return true;
 }
@@ -381,19 +390,38 @@ export function wallOutline(walls) {
 //
 // A room counts as hall when it lies on the drawn floor along most of its edge: a room
 // walled in but left out of the floor (a shed beside the hall) is not hall, while a
-// floor drawn a little past or short of the walls still takes in the rooms it means.
+// floor drawn a little past or short of the walls, or with a notch, still takes in the
+// rooms it means.
+//
+// How much of the line a → b lies in the polygon: cut at every crossing of its sides.
+function lengthIn(a, b, poly) {
+    const rx = b[0] - a[0], ry = b[1] - a[1], ts = [0, 1];
+    for (let j = 0, k = poly.length - 1; j < poly.length; k = j++) {
+        const c = poly[k], sx = poly[j][0] - c[0], sy = poly[j][1] - c[1], den = rx * sy - ry * sx;
+        if (Math.abs(den) < 1e-15) continue;
+        const t = ((c[0] - a[0]) * sy - (c[1] - a[1]) * sx) / den, u = ((c[0] - a[0]) * ry - (c[1] - a[1]) * rx) / den;
+        if (t > 0 && t < 1 && u >= 0 && u <= 1) ts.push(t);
+    }
+    ts.sort((p, q) => p - q);
+    let inside = 0;
+    for (let i = 0; i + 1 < ts.length; i++) {
+        const tm = (ts[i] + ts[i + 1]) / 2;
+        if (ts[i + 1] - ts[i] > 1e-12 && pointInPoly(a[0] + rx * tm, a[1] + ry * tm, poly)) inside += ts[i + 1] - ts[i];
+    }
+    return inside * Math.hypot(rx, ry);
+}
 function onFloor(ring, floor) {
     let on = 0, all = 0;
     for (let i = 0; i < ring.length; i++) {
         const p = ring[i], q = ring[(i + 1) % ring.length], dx = q[0] - p[0], dy = q[1] - p[1], l = Math.hypot(dx, dy);
         if (l < 1e-9) continue;
-        // Half a metre into the room (a room ring runs counter-clockwise: inside is to the
-        // left), or 2 cm where the room is narrower than that.
-        const at = (d) => [(p[0] + q[0]) / 2 - dy / l * d, (p[1] + q[1]) / 2 + dx / l * d];
-        let [x, y] = at(0.5);
-        if (!pointInPoly(x, y, ring)) [x, y] = at(0.02);
+        // The edge moved half a metre into the room (a room ring runs counter-clockwise:
+        // inside is to the left), or 2 cm where the room is narrower than that; the part
+        // of it on the floor counts.
+        const d = pointInPoly((p[0] + q[0]) / 2 - dy / l * 0.5, (p[1] + q[1]) / 2 + dx / l * 0.5, ring) ? 0.5 : 0.02;
+        const ox = -dy / l * d, oy = dx / l * d;
         all += l;
-        if (pointInPoly(x, y, floor)) on += l;
+        on += lengthIn([p[0] + ox, p[1] + oy], [q[0] + ox, q[1] + oy], floor);
     }
     return all > 0 && on > all / 2;
 }
