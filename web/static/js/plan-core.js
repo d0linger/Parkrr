@@ -245,13 +245,19 @@ export function layoutBounds(m) {
 // each stretch keeps its wall (ei) and where along it it runs (t0 → t1, from node a).
 function splitWalls(walls) {
     const N = walls.nodes, P = N.map((p) => (p ? { x: p.x, y: p.y } : null));
-    const E = walls.edges.map((e, ei) => ({ e, ei, a: N[e.a], b: N[e.b] }))
-        .filter((w) => w.a && w.b && w.e.a !== w.e.b && (w.b.x - w.a.x) ** 2 + (w.b.y - w.a.y) ** 2 > 1e-12);
+    // One point, one index: a node or crossing at the very spot of an earlier one reuses
+    // it, so no stretch of zero length sits between two names for the same point.
+    const at = new Map(), keyOf = (x, y) => Math.round(x * 1e6) + ',' + Math.round(y * 1e6);
+    const canon = (k) => { const p = P[k]; if (!p) return k; const key = keyOf(p.x, p.y); if (!at.has(key)) at.set(key, k); return at.get(key); };
+    const point = (x, y) => { const key = keyOf(x, y); if (!at.has(key)) at.set(key, P.push({ x, y }) - 1); return at.get(key); };
+    N.forEach((_, k) => canon(k));
+    const E = walls.edges.map((e, ei) => ({ e, ei, a: N[e.a], b: N[e.b], ka: canon(e.a), kb: canon(e.b) }))
+        .filter((w) => w.a && w.b && w.ka !== w.kb && (w.b.x - w.a.x) ** 2 + (w.b.y - w.a.y) ** 2 > 1e-12);
     const on = new Map(E.map((w) => [w.ei, []]));
     for (const w of E) {
         const dx = w.b.x - w.a.x, dy = w.b.y - w.a.y, len2 = dx * dx + dy * dy;
         N.forEach((p, k) => {
-            if (k === w.e.a || k === w.e.b || !p) return;
+            if (!p || canon(k) !== k || k === w.ka || k === w.kb) return;
             const t = ((p.x - w.a.x) * dx + (p.y - w.a.y) * dy) / len2;
             if (t > 0 && t < 1 && Math.hypot(w.a.x + dx * t - p.x, w.a.y + dy * t - p.y) <= 0.01) on.get(w.ei).push({ k, t });
         });
@@ -259,21 +265,21 @@ function splitWalls(walls) {
     for (let i = 0; i < E.length; i++) {
         for (let j = i + 1; j < E.length; j++) {
             const v = E[i], w = E[j];
-            if ([v.e.a, v.e.b].some((n) => n === w.e.a || n === w.e.b)) continue;
+            if ([v.ka, v.kb].some((n) => n === w.ka || n === w.kb)) continue;
             const rx = v.b.x - v.a.x, ry = v.b.y - v.a.y, sx = w.b.x - w.a.x, sy = w.b.y - w.a.y, den = rx * sy - ry * sx;
             if (Math.abs(den) < 1e-12) continue;
             const t = ((w.a.x - v.a.x) * sy - (w.a.y - v.a.y) * sx) / den, u = ((w.a.x - v.a.x) * ry - (w.a.y - v.a.y) * rx) / den;
             const lv = Math.hypot(rx, ry), lw = Math.hypot(sx, sy);
             // Within 1 cm of an end, the node rule above already joins the two.
             if (t * lv <= 0.01 || (1 - t) * lv <= 0.01 || u * lw <= 0.01 || (1 - u) * lw <= 0.01) continue;
-            const k = P.push({ x: v.a.x + rx * t, y: v.a.y + ry * t }) - 1;
+            const k = point(v.a.x + rx * t, v.a.y + ry * t);
             on.get(v.ei).push({ k, t }); on.get(w.ei).push({ k, t: u });
         }
     }
     const segs = [], seenPair = new Set();
     for (const w of E) {
         const cut = on.get(w.ei).sort((p, q) => p.t - q.t);
-        const chain = [{ k: w.e.a, t: 0 }, ...cut, { k: w.e.b, t: 1 }];
+        const chain = [{ k: w.ka, t: 0 }, ...cut, { k: w.kb, t: 1 }];
         for (let i = 0; i + 1 < chain.length; i++) {
             const a = chain[i].k, b = chain[i + 1].k;
             if (a === b) continue;
@@ -336,7 +342,11 @@ export const wallRooms = (walls, split) => wallFaces(walls, false, split).filter
 export function wallOutline(walls) {
     const outer = wallFaces(walls, true).filter((f) => f.signed < -0.01).sort((p, q) => p.signed - q.signed);
     if (!outer.length) return { error: 'Die Wände schließen keine Fläche ein. Boden bitte von Hand anpassen.' };
-    const pts = outer[0].ring.slice().reverse();
+    // The floor is saved to the centimetre (layoutOut): check the outline as it will be
+    // saved. A crossing a few millimetres from a corner rounds onto it; that corner stays once.
+    const pts = outer[0].ring.slice().reverse().map(([x, y]) => [r2(x), r2(y)])
+        .filter((p, i, a) => { const q = a[(i + 1) % a.length]; return a.length < 2 || p[0] !== q[0] || p[1] !== q[1]; });
+    if (pts.length < 3) return { error: 'Die Wände schließen keine Fläche ein. Boden bitte von Hand anpassen.' };
     // A second group of walls counts only when it stands inside the first (a box in the hall).
     // Its corners inside are not enough: one of its walls may still cross the outline.
     const sides = (r) => r.map((p, i) => [p, r[(i + 1) % r.length]]);

@@ -276,6 +276,26 @@ test('floor from walls: a centimetre of wall still closes the outline', async ()
   assert.ok(Math.abs(area(r.pts) - 80) < 0.01);
 });
 
+test('floor from walls: the outline is checked as it is saved, to the centimetre', async () => {
+  const { wallOutline } = await core();
+  // 3 mm of wall at a corner: saved to the centimetre, its end falls onto the corner.
+  const pts = [[0, 0], [10, 0], [10, 0.003], [10, 8], [0, 8]];
+  const r = wallOutline({ nodes: pts.map(([x, y]) => ({ x, y })), edges: pts.map((_, i) => ({ a: i, b: (i + 1) % pts.length, kind: 'wall_ext', thick: 0.3, ops: [] })) });
+  assert.equal(r.error, undefined);
+  assert.deepEqual(r.pts.map((p) => p.join(',')).sort(), ['0,0', '0,8', '10,0', '10,8']);
+});
+
+test('floor from walls: two nodes at the same spot are one corner', async () => {
+  const { wallOutline, wallRooms } = await core();
+  // The last wall ends on a second node at (0,0), not on the first one.
+  const nodes = [[0, 0], [10, 0], [10, 8], [0, 8], [0, 0]].map(([x, y]) => ({ x, y }));
+  const edges = [[0, 1], [1, 2], [2, 3], [3, 4]].map(([a, b]) => ({ a, b, kind: 'wall_ext', thick: 0.3, ops: [] }));
+  const r = wallOutline({ nodes, edges });
+  assert.equal(r.error, undefined);
+  assert.ok(Math.abs(area(r.pts) - 80) < 0.01);
+  assert.equal(wallRooms({ nodes, edges }).length, 1);
+});
+
 test('walls: walls that cross without a node still enclose their rooms', async () => {
   const { wallRooms, parseLayout, wallBodies } = await core();
   // Ein Bogen über Kreuz: (0,0)→(10,10)→(10,0)→(0,10)→(0,0); die Diagonalen kreuzen sich bei (5,5).
