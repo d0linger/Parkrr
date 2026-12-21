@@ -6,7 +6,7 @@
 // Vehicles are shown for orientation and cannot be moved here.
 
 import {
-    parseHall, parseLayout, layoutOut, toSaved, layoutBounds, checkPlacement, wallBodies, wallOutline, places, centre, quad, pointInBlock, polyArea,
+    parseHall, parseLayout, layoutOut, toSaved, WALL_LIMIT, layoutBounds, checkPlacement, wallBodies, wallOutline, places, centre, quad, pointInBlock, polyArea,
     Camera, bindPointer, createRenderer, svgEl, r2, fmtM, newId, ZONES, WALLS, OPENINGS,
 } from './plan-core.js';
 
@@ -708,6 +708,7 @@ export function mountHallEditor(page, ctx) {
         const names = m.zones.filter((z) => z.kind === 'stell' && z.name).map((z) => z.name);
         const dup = [...new Set(names.filter((n, i) => names.indexOf(n) !== i))];
         if (dup.length) errors.push('Platznummern doppelt vergeben: ' + dup.join(', ') + '.');
+        if (E().length > WALL_LIMIT) errors.push('Zu viele Wände: höchstens ' + WALL_LIMIT + ', gezeichnet ' + E().length + '.');
         // Judged on the geometry as it is published (to the centimetre), not as edited.
         const pub = { ...parseLayout(layoutOut(m)), spots: m.spots }, walls = wallBodies(pub);
         const bad = m.spots.filter((s) => !checkPlacement(pub, s, s.id, walls).ok);

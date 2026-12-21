@@ -270,6 +270,12 @@ export function layoutBounds(m) {
 // to about 1.4 cm (the end and both ends of the line each up to 0.7 cm): the reach
 // must stay above that, or rounding would part walls that met.
 const JOIN = 0.025;
+// The work budget of the walls, the same as the server's (maxHallWalls): a layout
+// with more walls is refused on saving. One stored before still opens: its walls are
+// then taken as drawn, without joining or crossing, and so are walls whose crossings
+// run past CROSSINGS. Splitting compares every pair of walls.
+export const WALL_LIMIT = 1000;
+const CROSSINGS = 5000;
 function splitWalls(walls) {
     const N = walls.nodes, P = N.map((p) => (p ? { x: p.x, y: p.y } : null));
     // One point, one index: a node or crossing at the very spot of an earlier one reuses
@@ -281,7 +287,8 @@ function splitWalls(walls) {
     const E = walls.edges.map((e, ei) => ({ e, ei, a: N[e.a], b: N[e.b], ka: canon(e.a), kb: canon(e.b) }))
         .filter((w) => w.a && w.b && w.ka !== w.kb && (w.b.x - w.a.x) ** 2 + (w.b.y - w.a.y) ** 2 > 1e-12);
     const on = new Map(E.map((w) => [w.ei, []]));
-    for (const w of E) {
+    const join = E.length <= WALL_LIMIT;
+    if (join) for (const w of E) {
         const dx = w.b.x - w.a.x, dy = w.b.y - w.a.y, len2 = dx * dx + dy * dy;
         N.forEach((p, k) => {
             if (!p || canon(k) !== k || k === w.ka || k === w.kb) return;
@@ -289,7 +296,8 @@ function splitWalls(walls) {
             if (t > 0 && t < 1 && Math.hypot(w.a.x + dx * t - p.x, w.a.y + dy * t - p.y) <= JOIN) on.get(w.ei).push({ k, t });
         });
     }
-    for (let i = 0; i < E.length; i++) {
+    const crossings = [];
+    if (join) for (let i = 0; i < E.length && crossings.length <= CROSSINGS; i++) {
         for (let j = i + 1; j < E.length; j++) {
             const v = E[i], w = E[j];
             if ([v.ka, v.kb].some((n) => n === w.ka || n === w.kb)) continue;
@@ -299,9 +307,11 @@ function splitWalls(walls) {
             const lv = Math.hypot(rx, ry), lw = Math.hypot(sx, sy);
             // Within JOIN of an end, the node rule above already joins the two.
             if (t * lv <= JOIN || (1 - t) * lv <= JOIN || u * lw <= JOIN || (1 - u) * lw <= JOIN) continue;
-            const k = point(v.a.x + rx * t, v.a.y + ry * t);
-            on.get(v.ei).push({ k, t }); on.get(w.ei).push({ k, t: u });
+            crossings.push({ v: v.ei, w: w.ei, x: v.a.x + rx * t, y: v.a.y + ry * t, t, u });
         }
+    }
+    if (crossings.length <= CROSSINGS) {
+        for (const c of crossings) { const k = point(c.x, c.y); on.get(c.v).push({ k, t: c.t }); on.get(c.w).push({ k, t: c.u }); }
     }
     const segs = [], seenPair = new Set();
     for (const w of E) {
@@ -436,7 +446,9 @@ function onFloor(ring, floor) {
 export function wallBodies(m) {
     const N = m.walls.nodes;
     const split = splitWalls(m.walls), P = split.P, rooms = wallRooms(m.walls, split).filter((r) => onFloor(r, m.floor));
-    const inRoom = (x, y) => rooms.some((r) => pointInPoly(x, y, r)), inFloor = (x, y) => pointInPoly(x, y, m.floor);
+    const boxes = rooms.map((r) => { const xs = r.map((p) => p[0]), ys = r.map((p) => p[1]); return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]; });
+    const inRoom = (x, y) => rooms.some((r, i) => { const b = boxes[i]; return x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3] && pointInPoly(x, y, r); });
+    const inFloor = (x, y) => pointInPoly(x, y, m.floor);
     // The directions the walls leave each point in, for the end caps.
     const around = new Map();
     for (const s of split.segs) {
@@ -459,7 +471,14 @@ export function wallBodies(m) {
         // borders one, else the drawn floor (a wall that encloses nothing). The floor is
         // drawn separately and need not match the walls; taking the side from it where
         // there are rooms pushed walls into the hall.
-        const sides = (st, f) => { const tm = (st.t0 + st.t1) / 2, mx = a.x + dx * tm, my = a.y + dy * tm, d = f === inRoom ? 0.01 : h + 0.15; return [f(mx + nx * d, my + ny * d), f(mx - nx * d, my - ny * d)]; };
+        // Sampled beside the stretch as the rooms are built from it: between its two
+        // points, which may lie a little off the drawn line where another wall's end
+        // joined it (JOIN).
+        const sides = (st, f) => {
+            const p = P[st.a], q = P[st.b], l = Math.hypot(q.x - p.x, q.y - p.y) || 1, sx = -(q.y - p.y) / l, sy = (q.x - p.x) / l;
+            const mx = (p.x + q.x) / 2, my = (p.y + q.y) / 2, d = f === inRoom ? 0.01 : h + 0.15;
+            return [f(mx + sx * d, my + sy * d), f(mx - sx * d, my - sy * d)];
+        };
         const inside = segs.some((st) => sides(st, inRoom).some(Boolean)) ? inRoom : inFloor;
         for (const st of segs) {
             // Each stretch on its own: one drawn wall can be an outer wall along one part
@@ -475,17 +494,22 @@ export function wallBodies(m) {
     });
     // A centred stretch that continues a shifted one in the same line takes over its shift,
     // so a partition that prolongs an outer wall runs on straight (previous planner alike).
-    for (let pass = 0; pass < bodies.length; pass++) {
-        let changed = false;
-        for (const w of bodies) {
-            if (w.ox || w.oy) continue;
-            const nb = bodies.find((o) => o !== w && (o.ox || o.oy) && Math.abs(w.ux * o.ux + w.uy * o.uy) > 0.999
-                && [o.st.a, o.st.b].some((k) => k === w.st.a || k === w.st.b));
-            // The same side, by this wall's own half thickness (a thinner wall that
-            // continues a thicker one keeps its face on the drawn line).
-            if (nb) { const l = Math.hypot(nb.ox, nb.oy); w.ox = nb.ox / l * w.h; w.oy = nb.oy / l * w.h; changed = true; }
+    // Walked outward from the shifted stretches, through the points they share.
+    const atPoint = new Map();
+    for (const w of bodies) for (const k of [w.st.a, w.st.b]) { if (!atPoint.has(k)) atPoint.set(k, []); atPoint.get(k).push(w); }
+    const queue = bodies.filter((w) => w.ox || w.oy);
+    for (let qi = 0; qi < queue.length; qi++) {
+        const o = queue[qi];
+        for (const k of [o.st.a, o.st.b]) {
+            for (const w of atPoint.get(k)) {
+                if (w.ox || w.oy || Math.abs(w.ux * o.ux + w.uy * o.uy) <= 0.999) continue;
+                // The same side, by this wall's own half thickness (a thinner wall that
+                // continues a thicker one keeps its face on the drawn line).
+                const l = Math.hypot(o.ox, o.oy);
+                w.ox = o.ox / l * w.h; w.oy = o.oy / l * w.h;
+                queue.push(w);
+            }
         }
-        if (!changed) break;
     }
     // A square cap (half a thickness past the node) closes an outside corner. Only the part
     // of it outside every room stays: the cap is cut along the walls that meet at the node,

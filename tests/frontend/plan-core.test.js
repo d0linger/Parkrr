@@ -411,6 +411,42 @@ test('walls: a junction saved finer than a centimetre stays joined when read', a
   assert.equal(wallOutline(m.walls).error, undefined);
 });
 
+test('walls: a wall joined by a node a little off its line keeps its side', async () => {
+  const { parseLayout, wallBodies, checkPlacement } = await core();
+  // Die Trennwand endet gut 2 cm neben der schrägen Wand (10,5)–(0,10): sie gehört dazu,
+  // und die Räume folgen diesem Knick. Die schräge Wand bleibt trotzdem außen.
+  const geo = { wallRef: 'inner', floor: [[-5, -5], [20, -5], [20, 20], [-5, 20]],
+    walls: wallsOf([[0, 0], [5, 0], [10, 0], [10, 5], [0, 10], [4.99, 7.48]], [[0, 1], [1, 2], [2, 3], [3, 4], [4, 0], [1, 5]]) };
+  const m = { ...parseLayout(geo), spots: [] }, walls = wallBodies(m);
+  const nx = -0.4472135955, ny = -0.894427191; // Normale der schrägen Wand, in den Raum
+  for (const w of walls.filter((b) => b.i === 3)) {
+    const ox = w.ax - (10 - 10 * w.t0), oy = w.ay - (5 + 5 * w.t0);
+    assert.ok(Math.abs(ox * nx + oy * ny + 0.15) < 1e-6, 'stretch ' + w.t0 + ': offset ' + (ox * nx + oy * ny));
+  }
+  assert.deepEqual(checkPlacement(m, { id: 'n', x: 6, y: 5.4, w: 1, h: 1, rot: 0 }, null, walls), { ok: true });
+});
+
+test('walls: past the budget the walls are taken as drawn, and quickly', async () => {
+  const { parseLayout, wallBodies, WALL_LIMIT } = await core();
+  // Ein Gitter, dessen Wände sich tausendfach kreuzen, ohne Knoten an den Kreuzungen.
+  const nodes = [], pairs = [];
+  for (let i = 0; i < 120; i++) {
+    nodes.push([i * 0.5, 0], [i * 0.5, 60]); pairs.push([4 * i, 4 * i + 1]);
+    nodes.push([0, i * 0.5 + 0.25], [60, i * 0.5 + 0.25]); pairs.push([4 * i + 2, 4 * i + 3]);
+  }
+  const m = { ...parseLayout({ floor: [[0, 0], [60, 0], [60, 60], [0, 60]], walls: wallsOf(nodes, pairs) }), spots: [] };
+  let t = Date.now();
+  const crossed = wallBodies(m);
+  // Die Kreuzungen teilen nichts; nur die Wand bei x 0, auf der die Querwände enden, ist geteilt.
+  assert.equal(crossed.filter((w) => w.i !== 0).length, pairs.length - 1, 'crossings past the budget are not split');
+  // Zu viele Wände: keine Teilung, keine Kreuzungen.
+  const many = [], mp = [];
+  for (let i = 0; i <= WALL_LIMIT; i++) { many.push([i, 0], [i, 5]); mp.push([2 * i, 2 * i + 1]); }
+  const big = { ...parseLayout({ floor: [[0, 0], [2000, 0], [2000, 10], [0, 10]], walls: wallsOf(many, mp) }), spots: [] };
+  assert.equal(wallBodies(big).length, mp.length);
+  assert.ok(Date.now() - t < 5000, 'took ' + (Date.now() - t) + ' ms');
+});
+
 test('placement: a cap cut through its own corner still blocks', async () => {
   const { quadsOverlap } = await core();
   // Ein Abschluss mit doppelt geführter Ecke (Seite der Länge 0) trennt nichts.

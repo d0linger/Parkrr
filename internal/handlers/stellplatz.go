@@ -38,6 +38,33 @@ func normalizeGeometry(raw json.RawMessage) (json.RawMessage, bool) {
 	return s, true
 }
 
+// normalizeHallGeometry is normalizeGeometry for a hall layout, which also bounds
+// its walls (maxHallWalls) and their nodes. A walls entry the planners do not read
+// (not an object of lists) is left as it is, as before.
+func normalizeHallGeometry(raw json.RawMessage) (json.RawMessage, bool) {
+	geom, ok := normalizeGeometry(raw)
+	if !ok {
+		return nil, false
+	}
+	var layout struct {
+		Walls json.RawMessage `json:"walls"`
+	}
+	if json.Unmarshal(geom, &layout) != nil || len(layout.Walls) == 0 {
+		return geom, true
+	}
+	var walls struct {
+		Nodes []json.RawMessage `json:"nodes"`
+		Edges []json.RawMessage `json:"edges"`
+	}
+	if json.Unmarshal(layout.Walls, &walls) != nil {
+		return geom, true
+	}
+	if len(walls.Edges) > maxHallWalls || len(walls.Nodes) > 2*maxHallWalls {
+		return nil, false
+	}
+	return geom, true
+}
+
 // --- Garages ---
 
 // ListGarages returns all garages with a derived hall count, newest sort first.
@@ -243,7 +270,7 @@ func (h *Handler) CreateHall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "name is too long")
 		return
 	}
-	geom, ok := normalizeGeometry(req.Geometry)
+	geom, ok := normalizeHallGeometry(req.Geometry)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
 		return
@@ -312,7 +339,7 @@ func (h *Handler) UpdateHall(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	geom, ok := normalizeGeometry(req.Geometry)
+	geom, ok := normalizeHallGeometry(req.Geometry)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
 		return

@@ -42,6 +42,11 @@ const (
 	// The request body is already bounded to 1 MiB by decodeJSON; this keeps a
 	// single geometry blob well under that and bounds stored row size.
 	maxGeometryLen = 256 * 1024
+	// maxHallWalls caps the walls of one hall layout. The hall view splits walls
+	// where they meet or cross by comparing every pair of them in the browser of
+	// everyone who opens the hall, so their number, not only the bytes, needs a
+	// bound. web/static/js/plan-core.js WALL_LIMIT is the same number.
+	maxHallWalls = 1000
 )
 
 // validSearchQueryLength reports whether s is within the search query length cap.

@@ -127,3 +127,47 @@ func TestValidEmailSyntax(t *testing.T) {
 		t.Errorf("validEmail should reject an over-long address (len=%d)", len(long))
 	}
 }
+
+// TestNormalizeHallGeometryWallBudget pins the wall budget of a hall layout: the
+// hall view compares every pair of walls in the browser, so their number is capped
+// (maxHallWalls, the same as plan-core.js WALL_LIMIT).
+func TestNormalizeHallGeometryWallBudget(t *testing.T) {
+	walls := func(nodes, edges int) []byte {
+		var b strings.Builder
+		b.WriteString(`{"floor":[[0,0],[1,0],[1,1]],"walls":{"nodes":[`)
+		for i := 0; i < nodes; i++ {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			b.WriteString(`{"x":0,"y":0}`)
+		}
+		b.WriteString(`],"edges":[`)
+		for i := 0; i < edges; i++ {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			b.WriteString(`{"a":0,"b":1}`)
+		}
+		b.WriteString(`]}}`)
+		return []byte(b.String())
+	}
+	cases := []struct {
+		name string
+		in   []byte
+		want bool
+	}{
+		{"no walls", []byte(`{"floor":[[0,0],[1,0],[1,1]]}`), true},
+		{"empty", nil, true},
+		{"at the edge budget", walls(2, maxHallWalls), true},
+		{"one edge over", walls(2, maxHallWalls+1), false},
+		{"at the node budget", walls(2*maxHallWalls, 3), true},
+		{"one node over", walls(2*maxHallWalls+1, 3), false},
+		{"walls not an object stay as before", []byte(`{"walls":"x"}`), true},
+		{"malformed", []byte(`{"walls":`), false},
+	}
+	for _, c := range cases {
+		if _, ok := normalizeHallGeometry(c.in); ok != c.want {
+			t.Errorf("%s: ok=%v, want %v", c.name, ok, c.want)
+		}
+	}
+}

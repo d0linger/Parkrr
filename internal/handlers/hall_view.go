@@ -675,7 +675,7 @@ func (h *Handler) SaveHallDraft(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	geom, ok := normalizeGeometry(req.Geometry)
+	geom, ok := normalizeHallGeometry(req.Geometry)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
 		return
@@ -920,7 +920,7 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	geom, ok := normalizeGeometry(req.Geometry)
+	geom, ok := normalizeHallGeometry(req.Geometry)
 	// A layout is a JSON object with something in it, however it is spelled:
 	// "{ }" is as empty as "{}" and would publish a hall without a floor.
 	var layout map[string]json.RawMessage
