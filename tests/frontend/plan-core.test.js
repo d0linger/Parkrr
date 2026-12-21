@@ -521,6 +521,71 @@ test('floor fit: refused when the walls are past the work budget', async () => {
   assert.equal(wallOutline(wallsOf(nodes.slice(0, 4), pairs.slice(0, 4))).pts.length, 4);
 });
 
+test('walls: a shifted wall counts only for the walls it is itself in line with', async () => {
+  const { parseLayout, wallBodies } = await core();
+  // Drei Strahlen von (0,0) bei 0°, 2° und 4°: der bei 0° ist mittig, 2° und 4° liegen
+  // auf verschiedenen Seiten. Nur der 2°-Strahl setzt den 0°-Strahl fort; der 4°-Strahl
+  // ist zu ihm nicht in Linie und darf ihn nicht mittig halten.
+  const m = { ...parseLayout({
+    wallRef: 'inner',
+    floor: [[-10, -10], [110, -10], [110, 3.84], [0, 0], [110, 7.70], [110, 20], [-10, 20]],
+    walls: wallsOf([[0, 0], [100, 0], [99.94, 3.49], [99.76, 6.98]], [[0, 1], [0, 2], [0, 3]]),
+  }), spots: [] };
+  // Die Verschiebung eines Strahls: wo sein Körper am Mittelpunkt beginnt.
+  const w = wallBodies(m), ray = w.find((b) => b.i === 0), two = w.find((b) => b.i === 1);
+  assert.ok(Math.hypot(two.ax, two.ay) > 0.1, 'the 2° ray is shifted');
+  assert.ok(Math.abs(ray.ay) > 0.1, 'the 0° ray is shifted, y ' + ray.ay);
+  assert.ok(ray.ax * two.ax + ray.ay * two.ay > 0, 'to the side of the 2° ray');
+});
+
+test('walls: past the crossing budget no wall is split, not even where another ends on it', async () => {
+  const { parseLayout, wallBodies } = await core();
+  // Ein T-Stoß (Wand 1 endet auf Wand 0) neben einem Gitter mit 1156 Kreuzungen.
+  const nodes = [[0, 0], [10, 0], [5, 0], [5, 5]], pairs = [[0, 1], [2, 3]];
+  for (let i = 0; i < 34; i++) {
+    nodes.push([20 + i, 0], [20 + i, 40], [19, 1 + i], [60, 1 + i]);
+    pairs.push([nodes.length - 4, nodes.length - 3], [nodes.length - 2, nodes.length - 1]);
+  }
+  const m = { ...parseLayout({ floor: [[-5, -5], [70, -5], [70, 50], [-5, 50]], walls: wallsOf(nodes, pairs) }), spots: [] };
+  const w = wallBodies(m);
+  assert.equal(w.filter((b) => b.i === 0).length, 1, 'wall 0 taken as drawn');
+  assert.equal(w.length, pairs.length);
+  // Ohne das Gitter wird Wand 0 am T-Stoß geteilt.
+  const m2 = { ...parseLayout({ floor: m.floor, walls: wallsOf(nodes.slice(0, 4), pairs.slice(0, 2)) }), spots: [] };
+  assert.equal(wallBodies(m2).filter((b) => b.i === 0).length, 2);
+});
+
+test('caps: kept where open at a point where many walls meet', async () => {
+  const { parseLayout, wallBodies } = await core();
+  // 20 Strahlen von (0,0), der Boden nur rechts (x > 0): die Kappen der Strahlen nach links
+  // am Mittelpunkt liegen außerhalb und bleiben.
+  const nodes = [[0, 0]], pairs = [];
+  for (let i = 0; i < 20; i++) { const t = 2 * Math.PI * (i + 0.5) / 20; nodes.push([10 * Math.cos(t), 10 * Math.sin(t)]); pairs.push([0, i + 1]); }
+  const m = { ...parseLayout({ wallRef: 'axis', floor: [[0, -20], [20, -20], [20, 20], [0, 20]], walls: wallsOf(nodes, pairs) }), spots: [] };
+  const caps = wallBodies(m).flatMap((b) => b.caps).filter((c) => c.some(([x, y]) => Math.hypot(x, y) < 0.5));
+  assert.ok(caps.length > 0, 'caps at the centre');
+  for (const c of caps) for (const [x] of c) assert.ok(x <= 1e-9, 'cap corner on the floor: ' + x);
+});
+
+test('caps: a point with rooms all round it stays quick and keeps its caps out of the rooms', async () => {
+  const { parseLayout, wallBodies } = await core();
+  // 140 Strahlen; je zwei sind außen zu einem Dreieck geschlossen: 70 Räume um den Mittelpunkt
+  // mit 70 offenen Lücken dazwischen (über CAP_RUNS).
+  const nodes = [[0, 0]], pairs = [], rooms = [];
+  for (let i = 0; i < 140; i++) { const t = 2 * Math.PI * i / 140; nodes.push([10 * Math.cos(t), 10 * Math.sin(t)]); pairs.push([0, i + 1]); }
+  for (let i = 0; i < 140; i += 2) { pairs.push([i + 1, i + 2]); rooms.push([nodes[0], nodes[i + 1], nodes[i + 2]]); }
+  const m = { ...parseLayout({ wallRef: 'axis', floor: [[-20, -20], [20, -20], [20, 20], [-20, 20]], walls: wallsOf(nodes, pairs) }), spots: [] };
+  const t0 = Date.now(), w = wallBodies(m), ms = Date.now() - t0;
+  assert.ok(ms < 2000, 'took ' + ms + ' ms');
+  const inTri = (x, y, [a, b, c]) => { const s = (p, q) => (q[0] - p[0]) * (y - p[1]) - (q[1] - p[1]) * (x - p[0]); const d1 = s(a, b), d2 = s(b, c), d3 = s(c, a); return d1 > 1e-6 && d2 > 1e-6 && d3 > 1e-6; };
+  const caps = w.flatMap((b) => b.caps).filter((c) => c.some(([x, y]) => Math.hypot(x, y) < 0.5));
+  assert.ok(caps.length > 0, 'caps at the centre');
+  for (const c of caps) {
+    const cx = c.reduce((s, p) => s + p[0], 0) / c.length, cy = c.reduce((s, p) => s + p[1], 0) / c.length;
+    assert.ok(!rooms.some((r) => inTri(cx, cy, r)), 'cap in a room at ' + cx + ',' + cy);
+  }
+});
+
 test('placement: a cap cut through its own corner still blocks', async () => {
   const { quadsOverlap } = await core();
   // Ein Abschluss mit doppelt geführter Ecke (Seite der Länge 0) trennt nichts.

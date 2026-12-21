@@ -321,6 +321,10 @@ function splitWalls(walls) {
     const crossed = join && crossings.length <= CROSSINGS && cuts + 2 * crossings.length <= CUTS;
     if (crossed) {
         for (const c of crossings) { const k = point(c.x, c.y); on.get(c.v).push({ k, t: c.t }); on.get(c.w).push({ k, t: c.u }); }
+    } else {
+        // All or nothing: joins without the crossings would be neither the drawn walls
+        // nor the split ones.
+        on.forEach((l) => { l.length = 0; });
     }
     const segs = [], seenPair = new Set();
     for (const w of E) {
@@ -511,8 +515,8 @@ export function wallBodies(m) {
     // side of the shifted stretches it continues when they all agree, and stays centred
     // when they disagree (one pushes up, one down), whatever order the walls were
     // drawn in. Found through the points the stretches share: there, the stretches are
-    // sorted by the direction of their line, so the ones in line (within about 2.5°) lie
-    // next to each other, and the work stays near linear however many walls meet.
+    // sorted by the direction of their line (in line: within about 2.5°), and the work
+    // stays near linear however many walls meet.
     const atPoint = new Map();
     bodies.forEach((w, n) => { w.n = n; for (const k of [w.st.a, w.st.b]) { if (!atPoint.has(k)) atPoint.set(k, []); atPoint.get(k).push(w); } });
     const up = bodies.map((_, n) => n), root = (n) => { while (up[n] !== n) { up[n] = up[up[n]]; n = up[n]; } return n; };
@@ -520,33 +524,36 @@ export function wallBodies(m) {
     const lineAng = (w) => { const t = Math.atan2(w.uy, w.ux); return t < 0 ? t + Math.PI : t >= Math.PI ? t - Math.PI : t; };
     for (const list of atPoint.values()) {
         if (list.length < 2) continue;
-        const s = list.map((w) => ({ t: lineAng(w), w })).sort((p, q) => p.t - q.t);
-        // Start after a gap, so that a group across 0°/180° stays whole.
-        let from = s.findIndex((e, j) => (j ? e.t - s[j - 1].t : e.t + Math.PI - s[s.length - 1].t) > TOL);
-        if (from < 0) from = 0;
-        let group = [];
-        const close = () => {
-            const centred = group.filter((w) => !isShifted(w)), sh = group.filter(isShifted);
-            for (const w of centred) up[root(w.n)] = root(centred[0].n);
-            if (centred.length && sh.length) meets.push({ w: centred[0], sh });
-            group = [];
-        };
-        for (let j = 0; j < s.length; j++) {
-            const e = s[(from + j) % s.length], prev = s[(from + j - 1 + s.length) % s.length];
-            if (j && ((e.t - prev.t + Math.PI) % Math.PI) > TOL) close();
-            group.push(e.w);
+        const s = list.map((w) => ({ t: lineAng(w), w })).sort((p, q) => p.t - q.t), n = s.length;
+        const turn = (a, b) => (((s[b].t - s[a].t) % Math.PI) + Math.PI) % Math.PI;
+        const cen = s.map((e) => !isShifted(e.w)), ci = [];
+        cen.forEach((c, j) => { if (c) ci.push(j); });
+        if (!ci.length) continue;
+        // Centred stretches in line with the next centred one, around the half turn, are
+        // one run: a stretch in line with another is in line with all between them.
+        for (let q = 0; ci.length > 1 && q < ci.length; q++) {
+            const a = ci[q], b = ci[(q + 1) % ci.length];
+            if (turn(a, b) <= TOL) up[root(s[a].w.n)] = root(s[b].w.n);
         }
-        close();
+        // A shifted stretch counts for the runs it is itself in line with: the nearest
+        // centred stretch on either side stands for its run (all closer ones are in it).
+        let prev = ci[ci.length - 1];
+        const before = new Array(n), after = new Array(n);
+        for (let j = 0; j < n; j++) { if (cen[j]) prev = j; else before[j] = prev; }
+        let next = ci[0];
+        for (let j = n - 1; j >= 0; j--) { if (cen[j]) next = j; else after[j] = next; }
+        for (let j = 0; j < n; j++) {
+            if (cen[j]) continue;
+            if (turn(before[j], j) <= TOL) meets.push({ w: s[before[j]].w, o: s[j].w });
+            if (after[j] !== before[j] && turn(j, after[j]) <= TOL) meets.push({ w: s[after[j]].w, o: s[j].w });
+        }
     }
     // The side each run takes: the one all shifted stretches it continues agree on.
     const side = new Map();
-    for (const { w, sh } of meets) {
-        const r = root(w.n);
-        for (const o of sh) {
-            const l = Math.hypot(o.ox, o.oy), d = side.get(r);
-            if (!d) side.set(r, { dx: o.ox / l, dy: o.oy / l, ok: true });
-            else if (o.ox * d.dx + o.oy * d.dy <= 0) d.ok = false;
-        }
+    for (const { w, o } of meets) {
+        const r = root(w.n), l = Math.hypot(o.ox, o.oy), d = side.get(r);
+        if (!d) side.set(r, { dx: o.ox / l, dy: o.oy / l, ok: true });
+        else if (o.ox * d.dx + o.oy * d.dy <= 0) d.ok = false;
     }
     // The same side, by each stretch's own half thickness (a thinner wall that continues a
     // thicker one keeps its face on the drawn line).
@@ -567,20 +574,53 @@ export function wallBodies(m) {
         }
         return out;
     };
-    // Where more than CAP_WALLS walls meet in one point, their ends close it and no cap
-    // is set: cutting each cap by every sector there would grow with the square of them.
-    const CAP_WALLS = 16;
-    const capPieces = (k, rect, inside) => {
-        const c = P[k], angs = around.get(k) || [], out = [];
-        if (angs.length > CAP_WALLS) return out;
+    // The open sectors around a point (outside every room), next ones merged, worked out
+    // once per point: [from, to] angles, `to` up to a full turn past `from`.
+    const openAt = new Map();
+    const openSectors = (k, inside) => {
+        const key = k + (inside === inRoom ? 'r' : 'f');
+        if (openAt.has(key)) return openAt.get(key);
+        const c = P[k], angs = around.get(k) || [], parts = [];
         for (let j = 0; j < angs.length; j++) {
             const t1 = angs[j], t2 = angs.length === 1 ? t1 + 2 * Math.PI : (j + 1 < angs.length ? angs[j + 1] : angs[0] + 2 * Math.PI);
             if (t2 - t1 < 1e-9) continue;
-            // A sector wider than a half turn is taken as two halves, each convex.
-            const parts = t2 - t1 > Math.PI ? [[t1, (t1 + t2) / 2], [(t1 + t2) / 2, t2]] : [[t1, t2]];
-            for (const [s1, s2] of parts) {
+            // A sector wider than a half turn is looked at as two halves.
+            for (const [s1, s2] of t2 - t1 > Math.PI ? [[t1, (t1 + t2) / 2], [(t1 + t2) / 2, t2]] : [[t1, t2]]) {
                 const mid = (s1 + s2) / 2;
-                if (inside(c.x + Math.cos(mid) * 0.005, c.y + Math.sin(mid) * 0.005)) continue;
+                parts.push({ s1, s2, open: !inside(c.x + Math.cos(mid) * 0.005, c.y + Math.sin(mid) * 0.005) });
+            }
+        }
+        const runs = [];
+        if (parts.length && parts.every((p) => p.open)) runs.push([parts[0].s1, parts[0].s1 + 2 * Math.PI]);
+        else if (parts.length) {
+            // Start after a closed part, so that a run across the start stays whole.
+            const from = parts.findIndex((p) => !p.open) + 1;
+            for (let j = 0; j < parts.length; j++) {
+                const p = parts[(from + j) % parts.length], lap = from + j >= parts.length ? 2 * Math.PI : 0;
+                if (!p.open) continue;
+                const last = runs[runs.length - 1], prev = parts[(from + j - 1) % parts.length];
+                if (last && j && prev.open) last[1] = p.s2 + lap; else runs.push([p.s1 + lap, p.s2 + lap]);
+            }
+        }
+        openAt.set(key, runs);
+        return runs;
+    };
+    // The cap, kept where it lies in an open sector. Where more than CAP_RUNS open sectors
+    // meet in one point (rooms all round it), only the one straight past the wall's end
+    // is taken: cutting every cap there by all of them would grow with their square.
+    const CAP_RUNS = 64;
+    const capPieces = (k, rect, inside, out_) => {
+        const c = P[k], out = [];
+        let runs = openSectors(k, inside);
+        if (runs.length > CAP_RUNS) {
+            const t = Math.atan2(out_[1], out_[0]), T = 2 * Math.PI;
+            runs = runs.filter((r) => r[0] + ((((t - r[0]) % T) + T) % T) <= r[1]).slice(0, 1);
+        }
+        for (const [t1, t2] of runs) {
+            // Each part no wider than a half turn, so that two cuts make it.
+            const n = Math.ceil((t2 - t1) / Math.PI - 1e-9), w = (t2 - t1) / n;
+            for (let j = 0; j < n; j++) {
+                const s1 = t1 + w * j, s2 = s1 + w;
                 const d1 = [Math.cos(s1), Math.sin(s1)], d2 = [Math.cos(s2), Math.sin(s2)];
                 let poly = cut(rect, (p) => d1[0] * (p[1] - c.y) - d1[1] * (p[0] - c.x));
                 poly = cut(poly, (p) => (p[0] - c.x) * d2[1] - (p[1] - c.y) * d2[0]);
@@ -601,8 +641,8 @@ export function wallBodies(m) {
         }).filter((sp) => sp.hi > 0 && sp.lo < 1).sort((p, q) => p.lo - q.lo);
         // Caps only where the drawn wall ends; inside it the next stretch carries on.
         const rect = (x, y, s) => [[x + nx * h, y + ny * h], [x - nx * h, y - ny * h], [x - nx * h + ux * h * s, y - ny * h + uy * h * s], [x + nx * h + ux * h * s, y + ny * h + uy * h * s]];
-        const capA = st.t0 <= 0 ? capPieces(st.a, rect(ax, ay, -1), inside) : [];
-        const capB = st.t1 >= 1 ? capPieces(st.b, rect(bx, by, 1), inside) : [];
+        const capA = st.t0 <= 0 ? capPieces(st.a, rect(ax, ay, -1), inside, [-ux, -uy]) : [];
+        const capB = st.t1 >= 1 ? capPieces(st.b, rect(bx, by, 1), inside, [ux, uy]) : [];
         const reach = (pieces, x, y, s) => exact(Math.max(0, ...pieces.flat().map((p) => ((p[0] - x) * ux + (p[1] - y) * uy) * s)));
         const q = [[ax + nx * h, ay + ny * h], [bx + nx * h, by + ny * h], [bx - nx * h, by - ny * h], [ax - nx * h, ay - ny * h]];
         return { i: w.i, edge: w.edge, t0: st.t0, t1: st.t1, elen, ax, ay, bx, by, ux, uy, nx, ny, len, h, ca: reach(capA, ax, ay, -1), cb: reach(capB, bx, by, 1), caps: capA.concat(capB), spans, quad: q };
