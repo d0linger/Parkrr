@@ -680,9 +680,6 @@ func (h *Handler) SaveHallDraft(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
 		return
 	}
-	if h.refuseWallBudget(r.Context(), w, id, geom) {
-		return
-	}
 	actorID, actorName := actorFrom(r)
 	ctx := r.Context()
 	tx, err := h.Pool.Begin(ctx)
@@ -929,9 +926,6 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 	var layout map[string]json.RawMessage
 	if !ok || json.Unmarshal(geom, &layout) != nil || len(layout) == 0 {
 		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
-		return
-	}
-	if h.refuseWallBudget(r.Context(), w, id, geom) {
 		return
 	}
 	if req.SpotsSeen != nil {

@@ -12027,7 +12027,6 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 // heavy Bauplan underlay). Retrying can't help, so surface it even on the
                 // silent auto-save path and DON'T reschedule an endless failing loop.
                 if (err.status === 400 && err.data && err.data.code === 'too_many_spots') { toast('Zu viele geänderte Plätze für ein Speichern (' + err.data.count + ', höchstens ' + err.data.limit + '). Nicht gespeichert – bitte neu laden und die Plätze in kleineren Schritten ändern.', 'error'); return false; }
-                if (err.status === 400 && err.data && err.data.code === 'too_many_walls') { toast('Zu viele Wände für einen Grundriss (' + err.data.walls + ' Wände, ' + err.data.nodes + ' Knoten; höchstens ' + err.data.limit + ' Wände und ' + err.data.node_limit + ' Knoten). Nicht gespeichert – bitte Wände entfernen.', 'error'); return false; }
                 if (err.status === 400) { toast('Grundriss zu groß zum Speichern — Bauplan verkleinern/entfernen', 'error'); return false; }
                 if (!silent) toast(err.message || 'Speichern fehlgeschlagen', 'error');
                 // Server-/Netzfehler: exponentiell länger warten (0,8 s … 60 s).

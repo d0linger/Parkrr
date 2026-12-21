@@ -38,72 +38,6 @@ func normalizeGeometry(raw json.RawMessage) (json.RawMessage, bool) {
 	return s, true
 }
 
-// hallWalls counts the wall nodes and edges of a hall layout by the exact keys the
-// browser reads (plan-core.js parseWalls: walls.nodes and walls.edges, as lists).
-// encoding/json matches struct keys without regard to case, so the lookups go
-// through maps: an alias such as "Edges" must not stand in for the list the
-// browser uses. Anything the planners do not read counts as no walls.
-func hallWalls(geom []byte) (nodes, edges int) {
-	var layout map[string]json.RawMessage
-	if json.Unmarshal(geom, &layout) != nil {
-		return 0, 0
-	}
-	var walls map[string]json.RawMessage
-	if json.Unmarshal(layout["walls"], &walls) != nil {
-		return 0, 0
-	}
-	count := func(raw json.RawMessage) int {
-		var list []json.RawMessage
-		if json.Unmarshal(raw, &list) != nil {
-			return 0
-		}
-		return len(list)
-	}
-	return count(walls["nodes"]), count(walls["edges"])
-}
-
-// wallBudgetAllows reports whether a hall layout's walls fit the budget the hall view
-// works to (maxHallWalls edges, twice that in nodes; plan-core.js WALL_LIMIT). A
-// layout over it is still taken when it holds no more nodes and edges than one the
-// hall already has (stored), so a hall saved before the budget keeps saving changes
-// that add no walls.
-func wallBudgetAllows(geom []byte, stored ...[]byte) bool {
-	n, e := hallWalls(geom)
-	if e <= maxHallWalls && n <= 2*maxHallWalls {
-		return true
-	}
-	for _, s := range stored {
-		if sn, se := hallWalls(s); n <= sn && e <= se {
-			return true
-		}
-	}
-	return false
-}
-
-// refuseWallBudget answers a hall layout over the wall budget (wallBudgetAllows,
-// against the hall's live layout and draft; hallID 0 for a new hall) with a 400
-// coded too_many_walls, and reports whether it did.
-func (h *Handler) refuseWallBudget(ctx context.Context, w http.ResponseWriter, hallID int64, geom []byte) bool {
-	if wallBudgetAllows(geom) {
-		return false
-	}
-	var live, draft []byte
-	if hallID > 0 {
-		err := h.Pool.QueryRow(ctx, `SELECT geometry, draft_geometry FROM halls WHERE id=$1`, hallID).Scan(&live, &draft)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			writeError(w, http.StatusInternalServerError, "query failed")
-			return true
-		}
-	}
-	if wallBudgetAllows(geom, live, draft) {
-		return false
-	}
-	n, e := hallWalls(geom)
-	writeJSON(w, http.StatusBadRequest, map[string]any{"error": "too many walls in the layout", "code": "too_many_walls",
-		"walls": e, "nodes": n, "limit": maxHallWalls, "node_limit": 2 * maxHallWalls})
-	return true
-}
-
 // --- Garages ---
 
 // ListGarages returns all garages with a derived hall count, newest sort first.
@@ -314,9 +248,6 @@ func (h *Handler) CreateHall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
 		return
 	}
-	if h.refuseWallBudget(r.Context(), w, 0, geom) {
-		return
-	}
 	var hl models.Hall
 	err := h.Pool.QueryRow(r.Context(),
 		`INSERT INTO halls (garage_id, name, geometry, sort_order) VALUES ($1,$2,$3,$4)
@@ -384,9 +315,6 @@ func (h *Handler) UpdateHall(w http.ResponseWriter, r *http.Request) {
 	geom, ok := normalizeGeometry(req.Geometry)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
-		return
-	}
-	if h.refuseWallBudget(r.Context(), w, id, geom) {
 		return
 	}
 	if req.Spots != nil || req.Shift != nil {

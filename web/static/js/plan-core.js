@@ -270,10 +270,9 @@ export function layoutBounds(m) {
 // to about 1.4 cm (the end and both ends of the line each up to 0.7 cm): the reach
 // must stay above that, or rounding would part walls that met.
 const JOIN = 0.025;
-// The work budget of the walls, the same as the server's (maxHallWalls): a layout
-// with more walls (or twice as many nodes) is refused on saving. One stored before
-// still opens: its walls are then taken as drawn, without joining or crossing, and so
-// are walls with more than CUTS split points in all or CROSSINGS crossings. Splitting
+// The work budget of the walls, so that no stored layout can stall the plan: past
+// WALL_LIMIT walls (or twice as many nodes), CUTS split points in all or CROSSINGS
+// crossings, the walls are taken as drawn, without joining or crossing. Splitting
 // compares every pair of walls; every split point adds a stretch to draw and check.
 export const WALL_LIMIT = 1000;
 const CROSSINGS = 1000, CUTS = 4000;
