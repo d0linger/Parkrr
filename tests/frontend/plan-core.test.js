@@ -393,6 +393,22 @@ test('placement: shapes of no size overlap only where they meet', async () => {
   const line = [[0, 0], [2, 0], [2, 0], [0, 0]];
   assert.equal(quadsOverlap(line, [[3, -1], [4, -1], [4, 1], [3, 1]]), false);
   assert.equal(quadsOverlap(line, [[1, -1], [1.5, -1], [1.5, 1], [1, 1]]), true);
+  // Zwei Linien auf derselben Geraden, die sich überdecken, und ein Punkt auf einer Linie.
+  assert.equal(quadsOverlap(line, [[1, 0], [3, 0], [3, 0], [1, 0]]), true);
+  assert.equal(quadsOverlap(line, pt(1, 0)), true);
+  // Auf derselben Geraden, aber getrennt; und neben der Linie.
+  assert.equal(quadsOverlap(line, [[3, 0], [4, 0], [4, 0], [3, 0]]), false);
+  assert.equal(quadsOverlap(line, pt(1, 0.5)), false);
+});
+
+test('walls: a junction saved finer than a centimetre stays joined when read', async () => {
+  const { parseLayout, wallRooms, wallOutline } = await core();
+  // Eine schräge obere Wand, gespeichert mit Bruchteilen eines Zentimeters; die Trennwand
+  // endet genau auf ihr. Auf den Zentimeter gelesen liegt das Ende gut 1 cm neben der Wand.
+  const nodes = [[0, 0], [10, 0], [10.00617, 7.80509], [0.04988, 8.17507], [6.24481, 7.94486], [6.24, 0]];
+  const m = parseLayout({ walls: wallsOf(nodes, [[0, 5], [5, 1], [1, 2], [2, 3], [3, 0], [4, 5]]) });
+  assert.equal(wallRooms(m.walls).length, 2);
+  assert.equal(wallOutline(m.walls).error, undefined);
 });
 
 test('placement: a cap cut through its own corner still blocks', async () => {

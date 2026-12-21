@@ -112,6 +112,9 @@ export function quadsOverlap(q1, q2, eps = 0.01) {
         let min1 = Infinity, max1 = -Infinity, min2 = Infinity, max2 = -Infinity;
         for (const p of q1) { const d = p[0] * nx + p[1] * ny; if (d < min1) min1 = d; if (d > max1) max1 = d; }
         for (const p of q2) { const d = p[0] * nx + p[1] * ny; if (d < min2) min2 = d; if (d > max2) max2 = d; }
+        // Both flat across this axis (a point on a line, two lines along each other):
+        // they part here only when they lie apart by more than eps.
+        if (max1 - min1 < 1e-12 && max2 - min2 < 1e-12) { if (Math.abs(min1 - min2) > eps) return false; continue; }
         if (max1 - min2 <= eps || max2 - min1 <= eps) return false;
     }
     return true;
@@ -259,9 +262,14 @@ export function layoutBounds(m) {
 }
 
 // The walls as drawn, cut into stretches that meet only at their ends: a wall is split
-// where another wall's node lies on it (within 1 cm: a wall drawn to end on another
+// where another wall's node lies on it (within JOIN: a wall drawn to end on another
 // wall's line) and where two walls cross. P holds the nodes and then the crossings;
 // each stretch keeps its wall (ei) and where along it it runs (t0 → t1, from node a).
+// How close a wall's end must come to another wall's line to join it. Nodes are read
+// to the centimetre (parseWalls), which can move a junction saved finer than that by up
+// to about 1.4 cm (the end and both ends of the line each up to 0.7 cm): the reach
+// must stay above that, or rounding would part walls that met.
+const JOIN = 0.025;
 function splitWalls(walls) {
     const N = walls.nodes, P = N.map((p) => (p ? { x: p.x, y: p.y } : null));
     // One point, one index: a node or crossing at the very spot of an earlier one reuses
@@ -278,7 +286,7 @@ function splitWalls(walls) {
         N.forEach((p, k) => {
             if (!p || canon(k) !== k || k === w.ka || k === w.kb) return;
             const t = ((p.x - w.a.x) * dx + (p.y - w.a.y) * dy) / len2;
-            if (t > 0 && t < 1 && Math.hypot(w.a.x + dx * t - p.x, w.a.y + dy * t - p.y) <= 0.01) on.get(w.ei).push({ k, t });
+            if (t > 0 && t < 1 && Math.hypot(w.a.x + dx * t - p.x, w.a.y + dy * t - p.y) <= JOIN) on.get(w.ei).push({ k, t });
         });
     }
     for (let i = 0; i < E.length; i++) {
@@ -289,8 +297,8 @@ function splitWalls(walls) {
             if (Math.abs(den) < 1e-12) continue;
             const t = ((w.a.x - v.a.x) * sy - (w.a.y - v.a.y) * sx) / den, u = ((w.a.x - v.a.x) * ry - (w.a.y - v.a.y) * rx) / den;
             const lv = Math.hypot(rx, ry), lw = Math.hypot(sx, sy);
-            // Within 1 cm of an end, the node rule above already joins the two.
-            if (t * lv <= 0.01 || (1 - t) * lv <= 0.01 || u * lw <= 0.01 || (1 - u) * lw <= 0.01) continue;
+            // Within JOIN of an end, the node rule above already joins the two.
+            if (t * lv <= JOIN || (1 - t) * lv <= JOIN || u * lw <= JOIN || (1 - u) * lw <= JOIN) continue;
             const k = point(v.a.x + rx * t, v.a.y + ry * t);
             on.get(v.ei).push({ k, t }); on.get(w.ei).push({ k, t: u });
         }
