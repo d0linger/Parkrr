@@ -246,3 +246,21 @@ test('walls: a wall that ends on another wall line joins it, though that wall ha
   assert.deepEqual(checkPlacement(m, { id: 'n', x: 0, y: 10.1, w: 5, h: 2.5, rot: 0 }, null, walls), { ok: true });
   assert.deepEqual(checkPlacement(m, { id: 'n', x: 0, y: 18.2, w: 5, h: 2.5, rot: 0 }, null, walls), { ok: true });
 });
+
+test('floor from walls: a second group whose wall crosses the outline is refused', async () => {
+  const { wallOutline } = await core();
+  const ring = (pts, n) => pts.map(([x, y], i) => ({ p: { x, y }, e: { a: n + i, b: n + (i + 1) % pts.length, kind: 'wall_ext', thick: 0.3, ops: [] } }));
+  const parts = [...ring([[0, 0], [10, 0], [10, 4], [4, 4], [4, 10], [0, 10]], 0), ...ring([[2, 2], [8, 2], [2, 8]], 6)];
+  assert.match(wallOutline({ nodes: parts.map((q) => q.p), edges: parts.map((q) => q.e) }).error, /getrennte/);
+});
+
+test('walls: a wall that borders no room takes its side from the floor, though rooms exist elsewhere', async () => {
+  const { parseLayout, wallBodies, checkPlacement } = await core();
+  const box = [[10, 10], [12, 10], [12, 12], [10, 12]];
+  const m = { ...parseLayout({
+    wallRef: 'inner', floor: [[0, 0], [20, 0], [20, 20], [0, 20]],
+    walls: { nodes: [{ x: 0, y: 0 }, { x: 0, y: 20 }, ...box.map(([x, y]) => ({ x, y }))],
+      edges: [{ a: 0, b: 1 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 4, b: 5 }, { a: 5, b: 2 }].map((e) => ({ ...e, kind: 'wall_ext', thick: 0.3, ops: [] })) },
+  }), spots: [] };
+  assert.deepEqual(checkPlacement(m, { id: 'n', x: 0, y: 2, w: 5, h: 2.5, rot: 0 }, null, wallBodies(m)), { ok: true });
+});

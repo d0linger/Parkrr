@@ -311,7 +311,10 @@ export function wallOutline(walls) {
     if (!outer.length) return { error: 'Die Wände schließen keine Fläche ein. Boden bitte von Hand anpassen.' };
     const pts = outer[0].ring.slice().reverse();
     // A second group of walls counts only when it stands inside the first (a box in the hall).
-    if (outer.slice(1).some((f) => f.ring.some(([x, y]) => !pointInPoly(x, y, pts)))) return { error: 'Die Wände bilden mehrere getrennte Umrisse. Boden bitte von Hand anpassen.' };
+    // Its corners inside are not enough: one of its walls may still cross the outline.
+    const sides = (r) => r.map((p, i) => [p, r[(i + 1) % r.length]]);
+    const within = (f) => f.ring.every(([x, y]) => pointInPoly(x, y, pts)) && !sides(f.ring).some(([p, q]) => sides(pts).some(([c, d]) => segCross(p, q, c, d)));
+    if (!outer.slice(1).every(within)) return { error: 'Die Wände bilden mehrere getrennte Umrisse. Boden bitte von Hand anpassen.' };
     // Two rooms that meet in one corner only leave an outline that touches itself.
     if (new Set(pts.map(([x, y]) => x + ',' + y)).size !== pts.length) return { error: 'Die Wände bilden keinen einfachen Umriss. Boden bitte von Hand anpassen.' };
     return { pts };
@@ -321,29 +324,30 @@ export function wallOutline(walls) {
 // Außen), as a quad, plus its openings as [lo, hi] spans along the edge.
 //
 // Which side of a wall is inside comes from the walls themselves, as in the previous
-// planner: the side that lies in a room the walls enclose. Only walls that enclose no
-// room at all fall back to the drawn floor. The floor is drawn separately and need not
-// match the walls; taking the side from it pushed walls into the hall.
+// planner: the side that lies in a room the walls enclose. Only a wall that borders no
+// room falls back to the drawn floor. The floor is drawn separately and need not match
+// the walls; taking the side from it pushed walls into the hall.
 export function wallBodies(m) {
     const N = m.walls.nodes;
     const rooms = wallRooms(m.walls);
-    const inside = rooms.length ? (x, y) => rooms.some((r) => pointInPoly(x, y, r)) : (x, y) => pointInPoly(x, y, m.floor);
+    const inRoom = (x, y) => rooms.some((r) => pointInPoly(x, y, r)), inFloor = (x, y) => pointInPoly(x, y, m.floor);
     const bodies = m.walls.edges.map((e, i) => {
         const a = N[e.a], b = N[e.b];
         if (!a || !b) return null;
         const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy);
         if (len < 0.02) return null;
         const ux = dx / len, uy = dy / len, nx = -uy, ny = ux, h = e.thick / 2;
+        // The inside, for this wall: the rooms when it borders one, else the floor.
+        const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+        let inL = inRoom(mx + nx * 0.01, my + ny * 0.01), inR = inRoom(mx - nx * 0.01, my - ny * 0.01);
+        const inside = inL || inR ? inRoom : inFloor;
+        if (inside === inFloor) { const t = h + 0.15; inL = inFloor(mx + nx * t, my + ny * t); inR = inFloor(mx - nx * t, my - ny * t); }
         let ox = 0, oy = 0;
-        if (m.wallRef !== 'axis') {
-            // A drawn INNER face means the body sits outside of it; a drawn OUTER face,
-            // inside. A wall with the inside on both sides (a partition) or on neither stays
-            // centred, unless it continues another wall in a line (below).
-            const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2, t = rooms.length ? 0.01 : h + 0.15;
-            const inL = inside(mx + nx * t, my + ny * t), inR = inside(mx - nx * t, my - ny * t);
-            if (inL !== inR) { const toIn = inL ? 1 : -1, s = m.wallRef === 'inner' ? -toIn : toIn; ox = nx * h * s; oy = ny * h * s; }
-        }
-        return { i, edge: e, a, b, len, ux, uy, nx, ny, h, ox, oy };
+        // A drawn INNER face means the body sits outside of it; a drawn OUTER face, inside.
+        // A wall with the inside on both sides (a partition) or on neither stays centred,
+        // unless it continues another wall in a line (below).
+        if (m.wallRef !== 'axis' && inL !== inR) { const toIn = inL ? 1 : -1, s = m.wallRef === 'inner' ? -toIn : toIn; ox = nx * h * s; oy = ny * h * s; }
+        return { i, edge: e, a, b, len, ux, uy, nx, ny, h, ox, oy, inside };
     }).filter(Boolean);
     // A centred wall that continues a shifted wall in the same line takes over its shift,
     // so a partition that prolongs an outer wall runs on straight (previous planner alike).
@@ -358,7 +362,7 @@ export function wallBodies(m) {
         if (!changed) break;
     }
     return bodies.map((w) => {
-        const { a, b, ux, uy, nx, ny, h, len, ox, oy } = w;
+        const { a, b, ux, uy, nx, ny, h, len, ox, oy, inside } = w;
         const ax = a.x + ox, ay = a.y + oy, bx = b.x + ox, by = b.y + oy;
         const spans = w.edge.ops.map((o, oi) => { const hp = o.w / len / 2; return { lo: Math.max(0, o.c - hp), hi: Math.min(1, o.c + hp), oi, op: o }; }).sort((p, q) => p.lo - q.lo);
         // A square cap (half a thickness past the node) closes an outside corner. Where the
