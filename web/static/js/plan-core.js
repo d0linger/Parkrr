@@ -239,34 +239,61 @@ export function layoutBounds(m) {
     return { x0, y0, x1, y1, w: x1 - x0, h: y1 - y0 };
 }
 
+// The walls as drawn, cut into stretches that meet only at their ends: a wall is split
+// where another wall's node lies on it (within 1 cm: a wall drawn to end on another
+// wall's line) and where two walls cross. P holds the nodes and then the crossings;
+// each stretch keeps its wall (ei) and where along it it runs (t0 → t1, from node a).
+function splitWalls(walls) {
+    const N = walls.nodes, P = N.map((p) => (p ? { x: p.x, y: p.y } : null));
+    const E = walls.edges.map((e, ei) => ({ e, ei, a: N[e.a], b: N[e.b] }))
+        .filter((w) => w.a && w.b && w.e.a !== w.e.b && (w.b.x - w.a.x) ** 2 + (w.b.y - w.a.y) ** 2 > 1e-12);
+    const on = new Map(E.map((w) => [w.ei, []]));
+    for (const w of E) {
+        const dx = w.b.x - w.a.x, dy = w.b.y - w.a.y, len2 = dx * dx + dy * dy;
+        N.forEach((p, k) => {
+            if (k === w.e.a || k === w.e.b || !p) return;
+            const t = ((p.x - w.a.x) * dx + (p.y - w.a.y) * dy) / len2;
+            if (t > 0 && t < 1 && Math.hypot(w.a.x + dx * t - p.x, w.a.y + dy * t - p.y) <= 0.01) on.get(w.ei).push({ k, t });
+        });
+    }
+    for (let i = 0; i < E.length; i++) {
+        for (let j = i + 1; j < E.length; j++) {
+            const v = E[i], w = E[j];
+            if ([v.e.a, v.e.b].some((n) => n === w.e.a || n === w.e.b)) continue;
+            const rx = v.b.x - v.a.x, ry = v.b.y - v.a.y, sx = w.b.x - w.a.x, sy = w.b.y - w.a.y, den = rx * sy - ry * sx;
+            if (Math.abs(den) < 1e-12) continue;
+            const t = ((w.a.x - v.a.x) * sy - (w.a.y - v.a.y) * sx) / den, u = ((w.a.x - v.a.x) * ry - (w.a.y - v.a.y) * rx) / den;
+            const lv = Math.hypot(rx, ry), lw = Math.hypot(sx, sy);
+            // Within 1 cm of an end, the node rule above already joins the two.
+            if (t * lv <= 0.01 || (1 - t) * lv <= 0.01 || u * lw <= 0.01 || (1 - u) * lw <= 0.01) continue;
+            const k = P.push({ x: v.a.x + rx * t, y: v.a.y + ry * t }) - 1;
+            on.get(v.ei).push({ k, t }); on.get(w.ei).push({ k, t: u });
+        }
+    }
+    const segs = [], seenPair = new Set();
+    for (const w of E) {
+        const cut = on.get(w.ei).sort((p, q) => p.t - q.t);
+        const chain = [{ k: w.e.a, t: 0 }, ...cut, { k: w.e.b, t: 1 }];
+        for (let i = 0; i + 1 < chain.length; i++) {
+            const a = chain[i].k, b = chain[i + 1].k;
+            if (a === b) continue;
+            const s = { a, b, ei: w.ei, t0: chain[i].t, t1: chain[i + 1].t };
+            // The same stretch twice (a wall drawn over another) would count as a room of no area.
+            const key = Math.min(a, b) + '-' + Math.max(a, b);
+            s.dup = seenPair.has(key); seenPair.add(key);
+            segs.push(s);
+        }
+    }
+    return { P, segs };
+}
+
 // The walls as a plane graph, split into its faces. Each bounded face is a room the
 // walls enclose; each unbounded face is the outside of one group of connected walls.
 // Rings are [[x, y], …] in metres. With dropStubs, walls that end in a free node
 // (repeatedly) are left out first: they enclose nothing.
-function wallFaces(walls, dropStubs = false) {
-    const N = walls.nodes;
-    let E = [];
-    // A wall drawn to end on another wall's line meets it at a node the other wall does
-    // not have: that wall is split there (within 1 cm), so the two are joined.
-    walls.edges.forEach((e) => {
-        const a = N[e.a], b = N[e.b];
-        if (!a || !b || e.a === e.b) return;
-        const dx = b.x - a.x, dy = b.y - a.y, len2 = dx * dx + dy * dy;
-        if (len2 < 0.0004) return;
-        const on = [];
-        N.forEach((p, k) => {
-            if (k === e.a || k === e.b || !p) return;
-            const t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2;
-            if (t <= 0 || t >= 1) return;
-            if (Math.hypot(a.x + dx * t - p.x, a.y + dy * t - p.y) <= 0.01) on.push({ k, t });
-        });
-        on.sort((p, q) => p.t - q.t);
-        const chain = [e.a, ...on.map((o) => o.k), e.b];
-        for (let i = 0; i + 1 < chain.length; i++) E.push({ a: chain[i], b: chain[i + 1] });
-    });
-    // The same stretch twice (a wall drawn over another) would count as a room of no area.
-    const seenPair = new Set();
-    E = E.filter((e) => { const k = Math.min(e.a, e.b) + '-' + Math.max(e.a, e.b); if (seenPair.has(k)) return false; seenPair.add(k); return true; });
+function wallFaces(walls, dropStubs = false, split = splitWalls(walls)) {
+    const N = split.P;
+    let E = split.segs.filter((s) => !s.dup);
     if (dropStubs) {
         for (;;) {
             const deg = new Map();
@@ -302,7 +329,7 @@ function ringSigned(ring) {
     return a / 2;
 }
 // The rooms the walls enclose, as rings.
-export const wallRooms = (walls) => wallFaces(walls).filter((f) => f.signed > 0.01).map((f) => f.ring);
+export const wallRooms = (walls, split) => wallFaces(walls, false, split).filter((f) => f.signed > 0.01).map((f) => f.ring);
 
 // The floor the walls outline: the outside boundary of the connected walls, inner walls
 // and walls that end freely left out. Returns { pts } or { error } (German, for a toast).
@@ -329,7 +356,7 @@ export function wallOutline(walls) {
 // the walls; taking the side from it pushed walls into the hall.
 export function wallBodies(m) {
     const N = m.walls.nodes;
-    const rooms = wallRooms(m.walls);
+    const split = splitWalls(m.walls), rooms = wallRooms(m.walls, split);
     const inRoom = (x, y) => rooms.some((r) => pointInPoly(x, y, r)), inFloor = (x, y) => pointInPoly(x, y, m.floor);
     const bodies = m.walls.edges.map((e, i) => {
         const a = N[e.a], b = N[e.b];
@@ -337,11 +364,18 @@ export function wallBodies(m) {
         const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy);
         if (len < 0.02) return null;
         const ux = dx / len, uy = dy / len, nx = -uy, ny = ux, h = e.thick / 2;
-        // The inside, for this wall: the rooms when it borders one, else the floor.
-        const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
-        let inL = inRoom(mx + nx * 0.01, my + ny * 0.01), inR = inRoom(mx - nx * 0.01, my - ny * 0.01);
-        const inside = inL || inR ? inRoom : inFloor;
-        if (inside === inFloor) { const t = h + 0.15; inL = inFloor(mx + nx * t, my + ny * t); inR = inFloor(mx - nx * t, my - ny * t); }
+        // The inside, for this wall: the rooms when any stretch of it borders one, else the
+        // floor. Stretches that disagree (a wall running on past its room) are settled by
+        // the longest stretch that borders a room.
+        let inL = false, inR = false, best = 0;
+        for (const st of split.segs) {
+            if (st.ei !== i || (st.t1 - st.t0) * len <= best) continue;
+            const tm = (st.t0 + st.t1) / 2, mx = a.x + dx * tm, my = a.y + dy * tm;
+            const l = inRoom(mx + nx * 0.01, my + ny * 0.01), r = inRoom(mx - nx * 0.01, my - ny * 0.01);
+            if (l || r) { inL = l; inR = r; best = (st.t1 - st.t0) * len; }
+        }
+        const inside = best ? inRoom : inFloor;
+        if (!best) { const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2, t = h + 0.15; inL = inFloor(mx + nx * t, my + ny * t); inR = inFloor(mx - nx * t, my - ny * t); }
         let ox = 0, oy = 0;
         // A drawn INNER face means the body sits outside of it; a drawn OUTER face, inside.
         // A wall with the inside on both sides (a partition) or on neither stays centred,

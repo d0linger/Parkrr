@@ -247,11 +247,14 @@ test('walls: a wall that ends on another wall line joins it, though that wall ha
   assert.deepEqual(checkPlacement(m, { id: 'n', x: 0, y: 18.2, w: 5, h: 2.5, rot: 0 }, null, walls), { ok: true });
 });
 
-test('floor from walls: a second group whose wall crosses the outline is refused', async () => {
+test('floor from walls: walls that cross the outline join it, and the floor follows the outside of both', async () => {
   const { wallOutline } = await core();
   const ring = (pts, n) => pts.map(([x, y], i) => ({ p: { x, y }, e: { a: n + i, b: n + (i + 1) % pts.length, kind: 'wall_ext', thick: 0.3, ops: [] } }));
   const parts = [...ring([[0, 0], [10, 0], [10, 4], [4, 4], [4, 10], [0, 10]], 0), ...ring([[2, 2], [8, 2], [2, 8]], 6)];
-  assert.match(wallOutline({ nodes: parts.map((q) => q.p), edges: parts.map((q) => q.e) }).error, /getrennte/);
+  // Das Dreieck ragt bei (4,4)–(6,4)–(4,6) aus dem L: 64 m² + 2 m², ein einfacher Umriss.
+  const r = wallOutline({ nodes: parts.map((q) => q.p), edges: parts.map((q) => q.e) });
+  assert.equal(r.error, undefined);
+  assert.ok(Math.abs(area(r.pts) - 66) < 0.01, 'area ' + area(r.pts));
 });
 
 test('walls: a wall that borders no room takes its side from the floor, though rooms exist elsewhere', async () => {
@@ -263,4 +266,41 @@ test('walls: a wall that borders no room takes its side from the floor, though r
       edges: [{ a: 0, b: 1 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 4, b: 5 }, { a: 5, b: 2 }].map((e) => ({ ...e, kind: 'wall_ext', thick: 0.3, ops: [] })) },
   }), spots: [] };
   assert.deepEqual(checkPlacement(m, { id: 'n', x: 0, y: 2, w: 5, h: 2.5, rot: 0 }, null, wallBodies(m)), { ok: true });
+});
+
+test('floor from walls: a centimetre of wall still closes the outline', async () => {
+  const { wallOutline } = await core();
+  const pts = [[0, 0], [0.01, 0], [10, 0], [10, 8], [0, 8]];
+  const r = wallOutline({ nodes: pts.map(([x, y]) => ({ x, y })), edges: pts.map((_, i) => ({ a: i, b: (i + 1) % pts.length, kind: 'wall_ext', thick: 0.3, ops: [] })) });
+  assert.equal(r.error, undefined);
+  assert.ok(Math.abs(area(r.pts) - 80) < 0.01);
+});
+
+test('walls: walls that cross without a node still enclose their rooms', async () => {
+  const { wallRooms, parseLayout, wallBodies } = await core();
+  // Ein Bogen über Kreuz: (0,0)→(10,10)→(10,0)→(0,10)→(0,0); die Diagonalen kreuzen sich bei (5,5).
+  const pts = [[0, 0], [10, 10], [10, 0], [0, 10]];
+  const walls = { nodes: pts.map(([x, y]) => ({ x, y })), edges: pts.map((_, i) => ({ a: i, b: (i + 1) % 4, kind: 'wall_ext', thick: 0.3, ops: [] })) };
+  const rooms = wallRooms(walls);
+  assert.equal(rooms.length, 2);
+  assert.ok(rooms.every((r) => Math.abs(area(r) - 25) < 0.01));
+  // Die rechte Wand (10,10)→(10,0) liegt am rechten Dreieck: ihr Körper sitzt außen (x > 10).
+  const m = { ...parseLayout({ wallRef: 'inner', floor: [[-50, -50], [50, -50], [50, 50], [-50, 50]], walls }), spots: [] };
+  const right = wallBodies(m).find((w) => w.i === 1);
+  assert.ok(right.ax > 10, 'body x ' + right.ax);
+});
+
+test('walls: a wall that borders a room along part of its length takes its side from that room', async () => {
+  const { parseLayout, wallBodies } = await core();
+  // Raum 0–6 × 0–4; die untere Wand läuft als eine Wand bis x 20 weiter, der Boden ist ein großes Rechteck.
+  const m = { ...parseLayout({
+    wallRef: 'inner', floor: [[-30, -30], [30, -30], [30, 30], [-30, 30]],
+    walls: { nodes: [{ x: 0, y: 0 }, { x: 6, y: 0 }, { x: 6, y: 4 }, { x: 0, y: 4 }, { x: 20, y: 4 }],
+      edges: [[0, 1], [1, 2], [3, 0], [3, 4]].map(([a, b]) => ({ a, b, kind: 'wall_ext', thick: 0.3, ops: [] })) },
+  }), spots: [] };
+  const w = wallBodies(m).find((b) => b.i === 3);
+  // Innenkante: der Körper liegt unterhalb von y 4, außerhalb des Raums.
+  assert.ok(Math.abs(w.ay - 4.15) < 1e-9, 'body y ' + w.ay);
+  // Am freien Ende (x 20, außerhalb jedes Raums) bekommt die Wand ihren Abschluss.
+  assert.equal(w.cb, 0.15);
 });

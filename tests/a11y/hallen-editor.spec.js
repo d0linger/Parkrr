@@ -515,14 +515,14 @@ test('fitting the floor to the walls is refused when walls cross', async ({ page
   const w = world();
   await open(page, w);
   await ready(page);
-  // Ein geschlossener Zug, dessen erste und dritte Wand sich kreuzen.
+  // Ein geschlossener Zug, dessen erste und dritte Wand sich kreuzen: zwei Dreiecke, die sich in einem Punkt berühren.
   await page.keyboard.press('w');
   for (const [x, y] of [[12, 2], [18, 8], [12, 8], [16, 2], [12, 2]]) await click(page, x, y);
   await expect.poll(() => { const g = (w.drafts[w.drafts.length - 1] || {}).geometry; return g && g.walls ? g.walls.edges.length : 0; }).toBe(4);
   await saved(page);
   await page.keyboard.press('b');
   await page.locator('.he-opts .hv-seg-btn', { hasText: 'An Wände anpassen' }).click();
-  await expect(page.locator('#toast')).toContainText('Die Wände kreuzen sich');
+  await expect(page.locator('#toast')).toContainText('keinen einfachen Umriss');
   const n = w.drafts.length;
   await page.waitForTimeout(1500);
   expect(w.drafts).toHaveLength(n);
