@@ -113,7 +113,8 @@ let uidSeq = 0;
 export const newId = (prefix = 'z') => prefix + Date.now().toString(36) + (uidSeq++).toString(36) + Math.random().toString(36).slice(2, 5);
 
 function parseWalls(w) {
-    const nodes = Array.isArray(w && w.nodes) ? w.nodes.map((n) => ({ x: num(n.x, 0), y: num(n.y, 0) })) : [];
+    // To the centimetre, as layoutOut saves them: what is checked is what gets published.
+    const nodes = Array.isArray(w && w.nodes) ? w.nodes.map((n) => ({ x: r2(num(n.x, 0)), y: r2(num(n.y, 0)) })) : [];
     const edges = (Array.isArray(w && w.edges) ? w.edges : [])
         .filter((e) => e && Number.isInteger(e.a) && Number.isInteger(e.b) && e.a !== e.b && nodes[e.a] && nodes[e.b])
         .map((e) => {
@@ -138,7 +139,7 @@ export function parseLayout(geometry) {
     const geo = obj(geometry);
     const Wm = num(geo.Wm, 14), Hm = num(geo.Hm, 9);
     const floor = Array.isArray(geo.floor) && geo.floor.length >= 3
-        ? geo.floor.map((p) => [num(p[0], 0), num(p[1], 0)])
+        ? geo.floor.map((p) => [r2(num(p[0], 0)), r2(num(p[1], 0))])
         : [[0, 0], [Wm, 0], [Wm, Hm], [0, Hm]];
     const set = obj(geo.settings), seen = new Set();
     return {
@@ -167,7 +168,14 @@ export function parseLayout(geometry) {
     };
 }
 
-// Layout part of the model -> geometry JSON. Coordinates are written as they are.
+// Round the floor and the wall nodes in place to the centimetre layoutOut saves, so
+// the plan on screen and every check on it see the geometry that gets published.
+export function toSaved(m) {
+    m.floor.forEach((p) => { p[0] = r2(p[0]); p[1] = r2(p[1]); });
+    m.walls.nodes.forEach((n) => { if (n) { n.x = r2(n.x); n.y = r2(n.y); } });
+    return m;
+}
+// Layout part of the model -> geometry JSON. Coordinates are written to the centimetre.
 export function layoutOut(m) {
     const out = { ...m.raw };
     const xs = m.floor.map((p) => p[0]), ys = m.floor.map((p) => p[1]);
@@ -232,7 +240,7 @@ export function layoutBounds(m) {
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     const add = (x, y) => { if (x < x0) x0 = x; if (y < y0) y0 = y; if (x > x1) x1 = x; if (y > y1) y1 = y; };
     m.floor.forEach(([x, y]) => add(x, y));
-    wallBodies(m).forEach((w) => w.quad.forEach(([x, y]) => add(x, y)));
+    wallBodies(m).forEach((w) => [w.quad, ...w.caps].forEach((poly) => poly.forEach(([x, y]) => add(x, y))));
     m.zones.forEach((z) => quad(z).forEach(([x, y]) => add(x, y)));
     (m.spots || []).forEach((s) => quad(s).forEach(([x, y]) => add(x, y)));
     if (!Number.isFinite(x0)) { x0 = 0; y0 = 0; x1 = m.Wm; y1 = m.Hm; }
@@ -335,12 +343,16 @@ function ringSigned(ring) {
     return a / 2;
 }
 // The rooms the walls enclose, as rings.
-export const wallRooms = (walls, split) => wallFaces(walls, false, split).filter((f) => f.signed > 0.01).map((f) => f.ring);
+// Any area counts: a face of (numerically) no area is a wall drawn back on itself.
+const FACE = 1e-9;
+export const wallRooms = (walls, split) => wallFaces(walls, false, split).filter((f) => f.signed > FACE).map((f) => f.ring);
 
 // The floor the walls outline: the outside boundary of the connected walls, inner walls
 // and walls that end freely left out. Returns { pts } or { error } (German, for a toast).
 export function wallOutline(walls) {
-    const outer = wallFaces(walls, true).filter((f) => f.signed < -0.01).sort((p, q) => p.signed - q.signed);
+    // Every closed group of walls counts, however small: one that lies outside the
+    // outline refuses the fit below instead of being left out.
+    const outer = wallFaces(walls, true).filter((f) => f.signed < -FACE).sort((p, q) => p.signed - q.signed);
     if (!outer.length) return { error: 'Die Wände schließen keine Fläche ein. Boden bitte von Hand anpassen.' };
     // The floor is saved to the centimetre (layoutOut): check the outline as it will be
     // saved. A crossing a few millimetres from a corner rounds onto it; that corner stays once.
@@ -357,64 +369,114 @@ export function wallOutline(walls) {
     return { pts };
 }
 
-// One body per wall edge: the drawn line shifted by the reference (Innen / Achse /
-// Außen), as a quad, plus its openings as [lo, hi] spans along the edge.
+// One body per stretch of wall (a drawn wall, split where others meet or cross it): the
+// line shifted by the reference (Innen / Achse / Außen), as a quad, its end caps as
+// polygons, and its openings as [lo, hi] spans along the stretch. `i` is the drawn wall,
+// `t0`–`t1` where along it the stretch runs.
 //
 // Which side of a wall is inside comes from the walls themselves, as in the previous
-// planner: the side that lies in a room the walls enclose. Only a wall that borders no
-// room falls back to the drawn floor. The floor is drawn separately and need not match
-// the walls; taking the side from it pushed walls into the hall.
+// planner: the side that lies in a room the walls enclose.
 export function wallBodies(m) {
     const N = m.walls.nodes;
-    const split = splitWalls(m.walls), rooms = wallRooms(m.walls, split);
+    const split = splitWalls(m.walls), P = split.P, rooms = wallRooms(m.walls, split);
     const inRoom = (x, y) => rooms.some((r) => pointInPoly(x, y, r)), inFloor = (x, y) => pointInPoly(x, y, m.floor);
-    const bodies = m.walls.edges.map((e, i) => {
-        const a = N[e.a], b = N[e.b];
-        if (!a || !b) return null;
-        const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy);
-        if (len < 0.02) return null;
-        const ux = dx / len, uy = dy / len, nx = -uy, ny = ux, h = e.thick / 2;
-        // The inside, for this wall: the rooms when any stretch of it borders one, else the
-        // floor. Stretches that disagree (a wall running on past its room) are settled by
-        // the longest stretch that borders a room.
-        let inL = false, inR = false, best = 0;
-        for (const st of split.segs) {
-            if (st.ei !== i || (st.t1 - st.t0) * len <= best) continue;
-            const tm = (st.t0 + st.t1) / 2, mx = a.x + dx * tm, my = a.y + dy * tm;
-            const l = inRoom(mx + nx * 0.01, my + ny * 0.01), r = inRoom(mx - nx * 0.01, my - ny * 0.01);
-            if (l || r) { inL = l; inR = r; best = (st.t1 - st.t0) * len; }
+    // The directions the walls leave each point in, for the end caps.
+    const around = new Map();
+    for (const s of split.segs) {
+        if (s.dup) continue;
+        for (const [k, o] of [[s.a, s.b], [s.b, s.a]]) {
+            if (!around.has(k)) around.set(k, []);
+            around.get(k).push(Math.atan2(P[o].y - P[k].y, P[o].x - P[k].x));
         }
-        const inside = best ? inRoom : inFloor;
-        if (!best) { const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2, t = h + 0.15; inL = inFloor(mx + nx * t, my + ny * t); inR = inFloor(mx - nx * t, my - ny * t); }
-        let ox = 0, oy = 0;
-        // A drawn INNER face means the body sits outside of it; a drawn OUTER face, inside.
-        // A wall with the inside on both sides (a partition) or on neither stays centred,
-        // unless it continues another wall in a line (below).
-        if (m.wallRef !== 'axis' && inL !== inR) { const toIn = inL ? 1 : -1, s = m.wallRef === 'inner' ? -toIn : toIn; ox = nx * h * s; oy = ny * h * s; }
-        return { i, edge: e, a, b, len, ux, uy, nx, ny, h, ox, oy, inside };
-    }).filter(Boolean);
-    // A centred wall that continues a shifted wall in the same line takes over its shift,
+    }
+    around.forEach((l) => l.sort((p, q) => p - q));
+    const stretches = new Map();
+    for (const s of split.segs) { if (!stretches.has(s.ei)) stretches.set(s.ei, []); stretches.get(s.ei).push(s); }
+    const bodies = [];
+    m.walls.edges.forEach((e, i) => {
+        const a = N[e.a], b = N[e.b], segs = (stretches.get(i) || []).sort((p, q) => p.t0 - q.t0);
+        if (!a || !b || !segs.length) return;
+        const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy);
+        const ux = dx / len, uy = dy / len, nx = -uy, ny = ux, h = e.thick / 2;
+        // Which side of a stretch is inside: the rooms, when any stretch of this wall
+        // borders one, else the drawn floor (a wall that encloses nothing). The floor is
+        // drawn separately and need not match the walls; taking the side from it where
+        // there are rooms pushed walls into the hall.
+        const sides = (st, f) => { const tm = (st.t0 + st.t1) / 2, mx = a.x + dx * tm, my = a.y + dy * tm, d = f === inRoom ? 0.01 : h + 0.15; return [f(mx + nx * d, my + ny * d), f(mx - nx * d, my - ny * d)]; };
+        const inside = segs.some((st) => sides(st, inRoom).some(Boolean)) ? inRoom : inFloor;
+        for (const st of segs) {
+            // Each stretch on its own: one drawn wall can be an outer wall along one part
+            // and a partition along another. A drawn INNER face means the body sits
+            // outside of it; a drawn OUTER face, inside. A stretch with the inside on both
+            // sides (a partition) or on neither stays centred, unless it continues a
+            // shifted stretch in a line (below).
+            const [inL, inR] = sides(st, inside);
+            let ox = 0, oy = 0;
+            if (m.wallRef !== 'axis' && inL !== inR) { const toIn = inL ? 1 : -1, s = m.wallRef === 'inner' ? -toIn : toIn; ox = nx * h * s; oy = ny * h * s; }
+            bodies.push({ i, edge: e, st, a, dx, dy, elen: len, ux, uy, nx, ny, h, ox, oy, inside });
+        }
+    });
+    // A centred stretch that continues a shifted one in the same line takes over its shift,
     // so a partition that prolongs an outer wall runs on straight (previous planner alike).
     for (let pass = 0; pass < bodies.length; pass++) {
         let changed = false;
         for (const w of bodies) {
             if (w.ox || w.oy) continue;
             const nb = bodies.find((o) => o !== w && (o.ox || o.oy) && Math.abs(w.ux * o.ux + w.uy * o.uy) > 0.999
-                && [o.edge.a, o.edge.b].some((n) => n === w.edge.a || n === w.edge.b));
-            if (nb) { w.ox = nb.ox; w.oy = nb.oy; changed = true; }
+                && [o.st.a, o.st.b].some((k) => k === w.st.a || k === w.st.b));
+            // The same side, by this wall's own half thickness (a thinner wall that
+            // continues a thicker one keeps its face on the drawn line).
+            if (nb) { const l = Math.hypot(nb.ox, nb.oy); w.ox = nb.ox / l * w.h; w.oy = nb.oy / l * w.h; changed = true; }
         }
         if (!changed) break;
     }
+    // A square cap (half a thickness past the node) closes an outside corner. Only the part
+    // of it outside every room stays: the cap is cut along the walls that meet at the node,
+    // sector by sector, so an inside corner or a junction keeps none of it in the hall.
+    const cut = (poly, f) => {
+        const out = [];
+        for (let j = 0; j < poly.length; j++) {
+            const p = poly[j], q = poly[(j + 1) % poly.length], fp = f(p), fq = f(q);
+            if (fp >= 0) out.push(p);
+            if ((fp >= 0) !== (fq >= 0)) { const t = fp / (fp - fq); out.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]); }
+        }
+        return out;
+    };
+    const capPieces = (k, rect, inside) => {
+        const c = P[k], angs = around.get(k) || [], out = [];
+        for (let j = 0; j < angs.length; j++) {
+            const t1 = angs[j], t2 = angs.length === 1 ? t1 + 2 * Math.PI : (j + 1 < angs.length ? angs[j + 1] : angs[0] + 2 * Math.PI);
+            if (t2 - t1 < 1e-9) continue;
+            // A sector wider than a half turn is taken as two halves, each convex.
+            const parts = t2 - t1 > Math.PI ? [[t1, (t1 + t2) / 2], [(t1 + t2) / 2, t2]] : [[t1, t2]];
+            for (const [s1, s2] of parts) {
+                const mid = (s1 + s2) / 2;
+                if (inside(c.x + Math.cos(mid) * 0.005, c.y + Math.sin(mid) * 0.005)) continue;
+                const d1 = [Math.cos(s1), Math.sin(s1)], d2 = [Math.cos(s2), Math.sin(s2)];
+                let poly = cut(rect, (p) => d1[0] * (p[1] - c.y) - d1[1] * (p[0] - c.x));
+                poly = cut(poly, (p) => (p[0] - c.x) * d2[1] - (p[1] - c.y) * d2[0]);
+                if (poly.length >= 3 && polyArea(poly) > 1e-6) out.push(poly);
+            }
+        }
+        return out;
+    };
+    const exact = (v) => Math.round(v * 1e9) / 1e9;
     return bodies.map((w) => {
-        const { a, b, ux, uy, nx, ny, h, len, ox, oy, inside } = w;
-        const ax = a.x + ox, ay = a.y + oy, bx = b.x + ox, by = b.y + oy;
-        const spans = w.edge.ops.map((o, oi) => { const hp = o.w / len / 2; return { lo: Math.max(0, o.c - hp), hi: Math.min(1, o.c + hp), oi, op: o }; }).sort((p, q) => p.lo - q.lo);
-        // A square cap (half a thickness past the node) closes an outside corner. Where the
-        // cap would reach into the hall (an inside corner, a wall meeting another), the wall
-        // ends at its node.
-        const ca = inside(ax - ux * h / 2, ay - uy * h / 2) ? 0 : h, cb = inside(bx + ux * h / 2, by + uy * h / 2) ? 0 : h;
-        const q = [[ax - ux * ca + nx * h, ay - uy * ca + ny * h], [bx + ux * cb + nx * h, by + uy * cb + ny * h], [bx + ux * cb - nx * h, by + uy * cb - ny * h], [ax - ux * ca - nx * h, ay - uy * ca - ny * h]];
-        return { i: w.i, edge: w.edge, ax, ay, bx, by, ux, uy, nx, ny, len, h, ca, cb, spans, quad: q };
+        const { a, dx, dy, st, elen, ux, uy, nx, ny, h, ox, oy, inside } = w, ft = st.t1 - st.t0;
+        const ax = a.x + dx * st.t0 + ox, ay = a.y + dy * st.t0 + oy, bx = a.x + dx * st.t1 + ox, by = a.y + dy * st.t1 + oy, len = ft * elen;
+        // Openings that reach into this stretch, from 0 to 1 along it (an opening across a
+        // split point runs on past 0 or 1). `own`: its centre is here; it is drawn here.
+        const spans = w.edge.ops.map((o, oi) => {
+            const hp = o.w / elen / 2, lo = Math.max(0, o.c - hp), hi = Math.min(1, o.c + hp);
+            return { lo: (lo - st.t0) / ft, hi: (hi - st.t0) / ft, oi, op: o, own: o.c >= st.t0 && (o.c < st.t1 || st.t1 >= 1) };
+        }).filter((sp) => sp.hi > 0 && sp.lo < 1).sort((p, q) => p.lo - q.lo);
+        // Caps only where the drawn wall ends; inside it the next stretch carries on.
+        const rect = (x, y, s) => [[x + nx * h, y + ny * h], [x - nx * h, y - ny * h], [x - nx * h + ux * h * s, y - ny * h + uy * h * s], [x + nx * h + ux * h * s, y + ny * h + uy * h * s]];
+        const capA = st.t0 <= 0 ? capPieces(st.a, rect(ax, ay, -1), inside) : [];
+        const capB = st.t1 >= 1 ? capPieces(st.b, rect(bx, by, 1), inside) : [];
+        const reach = (pieces, x, y, s) => exact(Math.max(0, ...pieces.flat().map((p) => ((p[0] - x) * ux + (p[1] - y) * uy) * s)));
+        const q = [[ax + nx * h, ay + ny * h], [bx + nx * h, by + ny * h], [bx - nx * h, by - ny * h], [ax - nx * h, ay - ny * h]];
+        return { i: w.i, edge: w.edge, t0: st.t0, t1: st.t1, elen, ax, ay, bx, by, ux, uy, nx, ny, len, h, ca: reach(capA, ax, ay, -1), cb: reach(capB, bx, by, 1), caps: capA.concat(capB), spans, quad: q };
     });
 }
 
@@ -439,7 +501,7 @@ export function checkPlacement(m, cand, selfId = null, walls = null) {
         if (!zoneDef(z.kind).blocking) continue;
         if (quadsOverlap(q, quad(z))) return { ok: false, why: 'zone', text: 'steht in: ' + (z.name || zoneDef(z.kind).label), other: z };
     }
-    for (const w of walls || wallBodies(m)) if (quadsOverlap(q, w.quad)) return { ok: false, why: 'wall', text: 'steht in einer Wand' };
+    for (const w of walls || wallBodies(m)) if (quadsOverlap(q, w.quad) || w.caps.some((c) => quadsOverlap(q, c))) return { ok: false, why: 'wall', text: 'steht in einer Wand' };
     return { ok: true };
 }
 
@@ -476,8 +538,8 @@ export function exitTargets(m, walls = null) {
     for (const w of walls || wallBodies(m)) {
         const ang = Math.atan2(w.uy, w.ux) * 180 / Math.PI;
         for (const sp of w.spans) {
-            if (sp.op.kind !== 'gate' && sp.op.kind !== 'door') continue;
-            const cx = w.ax + w.ux * w.len * sp.op.c, cy = w.ay + w.uy * w.len * sp.op.c, gh = 2 * w.h + 0.8;
+            if (!sp.own || (sp.op.kind !== 'gate' && sp.op.kind !== 'door')) continue;
+            const along = (sp.op.c - w.t0) * w.elen, cx = w.ax + w.ux * along, cy = w.ay + w.uy * along, gh = 2 * w.h + 0.8;
             out.push({ x: cx - sp.op.w / 2, y: cy - gh / 2, w: sp.op.w, h: gh, rot: ang });
         }
     }
@@ -489,13 +551,19 @@ export function routeBlocks(m, walls = null) {
     const out = [];
     for (const w of walls || wallBodies(m)) {
         const ang = Math.atan2(w.uy, w.ux) * 180 / Math.PI;
-        let from = -w.ca;
+        let from = 0;
         const piece = (a, b) => { if (b - a < 0.02) return; const mid = (a + b) / 2, cx = w.ax + w.ux * mid, cy = w.ay + w.uy * mid; out.push({ x: cx - (b - a) / 2, y: cy - w.h, w: b - a, h: 2 * w.h, rot: ang }); };
+        const at = (u) => Math.max(0, Math.min(1, u)) * w.len;
         for (const sp of w.spans) {
             if (sp.op.kind !== 'gate' && sp.op.kind !== 'door') continue;
-            piece(from, sp.lo * w.len); from = sp.hi * w.len;
+            piece(from, at(sp.lo)); from = Math.max(from, at(sp.hi));
         }
-        piece(from, w.len + w.cb);
+        piece(from, w.len);
+        // Each cap as it is cut, by its extent (the way-out check works on extents).
+        for (const c of w.caps) {
+            const xs = c.map((p) => p[0]), ys = c.map((p) => p[1]), x0 = Math.min(...xs), y0 = Math.min(...ys);
+            out.push({ x: x0, y: y0, w: Math.max(...xs) - x0, h: Math.max(...ys) - y0, rot: 0 });
+        }
     }
     for (const z of m.zones) if (zoneDef(z.kind).solid) out.push({ x: z.x, y: z.y, w: z.w, h: z.h, rot: z.rot || 0 });
     return out;
@@ -788,18 +856,23 @@ export function createRenderer(svg, cam, opts = {}) {
     function drawZones() { gZones.replaceChildren(...model.zones.map(zoneNode)); }
     function drawWalls() {
         gWalls.replaceChildren();
-        for (const w of wallBodies(model)) {
+        const bodies = wallBodies(model);
+        for (const w of bodies) {
             const P = (u, s) => [w.ax + (w.bx - w.ax) * u + w.nx * w.h * s, w.ay + (w.by - w.ay) * u + w.ny * w.h * s];
-            const cap = (u, s, end) => { const p = P(u, s); return [p[0] + w.ux * end, p[1] + w.uy * end]; };
-            const piece = (u0, u1) => {
-                if (u1 - u0 < 1e-4) return;
-                const a0 = u0 <= 1e-6 ? -w.ca : 0, a1 = u1 >= 1 - 1e-6 ? w.cb : 0;
-                gWalls.append(svgEl('polygon', { points: ptsAttr([cap(u0, 1, a0), cap(u1, 1, a1), cap(u1, -1, a1), cap(u0, -1, a0)]), class: 'pl-wall pl-w-' + w.edge.kind, 'data-edge': w.i }));
-            };
+            const poly = (pts) => gWalls.append(svgEl('polygon', { points: ptsAttr(pts), class: 'pl-wall pl-w-' + w.edge.kind, 'data-edge': w.i }));
+            const piece = (u0, u1) => { if (u1 - u0 >= 1e-4) poly([P(u0, 1), P(u1, 1), P(u1, -1), P(u0, -1)]); };
+            const clamp = (u) => Math.max(0, Math.min(1, u));
             let t = 0;
-            for (const sp of w.spans) { piece(t, sp.lo); t = sp.hi; }
+            for (const sp of w.spans) { piece(t, clamp(sp.lo)); t = Math.max(t, clamp(sp.hi)); }
             piece(t, 1);
-            w.spans.forEach((sp) => gWalls.append(openingNode(w, sp, P)));
+            w.caps.forEach(poly);
+            // An opening across a split point is drawn on the stretch each of its points lies on.
+            const same = bodies.filter((o) => o.i === w.i);
+            const PO = (u, s) => {
+                const t = w.t0 + u * (w.t1 - w.t0), o = same.find((b) => t >= b.t0 - 1e-9 && t <= b.t1 + 1e-9) || w, v = (t - o.t0) / ((o.t1 - o.t0) || 1);
+                return [o.ax + (o.bx - o.ax) * v + o.nx * o.h * s, o.ay + (o.by - o.ay) * v + o.ny * o.h * s];
+            };
+            w.spans.forEach((sp) => { if (sp.own) gWalls.append(openingNode(w, sp, PO)); });
         }
         if (opts.editor) model.walls.nodes.forEach((n, i) => gWalls.append(svgEl('circle', { cx: n.x, cy: n.y, r: 0.14, class: 'pl-node', 'data-node': i })));
     }
@@ -872,10 +945,11 @@ export function createRenderer(svg, cam, opts = {}) {
             const c = centre(s);
             add(c.x, c.y, s.label, 'pl-lab-veh' + (s.id === state.sel ? ' is-sel' : '') + (state.hi && !state.hi.has(s.id) ? ' is-dim' : ''), { w: Math.max(s.w, s.h) * (Math.abs(((s.rot || 0) % 180) - 90) < 45 ? s.h / Math.max(s.w, s.h) : s.w / Math.max(s.w, s.h)), min: 46, veh: true }).dataset.spot = s.id;
         }
+        // One length per drawn wall, at its middle, on the stretch that holds it.
         if (opts.editor) for (const w of wallBodies(model)) {
-            if (w.len < 0.6) continue;
-            const mx = (w.ax + w.bx) / 2 + w.nx * (w.h + 0.001), my = (w.ay + w.by) / 2 + w.ny * (w.h + 0.001);
-            const t = add(mx, my, fmtM(w.len, 2) + ' m', 'pl-lab-dim', { w: w.len, min: 44, off: { x: w.nx * 12, y: w.ny * 12 } });
+            if (w.elen < 0.6 || !(w.t0 <= 0.5 && (0.5 < w.t1 || w.t1 >= 1))) continue;
+            const along = (0.5 - w.t0) * w.elen, mx = w.ax + w.ux * along + w.nx * (w.h + 0.001), my = w.ay + w.uy * along + w.ny * (w.h + 0.001);
+            const t = add(mx, my, fmtM(w.elen, 2) + ' m', 'pl-lab-dim', { w: w.elen, min: 44, off: { x: w.nx * 12, y: w.ny * 12 } });
             t.dataset.edge = w.i;
         }
         placeLabels();

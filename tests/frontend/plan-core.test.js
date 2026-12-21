@@ -318,9 +318,94 @@ test('walls: a wall that borders a room along part of its length takes its side 
     walls: { nodes: [{ x: 0, y: 0 }, { x: 6, y: 0 }, { x: 6, y: 4 }, { x: 0, y: 4 }, { x: 20, y: 4 }],
       edges: [[0, 1], [1, 2], [3, 0], [3, 4]].map(([a, b]) => ({ a, b, kind: 'wall_ext', thick: 0.3, ops: [] })) },
   }), spots: [] };
-  const w = wallBodies(m).find((b) => b.i === 3);
-  // Innenkante: der Körper liegt unterhalb von y 4, außerhalb des Raums.
-  assert.ok(Math.abs(w.ay - 4.15) < 1e-9, 'body y ' + w.ay);
-  // Am freien Ende (x 20, außerhalb jedes Raums) bekommt die Wand ihren Abschluss.
-  assert.equal(w.cb, 0.15);
+  const parts = wallBodies(m).filter((b) => b.i === 3);
+  // Zwei Stücke, geteilt an der Raumecke (6,4); beide liegen innenkant unterhalb von y 4,
+  // das Stück am Raum außerhalb des Raums, das weiterlaufende in seiner Flucht.
+  assert.equal(parts.length, 2);
+  assert.ok(parts.every((w) => Math.abs(w.ay - 4.15) < 1e-9 && Math.abs(w.by - 4.15) < 1e-9), 'body y ' + parts.map((w) => w.ay));
+  // Am freien Ende (x 20, außerhalb jedes Raums) bekommt die Wand ihren Abschluss; an der Teilung nicht.
+  assert.equal(parts[1].cb, 0.15);
+  assert.equal(parts[0].cb, 0);
+  assert.equal(parts[1].ca, 0);
+});
+
+const wallsOf = (nodes, pairs) => ({ nodes: nodes.map(([x, y]) => ({ x, y })), edges: pairs.map(([a, b]) => ({ a, b, kind: 'wall_ext', thick: 0.3, ops: [] })) });
+
+test('walls: one drawn wall that is a partition along one part and an outer wall along another', async () => {
+  const { parseLayout, wallBodies, checkPlacement } = await core();
+  // Links ein Raum 0–10 × 0–14, rechts einer 10–20 × 0–10. Die Wand x 10 ist eine einzige
+  // Wand von y 0 bis 14: bis y 10 trennt sie die Räume, darüber ist sie Außenwand.
+  const geo = { wallRef: 'inner', floor: [[-5, -5], [30, -5], [30, 20], [-5, 20]],
+    walls: wallsOf([[0, 0], [10, 0], [10, 14], [0, 14], [20, 0], [20, 10], [10, 10]],
+      [[0, 1], [1, 2], [2, 3], [3, 0], [1, 4], [4, 5], [5, 6]]) };
+  const m = { ...parseLayout(geo), spots: [] };
+  const walls = wallBodies(m), parts = walls.filter((w) => w.i === 1);
+  assert.equal(parts.length, 2);
+  // Das obere Stück liegt außen (rechts von x 10), nicht mittig in die Halle hinein.
+  const upper = parts.find((w) => w.t0 > 0);
+  assert.ok(Math.min(upper.ax, upper.bx) >= 10 - 1e-9, 'upper body x ' + upper.ax);
+  // Ein Fahrzeug links, bündig an der Wand neben dem Außenstück, passt.
+  assert.deepEqual(checkPlacement(m, { id: 'n', x: 5, y: 11, w: 5, h: 2.5, rot: 0 }, null, walls), { ok: true });
+  // Das Trennstück läuft in der Flucht des Außenstücks weiter (wie im bisherigen Planer).
+  const lower = parts.find((w) => w.t0 === 0);
+  assert.ok(Math.abs(lower.ax - upper.ax) < 1e-9);
+});
+
+test('walls: a thinner wall that continues a shifted wall keeps its face on the drawn line', async () => {
+  const { parseLayout, wallBodies } = await core();
+  // Raum 0–10 × 0–8, Innenkante; die untere Wand läuft als dünne Wand (10 cm) bis x 20 weiter.
+  const geo = { wallRef: 'inner', floor: [[-5, -5], [30, -5], [30, 20], [-5, 20]], walls: wallsOf([[0, 0], [10, 0], [10, 8], [0, 8], [20, 0]], [[0, 1], [1, 2], [2, 3], [3, 0], [1, 4]]) };
+  geo.walls.edges[4].thick = 0.1;
+  const thin = wallBodies({ ...parseLayout(geo), spots: [] }).find((w) => w.i === 4);
+  assert.ok(Math.abs(thin.ay + 0.05) < 1e-9, 'thin body y ' + thin.ay);
+});
+
+test('way out: a cap blocks only as far as it is cut', async () => {
+  const { parseLayout, routeBlocks } = await core();
+  const ring = [[0, 0], [5, 0], [5, 5], [-4.33, 2.5]];
+  const m = { ...parseLayout({ floor: [[-10, -10], [10, -10], [10, 10], [-10, 10]], walls: wallsOf(ring, [[0, 1], [1, 2], [2, 3], [3, 0]]) }), spots: [] };
+  // Hinter der Ecke (0,0), links von x 0: der Abschluss der unteren Wand reicht nicht über die 150°-Wand in den Raum.
+  const behind = routeBlocks(m).filter((b) => b.rot === 0 && b.x < -0.1 && b.x + b.w <= 1e-9 && Math.abs(b.y + 0.15) < 1e-9);
+  assert.ok(behind.length > 0);
+  assert.ok(behind.every((b) => b.y + b.h < 0.09), 'cap block reaches y ' + behind.map((b) => b.y + b.h));
+});
+
+test('wall ends: at a wide room corner the cap keeps only its part outside the room', async () => {
+  const { parseLayout, wallBodies, pointInPoly } = await core();
+  // Raumecke bei (0,0) mit 150°: Wände nach (5,0) und nach (-4.33,2.5); Achsbezug.
+  const ring = [[0, 0], [5, 0], [5, 5], [-4.33, 2.5]];
+  const m = { ...parseLayout({ floor: [[-10, -10], [10, -10], [10, 10], [-10, 10]], walls: wallsOf(ring, [[0, 1], [1, 2], [2, 3], [3, 0]]) }), spots: [] };
+  const w = wallBodies(m).find((b) => b.i === 0);
+  assert.equal(w.ca, 0.15);
+  const caps = w.caps.filter((c) => c.some(([x]) => x < -1e-9));
+  assert.ok(caps.length > 0);
+  // Keine Ecke des Abschlusses liegt im Raum (ein Hauch Abstand von dessen Rand).
+  const inset = (x, y) => pointInPoly(x, y, ring) && [[0, 1], [0, 3]].every(([i, j]) => {
+    const [ax, ay] = ring[i], [bx, by] = ring[j], l = Math.hypot(bx - ax, by - ay);
+    return Math.abs((bx - ax) * (y - ay) - (by - ay) * (x - ax)) / l > 1e-6;
+  });
+  for (const c of caps) for (const [x, y] of c) assert.ok(!inset(x, y), 'cap corner in the room: ' + x + ',' + y);
+  // Die äußere Ecke bleibt bedeckt.
+  const covers = (c, x, y) => c.every((p, k) => { const q = c[(k + 1) % c.length]; return (q[0] - p[0]) * (y - p[1]) - (q[1] - p[1]) * (x - p[0]) >= -1e-12; })
+    || c.every((p, k) => { const q = c[(k + 1) % c.length]; return (q[0] - p[0]) * (y - p[1]) - (q[1] - p[1]) * (x - p[0]) <= 1e-12; });
+  assert.ok(caps.some((c) => covers(c, -0.1, -0.1)));
+});
+
+test('floor from walls: a tiny closed group outside the outline refuses the fit', async () => {
+  const { wallOutline } = await core();
+  const box = [[0, 0], [10, 0], [10, 8], [0, 8]], tiny = [[20, 20], [20.4, 20], [20.4, 20.02], [20, 20.02]];
+  const r = wallOutline(wallsOf([...box, ...tiny], [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4]]));
+  assert.match(r.error, /getrennte/);
+});
+
+test('layout: walls and floor are read to the centimetre they are saved with', async () => {
+  const { parseLayout, layoutOut, wallBodies } = await core();
+  const geo = { wallRef: 'outer', floor: [[0, 0], [10.004, 0], [10.004, 8], [0, 8]],
+    walls: wallsOf([[0, 0], [10.004, 0], [10.0149, 8], [0, 8]], [[0, 1], [1, 2], [2, 3], [3, 0]]) };
+  const m = parseLayout(geo);
+  assert.deepEqual(m.walls.nodes.map((n) => [n.x, n.y]), [[0, 0], [10, 0], [10.01, 8], [0, 8]]);
+  assert.deepEqual(m.floor[1], [10, 0]);
+  // Was geprüft wird, ist, was gespeichert wird.
+  const again = parseLayout(layoutOut({ ...m, spots: [] }));
+  assert.deepEqual(wallBodies({ ...again, spots: [] }), wallBodies({ ...m, spots: [] }));
 });
