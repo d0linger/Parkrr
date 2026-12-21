@@ -272,8 +272,9 @@ export function layoutBounds(m) {
 const JOIN = 0.025;
 // The work budget of the walls, so that no stored layout can stall the plan: past
 // WALL_LIMIT walls (or twice as many nodes), CUTS split points in all or CROSSINGS
-// crossings, the walls are taken as drawn, without joining or crossing. Splitting
-// compares every pair of walls; every split point adds a stretch to draw and check.
+// crossings, the walls are taken as drawn, without joining or crossing (`complete`
+// false: no floor is fitted to them). Splitting compares every pair of walls; every
+// split point adds a stretch to draw and check.
 export const WALL_LIMIT = 1000;
 const CROSSINGS = 1000, CUTS = 4000;
 function splitWalls(walls) {
@@ -287,18 +288,22 @@ function splitWalls(walls) {
     const E = walls.edges.map((e, ei) => ({ e, ei, a: N[e.a], b: N[e.b], ka: canon(e.a), kb: canon(e.b) }))
         .filter((w) => w.a && w.b && w.ka !== w.kb && (w.b.x - w.a.x) ** 2 + (w.b.y - w.a.y) ** 2 > 1e-12);
     const on = new Map(E.map((w) => [w.ei, []]));
-    let join = E.length <= WALL_LIMIT && N.length <= 2 * WALL_LIMIT;
-    if (join) for (const w of E) {
-        const dx = w.b.x - w.a.x, dy = w.b.y - w.a.y, len2 = dx * dx + dy * dy;
-        N.forEach((p, k) => {
-            if (!p || canon(k) !== k || k === w.ka || k === w.kb) return;
-            const t = ((p.x - w.a.x) * dx + (p.y - w.a.y) * dy) / len2;
-            if (t > 0 && t < 1 && Math.hypot(w.a.x + dx * t - p.x, w.a.y + dy * t - p.y) <= JOIN) on.get(w.ei).push({ k, t });
-        });
+    let join = E.length <= WALL_LIMIT && N.length <= 2 * WALL_LIMIT, cuts = 0;
+    if (join) {
+        walk: for (const w of E) {
+            const dx = w.b.x - w.a.x, dy = w.b.y - w.a.y, len2 = dx * dx + dy * dy;
+            for (let k = 0; k < N.length; k++) {
+                const p = N[k];
+                if (!p || k === w.ka || k === w.kb) continue;
+                const t = ((p.x - w.a.x) * dx + (p.y - w.a.y) * dy) / len2;
+                if (!(t > 0 && t < 1) || Math.hypot(w.a.x + dx * t - p.x, w.a.y + dy * t - p.y) > JOIN || canon(k) !== k) continue;
+                // Past the budget the pass stops at once: nothing of it is kept.
+                if (++cuts > CUTS) { join = false; break walk; }
+                on.get(w.ei).push({ k, t });
+            }
+        }
+        if (!join) on.forEach((l) => { l.length = 0; });
     }
-    let cuts = 0;
-    on.forEach((l) => { cuts += l.length; });
-    if (cuts > CUTS) { join = false; on.forEach((l) => { l.length = 0; }); }
     const crossings = [];
     if (join) for (let i = 0; i < E.length && crossings.length <= CROSSINGS; i++) {
         for (let j = i + 1; j < E.length; j++) {
@@ -313,7 +318,8 @@ function splitWalls(walls) {
             crossings.push({ v: v.ei, w: w.ei, x: v.a.x + rx * t, y: v.a.y + ry * t, t, u });
         }
     }
-    if (crossings.length <= CROSSINGS && cuts + 2 * crossings.length <= CUTS) {
+    const crossed = join && crossings.length <= CROSSINGS && cuts + 2 * crossings.length <= CUTS;
+    if (crossed) {
         for (const c of crossings) { const k = point(c.x, c.y); on.get(c.v).push({ k, t: c.t }); on.get(c.w).push({ k, t: c.u }); }
     }
     const segs = [], seenPair = new Set();
@@ -330,7 +336,7 @@ function splitWalls(walls) {
             segs.push(s);
         }
     }
-    return { P, segs };
+    return { P, segs, complete: crossed };
 }
 
 // The walls as a plane graph, split into its faces. Each bounded face is a room the
@@ -382,9 +388,13 @@ export const wallRooms = (walls, split) => wallFaces(walls, false, split).filter
 // The floor the walls outline: the outside boundary of the connected walls, inner walls
 // and walls that end freely left out. Returns { pts } or { error } (German, for a toast).
 export function wallOutline(walls) {
+    // Walls taken as drawn (past the work budget) would hide the groups their crossings
+    // close: a floor fitted to the rest could leave one out.
+    const split = splitWalls(walls);
+    if (!split.complete) return { error: 'Zu viele Wände, Abzweigungen oder Kreuzungen, um den Boden daraus zu bilden. Boden bitte von Hand anpassen.' };
     // Every closed group of walls counts, however small: one that lies outside the
     // outline refuses the fit below instead of being left out.
-    const outer = wallFaces(walls, true).filter((f) => f.signed < -FACE).sort((p, q) => p.signed - q.signed);
+    const outer = wallFaces(walls, true, split).filter((f) => f.signed < -FACE).sort((p, q) => p.signed - q.signed);
     if (!outer.length) return { error: 'Die Wände schließen keine Fläche ein. Boden bitte von Hand anpassen.' };
     // The floor is saved to the centimetre (layoutOut): check the outline as it will be
     // saved. A crossing a few millimetres from a corner rounds onto it; that corner stays once.
@@ -500,30 +510,49 @@ export function wallBodies(m) {
     // Centred stretches in one line, joined end to end, go as one run: it takes the
     // side of the shifted stretches it continues when they all agree, and stays centred
     // when they disagree (one pushes up, one down), whatever order the walls were
-    // drawn in. Found through the points the stretches share.
+    // drawn in. Found through the points the stretches share: there, the stretches are
+    // sorted by the direction of their line, so the ones in line (within about 2.5°) lie
+    // next to each other, and the work stays near linear however many walls meet.
     const atPoint = new Map();
-    for (const w of bodies) for (const k of [w.st.a, w.st.b]) { if (!atPoint.has(k)) atPoint.set(k, []); atPoint.get(k).push(w); }
-    const shifted = new Set(bodies.filter((w) => w.ox || w.oy)), seen = new Set();
-    for (const start of bodies) {
-        if (shifted.has(start) || seen.has(start)) continue;
-        const run = [start], ends = [];
-        seen.add(start);
-        for (let qi = 0; qi < run.length; qi++) {
-            const c = run[qi];
-            for (const k of [c.st.a, c.st.b]) {
-                for (const o of atPoint.get(k)) {
-                    if (o === c || Math.abs(o.ux * c.ux + o.uy * c.uy) <= 0.999) continue;
-                    if (shifted.has(o)) ends.push(o);
-                    else if (!seen.has(o)) { seen.add(o); run.push(o); }
-                }
-            }
+    bodies.forEach((w, n) => { w.n = n; for (const k of [w.st.a, w.st.b]) { if (!atPoint.has(k)) atPoint.set(k, []); atPoint.get(k).push(w); } });
+    const up = bodies.map((_, n) => n), root = (n) => { while (up[n] !== n) { up[n] = up[up[n]]; n = up[n]; } return n; };
+    const isShifted = (w) => w.ox || w.oy, TOL = Math.acos(0.999), meets = [];
+    const lineAng = (w) => { const t = Math.atan2(w.uy, w.ux); return t < 0 ? t + Math.PI : t >= Math.PI ? t - Math.PI : t; };
+    for (const list of atPoint.values()) {
+        if (list.length < 2) continue;
+        const s = list.map((w) => ({ t: lineAng(w), w })).sort((p, q) => p.t - q.t);
+        // Start after a gap, so that a group across 0°/180° stays whole.
+        let from = s.findIndex((e, j) => (j ? e.t - s[j - 1].t : e.t + Math.PI - s[s.length - 1].t) > TOL);
+        if (from < 0) from = 0;
+        let group = [];
+        const close = () => {
+            const centred = group.filter((w) => !isShifted(w)), sh = group.filter(isShifted);
+            for (const w of centred) up[root(w.n)] = root(centred[0].n);
+            if (centred.length && sh.length) meets.push({ w: centred[0], sh });
+            group = [];
+        };
+        for (let j = 0; j < s.length; j++) {
+            const e = s[(from + j) % s.length], prev = s[(from + j - 1 + s.length) % s.length];
+            if (j && ((e.t - prev.t + Math.PI) % Math.PI) > TOL) close();
+            group.push(e.w);
         }
-        if (!ends.length) continue;
-        const l = Math.hypot(ends[0].ox, ends[0].oy), dx = ends[0].ox / l, dy = ends[0].oy / l;
-        if (ends.some((o) => o.ox * dx + o.oy * dy <= 0)) continue;
-        // The same side, by each stretch's own half thickness (a thinner wall that
-        // continues a thicker one keeps its face on the drawn line).
-        for (const w of run) { w.ox = dx * w.h; w.oy = dy * w.h; }
+        close();
+    }
+    // The side each run takes: the one all shifted stretches it continues agree on.
+    const side = new Map();
+    for (const { w, sh } of meets) {
+        const r = root(w.n);
+        for (const o of sh) {
+            const l = Math.hypot(o.ox, o.oy), d = side.get(r);
+            if (!d) side.set(r, { dx: o.ox / l, dy: o.oy / l, ok: true });
+            else if (o.ox * d.dx + o.oy * d.dy <= 0) d.ok = false;
+        }
+    }
+    // The same side, by each stretch's own half thickness (a thinner wall that continues a
+    // thicker one keeps its face on the drawn line).
+    for (const w of bodies) {
+        const d = !isShifted(w) && side.get(root(w.n));
+        if (d && d.ok) { w.ox = d.dx * w.h; w.oy = d.dy * w.h; }
     }
     // A square cap (half a thickness past the node) closes an outside corner. Only the part
     // of it outside every room stays: the cap is cut along the walls that meet at the node,
@@ -538,8 +567,12 @@ export function wallBodies(m) {
         }
         return out;
     };
+    // Where more than CAP_WALLS walls meet in one point, their ends close it and no cap
+    // is set: cutting each cap by every sector there would grow with the square of them.
+    const CAP_WALLS = 16;
     const capPieces = (k, rect, inside) => {
         const c = P[k], angs = around.get(k) || [], out = [];
+        if (angs.length > CAP_WALLS) return out;
         for (let j = 0; j < angs.length; j++) {
             const t1 = angs[j], t2 = angs.length === 1 ? t1 + 2 * Math.PI : (j + 1 < angs.length ? angs[j + 1] : angs[0] + 2 * Math.PI);
             if (t2 - t1 < 1e-9) continue;

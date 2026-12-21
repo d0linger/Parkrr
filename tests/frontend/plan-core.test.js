@@ -485,6 +485,42 @@ test('walls: past the budget of split points the walls are taken as drawn', asyn
   assert.equal(hall(1000).filter((w) => w.i === 0).length, 1);
 });
 
+test('walls: many walls in one point stay quick', async () => {
+  const { parseLayout, wallBodies } = await core();
+  const floor = [[-100, -100], [100, -100], [100, 100], [-100, 100]];
+  const time = (nodes, pairs, wallRef) => {
+    const m = { ...parseLayout({ wallRef, floor, walls: wallsOf(nodes, pairs) }), spots: [] };
+    const t = Date.now(), n = wallBodies(m).length;
+    return { n, ms: Date.now() - t };
+  };
+  // 10000 Wände übereinander zwischen denselben zwei Knoten.
+  const dup = time([[0, 0], [10, 0]], Array.from({ length: 10000 }, () => [0, 1]), 'inner');
+  assert.equal(dup.n, 10000);
+  assert.ok(dup.ms < 2000, 'duplicates took ' + dup.ms + ' ms');
+  // 5000 Wände von einem Knoten aus, im Stern.
+  const nodes = [[0, 0]], pairs = [];
+  for (let i = 0; i < 5000; i++) { const t = 2 * Math.PI * i / 5000; nodes.push([50 * Math.cos(t), 50 * Math.sin(t)]); pairs.push([0, i + 1]); }
+  const star = time(nodes, pairs, 'inner');
+  assert.equal(star.n, 5000);
+  assert.ok(star.ms < 2000, 'star took ' + star.ms + ' ms');
+});
+
+test('floor fit: refused when the walls are past the work budget', async () => {
+  const { wallOutline } = await core();
+  // Eine geschlossene Halle und daneben ein Gitter aus 34 × 34 sich kreuzenden Wänden
+  // (1156 Kreuzungen, über dem Budget). Ohne Kreuzungen wären die Gitterwände lose Enden
+  // und fielen weg; der Boden darf nicht allein aus der Halle gebildet werden.
+  const nodes = [[0, 0], [10, 0], [10, 10], [0, 10]], pairs = [[0, 1], [1, 2], [2, 3], [3, 0]];
+  for (let i = 0; i < 34; i++) {
+    nodes.push([20 + i, 0], [20 + i, 40], [19, 1 + i], [60, 1 + i]);
+    pairs.push([nodes.length - 4, nodes.length - 3], [nodes.length - 2, nodes.length - 1]);
+  }
+  const r = wallOutline(wallsOf(nodes, pairs));
+  assert.ok(r.error && /Zu viele Wände/.test(r.error), JSON.stringify(r).slice(0, 200));
+  // Ohne das Gitter: die Halle.
+  assert.equal(wallOutline(wallsOf(nodes.slice(0, 4), pairs.slice(0, 4))).pts.length, 4);
+});
+
 test('placement: a cap cut through its own corner still blocks', async () => {
   const { quadsOverlap } = await core();
   // Ein Abschluss mit doppelt geführter Ecke (Seite der Länge 0) trennt nichts.
