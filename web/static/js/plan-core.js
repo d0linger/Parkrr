@@ -99,7 +99,9 @@ export function quadsOverlap(q1, q2, eps = 0.01) {
             let min1 = Infinity, max1 = -Infinity, min2 = Infinity, max2 = -Infinity;
             for (const p of q1) { const d = p[0] * nx + p[1] * ny; if (d < min1) min1 = d; if (d > max1) max1 = d; }
             for (const p of q2) { const d = p[0] * nx + p[1] * ny; if (d < min2) min2 = d; if (d > max2) max2 = d; }
-            const l = Math.hypot(nx, ny) || 1;
+            const l = Math.hypot(nx, ny);
+            // A side of no length gives no axis to separate on (a corner kept twice).
+            if (l < 1e-12) continue;
             if (max1 - min2 <= eps * l || max2 - min1 <= eps * l) return false;
         }
     }
@@ -376,9 +378,28 @@ export function wallOutline(walls) {
 //
 // Which side of a wall is inside comes from the walls themselves, as in the previous
 // planner: the side that lies in a room the walls enclose.
+//
+// A room counts as hall when it lies on the drawn floor along most of its edge: a room
+// walled in but left out of the floor (a shed beside the hall) is not hall, while a
+// floor drawn a little past or short of the walls still takes in the rooms it means.
+function onFloor(ring, floor) {
+    let on = 0, all = 0;
+    for (let i = 0; i < ring.length; i++) {
+        const p = ring[i], q = ring[(i + 1) % ring.length], dx = q[0] - p[0], dy = q[1] - p[1], l = Math.hypot(dx, dy);
+        if (l < 1e-9) continue;
+        // Half a metre into the room (a room ring runs counter-clockwise: inside is to the
+        // left), or 2 cm where the room is narrower than that.
+        const at = (d) => [(p[0] + q[0]) / 2 - dy / l * d, (p[1] + q[1]) / 2 + dx / l * d];
+        let [x, y] = at(0.5);
+        if (!pointInPoly(x, y, ring)) [x, y] = at(0.02);
+        all += l;
+        if (pointInPoly(x, y, floor)) on += l;
+    }
+    return all > 0 && on > all / 2;
+}
 export function wallBodies(m) {
     const N = m.walls.nodes;
-    const split = splitWalls(m.walls), P = split.P, rooms = wallRooms(m.walls, split);
+    const split = splitWalls(m.walls), P = split.P, rooms = wallRooms(m.walls, split).filter((r) => onFloor(r, m.floor));
     const inRoom = (x, y) => rooms.some((r) => pointInPoly(x, y, r)), inFloor = (x, y) => pointInPoly(x, y, m.floor);
     // The directions the walls leave each point in, for the end caps.
     const around = new Map();
@@ -438,7 +459,8 @@ export function wallBodies(m) {
         for (let j = 0; j < poly.length; j++) {
             const p = poly[j], q = poly[(j + 1) % poly.length], fp = f(p), fq = f(q);
             if (fp >= 0) out.push(p);
-            if ((fp >= 0) !== (fq >= 0)) { const t = fp / (fp - fq); out.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]); }
+            // Only a side that truly crosses the cut adds a point: one that starts on it is in already.
+            if ((fp > 0 && fq < 0) || (fp < 0 && fq > 0)) { const t = fp / (fp - fq); out.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]); }
         }
         return out;
     };

@@ -360,6 +360,27 @@ test('walls: a thinner wall that continues a shifted wall keeps its face on the 
   assert.ok(Math.abs(thin.ay + 0.05) < 1e-9, 'thin body y ' + thin.ay);
 });
 
+test('walls: a walled room left out of the floor is no hall; its wall stays out of the hall', async () => {
+  const { parseLayout, wallBodies, checkPlacement } = await core();
+  // Halle 0–20 × 0–10 als Boden; daneben ein ummauerter Schuppen 20–26, nicht im Boden.
+  const shed = [[20, 0], [26, 0], [26, 10], [20, 10]];
+  for (const hallWalls of [false, true]) {
+    const nodes = hallWalls ? [...shed, [0, 0], [0, 10]] : shed;
+    const pairs = hallWalls ? [[0, 1], [1, 2], [2, 3], [3, 0], [0, 4], [4, 5], [5, 3]] : [[0, 1], [1, 2], [2, 3], [3, 0]];
+    const m = { ...parseLayout({ wallRef: 'inner', floor: [[0, 0], [20, 0], [20, 10], [0, 10]], walls: wallsOf(nodes, pairs) }), spots: [] };
+    const walls = wallBodies(m), shared = walls.find((w) => w.i === 3);
+    assert.ok(Math.min(shared.ax, shared.bx) >= 20 - 1e-9, 'hall walls ' + hallWalls + ': shared wall x ' + shared.ax);
+    assert.deepEqual(checkPlacement(m, { id: 'n', x: 15, y: 4, w: 5, h: 2.5, rot: 0 }, null, walls), { ok: true });
+  }
+});
+
+test('placement: a cap cut through its own corner still blocks', async () => {
+  const { quadsOverlap } = await core();
+  // Ein Abschluss mit doppelt geführter Ecke (Seite der Länge 0) trennt nichts.
+  const cap = [[0, 0], [0, 0], [1, 0], [1, 1], [0, 1]];
+  assert.equal(quadsOverlap([[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]], cap), true);
+});
+
 test('way out: a cap blocks only as far as it is cut', async () => {
   const { parseLayout, routeBlocks } = await core();
   const ring = [[0, 0], [5, 0], [5, 5], [-4.33, 2.5]];
