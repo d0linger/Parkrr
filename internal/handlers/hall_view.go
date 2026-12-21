@@ -675,9 +675,12 @@ func (h *Handler) SaveHallDraft(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	geom, ok := normalizeHallGeometry(req.Geometry)
+	geom, ok := normalizeGeometry(req.Geometry)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
+		return
+	}
+	if h.refuseWallBudget(r.Context(), w, id, geom) {
 		return
 	}
 	actorID, actorName := actorFrom(r)
@@ -920,12 +923,15 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	geom, ok := normalizeHallGeometry(req.Geometry)
+	geom, ok := normalizeGeometry(req.Geometry)
 	// A layout is a JSON object with something in it, however it is spelled:
 	// "{ }" is as empty as "{}" and would publish a hall without a floor.
 	var layout map[string]json.RawMessage
 	if !ok || json.Unmarshal(geom, &layout) != nil || len(layout) == 0 {
 		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
+		return
+	}
+	if h.refuseWallBudget(r.Context(), w, id, geom) {
 		return
 	}
 	if req.SpotsSeen != nil {

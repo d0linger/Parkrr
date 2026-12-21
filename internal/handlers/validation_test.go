@@ -128,11 +128,11 @@ func TestValidEmailSyntax(t *testing.T) {
 	}
 }
 
-// TestNormalizeHallGeometryWallBudget pins the wall budget of a hall layout: the
-// hall view compares every pair of walls in the browser, so their number is capped
-// (maxHallWalls, the same as plan-core.js WALL_LIMIT).
-func TestNormalizeHallGeometryWallBudget(t *testing.T) {
-	walls := func(nodes, edges int) []byte {
+// TestWallBudget pins the wall budget of a hall layout: the hall view compares every
+// pair of walls in the browser, so their number is capped (maxHallWalls, the same as
+// plan-core.js WALL_LIMIT), counted by the exact keys the browser reads.
+func TestWallBudget(t *testing.T) {
+	walls := func(nodes, edges int, extra string) []byte {
 		var b strings.Builder
 		b.WriteString(`{"floor":[[0,0],[1,0],[1,1]],"walls":{"nodes":[`)
 		for i := 0; i < nodes; i++ {
@@ -148,26 +148,33 @@ func TestNormalizeHallGeometryWallBudget(t *testing.T) {
 			}
 			b.WriteString(`{"a":0,"b":1}`)
 		}
-		b.WriteString(`]}}`)
+		b.WriteString(`]` + extra + `}}`)
 		return []byte(b.String())
 	}
 	cases := []struct {
-		name string
-		in   []byte
-		want bool
+		name   string
+		in     []byte
+		stored [][]byte
+		want   bool
 	}{
-		{"no walls", []byte(`{"floor":[[0,0],[1,0],[1,1]]}`), true},
-		{"empty", nil, true},
-		{"at the edge budget", walls(2, maxHallWalls), true},
-		{"one edge over", walls(2, maxHallWalls+1), false},
-		{"at the node budget", walls(2*maxHallWalls, 3), true},
-		{"one node over", walls(2*maxHallWalls+1, 3), false},
-		{"walls not an object stay as before", []byte(`{"walls":"x"}`), true},
-		{"malformed", []byte(`{"walls":`), false},
+		{"no walls", []byte(`{"floor":[[0,0],[1,0],[1,1]]}`), nil, true},
+		{"empty", []byte(`{}`), nil, true},
+		{"at the edge budget", walls(2, maxHallWalls, ""), nil, true},
+		{"one edge over", walls(2, maxHallWalls+1, ""), nil, false},
+		{"at the node budget", walls(2*maxHallWalls, 3, ""), nil, true},
+		{"one node over", walls(2*maxHallWalls+1, 3, ""), nil, false},
+		{"walls not an object count as none", []byte(`{"walls":"x"}`), nil, true},
+		// encoding/json would let "Edges" replace "edges"; the browser reads "edges".
+		{"a differently cased alias does not hide the edges", walls(2, maxHallWalls+1, `,"Edges":[]`), nil, false},
+		{"a differently cased walls key is not read", []byte(`{"Walls":{"edges":[]},"walls":` + string(walls(2, maxHallWalls+1, ""))[len(`{"floor":[[0,0],[1,0],[1,1]],"walls":`):]), nil, false},
+		// A hall stored over the budget keeps saving what adds no walls.
+		{"over, but no more than stored", walls(2, maxHallWalls+5, ""), [][]byte{walls(2, maxHallWalls+5, "")}, true},
+		{"over, and more than stored", walls(2, maxHallWalls+6, ""), [][]byte{walls(2, maxHallWalls+5, "")}, false},
+		{"over, no more than the draft", walls(2, maxHallWalls+5, ""), [][]byte{nil, walls(3, maxHallWalls+9, "")}, true},
 	}
 	for _, c := range cases {
-		if _, ok := normalizeHallGeometry(c.in); ok != c.want {
-			t.Errorf("%s: ok=%v, want %v", c.name, ok, c.want)
+		if got := wallBudgetAllows(c.in, c.stored...); got != c.want {
+			t.Errorf("%s: allows=%v, want %v", c.name, got, c.want)
 		}
 	}
 }

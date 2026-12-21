@@ -271,11 +271,12 @@ export function layoutBounds(m) {
 // must stay above that, or rounding would part walls that met.
 const JOIN = 0.025;
 // The work budget of the walls, the same as the server's (maxHallWalls): a layout
-// with more walls is refused on saving. One stored before still opens: its walls are
-// then taken as drawn, without joining or crossing, and so are walls whose crossings
-// run past CROSSINGS. Splitting compares every pair of walls.
+// with more walls (or twice as many nodes) is refused on saving. One stored before
+// still opens: its walls are then taken as drawn, without joining or crossing, and so
+// are walls with more than CUTS split points in all or CROSSINGS crossings. Splitting
+// compares every pair of walls; every split point adds a stretch to draw and check.
 export const WALL_LIMIT = 1000;
-const CROSSINGS = 5000;
+const CROSSINGS = 1000, CUTS = 4000;
 function splitWalls(walls) {
     const N = walls.nodes, P = N.map((p) => (p ? { x: p.x, y: p.y } : null));
     // One point, one index: a node or crossing at the very spot of an earlier one reuses
@@ -287,7 +288,7 @@ function splitWalls(walls) {
     const E = walls.edges.map((e, ei) => ({ e, ei, a: N[e.a], b: N[e.b], ka: canon(e.a), kb: canon(e.b) }))
         .filter((w) => w.a && w.b && w.ka !== w.kb && (w.b.x - w.a.x) ** 2 + (w.b.y - w.a.y) ** 2 > 1e-12);
     const on = new Map(E.map((w) => [w.ei, []]));
-    const join = E.length <= WALL_LIMIT;
+    let join = E.length <= WALL_LIMIT && N.length <= 2 * WALL_LIMIT;
     if (join) for (const w of E) {
         const dx = w.b.x - w.a.x, dy = w.b.y - w.a.y, len2 = dx * dx + dy * dy;
         N.forEach((p, k) => {
@@ -296,6 +297,9 @@ function splitWalls(walls) {
             if (t > 0 && t < 1 && Math.hypot(w.a.x + dx * t - p.x, w.a.y + dy * t - p.y) <= JOIN) on.get(w.ei).push({ k, t });
         });
     }
+    let cuts = 0;
+    on.forEach((l) => { cuts += l.length; });
+    if (cuts > CUTS) { join = false; on.forEach((l) => { l.length = 0; }); }
     const crossings = [];
     if (join) for (let i = 0; i < E.length && crossings.length <= CROSSINGS; i++) {
         for (let j = i + 1; j < E.length; j++) {
@@ -310,7 +314,7 @@ function splitWalls(walls) {
             crossings.push({ v: v.ei, w: w.ei, x: v.a.x + rx * t, y: v.a.y + ry * t, t, u });
         }
     }
-    if (crossings.length <= CROSSINGS) {
+    if (crossings.length <= CROSSINGS && cuts + 2 * crossings.length <= CUTS) {
         for (const c of crossings) { const k = point(c.x, c.y); on.get(c.v).push({ k, t: c.t }); on.get(c.w).push({ k, t: c.u }); }
     }
     const segs = [], seenPair = new Set();
@@ -494,22 +498,33 @@ export function wallBodies(m) {
     });
     // A centred stretch that continues a shifted one in the same line takes over its shift,
     // so a partition that prolongs an outer wall runs on straight (previous planner alike).
-    // Walked outward from the shifted stretches, through the points they share.
+    // Centred stretches in one line, joined end to end, go as one run: it takes the
+    // side of the shifted stretches it continues when they all agree, and stays centred
+    // when they disagree (one pushes up, one down), whatever order the walls were
+    // drawn in. Found through the points the stretches share.
     const atPoint = new Map();
     for (const w of bodies) for (const k of [w.st.a, w.st.b]) { if (!atPoint.has(k)) atPoint.set(k, []); atPoint.get(k).push(w); }
-    const queue = bodies.filter((w) => w.ox || w.oy);
-    for (let qi = 0; qi < queue.length; qi++) {
-        const o = queue[qi];
-        for (const k of [o.st.a, o.st.b]) {
-            for (const w of atPoint.get(k)) {
-                if (w.ox || w.oy || Math.abs(w.ux * o.ux + w.uy * o.uy) <= 0.999) continue;
-                // The same side, by this wall's own half thickness (a thinner wall that
-                // continues a thicker one keeps its face on the drawn line).
-                const l = Math.hypot(o.ox, o.oy);
-                w.ox = o.ox / l * w.h; w.oy = o.oy / l * w.h;
-                queue.push(w);
+    const shifted = new Set(bodies.filter((w) => w.ox || w.oy)), seen = new Set();
+    for (const start of bodies) {
+        if (shifted.has(start) || seen.has(start)) continue;
+        const run = [start], ends = [];
+        seen.add(start);
+        for (let qi = 0; qi < run.length; qi++) {
+            const c = run[qi];
+            for (const k of [c.st.a, c.st.b]) {
+                for (const o of atPoint.get(k)) {
+                    if (o === c || Math.abs(o.ux * c.ux + o.uy * c.uy) <= 0.999) continue;
+                    if (shifted.has(o)) ends.push(o);
+                    else if (!seen.has(o)) { seen.add(o); run.push(o); }
+                }
             }
         }
+        if (!ends.length) continue;
+        const l = Math.hypot(ends[0].ox, ends[0].oy), dx = ends[0].ox / l, dy = ends[0].oy / l;
+        if (ends.some((o) => o.ox * dx + o.oy * dy <= 0)) continue;
+        // The same side, by each stretch's own half thickness (a thinner wall that
+        // continues a thicker one keeps its face on the drawn line).
+        for (const w of run) { w.ox = dx * w.h; w.oy = dy * w.h; }
     }
     // A square cap (half a thickness past the node) closes an outside corner. Only the part
     // of it outside every room stays: the cap is cut along the walls that meet at the node,
@@ -938,7 +953,8 @@ export function createRenderer(svg, cam, opts = {}) {
     function drawZones() { gZones.replaceChildren(...model.zones.map(zoneNode)); }
     function drawWalls() {
         gWalls.replaceChildren();
-        const bodies = wallBodies(model);
+        const bodies = wallBodies(model), byEdge = new Map();
+        for (const b of bodies) { if (!byEdge.has(b.i)) byEdge.set(b.i, []); byEdge.get(b.i).push(b); }
         for (const w of bodies) {
             const P = (u, s) => [w.ax + (w.bx - w.ax) * u + w.nx * w.h * s, w.ay + (w.by - w.ay) * u + w.ny * w.h * s];
             const poly = (pts) => gWalls.append(svgEl('polygon', { points: ptsAttr(pts), class: 'pl-wall pl-w-' + w.edge.kind, 'data-edge': w.i }));
@@ -949,7 +965,7 @@ export function createRenderer(svg, cam, opts = {}) {
             piece(t, 1);
             w.caps.forEach(poly);
             // An opening across a split point is drawn on the stretch each of its points lies on.
-            const same = bodies.filter((o) => o.i === w.i);
+            const same = byEdge.get(w.i);
             const PO = (u, s) => {
                 const t = w.t0 + u * (w.t1 - w.t0), o = same.find((b) => t >= b.t0 - 1e-9 && t <= b.t1 + 1e-9) || w, v = (t - o.t0) / ((o.t1 - o.t0) || 1);
                 return [o.ax + (o.bx - o.ax) * v + o.nx * o.h * s, o.ay + (o.by - o.ay) * v + o.ny * o.h * s];

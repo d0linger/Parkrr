@@ -708,12 +708,17 @@ export function mountHallEditor(page, ctx) {
         const names = m.zones.filter((z) => z.kind === 'stell' && z.name).map((z) => z.name);
         const dup = [...new Set(names.filter((n, i) => names.indexOf(n) !== i))];
         if (dup.length) errors.push('Platznummern doppelt vergeben: ' + dup.join(', ') + '.');
-        if (E().length > WALL_LIMIT) errors.push('Zu viele Wände: höchstens ' + WALL_LIMIT + ', gezeichnet ' + E().length + '.');
+        // The server's budget (maxHallWalls): walls, and twice as many nodes. A hall
+        // stored over it still takes a layout with no more of either than it has.
+        const before = parseLayout(JSON.parse(liveGeom)), was = before.walls;
+        const over = E().length > WALL_LIMIT || N().length > 2 * WALL_LIMIT;
+        if (over && (E().length > was.edges.length || N().length > was.nodes.length)) {
+            errors.push('Zu viele Wände: höchstens ' + WALL_LIMIT + ' Wände und ' + 2 * WALL_LIMIT + ' Wandknoten, gezeichnet ' + E().length + ' und ' + N().length + '.');
+        }
         // Judged on the geometry as it is published (to the centimetre), not as edited.
         const pub = { ...parseLayout(layoutOut(m)), spots: m.spots }, walls = wallBodies(pub);
         const bad = m.spots.filter((s) => !checkPlacement(pub, s, s.id, walls).ok);
         if (bad.length) warns.push(bad.length + (bad.length === 1 ? ' Gefährt steht' : ' Gefährte stehen') + ' danach ungültig (in einer Wand, in einer gesperrten Fläche oder außerhalb): ' + bad.slice(0, 8).map((s) => s.label).join(', ') + (bad.length > 8 ? ' …' : '') + '. Sie bleiben stehen und sind in der Hallenansicht als Konflikt markiert.');
-        const before = parseLayout(JSON.parse(liveGeom));
         const pb = before.zones.filter((z) => z.kind === 'stell' && z.name).length, pa = names.length;
         const gone = before.zones.filter((z) => z.kind === 'stell' && z.name && !names.includes(z.name)).map((z) => z.name);
         if (gone.length) warns.push((gone.length === 1 ? 'Platz ' : 'Plätze ') + gone.slice(0, 12).join(', ') + (gone.length > 12 ? ' …' : '') + (gone.length === 1 ? ' entfällt.' : ' entfallen.') + ' Gedruckte Platzschilder dazu führen dann ins Leere.');

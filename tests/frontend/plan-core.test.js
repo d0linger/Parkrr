@@ -447,6 +447,44 @@ test('walls: past the budget the walls are taken as drawn, and quickly', async (
   assert.ok(Date.now() - t < 5000, 'took ' + (Date.now() - t) + ' ms');
 });
 
+test('walls: a partition between walls shifted to opposite sides stays centred, in any drawing order', async () => {
+  const { parseLayout, wallBodies } = await core();
+  // A (0–5) hat nur oben einen Raum, B (10–15) nur unten; C (5–10) hat oben und unten einen.
+  // Innenkante: A rückt nach unten, B nach oben; C kann keinem folgen und bleibt mittig.
+  const nodes = [[0, 0], [5, 0], [10, 0], [15, 0], [0, 5], [5, 5], [10, 5], [5, -5], [10, -5], [15, -5], [7.5, 0]];
+  const base = [[0, 1], [1, 5], [5, 4], [4, 0], [5, 6], [6, 2], [1, 7], [7, 8], [8, 2], [2, 3], [3, 9], [9, 8]];
+  const floor = [[-5, -10], [20, -10], [20, 10], [-5, 10]];
+  const runs = { direct: [[1, 2]], through: [[1, 10], [10, 2]] };
+  for (const [name, mid] of Object.entries(runs)) {
+    const results = [];
+    for (const order of ['forward', 'backward']) {
+      const pairs = order === 'forward' ? [...base, ...mid] : [...mid, ...base].reverse();
+      const m = { ...parseLayout({ wallRef: 'inner', floor, walls: wallsOf(nodes, pairs) }), spots: [] };
+      const walls = wallBodies(m), at = (x) => walls.find((w) => Math.abs(w.uy) < 1e-9 && Math.min(w.ax, w.bx) < x && Math.max(w.ax, w.bx) > x && Math.abs(w.ay) < 0.5);
+      assert.ok(Math.abs(at(2.5).ay + 0.15) < 1e-9, name + ' ' + order + ': A below, y ' + at(2.5).ay);
+      assert.ok(Math.abs(at(12.5).ay - 0.15) < 1e-9, name + ' ' + order + ': B above, y ' + at(12.5).ay);
+      for (const x of [6, 9]) assert.ok(Math.abs(at(x).ay) < 1e-9, name + ' ' + order + ': C centred at ' + x + ', y ' + at(x).ay);
+      results.push(walls.map((w) => [w.ax, w.ay, w.bx, w.by].map((v) => v.toFixed(6)).sort().join()).sort().join('|'));
+    }
+    assert.equal(results[0], results[1], name + ': the same walls in both orders');
+  }
+});
+
+test('walls: past the budget of split points the walls are taken as drawn', async () => {
+  const { parseLayout, wallBodies } = await core();
+  // Zehn Wände auf einer Geraden, auf der viele Knoten liegen: jeder teilt alle zehn.
+  const hall = (points) => {
+    const nodes = [], pairs = [];
+    for (let k = 0; k < 10; k++) { nodes.push([-k - 1, 0], [1000 + k, 0]); pairs.push([2 * k, 2 * k + 1]); }
+    for (let i = 1; i <= points; i++) nodes.push([i * (1000 / (points + 1)), 0]);
+    return wallBodies({ ...parseLayout({ floor: [[-20, -10], [1020, -10], [1020, 10], [-20, 10]], walls: wallsOf(nodes, pairs) }), spots: [] });
+  };
+  // 300 Knoten × 10 Wände = 3000 Teilungen: im Budget, jede Wand in 301 Stücken.
+  assert.equal(hall(300).filter((w) => w.i === 0).length, 301);
+  // 1000 Knoten × 10 Wände = 10000 Teilungen: darüber, die Wände bleiben, wie gezeichnet.
+  assert.equal(hall(1000).filter((w) => w.i === 0).length, 1);
+});
+
 test('placement: a cap cut through its own corner still blocks', async () => {
   const { quadsOverlap } = await core();
   // Ein Abschluss mit doppelt geführter Ecke (Seite der Länge 0) trennt nichts.
