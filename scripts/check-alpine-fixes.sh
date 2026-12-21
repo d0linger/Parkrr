@@ -1,8 +1,9 @@
 #!/bin/sh
 # Run inside each Alpine release image with a read-only filesystem and no network.
 # Floors apply to the affected binary packages and are set per Alpine branch:
-# the web process runs on 3.25, the upstream PostgreSQL image on 3.24. On 3.25,
-# libpq is built from PostgreSQL 19, which the 18.7 advisories do not affect.
+# the web process and the upstream PostgreSQL image both run on 3.25 (the 3.24
+# rows cover a database image built on the earlier branch). On 3.25, libpq is
+# built from PostgreSQL 19, which the 18.7 advisories do not affect.
 set -eu
 case "$(cat /etc/alpine-release)" in
   3.24.*) branch=3.24 ;;
@@ -46,9 +47,9 @@ done <<'PACKAGES'
 3.24 libpq 18.7-r0
 3.24 postgresql18-client 18.7-r0
 3.24 postgresql16-client 16.16-r0
-3.25 busybox 1.38.0-r9
-3.25 busybox-binsh 1.38.0-r9
-3.25 ssl_client 1.38.0-r9
+3.25 busybox 1.38.0-r13
+3.25 busybox-binsh 1.38.0-r13
+3.25 ssl_client 1.38.0-r13
 3.25 libcrypto3 3.5.10-r0
 3.25 libssl3 3.5.10-r0
 3.25 krb5-libs 1.22.3-r0

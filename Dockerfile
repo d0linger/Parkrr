@@ -6,7 +6,7 @@
 # "1.27-alpine" baute also mit einem Compiler, gegen den kein Test lief.
 # scripts/check-go-version.cjs hält alle Stellen gleich; ein Update ändert sie
 # gemeinsam in einem Commit.
-FROM golang:1.27.5-alpine3.25@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS build
+FROM golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 
 WORKDIR /src
 
@@ -37,7 +37,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 # Alpine (not distroless) so pg_dump/pg_restore are available for the encrypted
 # backup feature. The tools match the PostgreSQL 18 server.
 # Runs as a dedicated non-root user.
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS runtime
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS runtime
 
 # `apk upgrade` first: `apk add` never lifts an already-satisfied base-image
 # package, so libcrypto3/libssl3, busybox etc. would otherwise stay on the
