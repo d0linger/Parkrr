@@ -157,3 +157,92 @@ test('plan: a stored layout that is neither an object nor empty is marked, an em
   // Gezeichnet wird trotzdem die Standardhalle.
   assert.equal(parseHall({ hall: { id: 1, geometry: [1], rev: 1 }, spots: [] }).Wm, 14);
 });
+
+// Heuboden-artige Halle, Wandmaß Innenkante: oben ein Raum 36,10 × 12,60 m, links darunter
+// ein zweiter 9,90 × 8,10 m. Die Wand dazwischen (y 12,60, x 0–9,90) zweigt an beiden Enden
+// ab. Der gespeicherte Boden passt nicht zu den Wänden (das alte Rechteck).
+const heuboden = (floor) => ({
+  Wm: 36.1, Hm: 20.7, wallRef: 'inner',
+  floor: floor || [[0, 0], [36.1, 0], [36.1, 20.7], [0, 20.7]],
+  walls: {
+    nodes: [{ x: 0, y: 0 }, { x: 36.1, y: 0 }, { x: 36.1, y: 12.6 }, { x: 23.35, y: 12.6 }, { x: 9.9, y: 12.6 }, { x: 0, y: 12.6 }, { x: 0, y: 20.7 }, { x: 9.9, y: 20.7 }],
+    edges: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 0], [5, 6], [6, 7], [7, 4]].map(([a, b], i) => ({
+      a, b, kind: 'wall_ext', thick: 0.3, ops: i === 4 ? [{ c: 0.85, w: 2.5, kind: 'door' }] : [],
+    })),
+  },
+});
+const area = (pts) => Math.abs(pts.reduce((a, p, i) => { const q = pts[(i + 1) % pts.length]; return a + p[0] * q[1] - q[0] * p[1]; }, 0) / 2);
+
+test('floor from walls: an inner wall that branches off leaves the outside outline', async () => {
+  const { parseLayout, wallOutline } = await core();
+  const m = parseLayout(heuboden());
+  const res = wallOutline(m.walls);
+  assert.equal(res.error, undefined);
+  assert.ok(Math.abs(area(res.pts) - (36.1 * 12.6 + 9.9 * 8.1)) < 0.01, 'area ' + area(res.pts));
+  // Die Zwischenwand gehört nicht zum Umriss: kein Punkt kommt doppelt vor.
+  assert.equal(new Set(res.pts.map((p) => p.join())).size, res.pts.length);
+  // Eine frei endende Wand und eine Box in der Halle ändern den Umriss nicht.
+  const w = JSON.parse(JSON.stringify(m.walls));
+  w.nodes.push({ x: 20, y: 5 }, { x: 25, y: 5 }, { x: 25, y: 8 }, { x: 20, y: 8 }, { x: 30, y: 6 });
+  w.edges.push(...[[8, 9], [9, 10], [10, 11], [11, 8], [10, 12]].map(([a, b]) => ({ a, b, kind: 'wall_int', thick: 0.2, ops: [] })));
+  assert.ok(Math.abs(area(wallOutline(w).pts) - area(res.pts)) < 0.01);
+});
+
+test('floor from walls: separate outlines, open walls and a pinch are refused', async () => {
+  const { wallOutline } = await core();
+  const box = (x, y, n) => [[x, y], [x + 4, y], [x + 4, y + 4], [x, y + 4]].map(([a, b]) => ({ x: a, y: b })).map((p, i) => ({ p, e: { a: n + i, b: n + (i + 1) % 4, kind: 'wall_ext', thick: 0.3, ops: [] } }));
+  const graph = (...parts) => ({ nodes: parts.flat().map((q) => q.p), edges: parts.flat().map((q) => q.e) });
+  assert.match(wallOutline(graph(box(0, 0, 0), box(10, 0, 4))).error, /getrennte/);
+  const open = graph(box(0, 0, 0)); open.edges.pop();
+  assert.match(wallOutline(open).error, /keine Fläche/);
+  // Zwei Räume, die sich nur in einer Ecke berühren.
+  const pinch = { nodes: [{ x: 0, y: 0 }, { x: 4, y: 0 }, { x: 4, y: 4 }, { x: 0, y: 4 }, { x: 8, y: 4 }, { x: 8, y: 8 }, { x: 4, y: 8 }],
+    edges: [[0, 1], [1, 2], [2, 3], [3, 0], [2, 4], [4, 5], [5, 6], [6, 2]].map(([a, b]) => ({ a, b, kind: 'wall_ext', thick: 0.3, ops: [] })) };
+  assert.match(wallOutline(pinch).error, /einfachen/);
+});
+
+test('walls on the inner face stay out of the rooms, whatever the stored floor', async () => {
+  const { parseLayout, wallOutline, wallBodies, checkPlacement } = await core();
+  for (const fitted of [false, true]) {
+    const base = parseLayout(heuboden());
+    const m = { ...base, spots: [] };
+    if (fitted) m.floor = wallOutline(m.walls).pts;
+    const walls = wallBodies(m);
+    const at = (x, y, w, h) => checkPlacement(m, { id: 'n', x, y, w, h, rot: 0 }, null, walls);
+    // Oben, bündig an der Zwischenwand und an der Außenwand rechts davon.
+    assert.deepEqual(at(0, 10.1, 5, 2.5), { ok: true }, 'flush to the partition, floor fitted=' + fitted);
+    assert.deepEqual(at(8, 10.1, 5, 2.5), { ok: true }, 'across the corner above the lower room');
+    assert.deepEqual(at(31.1, 10.1, 5, 2.5), { ok: true }, 'flush to the outer corner');
+    // Unten, bündig an Außenwand links, rechts und unten.
+    assert.deepEqual(at(0, 18.2, 5, 2.5), { ok: true });
+    assert.deepEqual(at(4.9, 18.2, 5, 2.5), { ok: true });
+    // In die Wand hinein geht es nicht.
+    assert.equal(at(31.2, 10.1, 5, 2.5).ok, false);
+  }
+});
+
+test('wall ends: an inside corner gets no cap that reaches into the hall', async () => {
+  const { parseLayout, wallBodies } = await core();
+  const m = { ...parseLayout(heuboden()), spots: [] };
+  const byEdge = new Map(wallBodies(m).map((w) => [w.i, w]));
+  // Die rechte Wand des unteren Raums (7 → 4) endet oben an der Zwischenwand.
+  assert.equal(byEdge.get(8).cb, 0);
+  // Die äußeren Ecken bleiben geschlossen.
+  assert.equal(byEdge.get(0).ca, 0.15);
+  assert.equal(byEdge.get(0).cb, 0.15);
+});
+
+test('walls: a wall that ends on another wall line joins it, though that wall has no node there', async () => {
+  const { parseLayout, wallOutline, wallBodies, checkPlacement } = await core();
+  const g = heuboden();
+  // Die linke Außenwand als eine einzige Wand von oben bis unten; die Zwischenwand endet auf ihr.
+  g.walls.edges = g.walls.edges.filter((e) => !(e.a === 5 && (e.b === 0 || e.b === 6)));
+  g.walls.edges.push({ a: 0, b: 6, kind: 'wall_ext', thick: 0.3, ops: [] });
+  const m = { ...parseLayout(g), spots: [] };
+  const res = wallOutline(m.walls);
+  assert.ok(Math.abs(area(res.pts) - (36.1 * 12.6 + 9.9 * 8.1)) < 0.01);
+  m.floor = res.pts;
+  const walls = wallBodies(m);
+  assert.deepEqual(checkPlacement(m, { id: 'n', x: 0, y: 10.1, w: 5, h: 2.5, rot: 0 }, null, walls), { ok: true });
+  assert.deepEqual(checkPlacement(m, { id: 'n', x: 0, y: 18.2, w: 5, h: 2.5, rot: 0 }, null, walls), { ok: true });
+});

@@ -490,23 +490,25 @@ test('an opening that would overlap another is refused: set in, and moved by num
   await expect.poll(() => { const o = w.drafts[w.drafts.length - 1].geometry.walls.edges[2].ops; return Math.round(o[1].c * 24 * 100) / 100; }).toBe(15.5);
 });
 
-test('fitting the floor to the walls is refused for two separate outlines', async ({ page }) => {
+test('fitting the floor to the walls keeps the outside outline when walls branch off inside', async ({ page }) => {
   const w = world();
   await open(page, w);
   await ready(page);
   await rectHall(page);
-  // Ein zweiter, geschlossener Umriss in der Halle.
+  const edges = () => { const g = (w.drafts[w.drafts.length - 1] || {}).geometry; return g && g.walls ? g.walls.edges.length : 0; };
   await page.keyboard.press('w');
-  for (const [x, y] of [[4, 4], [8, 4], [8, 8], [4, 8], [4, 4]]) await click(page, x, y);
-  await expect.poll(() => { const g = (w.drafts[w.drafts.length - 1] || {}).geometry; return g && g.walls ? g.walls.edges.length : 0; }).toBe(8);
+  // Eine Wand, die an einer Ecke abzweigt und frei endet …
+  await click(page, 0, 0); await click(page, 6, 6);
+  await page.keyboard.press('Enter');
+  await expect.poll(edges).toBe(5);
+  // … und ein geschlossener Raum in der Halle.
+  for (const [x, y] of [[12, 4], [16, 4], [16, 8], [12, 8], [12, 4]]) await click(page, x, y);
+  await expect.poll(edges).toBe(9);
   await page.keyboard.press('b');
   await page.locator('.he-opts .hv-seg-btn', { hasText: 'An Wände anpassen' }).click();
-  await expect(page.locator('#toast')).toContainText('keinen geschlossenen Umriss');
-  await expect(page.locator('#toast')).not.toContainText('Boden an die Wände angepasst');
-  const n = w.drafts.length;
-  await page.waitForTimeout(1500);
-  expect(w.drafts).toHaveLength(n);
-  expect(w.drafts[n - 1].geometry.floor).toEqual([[0, 0], [24, 0], [24, 14], [0, 14]]);
+  await expect(page.locator('#toast')).toContainText('Boden an die Wände angepasst');
+  const floor = w.drafts[w.drafts.length - 1].geometry.floor;
+  expect(floor.map((p) => p.join()).sort()).toEqual(['0,0', '0,14', '24,0', '24,14']);
 });
 
 test('fitting the floor to the walls is refused when walls cross', async ({ page }) => {
