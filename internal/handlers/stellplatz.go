@@ -153,6 +153,24 @@ func (h *Handler) UpdateGarage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+// lockHallsToDeleteTx locks the halls that match, their spots and the vehicles on them, each
+// in id order as every writer of a hall takes them. The cascade of the delete reaches the
+// same rows in no order of its own.
+func lockHallsToDeleteTx(ctx context.Context, tx pgx.Tx, which string, id int64) error {
+	halls := `SELECT id FROM halls WHERE ` + which
+	spots := `SELECT id FROM spots WHERE hall_id IN (` + halls + `)`
+	for _, lock := range []string{
+		halls + ` ORDER BY id FOR UPDATE`,
+		spots + ` ORDER BY id FOR UPDATE`,
+		`SELECT id FROM vehicles WHERE spot_id IN (` + spots + `) ORDER BY id FOR NO KEY UPDATE`,
+	} {
+		if _, err := tx.Exec(ctx, lock, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // DeleteGarage removes a garage and (via ON DELETE CASCADE) its halls and spots;
 // any vehicles on those spots are freed (ON DELETE SET NULL on vehicles.spot_id).
 func (h *Handler) DeleteGarage(w http.ResponseWriter, r *http.Request) {
@@ -163,7 +181,16 @@ func (h *Handler) DeleteGarage(w http.ResponseWriter, r *http.Request) {
 	}
 	// RETURNING names what was deleted; an id alone is unresolvable afterwards.
 	var delName string
-	err := h.Pool.QueryRow(r.Context(), `DELETE FROM garages WHERE id=$1 RETURNING name`, id).Scan(&delName)
+	err := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
+		// The garage first: no hall joins it any more.
+		if _, err := tx.Exec(r.Context(), `SELECT 1 FROM garages WHERE id=$1 FOR UPDATE`, id); err != nil {
+			return err
+		}
+		if err := lockHallsToDeleteTx(r.Context(), tx, "garage_id=$1", id); err != nil {
+			return err
+		}
+		return tx.QueryRow(r.Context(), `DELETE FROM garages WHERE id=$1 RETURNING name`, id).Scan(&delName)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "garage not found")
@@ -433,7 +460,7 @@ func (h *Handler) updateHallWithSpots(w http.ResponseWriter, r *http.Request, id
 	ctx := r.Context()
 	var newRev int
 	var res spotBatchResult
-	err := pgx.BeginFunc(ctx, h.Pool, func(tx pgx.Tx) error {
+	err := h.retryTx(ctx, func(tx pgx.Tx) error {
 		rev, found, err := lockHallPlacements(ctx, tx, id)
 		if err != nil {
 			return err
@@ -671,7 +698,12 @@ func (h *Handler) DeleteHall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var delName string
-	err := h.Pool.QueryRow(r.Context(), `DELETE FROM halls WHERE id=$1 RETURNING name`, id).Scan(&delName)
+	err := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
+		if err := lockHallsToDeleteTx(r.Context(), tx, "id=$1", id); err != nil {
+			return err
+		}
+		return tx.QueryRow(r.Context(), `DELETE FROM halls WHERE id=$1 RETURNING name`, id).Scan(&delName)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "hall not found")
@@ -1846,7 +1878,7 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 
 	ctx := r.Context()
 	var res spotBatchResult
-	write := func(tx pgx.Tx) error {
+	txErr := h.retryTx(ctx, func(tx pgx.Tx) error {
 		// Halle zuerst sperren (vor den Plätzen, wie jeder Schreiber): solange die
 		// Sperre steht, kann kein Grundriss und keine Platzierung dazwischen kommen.
 		rev, found, err := lockHallPlacements(ctx, tx, hallID)
@@ -1872,11 +1904,7 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 			return err
 		}
 		return storeSpotBatch(ctx, tx, hallID, req.Op, res)
-	}
-	txErr := pgx.BeginFunc(ctx, h.Pool, write)
-	for try := 0; isRetryableTxError(txErr) && try < 2; try++ {
-		txErr = pgx.BeginFunc(ctx, h.Pool, write)
-	}
+	})
 	if writeSpotBatchError(w, r, txErr, "could not update spots") {
 		return
 	}
@@ -2056,7 +2084,7 @@ func (h *Handler) applySpotBatchTx(ctx context.Context, tx pgx.Tx, r *http.Reque
 	// stands where is read with the lock, for the occupant checks of the moves.
 	occupant := make(map[int64]int64, len(b.spotIDs))
 	rows, err = tx.Query(ctx,
-		`SELECT id, spot_id FROM vehicles WHERE spot_id = ANY($1) OR id = ANY($2) ORDER BY id FOR UPDATE`,
+		`SELECT id, spot_id FROM vehicles WHERE spot_id = ANY($1) OR id = ANY($2) ORDER BY id FOR NO KEY UPDATE`,
 		b.spotIDs, b.vehicleIDs)
 	if err != nil {
 		return res, err

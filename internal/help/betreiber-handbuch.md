@@ -607,7 +607,8 @@ zurückwechselt:
   oder im Plan antippen. Am PC geht auch Umschalt + Klick oder ein Rahmen mit
   Umschalt + Ziehen. „Gemeinsam verschieben“ hält die Abstände untereinander,
   „Aus dem Plan nehmen“ stellt alle unter „Nicht platziert“ (nach einer Rückfrage);
-  ein Platz, der für ein kurz abwesendes Gefährt gehalten wird, bleibt.
+  ein Platz, der für ein kurz abwesendes Gefährt gehalten wird, bleibt. Einzeln
+  lässt er sich nach einer Rückfrage freigeben.
   Gespeichert wird alles oder nichts; der Knopf „… rückgängig“ über der Liste nimmt den
   letzten Schritt zurück, danach den davor. Das geht, solange niemand die Gefährte oder
   den Grundriss verändert hat. Haben sich Gefährte vorher überschnitten, gibt es kein

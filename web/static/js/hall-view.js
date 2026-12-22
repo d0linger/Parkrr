@@ -37,6 +37,12 @@ const CONFLICT = {
 };
 const conflictText = (err) => (err && err.status === 409 && err.data && CONFLICT[err.data.code]) || null;
 
+// What an error says about the write: no answer at all (a gateway's 502 to 504 is none either),
+// or one of the server itself, which can come after everything was stored. Either way only the
+// server knows what became of it.
+const noAnswer = (err) => !err || !err.status || [502, 503, 504].includes(err.status);
+const unclear = (err) => noAnswer(err) || err.status >= 500;
+
 export function mountHallView(page, ctx) {
     const { app, hallId } = ctx;
     const { el, api, toast } = app;
@@ -228,7 +234,10 @@ export function mountHallView(page, ctx) {
                 const fresh = await refresh({ quiet: true });
                 if (alive) toast((conflictText(err) || err.message || 'Inzwischen geändert') + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
             }
-            else toast(err.message || 'Das hat nicht geklappt', 'error');
+            else {
+                toast((err && err.message) || 'Das hat nicht geklappt', 'error');
+                if (unclear(err)) refresh({ quiet: true });
+            }
             return false;
         }
     }
@@ -792,10 +801,10 @@ export function mountHallView(page, ctx) {
                     // Any conflict means the plan is no longer the one this run was worked out for:
                     // the rest of it is void. The code only chooses the words.
                     if (err && err.status === 409) { stopped = conflictText(err) || 'Der Plan wurde inzwischen geändert'; break; }
-                    // No answer at all: the server may have stored this placement all the same. The
+                    // No answer or an error of the server: it may have stored this placement all the same. The
                     // run stops here. Which write put a vehicle where the plan then shows it cannot
                     // be told, so it is not counted and never Undo's to delete.
-                    if (!err || !err.status) { stopped = 'Keine Verbindung zum Server. ' + v.label + ' ist vielleicht trotzdem gespeichert, bitte im Plan prüfen'; break; }
+                    if (unclear(err)) { stopped = (noAnswer(err) ? 'Keine Verbindung zum Server. ' : 'Der Server meldet einen Fehler. ') + v.label + ' ist vielleicht trotzdem gespeichert, bitte im Plan prüfen'; break; }
                     failed++;
                 }
             }
@@ -820,7 +829,7 @@ export function mountHallView(page, ctx) {
                     // the hall is left, its Undo does nothing, and a running one starts no further delete.
                     if (!alive) return;
                     try { await delSpot(u.id, u.version, u.v.id); }
-                    catch (err) { if (!err || !err.status || err.status === 404) open.push(u); else kept++; }
+                    catch (err) { if (unclear(err) || err.status === 404) open.push(u); else kept++; }
                 }
                 // The reload tells what became of those: taken back is only a vehicle whose spot is
                 // gone and which is unplaced again. Anything else stays open.
@@ -938,19 +947,18 @@ export function mountHallView(page, ctx) {
         return !r;
     }
     const MAX_BATCH = 500; // the server takes no more entries in one request
-    // One request that changes many spots, then the truth from the server. Without an answer
-    // (a gateway's 502 to 504 is none either) the server is asked whether it was carried out,
-    // and after an error of its own too: that one can come after everything was stored.
+    // One request that changes many spots, then the truth from the server: after an unclear
+    // error it is asked whether the request was carried out.
     // Returns { versions, placed }, { refused: code } or { lost: true }.
     async function writeBatch(body) {
         let err;
         try { const res = await api.put('/halls/' + hallId + '/spots/geometry', body); return { versions: (res && res.versions) || {}, placed: (res && res.placed) || [] }; }
         catch (e) { err = e || {}; }
-        const silent = !err.status || [502, 503, 504].includes(err.status), lost = silent || err.status >= 500, was = lost ? await askBatch(body.op) : null;
+        const lost = unclear(err), was = lost ? await askBatch(body.op) : null;
         if (was && was.done) return { versions: was.versions || {}, placed: was.placed || [] };
         const fresh = await refresh({ quiet: true });
         if (alive) {
-            const none = silent ? 'Keine Antwort vom Server. ' : 'Der Server meldet einen Fehler. ';
+            const none = noAnswer(err) ? 'Keine Antwort vom Server. ' : 'Der Server meldet einen Fehler. ';
             const why = was ? none + 'Es wurde nichts geändert' : !lost ? (conflictText(err) || (err.status === 409 ? 'Der Plan wurde inzwischen geändert' : err.message) || 'Das hat nicht geklappt') + '. Es wurde nichts geändert'
                 : none + 'Ob die Änderung gespeichert ist, zeigt der Plan';
             toast(why + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
@@ -1106,6 +1114,7 @@ export function mountHallView(page, ctx) {
     const undoOf = (s) => ({ undo_of_spot: s.id, undo_size: { length_m: s.L, width_m: s.W } });
     async function removeSpot(s) {
         const geom = spotGeom(s), rev = m.rev;
+        if (s.held) { toast('Dieser Platz ist für ein Gefährt gehalten, das nur kurz weg ist.', 'error'); return; }
         if (s.closed || s.away) {
             const why = s.closed ? ' ist archiviert und kann danach nicht wieder eingestellt werden.' : ' ist nur kurz weg, der Platz ist dafür gehalten. Danach ist er frei, und bei der Rückkehr braucht das Gefährt einen neuen.';
             let ok = false;

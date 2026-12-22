@@ -442,6 +442,29 @@ test('remove: one tap with undo, which places the vehicle where it stood', async
   expect(w.writes.find((x) => x[0] === 'place')[1]).toMatchObject({ vehicle_id: 1, geometry: { x: 1, y: 1, w: 6, h: 2.2 }, hall_rev: 3, undo_of_spot: 11, undo_size: { length_m: 6, width_m: 2.2 } });
 });
 
+// Vom Platz genommen und noch „kurz weg“ wieder darauf gestellt: der Server gibt ihn nicht her.
+test('a spot the return needs is not offered up: taking it off says why and asks nothing', async ({ page }) => {
+  const w = world();
+  Object.assign(w.spots[0], { away: true, held: true, pause_id: 7 });
+  const requests = await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-act-remove').click();
+  await expect(page.locator('#toast')).toContainText('Dieser Platz ist für ein Gefährt gehalten, das nur kurz weg ist.');
+  await expect(page.locator('#confirm')).toBeHidden();
+  expect(writesOf(requests)).toEqual([]);
+});
+
+// Ein Fehler des Servers kann nach dem Speichern kommen: danach gilt, was der Plan zeigt.
+test('an error of the server after a single write: the plan is loaded again', async ({ page }) => {
+  const w = world();
+  w.overrides['/halls/1/placements'] = (route) => { w.spots.push(spot(30, 3, 'Demo Käfer', 12, 1)); w.unplaced = []; return w.json(route, 500, { error: 'could not place vehicle' }); };
+  await open(page, w);
+  await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+  await page.locator('.hv-row', { hasText: 'Demo Käfer' }).click();
+  await page.locator('.hv-mode-ok').click();
+  await expect(page.locator('.pl-veh')).toHaveCount(3);
+});
+
 test('a vehicle that is away for a while: a group leaves its spot alone, taking off that one asks', async ({ page }) => {
   const w = world(), sent = [];
   Object.assign(w.spots[0], { away: true, pause_id: 7 });
@@ -1589,7 +1612,7 @@ test('place all: leaving the hall during undo starts no further delete', async (
   expect(w.spots.map((x) => x.id)).toEqual([11, 12, 21]);
 });
 
-test('place all: a placement whose answer is lost stops the run and is never undo\'s to delete', async ({ page }) => {
+for (const [how, says, answer] of [['whose answer is lost', 'Keine Verbindung zum Server', (route) => route.abort()], ['stored before an error of the server', 'Der Server meldet einen Fehler', (route, w) => w.json(route, 500, { error: 'could not place vehicle' })]]) test('place all: a placement ' + how + ' stops the run and is never undo\'s to delete', async ({ page }) => {
   const w = world();
   w.unplaced.push(extra(4, 'Demo MG'), extra(5, 'Demo Mini'));
   conditionalDelete(w, 20); conditionalDelete(w, 21);
@@ -1601,11 +1624,11 @@ test('place all: a placement whose answer is lost stops the run and is never und
     const b = route.request().postDataJSON(); w.writes.push(['lost', b]);
     const v = w.unplaced.find((x) => x.id === b.vehicle_id); w.unplaced = w.unplaced.filter((x) => x !== v);
     w.spots.push(spot(w.nextSpot++, v.id, v.label, 0, 0, { geometry: b.geometry, vehicle_type: v.type, length_m: v.length_m, width_m: v.width_m }));
-    return route.abort();
+    return answer(route, w);
   };
   await open(page, w);
   await runAll(page, 3);
-  await expect(page.locator('.toast').filter({ hasText: 'von 3' })).toContainText('Keine Verbindung zum Server. Demo MG ist vielleicht trotzdem gespeichert, bitte im Plan prüfen. 1 von 3 Gefährten eingestellt – Plan neu geladen');
+  await expect(page.locator('.toast').filter({ hasText: 'von 3' })).toContainText(says + '. Demo MG ist vielleicht trotzdem gespeichert, bitte im Plan prüfen. 1 von 3 Gefährten eingestellt – Plan neu geladen');
   // Das dritte wurde nicht mehr versucht.
   expect(w.writes.map((x) => x[0])).toEqual(['place', 'lost']);
   await expect(page.locator('.pl-veh')).toHaveCount(4);

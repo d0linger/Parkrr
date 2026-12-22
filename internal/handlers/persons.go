@@ -558,7 +558,7 @@ func anonymizeArchivedVehicles(ctx context.Context, tx pgx.Tx, personID int64) e
 	const archived = `(SELECT id FROM vehicles WHERE archived)`
 	for _, q := range []string{
 		`WITH due AS (SELECT id FROM vehicles WHERE person_id = $1 AND archived
-		    AND (label <> 'Anonymisiert' OR license_plate <> '' OR notes <> '') ORDER BY id FOR UPDATE)
+		    AND (label <> 'Anonymisiert' OR license_plate <> '' OR notes <> '') ORDER BY id FOR NO KEY UPDATE)
 		 UPDATE vehicles v SET label = 'Anonymisiert', license_plate = '', notes = '', updated_at = now()
 		  FROM due WHERE v.id = due.id`,
 		`DELETE FROM vehicle_photos WHERE handover_id IS NULL AND owner_person_id = $1

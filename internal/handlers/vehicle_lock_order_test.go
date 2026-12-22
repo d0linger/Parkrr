@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/preining/parkrr/internal/models"
 )
 
 // waitBlockedBy waits until some session waits for a lock the backend holds.
@@ -28,8 +30,8 @@ func waitBlockedBy(t *testing.T, h *Handler, backend int) {
 	t.Fatal("nobody waits for the lock")
 }
 
-// A statement that writes several vehicles locks them in id order, as the batches of the
-// plan do: while it waits for the first one it holds none of the later ones.
+// Whoever writes several vehicles locks them in id order, as the batches of the plan do:
+// while it waits for the first one it holds none of the later ones.
 func TestBulkVehicleWritesLockInIDOrder(t *testing.T) {
 	h := testHandler(t)
 	ctx := t.Context()
@@ -40,13 +42,36 @@ func TestBulkVehicleWritesLockInIDOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	exec := func(t *testing.T, sql string, args ...any) {
+		t.Helper()
+		if _, err := h.Pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var garageID, hallID, paymentID int64
+	inHall := func(t *testing.T, _ int64, ids []int64) {
+		garageID, _ = testGarage(t, h)
+		hallID = testHall(t, h, garageID, "Reihenfolge", `{}`)
+		for i, id := range []int64{ids[1], ids[0]} {
+			exec(t, `UPDATE vehicles SET spot_id=$2 WHERE id=$1`, id, testSpot(t, h, hallID, "Platz "+strconv.Itoa(i), `{"x":1,"y":`+strconv.Itoa(1+5*i)+`,"w":5,"h":2}`))
+		}
+	}
+	payment := func(t *testing.T, pid int64, _ []int64) {
+		t.Helper()
+		if err := h.Pool.QueryRow(ctx, `INSERT INTO payments (person_id, amount, paid_on, method) VALUES ($1,100,'2026-01-15','bar') RETURNING id`, pid).Scan(&paymentID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	del := func(hf http.HandlerFunc, id *int64) func(int64, []int64) error {
+		return func(int64, []int64) error { callJSONRaw(h, hf, http.MethodDelete, "/", idStr(*id), ""); return nil }
+	}
 	for _, c := range []struct {
 		name, before, after string
-		prepare             func(t *testing.T, pid int64)
+		prepare             func(t *testing.T, pid int64, ids []int64)
 		run                 func(pid int64, ids []int64) error
 	}{
 		{name: "icon deleted", before: `planner_symbol='custom:' || (SELECT max(id) FROM planner_icons)`, after: `planner_symbol IS NULL`,
-			prepare: func(t *testing.T, _ int64) {
+			prepare: func(t *testing.T, _ int64, _ []int64) {
 				if _, err := h.Pool.Exec(ctx, `INSERT INTO planner_icons (name, content_type, data) VALUES ('Reihenfolge', 'image/png', 'x')`); err != nil {
 					t.Fatal(err)
 				}
@@ -64,10 +89,10 @@ func TestBulkVehicleWritesLockInIDOrder(t *testing.T) {
 				return inTx(func(tx pgx.Tx) error { return anonymizeArchivedVehicles(ctx, tx, pid) })
 			}},
 		{name: "agreement open again", before: `archived=true`, after: `NOT archived`,
-			prepare: func(t *testing.T, pid int64) { agreement(t, pid, nil, false) },
+			prepare: func(t *testing.T, pid int64, _ []int64) { agreement(t, pid, nil, false) },
 			run:     func(pid int64, _ []int64) error { _, err := h.ArchiveSettledExpiredVehicles(ctx, pid); return err }},
 		{name: "agreement ended and settled", before: `archived=false`, after: `archived`,
-			prepare: func(t *testing.T, pid int64) { agreement(t, pid, "2025-12-31", true) },
+			prepare: func(t *testing.T, pid int64, _ []int64) { agreement(t, pid, "2025-12-31", true) },
 			run:     func(pid int64, _ []int64) error { _, err := h.ArchiveSettledExpiredVehicles(ctx, pid); return err }},
 		{name: "collected and paid", before: `status='collected', paid=true, end_date='2026-01-31', paid_through='2026-01-31'`, after: `archived`,
 			run: func(pid int64, _ []int64) error { h.archiveInvoiceSettledCollected(ctx, pid); return nil }},
@@ -77,6 +102,34 @@ func TestBulkVehicleWritesLockInIDOrder(t *testing.T) {
 					return h.reopenUncoveredVehiclesTx(httptest.NewRequest(http.MethodDelete, "/", nil).WithContext(ctx), tx, ids)
 				})
 			}},
+		{name: "agreement edits its vehicles", before: `updated_at=now()`, after: `label='Neu'`,
+			run: func(pid int64, ids []int64) error {
+				var cat int64
+				if err := h.Pool.QueryRow(ctx, `SELECT category_id FROM vehicles WHERE id=$1`, ids[0]).Scan(&cat); err != nil {
+					return err
+				}
+				return h.saveAgreement(httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx), 0, pid,
+					models.FlatRatePeriod{Amount: 60, Period: "monthly", StartDate: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}, nil,
+					[]editVehicleReq{{ID: ids[1], CategoryID: cat, Label: "Neu"}, {ID: ids[0], CategoryID: cat, Label: "Neu"}})
+			}},
+		{name: "payment settles", before: `updated_at=now()`, after: `paid`, prepare: payment,
+			run: func(_ int64, ids []int64) error {
+				return inTx(func(tx pgx.Tx) error {
+					_, _, err := h.settlePaymentTx(ctx, tx, paymentID, &paymentRequest{Amount: 100, Allocate: true},
+						[]owedItem{{Kind: "vehicle", ID: ids[1], LineTotal: 50}, {Kind: "vehicle", ID: ids[0], LineTotal: 50}})
+					return err
+				})
+			}},
+		{name: "payment reversed", before: `paid=true`, after: `NOT paid`,
+			prepare: func(t *testing.T, pid int64, ids []int64) {
+				payment(t, pid, ids)
+				for _, id := range []int64{ids[1], ids[0]} {
+					exec(t, `INSERT INTO payment_allocations (payment_id, kind, ref_id, amount) VALUES ($1,'vehicle',$2,50)`, paymentID, id)
+				}
+			},
+			run: del(h.DeletePayment, &paymentID)},
+		{name: "hall deleted", before: `updated_at=now()`, after: `spot_id IS NULL`, prepare: inHall, run: del(h.DeleteHall, &hallID)},
+		{name: "garage deleted", before: `updated_at=now()`, after: `spot_id IS NULL`, prepare: inHall, run: del(h.DeleteGarage, &garageID)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			pid, first, cat := seasonFixture(t, h, "")
@@ -85,7 +138,7 @@ func TestBulkVehicleWritesLockInIDOrder(t *testing.T) {
 				t.Fatal(err)
 			}
 			if c.prepare != nil {
-				c.prepare(t, pid)
+				c.prepare(t, pid, ids)
 			}
 			// The later one first: on disk it then lies before the other, which is the order an
 			// UPDATE without one of its own takes.
@@ -122,9 +175,15 @@ func TestBulkVehicleWritesLockInIDOrder(t *testing.T) {
 }
 
 // The other side of a deadlock may still take vehicles in another order. PostgreSQL rolls the
-// batch back then, and it is carried out again.
+// batch back then, and it is carried out again. So is a layout save that moves spots.
 func TestBatchRepeatedAfterDeadlock(t *testing.T) {
 	h := testHandler(t)
+	for _, layout := range []bool{false, true} {
+		t.Run("layout="+strconv.FormatBool(layout), func(t *testing.T) { batchAfterDeadlock(t, h, layout) })
+	}
+}
+
+func batchAfterDeadlock(t *testing.T, h *Handler, layout bool) {
 	ctx := t.Context()
 	garage, _ := testGarage(t, h)
 	hallID := testHall(t, h, garage, "Deadlock", `{}`)
@@ -152,13 +211,20 @@ func TestBatchRepeatedAfterDeadlock(t *testing.T) {
 	}
 	// Whoever waits first looks for a deadlock first: let that be the batch.
 	if _, err := tx.Exec(ctx, `SET LOCAL deadlock_timeout='20s'`); err != nil {
-		t.Skipf("deadlock_timeout cannot be set: %v", err)
+		t.Fatalf("the test database's role has to be allowed to set deadlock_timeout: %v", err)
 	}
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		done <- batchPut(t, h, hallID, map[string]any{"spots": []map[string]any{
+		body := map[string]any{"spots": []map[string]any{
 			{"id": spots[0], "geometry": map[string]any{"x": 2, "y": 5, "w": 5, "h": 2}},
-			{"id": spots[1], "geometry": map[string]any{"x": 12, "y": 5, "w": 5, "h": 2}}}})
+			{"id": spots[1], "geometry": map[string]any{"x": 12, "y": 5, "w": 5, "h": 2}}}}
+		if !layout {
+			done <- batchPut(t, h, hallID, body)
+			return
+		}
+		body["rev"], body["geometry"] = 0, map[string]any{}
+		b, _ := json.Marshal(body)
+		done <- callJSONRaw(h, h.UpdateHall, http.MethodPut, "/", idStr(hallID), string(b))
 	}()
 	waitBlockedBy(t, h, backend)
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM vehicles WHERE id=$1 FOR UPDATE`, vehicles[0]); err != nil {

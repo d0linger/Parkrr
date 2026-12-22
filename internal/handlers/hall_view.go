@@ -178,7 +178,7 @@ func (h *Handler) placeVehicleTx(ctx context.Context, tx pgx.Tx, r *http.Request
 		`SELECT COALESCE(NULLIF(v.label,''), NULLIF(v.license_plate,''), cat.name, 'Gefährt'), v.archived, v.spot_id, v.status,
 		        COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m), COALESCE(cat.name, '')
 		   FROM vehicles v LEFT JOIN categories cat ON cat.id = v.category_id
-		  WHERE v.id = $1 FOR UPDATE OF v`, vehicleID).Scan(&label, &archived, &spotID, &status, &length, &width, &typ)
+		  WHERE v.id = $1 FOR NO KEY UPDATE OF v`, vehicleID).Scan(&label, &archived, &spotID, &status, &length, &width, &typ)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, &spotConflict{status: http.StatusNotFound, msg: "vehicle not found"}
 	}
@@ -364,7 +364,7 @@ func occupantMatches(wantVehicle *int64, wantEmpty bool, got *int64) bool {
 // nil when the occupant is the expected one or the client named none.
 func occupantConflict(ctx context.Context, tx pgx.Tx, spotID int64, wantVehicle *int64, wantEmpty bool) (*spotConflict, error) {
 	var vehicleID *int64
-	err := tx.QueryRow(ctx, `SELECT id FROM vehicles WHERE spot_id=$1 FOR UPDATE`, spotID).Scan(&vehicleID)
+	err := tx.QueryRow(ctx, `SELECT id FROM vehicles WHERE spot_id=$1 FOR NO KEY UPDATE`, spotID).Scan(&vehicleID)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}

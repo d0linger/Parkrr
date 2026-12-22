@@ -1607,7 +1607,7 @@ func (h *Handler) archiveInvoiceSettledCollected(ctx context.Context, personID i
 		}
 		_, err := tx.Exec(ctx, `WITH due AS (SELECT v.id FROM vehicles v
 		  WHERE v.person_id=$1 AND v.archived=false AND v.status='collected'
-		    AND (`+vehicleArchivePredicate+`) ORDER BY v.id FOR UPDATE OF v)
+		    AND (`+vehicleArchivePredicate+`) ORDER BY v.id FOR NO KEY UPDATE OF v)
 		  UPDATE vehicles v SET archived=true, updated_at=now() FROM due WHERE v.id=due.id`, personID, businessDay(h.now()))
 		return err
 	})
