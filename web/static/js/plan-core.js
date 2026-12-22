@@ -1212,7 +1212,16 @@ export function bindPointer(svg, cam, hooks = {}) {
     svg.addEventListener('pointercancel', up);
     svg.addEventListener('wheel', wheel, { passive: false });
     svg.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefault(); });
-    return { cancelDrag() { if (drag && drag.cancel) drag.cancel(); drag = null; start = null; } };
+    return {
+        // Ends whatever a press has begun; the pointer does nothing more until the next one.
+        // Whether that was a drag.
+        cancelDrag() {
+            const held = !!drag;
+            if (drag && drag.cancel) drag.cancel();
+            drag = null; start = null; panning = false; svg.classList.remove('is-panning');
+            return held;
+        },
+    };
 }
 
 // ---------- renderer ----------

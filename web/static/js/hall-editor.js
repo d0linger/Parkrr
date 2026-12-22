@@ -673,7 +673,7 @@ export function mountHallEditor(page, ctx) {
     // a button replaced between press and release gets no click. A select has its list open
     // then, so there it waits until the select is left; a choice made in it draws at once.
     let pressed = null;
-    const onPress = (e) => { pressed = insp.contains(e.target) ? e.target : null; }, onRelease = () => { pressed = null; };
+    const onPress = (e) => { if (!svg.contains(e.target)) pointer.cancelDrag(); pressed = insp.contains(e.target) ? e.target : null; }, onRelease = () => { pressed = null; };
     document.addEventListener('pointerdown', onPress, true);
     for (const t of ['pointerup', 'pointercancel']) document.addEventListener(t, onRelease, true);
     function paintInsp(now = false) {
@@ -1066,6 +1066,16 @@ export function mountHallEditor(page, ctx) {
         if (!ready || busy || stale || !root.isConnected || document.querySelector('dialog[open]')) return;
         const typing = /^(INPUT|TEXTAREA|SELECT)$/.test((e.target && e.target.tagName) || '');
         const mod = e.ctrlKey || e.metaKey;
+        if (!typing && !mod) {
+            if (e.key === '0') { fit(); return; }
+            if (e.key === '+' || e.key === '=') { cam.zoomAt(cam.vw / 2, cam.vh / 2, 1.3); return; }
+            if (e.key === '-') { cam.zoomAt(cam.vw / 2, cam.vh / 2, 1 / 1.3); return; }
+        }
+        // A drag knows the layout and the selection as they were when it began. So any other key
+        // calls it off before it does its part (a second finger beside the plan as well: onPress);
+        // the keys that steer a drag do not. Escape does no more than that.
+        if (/^(Shift|Alt|AltGraph|Control|Meta|CapsLock)$/.test(e.key)) return;
+        if (pointer.cancelDrag() && e.key === 'Escape') return;
         if (mod && !typing && (e.key === 'z' || e.key === 'Z')) { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
         if (mod && !typing && (e.key === 'y' || e.key === 'Y')) { e.preventDefault(); redo(); return; }
         if (mod && !typing && (e.key === 'd' || e.key === 'D')) { e.preventDefault(); duplicate(); return; }
@@ -1075,9 +1085,6 @@ export function mountHallEditor(page, ctx) {
         if (e.key === 'Escape') { if (chain != null) endChain(); else if (measure) { measure = null; drawOverlay(); } else if (sel) { sel = null; redraw(); paintInsp(); } else if (tool !== 'select') setTool('select'); return; }
         if (e.key === 'Enter' && chain != null) { endChain(); return; }
         if ((e.key === 'Delete' || e.key === 'Backspace') && sel) { e.preventDefault(); removeSel(); return; }
-        if (e.key === '0') { fit(); return; }
-        if (e.key === '+' || e.key === '=') { cam.zoomAt(cam.vw / 2, cam.vh / 2, 1.3); return; }
-        if (e.key === '-') { cam.zoomAt(cam.vw / 2, cam.vh / 2, 1 / 1.3); return; }
         if (e.key.startsWith('Arrow') && sel) {
             const st = e.shiftKey ? 0.5 : 0.1, d = { ArrowLeft: [-st, 0], ArrowRight: [st, 0], ArrowUp: [0, -st], ArrowDown: [0, st] }[e.key];
             if (sel.type === 'zones') selZones().forEach((z) => { z.x = r2(z.x + d[0]); z.y = r2(z.y + d[1]); });

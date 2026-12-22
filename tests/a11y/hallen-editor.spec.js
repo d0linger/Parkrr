@@ -1423,3 +1423,66 @@ test('building plan: read while someone else took the draft over, it is not repo
   await page.evaluate(() => new Promise((r) => setTimeout(r, 200)));
   expect(await page.evaluate(() => window.readOn)).toBe(null);
 });
+
+// Ein laufendes Ziehen kennt Grundriss und Auswahl, wie sie beim Anfassen waren. Was sonst
+// etwas tut, bricht es deshalb zuerst ab; danach bewegt der Zeiger bis zum Loslassen nichts mehr.
+test.describe('a drag held while something else happens', () => {
+  const hold = async (page, a, b) => { const p = await at(page, ...a), q = await at(page, ...b); await page.mouse.move(p[0], p[1]); await page.mouse.down(); await page.mouse.move(q[0], q[1], { steps: 4 }); };
+  const goOn = async (page, b) => { const q = await at(page, ...b); await page.mouse.move(q[0], q[1], { steps: 4 }); await page.mouse.up(); };
+  const wait = (page) => page.evaluate(() => new Promise((r) => setTimeout(r, 1500)));
+  const errorsOf = (page) => { const errors = []; page.on('pageerror', (e) => errors.push(e.message)); return errors; };
+
+  test('Delete on a wall corner moves no other corner', async ({ page }) => {
+    const w = world(), errors = errorsOf(page);
+    await open(page, w); await ready(page);
+    await rectHall(page); await saved(page);
+    await page.keyboard.press('v');
+    const before = w.drafts.at(-1).geometry.walls, n = w.drafts.length;
+    const [x, y] = before.nodes[0].x == null ? before.nodes[0] : [before.nodes[0].x, before.nodes[0].y];
+    await hold(page, [x, y], [x + 2, y + 2]);
+    await page.keyboard.press('Delete');
+    await goOn(page, [x + 5, y + 4]);
+    await wait(page);
+    expect(w.drafts.slice(n).map((d) => d.geometry.walls)).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+
+  test('Escape puts an area back, Delete removes it for good, a finger beside the plan ends the drag', async ({ page }) => {
+    const w = world(), errors = errorsOf(page), places = page.locator('.pl-lab-place');
+    await open(page, w); await ready(page);
+    await hold(page, [2.5, 9.5], [8, 6]);
+    await page.keyboard.press('Escape');
+    await goOn(page, [12, 5]);
+    await wait(page);
+    expect(w.drafts).toEqual([]);
+    await expect(page.locator('.he-insp .he-ihead h3')).toHaveText('Stellplatz');
+    await hold(page, [2.5, 9.5], [8, 6]);
+    await page.locator('.he-insp').dispatchEvent('pointerdown', { pointerId: 7, pointerType: 'touch' });
+    await goOn(page, [12, 5]);
+    await wait(page);
+    expect(w.drafts).toEqual([]);
+    await hold(page, [2.5, 9.5], [8, 6]);
+    await page.keyboard.press('Delete');
+    await expect(places).toHaveCount(0);
+    await page.locator('.he-svg').dispatchEvent('pointercancel', { pointerId: 1, pointerType: 'mouse' });
+    await goOn(page, [12, 5]);
+    await expect.poll(() => w.drafts.length).toBe(1);
+    expect(kinds(w.drafts[0])).toEqual([]);
+    await expect(places).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+
+  test('zooming by key goes on with the drag; undo while panning leaves no grabbing hand', async ({ page }) => {
+    const w = world();
+    await open(page, w); await ready(page);
+    await hold(page, [2.5, 9.5], [5.5, 9.5]);
+    await page.keyboard.press('Shift'); await page.keyboard.press('-');
+    await goOn(page, [8.5, 9.5]);
+    await expect.poll(() => w.drafts.length && w.drafts.at(-1).geometry.excl[0].x).toBeGreaterThan(6);
+    await hold(page, [15, 9], [16, 9]);
+    await expect(page.locator('.he-svg')).toHaveClass(/is-panning/);
+    await page.keyboard.press('Control+z');
+    await page.mouse.up();
+    await expect(page.locator('.he-svg')).not.toHaveClass(/is-panning/);
+  });
+});
