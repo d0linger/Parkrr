@@ -9940,7 +9940,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
     // es an die neue Seite zu hängen.
     const hallApp = (seq) => ({
         el, api, toast, toastAction, confirmDialog, formModal, navigate, canManage, canHall, catFoot, fmtDate, today,
-        vehIcon: hallVehIcon, handoverForm, pauseSheet, iconsDialog: plannerIconsDialog,
+        userId: state.user ? state.user.id : null, vehIcon: hallVehIcon, handoverForm, pauseSheet, iconsDialog: plannerIconsDialog,
         setCleanup: (fn) => { if (seq !== renderSeq) { fn(); return; } const prev = routeLayoutCleanup; routeLayoutCleanup = () => { if (prev) prev(); fn(); }; },
         openClassic: (hallId) => { setHallUi('alt'); navigate('hall/' + hallId); },
         openView: (hallId) => { setHallUi('neu'); navigate('hall/' + hallId); },

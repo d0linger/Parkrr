@@ -531,6 +531,87 @@ test('power: the saved need stays when the reload after it fails, and can be cha
   await expect(box).not.toBeChecked();
 });
 
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+test('photos on the plan: shown on request, kept per browser, loaded once; without one the symbol', async ({ page }) => {
+  const w = world(), loads = [];
+  w.spots[0].photo_id = 71;
+  await open(page, w);
+  await page.route('**/api/photos/*', (route) => { loads.push(route.request().url()); return route.fulfill({ status: 200, contentType: 'image/png', headers: { 'Cache-Control': 'private, no-store' }, body: PNG }); });
+  await expect(page.locator('.pl-veh-photo')).toHaveCount(0);
+  await page.getByLabel('Darstellung der Gefährte').selectOption('foto');
+  await expect(page.locator('[data-spot="11"] .pl-veh-photo')).toHaveCount(1);
+  await expect(page.locator('[data-spot="12"] .pl-veh-icon')).toHaveCount(1);
+  // Auswählen zeichnet die Gefährte neu, lädt aber kein Foto noch einmal.
+  await page.locator('.hv-list .hv-row').first().click(); await page.locator('.hv-list .hv-row').nth(1).click();
+  await expect(page.locator('[data-spot="11"] .pl-veh-photo')).toHaveCount(1);
+  expect(loads).toHaveLength(1);
+  await page.reload();
+  await expect(page.locator('[data-spot="11"] .pl-veh-photo')).toHaveCount(1);
+  await page.getByLabel('Darstellung der Gefährte').selectOption('rect');
+  await expect(page.locator('.pl-veh-photo, .pl-veh-icon')).toHaveCount(0);
+});
+
+test('photos on the plan: one that cannot be loaded gives way to the symbol', async ({ page }) => {
+  const w = world(); w.spots[0].photo_id = 72;
+  await open(page, w);
+  await page.route('**/api/photos/*', (route) => route.fulfill({ status: 404, body: '' }));
+  await page.getByLabel('Darstellung der Gefährte').selectOption('foto');
+  await expect(page.locator('[data-spot="11"] .pl-veh-icon')).toHaveCount(1);
+  await expect(page.locator('.pl-veh-photo')).toHaveCount(0);
+});
+
+const middle = async (page, id) => { const b = await page.locator('[data-spot="' + id + '"] .pl-veh-body').boundingBox(); return { x: b.x + b.width / 2, y: b.y + b.height / 2, b }; };
+test('several at once: Shift adds, a frame selects, Esc lets go; a group that does not fit cannot be saved', async ({ page }) => {
+  const w = world(), requests = await open(page, w);
+  const one = await middle(page, 11);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-row', { hasText: 'Demo Knaus' }).click({ modifiers: ['Shift'] });
+  await expect(page.locator('.hv-detail h3')).toHaveText('2 Gefährte ausgewählt');
+  await expect(page.locator('.pl-veh.is-sel')).toHaveCount(2);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.pl-veh.is-sel')).toHaveCount(0);
+  const two = await middle(page, 12);
+  await page.keyboard.down('Shift');
+  await page.mouse.move(one.b.x - 8, one.b.y - 8); await page.mouse.down(); await page.mouse.move(two.b.x + two.b.width + 6, two.b.y + two.b.height + 6, { steps: 5 });
+  await expect(page.locator('.pl-frame')).toHaveCount(1);
+  await page.mouse.up(); await page.keyboard.up('Shift');
+  await expect(page.locator('.pl-frame')).toHaveCount(0);
+  await expect(page.locator('.hv-detail h3')).toHaveText('2 Gefährte ausgewählt');
+  await page.locator('.hv-group-move').click();
+  await expect(page.locator('.pl-ghost')).toHaveCount(2);
+  await page.keyboard.press('Escape');
+  // Ein gewähltes Gefährt ziehen nimmt die Gruppe mit.
+  const at = await middle(page, 11);
+  await page.mouse.move(at.x, at.y); await page.mouse.down(); await page.mouse.move(at.x + 40, at.y, { steps: 5 }); await page.mouse.up();
+  await expect(page.locator('.pl-ghost')).toHaveCount(2);
+  await expect(page.locator('.hv-mode-ok')).toBeEnabled();
+  for (let i = 0; i < 6; i++) await page.keyboard.press('Shift+ArrowUp');
+  await expect(page.locator('.hv-mode-ok')).toBeDisabled();
+  await expect(page.locator('.hv-banner')).toContainText('außerhalb der Hallenfläche');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.hv-detail h3')).toHaveText('2 Gefährte ausgewählt');
+  expect(writesOf(requests)).toEqual([]);
+});
+
+test('several at once on a phone: "Mehrere wählen" makes a tap add', async ({ page }) => {
+  await open(page, world(), { width: 390, height: 800 });
+  await page.getByRole('button', { name: 'Mehrere wählen' }).click();
+  await page.locator('.hv-list .hv-row').nth(0).click(); await page.locator('.hv-list .hv-row').nth(1).click();
+  await expect(page.locator('.hv-list .hv-row[aria-pressed="true"]')).toHaveCount(2);
+  await expect(page.locator('.hv-group-move')).toBeVisible();
+  const result = await new AxeBuilder({ page }).include('.hv').withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze();
+  expect(result.violations.filter((v) => ['serious', 'critical'].includes(v.impact)).map((v) => v.id)).toEqual([]);
+  await page.getByRole('button', { name: 'Auswahl beenden' }).click();
+  await expect(page.locator('.hv-list .hv-row.on')).toHaveCount(0);
+});
+
+test('several at once: a reader selects one, never a group', async ({ page }) => {
+  await open(page, world(), { role: 'reader' });
+  await page.locator('.hv-list .hv-row').nth(0).click(); await page.locator('.hv-list .hv-row').nth(1).click({ modifiers: ['Shift'] });
+  await expect(page.locator('.pl-veh.is-sel')).toHaveCount(1);
+  await expect(page.locator('.hv-many')).toHaveCount(0);
+});
+
 test('Maße: a refused value keeps the form open with the message, and nothing else is written', async ({ page }) => {
   const w = world();
   const dlg = await openDims(page, w, { dims: (route) => w.json(route, 400, { error: 'dimension out of range' }), spotPut: (route) => w.json(route, 200, {}) });

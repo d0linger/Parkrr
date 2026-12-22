@@ -603,6 +603,14 @@ zurückwechselt:
   steht er als „Bisheriger Platz“ oben, nach „Erneut einstellen“ als „Vorjahresplatz“.
 - **Umsetzen:** Gefährt antippen, „Umsetzen“. Gespeichert wird erst mit „Hier
   abstellen“; danach gibt es einige Sekunden „Rückgängig“.
+- **Darstellung:** oben im Plan „Symbol“, „Foto“ oder „Rechteck“ wählen. „Foto“ zeigt
+  das erste Foto des Gefährts, ohne Foto bleibt das Symbol. Der Browser merkt sich die Wahl.
+- **Mehrere gemeinsam:** „Mehrere wählen“ über der Liste, dann Gefährte in der Liste
+  oder im Plan antippen. Am PC geht auch Umschalt + Klick oder ein Rahmen mit
+  Umschalt + Ziehen. „Gemeinsam verschieben“ hält die Abstände untereinander,
+  „Aus dem Plan nehmen“ stellt alle unter „Nicht platziert“ (nach einer Rückfrage).
+  Gespeichert wird alles oder nichts; der Knopf „… rückgängig“ über der Liste nimmt den
+  letzten Schritt zurück, danach den davor, solange niemand die Gefährte verändert hat.
 - **Drehen und Einrasten:** das gewählte Gefährt direkt ziehen; es rastet bündig an
   Wänden, Flächen und Nachbarn ein (mit Mindestabstand, wenn er eingeschaltet ist).
   Der runde Griff dreht es in 15°-Schritten, mit Alt frei; „Drehen“ dreht um 90°.

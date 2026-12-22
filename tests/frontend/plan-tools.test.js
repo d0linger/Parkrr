@@ -157,3 +157,18 @@ test('previous place: the empty spot of last time, centred and valid, and nothin
   assert.equal(previousPlace(near, v, 6, 2.2), null);
   assert.ok(previousPlace({ ...near, spots: [near.spots[0], { ...old, noBuf: true, x: 8.6 }] }, v, 6, 2.2));
 });
+
+test('several at once: each is checked where it ends up, the ones moved along included', async () => {
+  const { parseHall, checkGroup, boxAround, spotsInFrame } = await load('plan-core.js');
+  const at = (id, x, y, rot = 0) => ({ id, vehicle_id: id, vehicle_label: 'G' + id, geometry: { x, y, w: 4, h: 2, rot } });
+  const m = parseHall({ hall: { id: 1, geometry: { floor: [[0, 0], [20, 0], [20, 10], [0, 10]] } }, spots: [at(1, 1, 1), at(2, 5.5, 1), at(3, 14, 1)] });
+  const pair = m.spots.slice(0, 2);
+  // 1 lands where 2 stood: 2 moves along, so that is free.
+  assert.equal(checkGroup(m, pair, 4.4, 0).ok, true);
+  const hit = checkGroup(m, pair, 6, 0);
+  assert.equal(hit.ok, false); assert.match(hit.text, /^G2 überschneidet G3/);
+  assert.match(checkGroup(m, pair, 0, 8).text, /^G1 außerhalb/);
+  assert.deepEqual(boxAround(pair), { x: 1, y: 1, w: 8.5, h: 2, rot: 0 });
+  assert.deepEqual(spotsInFrame(m, { x: 9, y: 4 }, { x: 4.5, y: 0 }).map((s) => s.id), [1, 2]);
+  assert.deepEqual(spotsInFrame(m, { x: 0, y: 5 }, { x: 20, y: 9 }), []);
+});

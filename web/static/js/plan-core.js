@@ -700,6 +700,26 @@ export function previousPlace(m, v, L, W, walls = null) {
     return checkPlacement(m, { ...g, noBuf: s.noBuf }, s.id, walls).ok ? { spot: s, ...g } : null;
 }
 
+// Several vehicles moved together by dx/dy, each checked where it ends up, against the walls,
+// the areas and all others (the ones moved along included). Like checkPlacement; the text
+// names the vehicle that does not fit.
+export function checkGroup(m, items, dx, dy, walls = null) {
+    const to = new Map(items.map((s) => [s.id, { ...s, x: r2(s.x + dx), y: r2(s.y + dy) }]));
+    const after = { ...m, spots: m.spots.map((s) => to.get(s.id) || s) };
+    for (const s of to.values()) { const c = checkPlacement(after, s, s.id, walls); if (!c.ok) return { ...c, text: s.label + ' ' + c.text }; }
+    return { ok: true, after, moved: [...to.values()] };
+}
+// The upright box around several footprints.
+export function boxAround(items) {
+    const q = items.flatMap((s) => quad(s)), xs = q.map((p) => p[0]), ys = q.map((p) => p[1]), x = Math.min(...xs), y = Math.min(...ys);
+    return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y, rot: 0 };
+}
+// The vehicles a selection frame touches; the frame runs between two corners.
+export function spotsInFrame(m, a, b) {
+    const f = quad({ x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y), rot: 0 });
+    return m.spots.filter((s) => quadsOverlap(quad(s), f));
+}
+
 // ---------- places ----------
 // A Stellplatz zone with a name is a place. The vehicle whose centre lies in it
 // occupies it; a vehicle outside every place is placed but "ohne Platz".
@@ -1186,7 +1206,8 @@ export const hasUnderlay = (m) => !!(m.underlay && (m.underlay.href || (m.underl
 
 // Draws a model into an <svg>. The world group is scaled by the camera; labels sit
 // in an unscaled group and keep a constant size. opts:
-//   vehIcon(spot) -> image URL or null      labelMode() -> 'name' | 'place' | 'none'
+//   vehIcon(spot) -> image URL or null      vehPhoto(spot) -> photo URL or null, shown instead
+//   labelMode() -> 'name' | 'place' | 'none'
 //   editor: true  draws wall nodes and dimension labels
 let rendererSeq = 0;
 export function createRenderer(svg, cam, opts = {}) {
@@ -1201,7 +1222,7 @@ export function createRenderer(svg, cam, opts = {}) {
     world.append(gUnder, gFloor, gZones, gWalls, gVeh, gOver);
     const labels = svgEl('g', { class: 'pl-labels' });
     svg.replaceChildren(defs, world, labels);
-    let model = null, labelItems = [], state = { sel: null, hi: null, dim: null, overlay: 'belegung', dueIds: null };
+    let model = null, labelItems = [], state = { sel: null, group: null, hi: null, dim: null, overlay: 'belegung', dueIds: null };
     const sync = () => {
         world.setAttribute('transform', 'matrix(' + cam.k + ' 0 0 ' + cam.k + ' ' + cam.tx + ' ' + cam.ty + ')');
         svg.style.setProperty('--pl-k', cam.k);
@@ -1256,11 +1277,28 @@ export function createRenderer(svg, cam, opts = {}) {
         if (shape.swing) g.append(svgEl('path', { d: 'M' + shape.swing.map((p) => p[0] + ' ' + p[1]).join('L'), class: 'pl-open-swing' }));
         return g;
     }
+    const isSel = (s) => s.id === state.sel || !!(state.group && state.group.has(s.id));
+    // Photos are not cached by the browser (no-store), and vehicles are drawn anew with every
+    // selection: each photo keeps its one element.
+    const photos = new Map();
+    function photoNode(s, src, failed) {
+        let img = photos.get(src);
+        if (!img) {
+            img = svgEl('image', { href: src, preserveAspectRatio: 'xMidYMid slice', class: 'pl-veh-photo' });
+            photos.set(src, img);
+            img.addEventListener('error', () => { img.dataset.failed = '1'; if (model) drawVehicles(); });
+        }
+        if (img.dataset.failed) return failed();
+        // Never upside down, whichever way the vehicle faces.
+        const turn = (((s.rot || 0) % 360) + 360) % 360, e = 0.07;
+        Object.entries({ x: -s.w / 2 + e, y: -s.h / 2 + e, width: Math.max(0.1, s.w - 2 * e), height: Math.max(0.1, s.h - 2 * e), transform: turn > 90 && turn <= 270 ? 'rotate(180)' : '' }).forEach(([k, v]) => img.setAttribute(k, v));
+        return img;
+    }
     function vehNode(s) {
         const c = centre(s);
         const cls = ['pl-veh', 'st-' + s.status];
         if (s.away) cls.push('is-away');
-        if (s.id === state.sel) cls.push('is-sel');
+        if (isSel(s)) cls.push('is-sel');
         if (state.hi && state.hi.has(s.id)) cls.push('is-hit');
         if (state.hi && !state.hi.has(s.id)) cls.push('is-dim');
         if (!heightOK(model, s) || !weightOK(model, s) || (opts.warn && opts.warn(s))) cls.push('is-warn');
@@ -1268,13 +1306,16 @@ export function createRenderer(svg, cam, opts = {}) {
         if (state.overlay === 'abholung') cls.push(state.dueIds && state.dueIds.has(s.vehId) ? 'ov-due' : 'ov-off');
         const g = svgEl('g', { class: cls.join(' '), 'data-spot': s.id, transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (s.rot || 0) + ')' });
         g.append(svgEl('rect', { x: -s.w / 2, y: -s.h / 2, width: s.w, height: s.h, rx: Math.min(0.25, s.h / 4), class: 'pl-veh-body' }));
-        const icon = opts.vehIcon ? opts.vehIcon(s) : null;
-        if (icon) {
+        const symbol = () => {
+            const icon = opts.vehIcon ? opts.vehIcon(s) : null;
+            if (!icon) return null;
             // The symbols are drawn upright (front at the top); a footprint lies along x.
             const img = svgEl('image', { href: icon, x: -s.h / 2 + 0.06, y: -s.w / 2 + 0.06, width: Math.max(0.1, s.h - 0.12), height: Math.max(0.1, s.w - 0.12), transform: 'rotate(-90)', preserveAspectRatio: 'xMidYMid meet', class: 'pl-veh-icon' });
             img.addEventListener('error', () => img.remove());
-            g.append(img);
-        }
+            return img;
+        };
+        const photo = opts.vehPhoto ? opts.vehPhoto(s) : null, picture = photo ? photoNode(s, photo, symbol) : symbol();
+        if (picture) g.append(picture);
         if (s.needsPower) g.append(svgEl('circle', { cx: s.w / 2 - 0.3, cy: -s.h / 2 + 0.3, r: 0.17, class: 'pl-veh-power' }));
         return g;
     }
@@ -1299,7 +1340,7 @@ export function createRenderer(svg, cam, opts = {}) {
         const mode = opts.labelMode ? opts.labelMode() : 'name';
         if (mode !== 'none') for (const s of model.spots) {
             const c = centre(s);
-            add(c.x, c.y, s.label, 'pl-lab-veh' + (s.id === state.sel ? ' is-sel' : '') + (state.hi && !state.hi.has(s.id) ? ' is-dim' : ''), { w: Math.max(s.w, s.h) * (Math.abs(((s.rot || 0) % 180) - 90) < 45 ? s.h / Math.max(s.w, s.h) : s.w / Math.max(s.w, s.h)), min: 46, veh: true }).dataset.spot = s.id;
+            add(c.x, c.y, s.label, 'pl-lab-veh' + (isSel(s) ? ' is-sel' : '') + (state.hi && !state.hi.has(s.id) ? ' is-dim' : ''), { w: Math.max(s.w, s.h) * (Math.abs(((s.rot || 0) % 180) - 90) < 45 ? s.h / Math.max(s.w, s.h) : s.w / Math.max(s.w, s.h)), min: 46, veh: true }).dataset.spot = s.id;
         }
         // One length per drawn wall, at its middle, on the stretch that holds it.
         if (opts.editor) for (const w of wallBodies(model)) {

@@ -190,6 +190,60 @@ test('a late answer to an undo leaves the way back of a newer arrangement alone'
   });
 });
 
+test('several at once: moved and removed in one request each, and taken back one after the other', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1], [14, 9]], async ({ hall, vehicles, where }) => {
+    const before = await where(), writes = [];
+    await openHall(page, hall.id);
+    page.on('request', (r) => { if (r.method() !== 'GET' && r.url().includes('/api/')) writes.push(r.method() + ' ' + new URL(r.url()).pathname); });
+    const both = async () => { for (const i of [0, 1]) await page.locator('.hv-row', { hasText: 'W' + (i + 1) + ' ' }).click({ modifiers: ['Shift'] }); };
+    await both();
+    await expect(page.locator('.hv-detail h3')).toHaveText('2 Gefährte ausgewählt');
+    await page.locator('.hv-group-move').click();
+    await page.keyboard.press('Shift+ArrowRight'); await page.keyboard.press('ArrowDown');
+    await page.locator('.hv-mode-ok').click();
+    await expect(page.locator('#toast')).toContainText('2 Gefährte verschoben');
+    const moved = await where();
+    expect(moved[vehicles[0].id].slice(0, 2)).toEqual([1.5, 1.1]); expect(moved[vehicles[1].id].slice(0, 2)).toEqual([7.5, 1.1]);
+    expect(moved[vehicles[2].id]).toEqual(before[vehicles[2].id]);
+    // Danach das dritte und das erste aus dem Plan nehmen.
+    await page.keyboard.press('Escape');
+    await page.locator('.hv-row', { hasText: 'W3 ' }).click(); await page.locator('.hv-row', { hasText: 'W2 ' }).click({ modifiers: ['Shift'] });
+    await page.locator('.hv-group-remove').click();
+    await page.locator('#confirm-ok').click();
+    await expect.poll(async () => Object.keys(await where()).length).toBe(1);
+    expect(writes).toEqual(Array(2).fill('PUT /api/halls/' + hall.id + '/spots/geometry'));
+    await page.getByRole('button', { name: 'Entfernen rückgängig' }).click();
+    await expect.poll(where).toEqual(moved);
+    // W2 steht auf einem neuen Platz: das ältere Verschieben lässt sich nicht mehr als Ganzes zurücknehmen.
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+  });
+});
+
+test('an older arrangement can still be taken back after a later move was', async ({ page, context }) => {
+  await withHall(page, context, SPREAD, async ({ hall, where }) => {
+    const before = await where();
+    await openHall(page, hall.id);
+    await page.locator('.hv-arrange').click();
+    await page.locator('#confirm-ok').click();
+    await expect(page.locator('.hv-unarrange')).toHaveText('Anordnung rückgängig');
+    const arranged = await where();
+    // Die beiden Gefährte, die am weitesten rechts stehen, um 10 cm nach rechts ziehen.
+    const right = Object.entries(arranged).sort((a, b) => b[1][0] - a[1][0]).slice(0, 1).map(([id]) => id);
+    await page.locator('.hv-many').click();
+    const spots = (await (await page.request.get('/api/halls/' + hall.id + '/plan')).json()).spots;
+    for (const id of right) await page.locator('.hv-row[data-spot="' + spots.find((s) => String(s.vehicle_id) === id).id + '"]').click();
+    await page.locator('.hv-group-move').click();
+    await page.keyboard.press('ArrowRight');
+    await page.locator('.hv-mode-ok').click();
+    await expect(page.locator('.hv-unarrange')).toHaveText('Verschieben rückgängig');
+    await page.locator('.hv-unarrange').click();
+    await expect(page.locator('.hv-unarrange')).toHaveText('Anordnung rückgängig');
+    expect(await where()).toEqual(arranged);
+    await page.locator('.hv-unarrange').click();
+    await expect.poll(where).toEqual(before);
+  });
+});
+
 test('a vehicle without room leaves the plan and comes back with the undo', async ({ page, context }) => {
   // Sechzehn Gefährte in Doppelreihen, von denen nicht alle einen Platz mit Weg zur Fahrstraße finden.
   const many = []; for (let i = 0; i < 4; i++) for (const y of [0.05, 2.1, 7.9, 9.95]) many.push([i * 5, y]);
