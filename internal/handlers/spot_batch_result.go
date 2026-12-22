@@ -36,6 +36,24 @@ func storeSpotBatch(ctx context.Context, tx pgx.Tx, hallID int64, op string, res
 	return err
 }
 
+// maxCancelledBatches: how many cancellations a hall keeps, the newest. Unlike a batch that
+// was carried out, one can be asked for without anything having been written, so their number
+// has to have an end. A request still on its way while a thousand later ones of the same hall
+// were cancelled does not exist.
+const maxCancelledBatches = 1000
+
+// cancelSpotBatch notes that the batch of that name must not be carried out any more. The
+// caller holds the hall lock.
+func cancelSpotBatch(ctx context.Context, tx pgx.Tx, hallID int64, op string) error {
+	if _, err := tx.Exec(ctx, `INSERT INTO hall_spot_batches (hall_id, op, versions, placed, cancelled, created_at) VALUES ($1,$2,'{}','[]',true,clock_timestamp())`, hallID, op); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx,
+		`DELETE FROM hall_spot_batches WHERE hall_id=$1 AND cancelled AND op IN (
+		   SELECT op FROM hall_spot_batches WHERE hall_id=$1 AND cancelled ORDER BY created_at DESC, op OFFSET $2)`, hallID, maxCancelledBatches)
+	return err
+}
+
 // errSpotBatchCancelled: the batch of that name was settled as not carried out.
 var errSpotBatchCancelled = &spotConflict{status: http.StatusConflict, code: "cancelled", msg: "the request was cancelled before it arrived"}
 
@@ -86,8 +104,7 @@ func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 		if err != nil || done {
 			return err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO hall_spot_batches (hall_id, op, versions, placed, cancelled) VALUES ($1,$2,'{}','[]',true)`, hallID, op)
-		return err
+		return cancelSpotBatch(ctx, tx, hallID, op)
 	})
 	if err != nil {
 		serverError(w, r, "could not settle the request", err)

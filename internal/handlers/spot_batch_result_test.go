@@ -66,8 +66,10 @@ func TestNamedSpotBatchResult(t *testing.T) {
 	if _, err := h.Pool.Exec(t.Context(), `UPDATE hall_spot_batches SET created_at = now() - interval '1 year' WHERE hall_id=$1`, hallID); err != nil {
 		t.Fatal(err)
 	}
-	batchPut(t, h, hallID, map[string]any{"op": strings.Repeat("0d", 16), "spots": []map[string]any{{"id": ids[1], "geometry": map[string]any{"x": 20, "y": 20, "w": 2, "h": 2}}}})
-	ask(hallID, strings.Repeat("0e", 16))
+	versions(batchPut(t, h, hallID, map[string]any{"op": strings.Repeat("0d", 16), "spots": []map[string]any{{"id": ids[1], "geometry": map[string]any{"x": 20, "y": 20, "w": 2, "h": 2}}}}))
+	if code, done, _ := ask(hallID, strings.Repeat("0e", 16)); code != http.StatusOK || done {
+		t.Fatalf("another one settled: %d %v", code, done)
+	}
 	if _, done, v := ask(hallID, op); !done || !v[key].Equal(first) {
 		t.Errorf("a year later: %v %v, want %v", done, v, first)
 	}
@@ -99,6 +101,46 @@ func TestNamedSpotBatchResult(t *testing.T) {
 	}
 	if code, _, _ := ask(1<<40, op); code != http.StatusNotFound {
 		t.Errorf("unknown hall: %d", code)
+	}
+}
+
+// Cancellations can be asked for without anything having been written: a hall keeps the newest
+// ones only. What was carried out stays.
+func TestSettleSpotBatchKeepsTheNewest(t *testing.T) {
+	h := testHandler(t)
+	hallID, ids := mkHallWithSpots(t, h, 1)
+	other, _ := mkHallWithSpots(t, h, 0)
+	carried := strings.Repeat("0a", 16)
+	if rec := batchPut(t, h, hallID, map[string]any{"op": carried, "spots": []map[string]any{{"id": ids[0], "geometry": map[string]any{"x": 5, "y": 5, "w": 2, "h": 2}}}}); rec.Code != http.StatusOK {
+		t.Fatalf("batch: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := h.Pool.Exec(t.Context(), `UPDATE hall_spot_batches SET created_at = now() - interval '2 years' WHERE hall_id=$1`, hallID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Pool.Exec(t.Context(),
+		`INSERT INTO hall_spot_batches (hall_id, op, versions, placed, cancelled, created_at)
+		 SELECT hall, lpad(to_hex(n), 32, '0'), '{}', '[]', true, now() - n * interval '1 minute' FROM unnest($1::bigint[]) hall, generate_series(1, $2::int) n`,
+		[]int64{hallID, other}, maxCancelledBatches); err != nil {
+		t.Fatal(err)
+	}
+	late := strings.Repeat("0c", 16)
+	if rec := callJSONRaw(h, func(w http.ResponseWriter, r *http.Request) { r.SetPathValue("op", late); h.SettleSpotBatch(w, r) }, http.MethodPost, "/", strconv.FormatInt(hallID, 10), ""); rec.Code != http.StatusOK {
+		t.Fatalf("settle: %d %s", rec.Code, rec.Body.String())
+	}
+	state := func(hall int64) (cancelled int, oldest, newest, stays bool) {
+		t.Helper()
+		if err := h.Pool.QueryRow(t.Context(),
+			`SELECT count(*) FILTER (WHERE cancelled), COALESCE(bool_or(op = lpad(to_hex($2::int), 32, '0')), false), COALESCE(bool_or(op=$3), false), COALESCE(bool_or(op=$4 AND NOT cancelled), false)
+			   FROM hall_spot_batches WHERE hall_id=$1`, hall, maxCancelledBatches, late, carried).Scan(&cancelled, &oldest, &newest, &stays); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if n, oldest, newest, stays := state(hallID); n != maxCancelledBatches || oldest || !newest || !stays {
+		t.Errorf("%d cancelled, oldest kept %v, newest kept %v, carried out kept %v", n, oldest, newest, stays)
+	}
+	if n, oldest, _, _ := state(other); n != maxCancelledBatches || !oldest {
+		t.Errorf("another hall: %d cancelled, oldest kept %v", n, oldest)
 	}
 }
 
