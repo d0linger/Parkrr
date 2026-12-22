@@ -1383,21 +1383,6 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "query failed", err)
 		return
 	}
-	// Everything is read: the areas are worked out without holding the connection.
-	_ = tx.Rollback(ctx)
-	net := hallAreas.of(layouts)
-	for i := range resp.Halls {
-		ho := &resp.Halls[i]
-		m2 := math.Round(used[ho.HallID]*100) / 100
-		if !finite(m2) {
-			continue // a stored size past any figure: no occupancy for this hall
-		}
-		ho.UsedM2 = m2
-		if park := net[ho.HallID]; park != nil {
-			m2 := round2(*park)
-			ho.ParkM2, ho.Pct = &m2, areaPct(used[ho.HallID], park)
-		}
-	}
 	// FE4: today's snapshot is written by the background occupancy loop (see
 	// RecordOccupancySnapshot), so this dashboard GET stays a pure read and never
 	// mutates the DB — a GET must be safe (finding L-02). Here we only return the
@@ -1422,6 +1407,25 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		slog.Warn("occupancy trend query failed", "err", terr)
+	}
+	// Everything is read: the areas are worked out without holding the connection, and
+	// only for who shows them. The miniatures in lists ask with area=0.
+	_ = tx.Rollback(ctx)
+	net := map[int64]*float64{}
+	if r.URL.Query().Get("area") != "0" {
+		net = hallAreas.of(layouts)
+	}
+	for i := range resp.Halls {
+		ho := &resp.Halls[i]
+		m2 := math.Round(used[ho.HallID]*100) / 100
+		if !finite(m2) {
+			continue // a stored size past any figure: no occupancy for this hall
+		}
+		ho.UsedM2 = m2
+		if park := net[ho.HallID]; park != nil {
+			m2 := round2(*park)
+			ho.ParkM2, ho.Pct = &m2, areaPct(used[ho.HallID], park)
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

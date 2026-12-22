@@ -95,13 +95,30 @@ func TestOccupancyAreaPercent(t *testing.T) {
 	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET spot_id = $2 WHERE id = $1`, vid, s1); err != nil {
 		t.Fatal(err)
 	}
-	w := callJSON(h, h.Occupancy, http.MethodGet, "/api/occupancy", "", nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("occupancy: %d %s", w.Code, w.Body.String())
-	}
-	var resp occupancyResponse
-	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+	if err := h.RecordOccupancySnapshot(ctx); err != nil {
 		t.Fatal(err)
+	}
+	read := func(url string) occupancyResponse {
+		t.Helper()
+		w := callJSON(h, h.Occupancy, http.MethodGet, url, "", nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("occupancy: %d %s", w.Code, w.Body.String())
+		}
+		var resp occupancyResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	resp := read("/api/occupancy")
+	if len(resp.Trend) == 0 {
+		t.Error("the trend is empty although a snapshot exists")
+	}
+	// Die Miniaturen fragen ohne Fläche: Plätze und Zahlen sind da, gerechnet wird nichts.
+	for _, ho := range read("/api/occupancy?area=0").Halls {
+		if ho.HallID == full && (ho.ParkM2 != nil || ho.Pct != nil || ho.Placed != 1 || len(ho.Spots) != 3 || ho.UsedM2 != 16.55) {
+			t.Errorf("area=0: %+v", ho)
+		}
 	}
 	got := map[int64]hallOccupancy{}
 	for _, ho := range resp.Halls {

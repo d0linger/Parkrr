@@ -15,9 +15,10 @@ async function withHall(page, context, places, fn) {
   await page.locator('#login-password').fill(process.env.PARKRR_E2E_PASS || 'ci-a11y-admin-password');
   await page.locator('#login-form button[type="submit"]').click();
   await expect(page.locator('#app-view')).toBeVisible();
-  const csrf = (await context.cookies()).find((c) => c.name === 'parkrr_csrf');
+  // Je Anfrage gelesen: wer sich im Test neu anmeldet, hat ein neues.
+  const headers = async () => ({ 'X-CSRF-Token': (await context.cookies()).find((c) => c.name === 'parkrr_csrf').value });
   const call = async (method, path, data, ok = [200, 201]) => {
-    const res = await page.request.fetch('/api' + path, { method, headers: { 'X-CSRF-Token': csrf.value }, data });
+    const res = await page.request.fetch('/api' + path, { method, headers: await headers(), data });
     expect(ok, method + ' ' + path + ': ' + res.status() + ' ' + await res.text()).toContain(res.status());
     const text = await res.text();
     return text ? JSON.parse(text) : null;
@@ -40,7 +41,8 @@ async function withHall(page, context, places, fn) {
     const where = async () => Object.fromEntries((await plan()).spots.map((s) => [s.vehicle_id, [s.geometry.x, s.geometry.y, s.geometry.rot || 0]]));
     await fn({ call, hall, vehicles, plan, where, tag });
   } finally {
-    for (const p of made) await page.request.fetch('/api' + p, { method: 'DELETE', headers: { 'X-CSRF-Token': csrf.value } }).catch(() => {});
+    // Bleibt etwas liegen, sagt es der Test, ohne den eigentlichen Fehler zu verdecken.
+    for (const p of made) { const res = await page.request.fetch('/api' + p, { method: 'DELETE', headers: await headers() }).catch(() => null); expect.soft(res && res.status(), 'DELETE ' + p).toBe(200); }
   }
 }
 const openHall = async (page, id) => { await page.goto('/#/hall/' + id + '?ansicht=neu'); await expect(page.locator('.hv')).toBeVisible(); await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false'); };
@@ -263,7 +265,44 @@ test('several at once: moved and removed in one request each, and taken back one
     expect(writes).toEqual(Array(2).fill('PUT /api/halls/' + hall.id + '/spots/geometry'));
     await page.getByRole('button', { name: 'Entfernen rückgängig' }).click();
     await expect.poll(where).toEqual(moved);
-    // W2 steht auf einem neuen Platz: das ältere Verschieben lässt sich nicht mehr als Ganzes zurücknehmen.
+    // W2 steht jetzt auf einem neuen Platz; das ältere Verschieben kennt ihn und geht auch noch zurück.
+    await page.getByRole('button', { name: 'Verschieben rückgängig' }).click();
+    await expect.poll(where).toEqual(before);
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+  });
+});
+
+test('three moves of the same group are taken back one after the other; a change by someone else ends that', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1]], async ({ call, hall, plan, where }) => {
+    await openHall(page, hall.id);
+    const stands = [await where()];
+    for (const i of [1, 2]) await page.locator('.hv-row', { hasText: 'W' + i + ' ' }).click({ modifiers: ['Shift'] });
+    const right = async () => {
+      await page.locator('.hv-group-move').click();
+      await page.keyboard.press('ArrowRight');
+      await page.locator('.hv-mode-ok').click();
+      await expect.poll(where).not.toEqual(stands[stands.length - 1]);
+      await expect(page.locator('.hv-unarrange')).toBeEnabled();
+      stands.push(await where());
+    };
+    await right(); await right(); await right();
+    for (const back of [2, 1, 0]) {
+      await expect(page.locator('.hv-unarrange')).toBeEnabled();
+      await page.locator('.hv-unarrange').click();
+      await expect.poll(where).toEqual(stands[back]);
+    }
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    // Dazwischen stellt jemand ein Gefährt um: danach geht nur noch der letzte Schritt zurück.
+    stands.length = 1;
+    await right();
+    const s = (await plan()).spots[0];
+    await call('POST', '/spots/' + s.id + '/move', { geometry: { ...s.geometry, y: 9 }, vehicle_id: s.vehicle_id, hall_rev: (await plan()).hall.rev });
+    await page.evaluate(() => { window.dispatchEvent(new Event('online')); });
+    await expect.poll(async () => page.locator('[data-spot="' + s.id + '"].pl-veh').getAttribute('transform')).toContain(' 10)');
+    stands.push(await where());
+    await right();
+    await page.locator('.hv-unarrange').click();
+    await expect.poll(where).toEqual(stands[2]);
     await expect(page.locator('.hv-unarrange')).toHaveCount(0);
   });
 });

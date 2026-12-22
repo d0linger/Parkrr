@@ -230,36 +230,41 @@ func hallNetArea(geometry []byte) *float64 {
 }
 
 // hallAreas keeps the last area of each hall with the hash of the layout it was worked
-// out from: the dashboard asks with every load, the layout hardly ever changes.
+// out from: the dashboard asks with every load, the layout hardly ever changes. Requests
+// at the same time share one calculation.
 var hallAreas areaCache
 
 type areaCache struct {
 	mu   sync.Mutex
-	last map[int64]cachedArea
+	last map[int64]*cachedArea
 }
 
 type cachedArea struct {
 	layout [sha256.Size]byte
+	once   sync.Once
 	net    *float64
 }
 
 // of returns the usable area per hall. layouts names every hall there is; what is kept
 // for any other goes.
 func (c *areaCache) of(layouts map[int64][]byte) map[int64]*float64 {
-	c.mu.Lock()
-	last := c.last
-	c.mu.Unlock()
-	next, out := make(map[int64]cachedArea, len(layouts)), make(map[int64]*float64, len(layouts))
+	next := make(map[int64]*cachedArea, len(layouts))
 	for id, layout := range layouts {
-		a, sum := last[id], sha256.Sum256(layout)
-		if a.layout != sum {
-			a = cachedArea{layout: sum, net: hallNetArea(layout)}
-		}
-		next[id], out[id] = a, a.net
+		next[id] = &cachedArea{layout: sha256.Sum256(layout)}
 	}
 	c.mu.Lock()
+	for id, a := range next {
+		if old := c.last[id]; old != nil && old.layout == a.layout {
+			next[id] = old
+		}
+	}
 	c.last = next // replaced, never written to: a reader may still hold the old one
 	c.mu.Unlock()
+	out := make(map[int64]*float64, len(layouts))
+	for id, a := range next {
+		a.once.Do(func() { a.net = hallNetArea(layouts[id]) })
+		out[id] = a.net
+	}
 	return out
 }
 

@@ -634,6 +634,23 @@ for (const gone of [false, true]) test('several at once: the plan is loaded agai
   else await expect(page.locator('.hv-unarrange')).toHaveText('Verschieben rückgängig');
 });
 
+for (const wall of [false, true]) test('several at once: a layout published during the move ' + (wall ? 'with a wall where they stood offers no undo' : 'that leaves their places free keeps undo'), async ({ page }) => {
+  const w = world();
+  w.overrides['/halls/1/spots/geometry'] = (route) => { const b = route.request().postDataJSON(); b.spots.forEach((x) => { w.spots.find((s) => s.id === x.id).geometry = x.geometry; }); return w.json(route, 200, { versions: Object.fromEntries(b.spots.map((x) => [x.id, V1])) }); };
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-row', { hasText: 'Demo Knaus' }).click({ modifiers: ['Shift'] });
+  await page.locator('.hv-group-move').click();
+  for (let i = 0; i < 4; i++) await page.keyboard.press('Shift+ArrowRight');
+  w.hall.rev = 4;
+  w.hall.geometry.excl.push({ kind: 'maint', x: wall ? 1 : 18, y: wall ? 1.2 : 10.5, w: 0.5, h: 0.5, zid: 'neu' });
+  await page.evaluate(() => { window.dispatchEvent(new Event('online')); });
+  await expect(page.locator('[data-zone="neu"]').first()).toBeAttached();
+  await page.locator('.hv-mode-ok').click();
+  await expect(page.locator('#toast')).toContainText('2 Gefährte verschoben');
+  await expect(page.locator('.hv-unarrange')).toHaveCount(wall ? 0 : 1);
+});
+
 test('several at once on a phone: "Mehrere wählen" makes a tap add', async ({ page }) => {
   await open(page, world(), { width: 390, height: 800 });
   await page.getByRole('button', { name: 'Mehrere wählen' }).click();

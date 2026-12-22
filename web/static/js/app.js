@@ -5267,7 +5267,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
     // Ein /occupancy-Abruf je Seitenaufbau für alle Miniaturen der Seite; ein Fehler
     // lässt nur die Miniaturen weg.
     let occupancyRead = null;
-    const occupancyData = () => occupancyRead || (occupancyRead = api.get('/occupancy').catch(() => null));
+    const occupancyData = () => occupancyRead || (occupancyRead = api.get('/occupancy?area=0').catch(() => null));
     const occupancyHall = (occ, hallId) => (occ && Array.isArray(occ.halls) ? occ.halls.find((hl) => hl.hall_id === hallId) : null) || null;
     // Hallenblick: der Standort als kleiner Grundriss — die Halle, alle platzierten
     // Gefährte gedämpft, dieses hervorgehoben, als Weg in den Planer. Aus

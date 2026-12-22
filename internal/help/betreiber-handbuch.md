@@ -608,9 +608,12 @@ zurückwechselt:
 - **Mehrere gemeinsam:** „Mehrere wählen“ über der Liste, dann Gefährte in der Liste
   oder im Plan antippen. Am PC geht auch Umschalt + Klick oder ein Rahmen mit
   Umschalt + Ziehen. „Gemeinsam verschieben“ hält die Abstände untereinander,
-  „Aus dem Plan nehmen“ stellt alle unter „Nicht platziert“ (nach einer Rückfrage).
+  „Aus dem Plan nehmen“ stellt alle unter „Nicht platziert“ (nach einer Rückfrage);
+  ein Platz, der für ein kurz abwesendes Gefährt gehalten wird, bleibt.
   Gespeichert wird alles oder nichts; der Knopf „… rückgängig“ über der Liste nimmt den
-  letzten Schritt zurück, danach den davor, solange niemand die Gefährte verändert hat.
+  letzten Schritt zurück, danach den davor. Das geht, solange niemand die Gefährte oder
+  den Grundriss verändert hat. Haben sich Gefährte vorher überschnitten, gibt es kein
+  Rückgängig.
 - **Drehen und Einrasten:** das gewählte Gefährt direkt ziehen; es rastet bündig an
   Wänden, Flächen und Nachbarn ein (mit Mindestabstand, wenn er eingeschaltet ist).
   Der runde Griff dreht es in 15°-Schritten, mit Alt frei; „Drehen“ dreht um 90°.
@@ -641,7 +644,9 @@ zurückwechselt:
   und wer kurz weg ist. Die Rückfrage nennt vorher, wie viele umziehen und wer keinen
   Platz findet. „Anordnung rückgängig“ stellt alles mit einem Tipp zurück, auch
   herausgenommene Gefährte. Der Knopf bleibt, bis die Seite neu geladen wird; hat
-  inzwischen jemand ein betroffenes Gefährt umgestellt, ändert er nichts und sagt das.
+  inzwischen jemand ein betroffenes Gefährt oder den Grundriss verändert, ändert er
+  nichts und sagt das. Haben sich Gefährte vorher überschnitten, gibt es ihn nicht; die
+  Rückfrage weist darauf hin.
 - **Exportieren:** Hallenplan als PNG, PDF, SVG oder DXF.
 - **Icons:** eigene Draufsicht-Bilder für Gefährte (nur Administrator und Bearbeiter).
 - **Bauplan** (Grundriss-Editor, Taste U): Bild oder DXF hinter den Grundriss legen,
