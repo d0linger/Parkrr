@@ -51,7 +51,7 @@ func storeSpotBatch(ctx context.Context, tx pgx.Tx, hallID int64, op string, res
 
 // errSpotBatchCancelled: a request of this hall was settled as not carried out since the
 // client loaded its plan. It may have been this one.
-var errSpotBatchCancelled = &spotConflict{status: http.StatusConflict, code: "cancelled", msg: "a request for this hall was cancelled since the plan was loaded"}
+var errSpotBatchCancelled = &spotConflict{status: http.StatusConflict, code: "cancelled", msg: "the plan is no longer current, load it again"}
 
 // batchEpochClock is the time in microseconds, in SQL. A raised epoch is above it, and so above
 // any that an open page has heard, also after an older backup was restored.
@@ -60,13 +60,14 @@ const batchEpochClock = `(extract(epoch FROM clock_timestamp()) * 1000000)::bigi
 // batchEpochRaised is the epoch after the present one, in SQL.
 const batchEpochRaised = `GREATEST(batch_epoch, ` + batchEpochClock + `) + 1`
 
-// checkBatchEpoch refuses a named batch from before the hall's last cancellation. A
-// cancellation leaves no trace of the batch it is about, which the server has never seen: it
-// raises the hall's epoch. Every plan carries it and every name of a batch begins with it, so
-// whatever was named before is refused, however late it arrives, and there is nothing to keep
-// or to clean up. Another client's batch from an older plan is refused with it, once: the
-// plan it loads then has the new epoch. An epoch no plan can have carried is a 400: it would
-// outlive a cancellation. The caller holds the hall lock.
+// checkBatchEpoch refuses a named batch from before the hall's epoch was last raised. Every
+// plan carries the epoch and every name of a batch begins with it, so whatever was named before
+// is refused, however late it arrives. A cancellation (SettleSpotBatch) raises it instead of
+// keeping the name of a batch the server has never seen, the clean-up (RetireSpotBatches)
+// before it forgets one that was carried out, and a restore for what it does not know. Another
+// client's batch from an older plan is refused with it, once: the plan it loads then has the
+// new epoch. An epoch no plan can have carried is a 400: it would outlive all that. The caller
+// holds the hall lock.
 func checkBatchEpoch(ctx context.Context, tx pgx.Tx, hallID, epoch int64) error {
 	var now, latest int64
 	if err := tx.QueryRow(ctx, `SELECT batch_epoch, GREATEST(batch_epoch, `+batchEpochClock+`) FROM halls WHERE id=$1`, hallID).Scan(&now, &latest); err != nil {

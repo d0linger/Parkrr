@@ -64,7 +64,8 @@ func TestNamedSpotBatchResult(t *testing.T) {
 			t.Fatalf("not arrived: %d %v", code, done)
 		}
 	}
-	// However long ago: neither is forgotten when another batch is written or settled.
+	// However long ago: neither is forgotten when another batch is written or settled, only by
+	// the clean-up (TestSpotBatchResultsRetire).
 	if _, err := h.Pool.Exec(t.Context(), `UPDATE hall_spot_batches SET created_at = now() - interval '1 year' WHERE hall_id=$1`, hallID); err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +163,7 @@ func TestCancelledSpotBatchStaysRefused(t *testing.T) {
 		t.Errorf("the plan carries epoch %d, want %d", now, last)
 	}
 	for _, op := range append(cancelled, spotOp(first, 99), spotOp(last-1, 98)) {
-		wantConflict(t, "named before the last cancellation", put(hallID, ids[0], op, 9), "cancelled")
+		wantConflict(t, "named before the epoch was raised", put(hallID, ids[0], op, 9), "cancelled")
 	}
 	// What was carried out is known still, also to a repeat.
 	if rec := put(hallID, ids[0], carriedOut, 9); rec.Code != http.StatusOK {

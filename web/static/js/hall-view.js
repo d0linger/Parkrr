@@ -57,7 +57,7 @@ export function mountHallView(page, ctx) {
     let conflicts = new Map(), placeHi = null, stale = null, alive = true, firstFit = true, wallsC = null, busyAll = false;
     let loadSeq = 0, latest = null;
     // The hall's batch_epoch as last heard: a request of an older one is refused, because one
-    // was cancelled since (settle). A plan asked for before the newest such answer may have an
+    // was cancelled since (settle) or old results were cleared away. A plan asked for before the newest such answer may have an
     // older one, so that does not lower it; one asked for after it is the truth.
     let epoch = 0, answers = 0;
     const heard = (res) => { if (res && res.batch_epoch != null) { answers++; epoch = Math.max(epoch, res.batch_epoch); } return res; };
