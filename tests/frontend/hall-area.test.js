@@ -36,4 +36,7 @@ test('usable area: no stored layout stalls it', async () => {
   const floor = Array.from({ length: 20000 }, (_, i) => { const a = 2 * Math.PI * i / 20000; return [30 + 30 * Math.cos(a), 30 + 30 * Math.sin(a)]; });
   assert.equal(occupancy({ ...parseLayout({ floor, excl: grid(100) }), spots: [] }).net, null);
   assert.equal(occupancy({ ...parseLayout({ Wm: 1e200, Hm: 1e200 }), spots: [] }).net, null);
+  // A share is given only where it can be one: the rule of areaPct in hall_area.go.
+  const pct = (w, h) => occupancy({ ...parseLayout({ Wm: 10, Hm: 8 }), spots: [{ w, h }] }).pct;
+  assert.deepEqual([pct(10, 4), pct(1e200, 1e200), pct(-1e200, 1e200), pct(-5, 8)], [50, null, null, null]);
 });

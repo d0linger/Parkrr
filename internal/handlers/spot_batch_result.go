@@ -16,7 +16,9 @@ var batchOpRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // storeSpotBatch keeps what a named batch wrote, in its own transaction: whoever finds
 // the row knows that the batch was carried out. Only ids and versions are kept, no
-// label. The caller holds the hall lock. Rows past a week go with the next batch.
+// label. The caller holds the hall lock. A row stays as long as its hall: without it a
+// request that arrives late would be carried out as a new one, and a batch that was
+// carried out would be reported as not.
 func storeSpotBatch(ctx context.Context, tx pgx.Tx, hallID int64, op string, res spotBatchResult) error {
 	placed := make([]placedVehicle, len(res.placed))
 	for i, p := range res.placed {
@@ -30,16 +32,7 @@ func storeSpotBatch(ctx context.Context, tx pgx.Tx, hallID int64, op string, res
 	if err != nil {
 		return err
 	}
-	if err := dropOldSpotBatches(ctx, tx, hallID); err != nil {
-		return err
-	}
 	_, err = tx.Exec(ctx, `INSERT INTO hall_spot_batches (hall_id, op, versions, placed) VALUES ($1,$2,$3,$4)`, hallID, op, versions, places)
-	return err
-}
-
-// dropOldSpotBatches deletes the hall's rows past a week.
-func dropOldSpotBatches(ctx context.Context, tx pgx.Tx, hallID int64) error {
-	_, err := tx.Exec(ctx, `DELETE FROM hall_spot_batches WHERE hall_id=$1 AND created_at < now() - interval '7 days'`, hallID)
 	return err
 }
 
@@ -91,9 +84,6 @@ func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 		if err != nil || done {
-			return err
-		}
-		if err := dropOldSpotBatches(ctx, tx, hallID); err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO hall_spot_batches (hall_id, op, versions, placed, cancelled) VALUES ($1,$2,'{}','[]',true)`, hallID, op)

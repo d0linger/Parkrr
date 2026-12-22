@@ -353,7 +353,8 @@ func coveredArea(floor [][2]float64, blocks []hallBlock) (float64, bool) {
 // minParkArea: darunter gilt eine Halle als ohne nutzbare Fläche.
 const minParkArea = 0.3
 
-// maxAreaPct: darüber stimmen die gespeicherten Maße nicht, dann lieber keine Zahl.
+// maxAreaPct: darüber (und unter 0) stimmen die gespeicherten Maße nicht, dann lieber
+// keine Zahl.
 const maxAreaPct = 1e6
 
 // areaPct ist die Auslastung in ganzen Prozent, nil ohne nutzbare Fläche.
@@ -362,7 +363,7 @@ func areaPct(used float64, park *float64) *int {
 		return nil
 	}
 	pct := math.Round(used / *park * 100)
-	if !(pct <= maxAreaPct) { // auch NaN
+	if !(pct >= 0 && pct <= maxAreaPct) { // auch NaN
 		return nil
 	}
 	p := int(pct)

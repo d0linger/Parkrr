@@ -1018,8 +1018,8 @@ export function coveredArea(floor, blocks) {
     return sum;
 }
 
-// Below this a hall counts as one without usable floor, and past this no share is given (the
-// server draws the same lines: minParkArea, maxAreaPct).
+// Below this a hall counts as one without usable floor, and past this (or below 0) no share is
+// given (the server draws the same lines: minParkArea, maxAreaPct).
 const MIN_NET = 0.3, MAX_PCT = 1e6;
 // Occupied share of the usable floor: the floor without the areas nothing may stand in.
 // The dashboard shows the same figure. net and pct are null where no figure can be given.
@@ -1029,7 +1029,7 @@ export function occupancy(m) {
     const used = m.spots.reduce((a, s) => a + s.w * s.h, 0), free = Math.max(0, floorArea - blocked);
     const net = blocked === null || !Number.isFinite(free) ? null : free;
     const pct = net >= MIN_NET ? Math.round(used / net * 100) : NaN;
-    return { floorArea, net, used, pct: pct <= MAX_PCT ? pct : null };
+    return { floorArea, net, used, pct: pct >= 0 && pct <= MAX_PCT ? pct : null };
 }
 
 // ---------- keyboard focus over a redraw ----------

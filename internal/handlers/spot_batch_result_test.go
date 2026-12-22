@@ -62,6 +62,15 @@ func TestNamedSpotBatchResult(t *testing.T) {
 			t.Fatalf("not arrived: %d %v", code, done)
 		}
 	}
+	// However long ago: neither is forgotten when another batch is written or settled.
+	if _, err := h.Pool.Exec(t.Context(), `UPDATE hall_spot_batches SET created_at = now() - interval '1 year' WHERE hall_id=$1`, hallID); err != nil {
+		t.Fatal(err)
+	}
+	batchPut(t, h, hallID, map[string]any{"op": strings.Repeat("0d", 16), "spots": []map[string]any{{"id": ids[1], "geometry": map[string]any{"x": 20, "y": 20, "w": 2, "h": 2}}}})
+	ask(hallID, strings.Repeat("0e", 16))
+	if _, done, v := ask(hallID, op); !done || !v[key].Equal(first) {
+		t.Errorf("a year later: %v %v, want %v", done, v, first)
+	}
 	wantConflict(t, "late", batchPut(t, h, hallID, map[string]any{"op": late, "hall_rev": 99, "spots": []map[string]any{
 		{"id": ids[0], "geometry": map[string]any{"x": 9, "y": 9, "w": 2, "h": 2}}}}), "cancelled")
 	var x float64
@@ -229,7 +238,7 @@ func TestAreaPct(t *testing.T) {
 		used float64
 		park *float64
 		want int // -1: none
-	}{{40, park(80), 50}, {40, nil, -1}, {1, park(0.29), -1}, {0.3, park(0.3), 100}, {1e200, park(80), -1}, {math.NaN(), park(80), -1}, {math.Inf(1), park(80), -1}} {
+	}{{40, park(80), 50}, {40, nil, -1}, {1, park(0.29), -1}, {0.3, park(0.3), 100}, {1e200, park(80), -1}, {math.NaN(), park(80), -1}, {math.Inf(1), park(80), -1}, {math.Inf(-1), park(80), -1}, {-40, park(80), -1}, {0, park(80), 0}} {
 		got := areaPct(c.used, c.park)
 		if (got == nil) != (c.want < 0) || (got != nil && *got != c.want) {
 			t.Errorf("%v of %v: %v, want %d", c.used, c.park, got, c.want)
