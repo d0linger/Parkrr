@@ -166,6 +166,15 @@ func TestHallNetAreaStaysQuick(t *testing.T) {
 	if net := hallNetArea(grid(100)); net == nil || math.Abs(*net-3025) > 0.01 {
 		t.Errorf("crossing lanes: %v, want 3025", net)
 	}
+	// Past the limit, and past what a float64 holds: no figure rather than a wrong one.
+	if net := hallNetArea(grid(101)); net != nil {
+		t.Errorf("202 blocks: %v, want none", *net)
+	}
+	for _, g := range []string{`{"Wm":1e200,"Hm":1e200}`, `{"floor":[[0,0],[1e307,0],[1e307,1],[0,1]]}`} {
+		if net := hallNetArea([]byte(g)); net != nil {
+			t.Errorf("%s: %v, want none", g, *net)
+		}
+	}
 	hallNetArea(grid(1000))
 	if d := time.Since(start); d > 2*time.Second {
 		t.Errorf("took %s", d)

@@ -2514,7 +2514,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             const m2 = (v) => Math.round(v).toLocaleString('de-DE') + ' m²';
             halls.forEach((hh) => {
                 const n = hh.placed || 0, pct = hh.pct, count = n ? n + (n === 1 ? ' Gefährt' : ' Gefährte') : 'leer';
-                const detail = pct != null ? pct + ' % belegt, ' + m2(hh.used_m2) + ' von ' + m2(hh.park_m2) + ', ' + count : count + ', Grundriss noch nicht gezeichnet';
+                const drawn = hh.geometry && ((hh.geometry.floor || []).length >= 3 || hh.geometry.Wm != null || hh.geometry.Hm != null);
+                // Without a percentage: everything is blocked, no figure can be given, or there is no layout yet.
+                const why = hh.park_m2 != null ? 'keine nutzbare Fläche' : drawn ? 'Fläche nicht berechenbar' : 'Grundriss noch nicht gezeichnet';
+                const detail = pct != null ? pct + ' % belegt, ' + m2(hh.used_m2) + ' von ' + m2(hh.park_m2) + ', ' + count : count + ', ' + why;
                 const mini = planMini(hh.geometry, hh.spots, { width: 72, height: 44, cls: 'occ-mini' });
                 occCard.append(el('button', { class: 'status-row dash-occrow dash-occrow-btn' + (mini ? ' has-mini' : ''), type: 'button',
                     'aria-label': hh.name + ' (' + hh.garage_name + ') im Planer öffnen, ' + detail,

@@ -513,6 +513,24 @@ async function openDims(page, w, { dims, spotPut }) {
   return page.locator('dialog[open]');
 }
 const V1 = '2026-12-10T12:00:02.25Z';
+test('power: the saved need stays when the reload after it fails, and can be changed again', async ({ page }) => {
+  const w = world(), sent = [];
+  w.overrides['/vehicles/1/planner'] = (route) => { sent.push(route.request().postDataJSON().needs_power); w.failPlan = true; return w.json(route, 200, {}); };
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  const box = page.locator('.hv-power input');
+  await box.click();
+  await expect(page.locator('.hv-offline')).toBeVisible();
+  await expect(box).toBeChecked(); await expect(box).toBeEnabled();
+  // Neu geöffnet steht dort, was gespeichert ist.
+  await page.locator('.hv-row', { hasText: 'Demo Knaus' }).click();
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await expect(box).toBeChecked();
+  await box.click();
+  await expect.poll(() => sent).toEqual([true, false]);
+  await expect(box).not.toBeChecked();
+});
+
 test('Maße: a refused value keeps the form open with the message, and nothing else is written', async ({ page }) => {
   const w = world();
   const dlg = await openDims(page, w, { dims: (route) => w.json(route, 400, { error: 'dimension out of range' }), spotPut: (route) => w.json(route, 200, {}) });

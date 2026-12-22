@@ -20,7 +20,7 @@ export function dxfUnderlay(text, box, PG = window.PG) {
     try { dxf = PG.parseDXF(text); } catch (e) { throw new Error('Die DXF-Datei konnte nicht gelesen werden.'); }
     if (!dxf.polylines.length) throw new Error('In der DXF-Datei sind keine Linien, die sich anzeigen lassen.');
     const { minX, minY, maxX, maxY } = dxf.bbox, dw = maxX - minX, dh = maxY - minY;
-    if (!(dw > 0 && dh > 0)) throw new Error('Die Zeichnung in der DXF-Datei hat keine Ausdehnung.');
+    if (!(dw > 0 && dh > 0 && Number.isFinite(dw) && Number.isFinite(dh))) throw new Error('Die Zeichnung in der DXF-Datei hat keine Ausdehnung.');
     const points = dxf.polylines.reduce((n, l) => n + l.length, 0);
     if (points > MAX_POINTS) throw new Error('Die Zeichnung ist zu detailliert (' + points + ' Punkte, höchstens ' + MAX_POINTS + '). Bitte eine einfachere verwenden.');
     // Moved to the origin and scaled to 0 … 10000 in whole numbers: drawings come in

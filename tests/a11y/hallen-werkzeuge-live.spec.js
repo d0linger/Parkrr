@@ -108,6 +108,88 @@ test('leaving the hall while the arrangement is being saved keeps the way back',
   });
 });
 
+// Die Antwort auf das Anordnen geht verloren, gespeichert ist es trotzdem.
+const loseAnswers = (page, on = () => true) => page.route('**/spots/geometry', async (route) => { if (!on()) return route.fallback(); await route.fetch(); await route.abort(); });
+
+test('an arrangement whose answer got lost can still be taken back', async ({ page, context }) => {
+  await withHall(page, context, SPREAD, async ({ hall, where }) => {
+    const before = await where();
+    let lose = true;
+    await loseAnswers(page, () => lose);
+    await openHall(page, hall.id);
+    await page.locator('.hv-arrange').click();
+    await page.locator('#confirm-ok').click();
+    await expect(page.locator('.hv-unarrange')).toBeVisible();
+    expect(await where()).not.toEqual(before);
+    // Auch die Antwort auf das Zurücknehmen geht verloren.
+    await page.locator('.hv-unarrange').click();
+    await expect(page.locator('#toast')).toContainText('Anordnung zurückgenommen');
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    expect(await where()).toEqual(before);
+    lose = false;
+  });
+});
+
+test('without any connection the way back appears with the next plan that loads', async ({ page, context }) => {
+  await withHall(page, context, SPREAD, async ({ hall, where }) => {
+    const before = await where();
+    let offline = true;
+    await loseAnswers(page, () => offline);
+    await openHall(page, hall.id);
+    await page.route('**/spots/batches/**', (route) => (offline ? route.abort() : route.fallback()));
+    await page.route('**/halls/*/plan', (route) => (offline ? route.abort() : route.fallback()));
+    await page.locator('.hv-arrange').click();
+    await page.locator('#confirm-ok').click();
+    await expect(page.locator('#toast')).toContainText('Keine Antwort vom Server');
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    offline = false;
+    await page.getByRole('button', { name: 'Erneut laden' }).click();
+    await page.locator('.hv-unarrange').click();
+    await expect.poll(where).toEqual(before);
+  });
+});
+
+test('an arrangement the server never got leaves no way back and says so', async ({ page, context }) => {
+  await withHall(page, context, SPREAD, async ({ hall, where }) => {
+    const before = await where();
+    await page.route('**/spots/geometry', (route) => route.abort());
+    await openHall(page, hall.id);
+    await page.locator('.hv-arrange').click();
+    await page.locator('#confirm-ok').click();
+    await expect(page.locator('#toast')).toContainText('Die Änderung ist nicht gespeichert');
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    expect(await where()).toEqual(before);
+  });
+});
+
+test('a late answer to an undo leaves the way back of a newer arrangement alone', async ({ page, context }) => {
+  await withHall(page, context, SPREAD, async ({ hall, where }) => {
+    const before = await where();
+    await openHall(page, hall.id);
+    await page.locator('.hv-arrange').click();
+    await page.locator('#confirm-ok').click();
+    await expect(page.locator('.hv-unarrange')).toBeVisible();
+    let release = () => {}, held = true; const gate = new Promise((r) => { release = () => r(undefined); });
+    await page.route('**/spots/geometry', async (route) => { if (!held) return route.fallback(); held = false; const res = await route.fetch(); await gate; await route.fulfill({ response: res }); });
+    await page.locator('.hv-unarrange').click();
+    await expect.poll(where).toEqual(before);
+    await page.evaluate(() => { location.hash = '#/dashboard'; });
+    await expect(page.locator('.hv')).toHaveCount(0);
+    await openHall(page, hall.id);
+    await page.locator('.hv-arrange').click();
+    await page.locator('#confirm-ok').click();
+    await expect.poll(where).not.toEqual(before);
+    await expect(page.locator('.hv-unarrange')).toBeVisible();
+    const answered = page.waitForResponse((r) => r.url().includes('/spots/geometry'));
+    release();
+    await answered;
+    await page.waitForTimeout(500);
+    await page.locator('.hv-unarrange').click();
+    await expect.poll(where).toEqual(before);
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+  });
+});
+
 test('a vehicle without room leaves the plan and comes back with the undo', async ({ page, context }) => {
   // Sechzehn Gefährte in Doppelreihen, von denen nicht alle einen Platz mit Weg zur Fahrstraße finden.
   const many = []; for (let i = 0; i < 4; i++) for (const y of [0.05, 2.1, 7.9, 9.95]) many.push([i * 5, y]);
@@ -143,13 +225,15 @@ test('building plan: load a picture, place it, reload the draft, apply, replace 
     await expect(num('Breite')).toHaveValue('20'); await expect(num('Tiefe')).toHaveValue('10'); await expect(num('Y')).toHaveValue('1');
     // Ziehen verschiebt, die Ecke behält das Seitenverhältnis, Esc-artiges Rückgängig nimmt es zurück.
     const mid = await page.locator('.pl-ubox').boundingBox();
-    await page.mouse.move(mid.x + mid.width / 2, mid.y + mid.height / 2); await page.mouse.down(); await page.mouse.move(mid.x + mid.width / 2 + 60, mid.y + mid.height / 2, { steps: 4 }); await page.mouse.up();
+    await page.mouse.move(mid.x + mid.width / 2, mid.y + mid.height / 2); await page.mouse.down(); await page.mouse.move(mid.x + mid.width / 2 - 60, mid.y + mid.height / 2, { steps: 4 }); await page.mouse.up();
     await expect(num('X')).not.toHaveValue('0');
     const h = await page.locator('[data-uh="se"]').boundingBox();
     await page.mouse.move(h.x + 5, h.y + 5); await page.mouse.down(); await page.mouse.move(h.x - 95, h.y + 5, { steps: 4 }); await page.mouse.up();
     await page.mouse.move(h.x - 300, h.y - 100);
     const w = Number(await num('Breite').inputValue()), d = Number(await num('Tiefe').inputValue());
     expect(Math.abs(w / d - 2)).toBeLessThan(0.01);
+    // Auch an nur einer Kante entlang gezogen wird er kleiner.
+    expect(w).toBeLessThan(19);
     await num('Breite').fill('16'); await num('Breite').press('Tab');
     await expect(num('Tiefe')).toHaveValue('8');
     await saved();

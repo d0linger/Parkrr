@@ -28,6 +28,9 @@ test('usable area: no stored layout stalls it', async () => {
   const [net, ms] = area(grid(100));
   assert.ok(Math.abs(net - (3600 - 600 + 25)) < 0.01, String(net));
   assert.ok(ms < 1000, ms + ' ms');
-  // Darüber werden Überschneidungen nicht mehr gesucht.
-  assert.ok(area(grid(1000))[1] < 1000);
+  // Darüber gibt es keine Zahl statt einer falschen, ebenso bei Maßen jenseits jeder Zahl.
+  const [none, quick] = area(grid(1000));
+  assert.equal(none, null);
+  assert.ok(quick < 1000);
+  assert.equal(occupancy({ ...parseLayout({ Wm: 1e200, Hm: 1e200 }), spots: [] }).net, null);
 });

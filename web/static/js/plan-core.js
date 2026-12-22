@@ -951,15 +951,16 @@ const inward = (poly) => poly.map((a, i) => { const b = poly[(i + 1) % poly.leng
 // The floor area the blocks cover: only what lies on the floor, and an area under two
 // blocks once. The server works out the same figure for the dashboard (hallNetArea in
 // internal/handlers/hall_area.go); tests/fixtures/hall-area-cases.json holds both to it.
+// null past BLOCK_LIMIT blocks (the server alike): every pair is compared, and no stored
+// layout may stall the plan; a sum that counts overlaps twice would be a wrong figure.
 const BLOCK_LIMIT = 200;
 export function coveredArea(floor, blocks) {
+    if (blocks.length > BLOCK_LIMIT) return null;
     const quads = blocks.map((b) => { const q = quad(b), xs = q.map((p) => p[0]), ys = q.map((p) => p[1]); return { q, x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) }; });
     let sum = 0;
     quads.forEach((z, i) => {
         let parts = [z.q];
-        // Past BLOCK_LIMIT blocks overlaps are not looked for (the server alike): every
-        // pair is compared, and no stored layout may stall the plan.
-        for (let n = 0; quads.length <= BLOCK_LIMIT && n < i && parts.length; n++) {
+        for (let n = 0; n < i && parts.length; n++) {
             const o = quads[n];
             if (o.x0 >= z.x1 || o.x1 <= z.x0 || o.y0 >= z.y1 || o.y1 <= z.y0) continue;
             const next = [];
@@ -980,12 +981,13 @@ export function coveredArea(floor, blocks) {
 }
 
 // Occupied share of the usable floor: the floor without the areas nothing may stand in.
-// The dashboard shows the same figure.
+// The dashboard shows the same figure. net and pct are null where no figure can be given.
 export function occupancy(m) {
     const floorArea = polyArea(m.floor);
     const blocked = coveredArea(m.floor, m.zones.filter((z) => zoneDef(z.kind).blocking));
-    const used = m.spots.reduce((a, s) => a + s.w * s.h, 0), net = Math.max(0, floorArea - blocked);
-    return { floorArea, net, used, pct: net > 0 ? Math.round(used / net * 100) : null };
+    const used = m.spots.reduce((a, s) => a + s.w * s.h, 0), free = Math.max(0, floorArea - blocked);
+    const net = blocked === null || !Number.isFinite(free) ? null : free;
+    return { floorArea, net, used, pct: net > 0 && Number.isFinite(used) ? Math.round(used / net * 100) : null };
 }
 
 // ---------- camera ----------

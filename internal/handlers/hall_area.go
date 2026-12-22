@@ -140,14 +140,16 @@ type hallBlock struct {
 // every other kind blocks.
 var hallMarkings = map[string]bool{"stell": true, "power": true}
 
-// maxAreaBlocks: past it, overlaps of blocks are not looked for (BLOCK_LIMIT in
-// plan-core.js), so no stored layout can stall the dashboard.
+// maxAreaBlocks: a layout with more blocks gets no usable area (BLOCK_LIMIT in
+// plan-core.js). Every pair is compared, and no stored layout may stall the
+// dashboard; a sum that counts overlaps twice would be a wrong figure.
 const maxAreaBlocks = 200
 
 // hallNetArea is the usable area of a hall from its stored layout: the floor without
 // the areas nothing may stand in, each only as far as it lies on the floor, and what
 // two of them share once. nil for a hall whose layout names neither an outline nor an
-// extent. Port of occupancy and coveredArea in plan-core.js.
+// extent, and where no figure can be given: too many blocks, or sizes past what a
+// float64 holds. Port of occupancy and coveredArea in plan-core.js.
 func hallNetArea(geometry []byte) *float64 {
 	var g map[string]json.RawMessage
 	if json.Unmarshal(geometry, &g) != nil {
@@ -197,9 +199,18 @@ func hallNetArea(geometry []byte) *float64 {
 		}
 		blocks = append(blocks, b)
 	}
+	if len(blocks) > maxAreaBlocks {
+		return nil
+	}
 	net := math.Max(0, ringArea(floor)-coveredArea(floor, blocks))
+	if !finite(net) || !finite(round2(net)) {
+		return nil
+	}
 	return &net
 }
+
+// finite: JSON has no infinity and no NaN; one such figure fails a whole answer.
+func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 
 func ringArea(pts [][2]float64) float64 {
 	a := 0.0
@@ -235,7 +246,7 @@ func coveredArea(floor [][2]float64, blocks []hallBlock) float64 {
 	sum := 0.0
 	for i, z := range blocks {
 		parts := [][][2]float64{z.quad}
-		for n := 0; len(blocks) <= maxAreaBlocks && n < i && len(parts) > 0; n++ {
+		for n := 0; n < i && len(parts) > 0; n++ {
 			o := blocks[n]
 			if o.x0 >= z.x1 || o.x1 <= z.x0 || o.y0 >= z.y1 || o.y1 <= z.y0 {
 				continue

@@ -297,6 +297,12 @@ test('overview: a hall the planner never opened shows no invented floor plan', a
   await expect(page.locator('.dash-occrow svg.occ-mini')).toHaveCount(0);
 });
 
+test('overview: a hall without a percentage says why', async ({ page }) => {
+  const [hall] = occupancyWithPlan.halls, rows = [[0, hall.geometry, 'keine nutzbare Fläche'], [undefined, hall.geometry, 'Fläche nicht berechenbar'], [undefined, {}, 'Grundriss noch nicht gezeichnet']];
+  await open(page, 'dashboard', { '/occupancy': { ...occupancyWithPlan, halls: rows.map(([park_m2, geometry], i) => ({ ...hall, hall_id: 90 + i, name: 'Halle ' + i, park_m2, geometry, pct: null })) } });
+  for (const [i, [, , why]] of rows.entries()) await expect(page.getByRole('button', { name: new RegExp('^Halle ' + i + ' .*, ' + why + '$') })).toBeVisible();
+});
+
 test('register and vehicle cards: a placed vehicle shows where it stands', async ({ page }) => {
   let requests = await open(page, 'vehicles/1', { '/occupancy': occupancyWithPlan, '/vehicles': placedFleet });
   const register = page.getByRole('navigation', { name: 'Gefährte · Register' });

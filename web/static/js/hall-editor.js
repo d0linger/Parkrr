@@ -512,8 +512,11 @@ export function mountHallEditor(page, ctx) {
         const place = !corner ? (e2, w2) => { u.x = r2(o.x + w2.x - w.x); u.y = r2(o.y + w2.y - w.y); }
             : (e2, w2) => {
                 const sx = corner.includes('e') ? 1 : -1, sy = corner.includes('s') ? 1 : -1;
-                let nw = Math.max(0.5, o.w + sx * (w2.x - w.x)), nh = Math.max(0.5, o.h + sy * (w2.y - w.y));
-                if (!e2.altKey) { const k = Math.max(nw / o.w, nh / o.h); nw = o.w * k; nh = o.h * k; }
+                let nw = o.w + sx * (w2.x - w.x), nh = o.h + sy * (w2.y - w.y);
+                if (e2.altKey) { nw = Math.max(0.5, nw); nh = Math.max(0.5, nh); }
+                // In proportion: the corner stays on the diagonal, at the point nearest to the
+                // pointer. So a drag along one edge alone makes the plan larger and smaller too.
+                else { const k = Math.max((nw * o.w + nh * o.h) / (o.w * o.w + o.h * o.h), 0.5 / Math.min(o.w, o.h)); nw = o.w * k; nh = o.h * k; }
                 u.w = r2(nw); u.h = r2(nh);
                 // The corner across stays where it is.
                 u.x = r2(sx > 0 ? o.x : o.x + o.w - u.w); u.y = r2(sy > 0 ? o.y : o.y + o.h - u.h);

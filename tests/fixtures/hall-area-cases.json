@@ -12,6 +12,7 @@
   {"name": "floor drawn the other way round", "geometry": {"floor": [[0, 8], [10, 8], [10, 0], [0, 0]], "excl": [{"kind": "lane", "x": 0, "y": 3, "w": 10, "h": 2}]}, "net": 60},
   {"name": "unknown and former wall kinds block", "geometry": {"floor": [[0, 0], [10, 0], [10, 8], [0, 8]], "excl": [{"kind": "wall_fire", "x": 1, "y": 1, "w": 2, "h": 1}, {"kind": "xyz", "x": 5, "y": 5, "w": 1, "h": 1}]}, "net": 77},
   {"name": "numbers written as text, missing size", "geometry": {"floor": [["0", 0], [10, "0"], [10, 8], [0, 8]], "excl": [{"kind": "lane", "x": "0", "y": "3"}, null, "x"]}, "net": 79},
+  {"name": "a null size counts as 0 and is drawn as thin as can be", "geometry": {"floor": [[0, 0], [10, 0], [10, 8], [0, 8]], "excl": [{"kind": "lane", "x": 0, "y": 3, "w": 10, "h": null}]}, "net": 79.5},
   {"name": "no outline, only the extent", "geometry": {"Wm": 12, "Hm": 5}, "net": 60},
   {"name": "not drawn yet", "geometry": {}, "net": null},
   {"name": "all floor blocked", "geometry": {"floor": [[0, 0], [4, 0], [4, 4], [0, 4]], "excl": [{"kind": "maint", "x": -1, "y": -1, "w": 9, "h": 9}]}, "net": 0}

@@ -582,3 +582,16 @@ test('suggestPlacements: gültig, verschieden, Strom bei Ladebedarf, Tor bei fr�
   const none = PG.suggestPlacements({ w: 30, h: 2 }, { bounds, valid });
   assert.deepStrictEqual(none, [], 'passt nirgends: kein Vorschlag');
 });
+
+test('parseDXF — ARC with angles of any size ends, ordinary arcs stay as they were', () => {
+    const arc = (a, b) => PG.parseDXF(dxf('0\nARC\n10\n0\n20\n0\n40\n1\n50\n' + a + '\n51\n' + b + '\n')).polylines[0];
+    assert.ok(arc('1e17', '1e18').length <= 122);
+    assert.ok(arc('0', '1e300').length <= 122);
+    // Seen: across 0 degrees, and a quarter turn given with negative angles.
+    const near = (p, q) => assert.ok(Math.hypot(p[0] - q[0], p[1] - q[1]) < 1e-9, p + ' / ' + q);
+    const over = arc('350', '10');
+    near(over[0], [Math.cos(350 * Math.PI / 180), Math.sin(350 * Math.PI / 180)]); near(over.at(-1), [Math.cos(10 * Math.PI / 180), Math.sin(10 * Math.PI / 180)]);
+    assert.equal(over.length, 5);
+    const quarter = arc('-90', '0');
+    near(quarter[0], [0, -1]); near(quarter.at(-1), [1, 0]);
+});

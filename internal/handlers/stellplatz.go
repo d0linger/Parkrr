@@ -1794,9 +1794,17 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 		// HallRev: der Grundriss-Stand, gegen den der Client die Positionen geprüft
 		// hat (optional). Weicht er vom Stand der Halle ab, wird nichts geschrieben.
 		HallRev *int `json:"hall_rev"`
+		// Op, when present, names this request (newOp in hall-view.js): its result is
+		// kept, a repeat is answered with it instead of being carried out again, and
+		// SpotBatchResult tells a client that got no answer.
+		Op string `json:"op"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.Op != "" && !batchOpRe.MatchString(req.Op) {
+		writeError(w, http.StatusBadRequest, "op is invalid")
 		return
 	}
 	if len(req.Spots)+len(req.Remove)+len(req.Place) == 0 {
@@ -1824,11 +1832,19 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 			}
 			return &spotConflict{status: http.StatusNotFound, msg: "hall not found"}
 		}
+		if req.Op != "" {
+			var done bool
+			if res, done, err = storedSpotBatch(ctx, tx, hallID, req.Op); err != nil || done {
+				return err
+			}
+		}
 		if c := layoutConflict(req.HallRev, rev); c != nil {
 			return c
 		}
-		res, err = h.applySpotBatchTx(ctx, tx, r, hallID, rev, batch)
-		return err
+		if res, err = h.applySpotBatchTx(ctx, tx, r, hallID, rev, batch); err != nil || req.Op == "" {
+			return err
+		}
+		return storeSpotBatch(ctx, tx, hallID, req.Op, res)
 	})
 	if writeSpotBatchError(w, r, txErr, "could not update spots") {
 		return
@@ -1872,6 +1888,9 @@ type spotBatchPlace struct {
 	// Label is the base of the new spot's label; without it the vehicle's own, as
 	// PlaceVehicle writes it.
 	Label string `json:"label"`
+	// UndoOfSpot, when present, makes the placement part of the Undo of a removal: the
+	// spot the vehicle was taken off. Placed or removed again since, it is refused.
+	UndoOfSpot *int64 `json:"undo_of_spot"`
 }
 
 // maxBatchSpots: dieselbe Obergrenze wie maxWallTemplates-artige Deckel anderswo:
@@ -2108,6 +2127,15 @@ func (h *Handler) applySpotBatchTx(ctx context.Context, tx pgx.Tx, r *http.Reque
 	// Places last: their overlap test sees the hall without the removed spots
 	// and with the moved ones where they stand now.
 	for _, p := range b.places {
+		if p.UndoOfSpot != nil {
+			same, err := lastLeftSpot(ctx, tx, p.VehicleID, *p.UndoOfSpot)
+			if err != nil {
+				return res, err
+			}
+			if !same {
+				return res, changedConflict("the vehicle was placed or removed again since").naming("vehicle_id", p.VehicleID)
+			}
+		}
 		pv, err := h.placeVehicleTx(ctx, tx, r, hallID, p.VehicleID, p.Geometry, p.Label)
 		if err != nil {
 			var c *spotConflict

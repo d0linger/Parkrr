@@ -182,6 +182,7 @@ export function mountHallView(page, ctx) {
             if (!alive) return false;
             if (seq !== loadSeq) return latest;
             apply(data, free);
+            settleLost();
             return true;
         } catch (err) {
             if (!alive) return false;
@@ -228,7 +229,7 @@ export function mountHallView(page, ctx) {
         const fx = m.floor.map((p) => p[0]), fy = m.floor.map((p) => p[1]);
         const stat = (k, val) => el('span', { class: 'hv-stat' }, el('b', {}, val), ' ' + k);
         stats.replaceChildren(
-            stat('frei', Math.round(Math.max(0, occ.net - occ.used)) + ' m²'),
+            stat('frei', occ.net == null ? '–' : Math.round(Math.max(0, occ.net - occ.used)) + ' m²'),
             stat('belegt' + (occ.pct != null ? ' · ' + occ.pct + ' %' : ''), Math.round(occ.used) + ' m²'),
             stat('ausgenommen', Math.round(occ.floorArea - occ.net) + ' m²'),
             stat('Halle', fmtM(Math.max(...fx) - Math.min(...fx)) + ' × ' + fmtM(Math.max(...fy) - Math.min(...fy)) + ' m'),
@@ -304,9 +305,9 @@ export function mountHallView(page, ctx) {
         const empty = (text) => list.append(el('p', { class: 'hv-empty' }, text));
         if (tab === 'plan') {
             const h = hits();
-            if (canAct && !t && (mem.arranged || m.spots.filter((s) => s.vehId).length > 1)) {
+            if (canAct && !t && (lastArranged() || m.spots.filter((s) => s.vehId).length > 1)) {
                 const arr = el('button', { type: 'button', class: 'btn btn-sm hv-arrange', title: 'Sucht für die Gefährte im Plan eine neue, platzsparende Anordnung. Wer auf einem nummerierten Platz oder bei Bedarf im Strombereich steht oder kurz weg ist, bleibt.', onclick: rearrangeAll }, 'Neu anordnen');
-                const back = mem.arranged ? el('button', { type: 'button', class: 'btn btn-sm btn-ghost hv-unarrange', title: 'Stellt alle Gefährte dorthin zurück, wo sie vor „Neu anordnen“ standen', onclick: undoArrange }, 'Anordnung rückgängig') : null;
+                const back = lastArranged() ? el('button', { type: 'button', class: 'btn btn-sm btn-ghost hv-unarrange', title: 'Stellt alle Gefährte dorthin zurück, wo sie vor „Neu anordnen“ standen', onclick: undoArrange }, 'Anordnung rückgängig') : null;
                 arr.disabled = busyAll; if (back) back.disabled = busyAll;
                 put(list, el('div', { class: 'hv-acts hv-arr' }, arr, back));
             }
@@ -426,7 +427,13 @@ export function mountHallView(page, ctx) {
             Object.entries(STATUS).forEach(([k, lab]) => seg.append(el('button', { type: 'button', class: 'hv-seg-btn' + (s.status === k ? ' on' : ''), 'aria-pressed': String(s.status === k), onclick: () => (s.status === k ? null : saveSpot(s, { status: k })) }, lab)));
             detail.append(el('div', { class: 'hv-d-sec' }, el('span', { class: 'hv-d-lab' }, 'Stellplatz'), seg));
             if (m.settings.buffer) detail.append(el('label', { class: 'hv-check' }, (() => { const c = el('input', { type: 'checkbox' }); c.checked = !!s.noBuf; c.addEventListener('change', () => saveSpot(s, { noBuf: c.checked })); return c; })(), ' ohne Abstand zu den Nachbarn'));
-            if (s.vehId) detail.append(el('label', { class: 'hv-check hv-power' }, (() => { const c = el('input', { type: 'checkbox' }); c.checked = s.needsPower; c.addEventListener('change', async () => { c.disabled = true; if (!await act(() => api.put('/vehicles/' + s.vehId + '/planner', { needs_power: c.checked, planner_symbol: s.symbol })) && alive) paintDetail(); }); return c; })(), ' braucht Strom'));
+            if (s.vehId) detail.append(el('label', { class: 'hv-check hv-power' }, (() => { const c = el('input', { type: 'checkbox' }); c.checked = s.needsPower; c.addEventListener('change', async () => {
+                const want = c.checked;
+                c.disabled = true;
+                // The saved value goes into the plan at once: the reload after it may fail.
+                await act(async () => { const res = await api.put('/vehicles/' + s.vehId + '/planner', { needs_power: want, planner_symbol: s.symbol }); s.needsPower = want; return res; });
+                if (alive) paintDetail();
+            }); return c; })(), ' braucht Strom'));
             const more = el('div', { class: 'hv-acts hv-acts-quiet' });
             if (halls.length > 1) more.append(btn('In andere Halle', () => toOtherHall(s), 'btn-ghost'));
             more.append(btn('Aus dem Plan nehmen', () => removeSpot(s), 'btn-ghost hv-act-remove'));
@@ -723,31 +730,67 @@ export function mountHallView(page, ctx) {
     // ---------- neu anordnen ----------
     // A new arrangement of the vehicles already on the plan (rearrange in plan-core.js). It
     // goes out as one request, all or nothing, and so does taking it back. What the way back
-    // needs is kept until it is used or the hall page is closed for good (mem outlives a
-    // rebuild of the route): the server refuses it as soon as one of the vehicles was moved
-    // since, so an old one can do no harm.
+    // needs is kept until it is used or the page is closed for good (mem outlives a rebuild of
+    // the route): the server refuses it as soon as one of the vehicles was moved since, so an
+    // old one can do no harm.
     const count = (n) => n + (n === 1 ? ' Gefährt' : ' Gefährte');
     const names = (l) => l.slice(0, 6).map((s) => s.label).join(', ') + (l.length > 6 ? ' …' : '');
-    // Left while the request was under way, this view has handed its memory over: the next
-    // one reads the copy, or already uses it and is told.
-    const keepArranged = (v) => { mem.arranged = v; const cur = memo.get(hallId); if (cur && cur !== mem) { cur.arranged = v; if (cur.told) cur.told(); } };
+    // The arrangements of this hall, oldest first, one record each, from before the request
+    // goes out. A view left meanwhile and the next one share the list, and every outcome
+    // concerns its own record only: a late one cannot take away the way back of a newer
+    // arrangement. state: 'sent'; 'lost' (no answer: the server is asked, by op, whether it
+    // was carried out); 'done' (spots holds the way back).
+    const arrangements = mem.arrangements = mem.arrangements || [];
+    const newOp = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+    const lastArranged = () => { const r = arrangements.filter((x) => !x.absent).pop(); return r && r.state === 'done' ? r : null; };
+    const dropArranged = (rec) => { const i = arrangements.indexOf(rec); if (i >= 0) arrangements.splice(i, 1); };
+    // Carried out: only a way back that names each write it takes back, and no older one any more.
+    function settleArranged(rec, versions) {
+        const i = arrangements.indexOf(rec);
+        if (i < 0) return;
+        const whole = rec.undoable && rec.moved.every((x) => versions[x.id]);
+        arrangements.splice(0, whole ? i : i + 1);
+        if (whole) Object.assign(rec, { state: 'done', absent: false, spots: rec.moved.map((x) => ({ ...x, expect_version: versions[x.id] })) });
+    }
+    // Left while the request was under way: the view open by now is told.
+    const tellNext = () => { const cur = memo.get(hallId); if (cur && cur !== mem && cur.told) cur.told(); };
     mem.told = () => { if (alive) refresh({ quiet: true }); };
+    // What became of a request: { done, versions }, or null without an answer to that either.
+    const askBatch = async (op) => { try { return await api.get('/halls/' + hallId + '/spots/batches/' + op); } catch (err) { return null; } };
+    // Requests whose answer never came are settled with the next plan that loads.
+    let settling = false;
+    async function settleLost() {
+        const open = arrangements.filter((r) => r.state === 'lost' || r.undoLost);
+        if (settling || !open.length) return;
+        settling = true;
+        try {
+            for (const r of open) {
+                const res = await askBatch(r.undoLost ? r.undoOp : r.op);
+                if (!res) return;
+                if (r.undoLost) { r.undoLost = false; if (res.done) dropArranged(r); }
+                else if (res.done) settleArranged(r, res.versions || {});
+                // Not carried out so far. It may still arrive, so it is asked for again.
+                else r.absent = true;
+            }
+        } finally { settling = false; if (alive) paintList(); }
+    }
     const MAX_BATCH = 500; // the server takes no more entries in one request
-    // One request that changes many spots, then the truth from the server: also when no
-    // answer came, for then nobody knows whether it was carried out.
-    let refused = '';
+    // One request that changes many spots, then the truth from the server. Without an answer
+    // (a gateway's 502 to 504 is none either) the server is asked whether it was carried out.
+    // Returns { versions }, { refused: code } or { lost: true }.
     async function writeBatch(body) {
-        refused = '';
-        try { const res = await api.put('/halls/' + hallId + '/spots/geometry', body); await refresh({ quiet: true }); return res || {}; }
-        catch (err) {
-            const fresh = await refresh({ quiet: true });
-            if (!alive) return null;
-            const known = err && err.status;
-            refused = err && err.status === 409 ? (err.data && err.data.code) || 'conflict' : '';
-            const why = !known ? 'Keine Antwort vom Server. Ob die Änderung gespeichert ist, zeigt der Plan' : (conflictText(err) || (err.status === 409 ? 'Der Plan wurde inzwischen geändert' : err.message) || 'Das hat nicht geklappt') + '. Es wurde nichts geändert';
+        let err;
+        try { const res = await api.put('/halls/' + hallId + '/spots/geometry', body); return { versions: (res && res.versions) || {} }; }
+        catch (e) { err = e || {}; }
+        const lost = !err.status || [502, 503, 504].includes(err.status), was = lost ? await askBatch(body.op) : null;
+        if (was && was.done) return { versions: was.versions || {} };
+        const fresh = await refresh({ quiet: true });
+        if (alive) {
+            const why = !lost ? (conflictText(err) || (err.status === 409 ? 'Der Plan wurde inzwischen geändert' : err.message) || 'Das hat nicht geklappt') + '. Es wurde nichts geändert'
+                : was ? 'Keine Antwort vom Server. Die Änderung ist nicht gespeichert' : 'Keine Antwort vom Server. Ob die Änderung gespeichert ist, zeigt der Plan';
             toast(why + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
-            return null;
         }
+        return lost ? { lost: true } : { refused: err.status === 409 ? (err.data && err.data.code) || 'conflict' : 'error' };
     }
     async function rearrangeAll() {
         const PG = window.PG;
@@ -768,33 +811,40 @@ export function mountHallView(page, ctx) {
             if (!ok || !alive) return;
             const held = (s) => ({ expect_version: s.version || undefined, ...occupant(s) });
             const old = new Map(moved.map((x) => x.s).concat(removed).map((s) => [s.id, spotGeom(s)]));
-            const ans = await writeBatch({ hall_rev: rev,
+            const rec = { op: newOp(), undoOp: newOp(), state: 'sent', rev, undoable: res.undoable,
+                moved: moved.map(({ s }) => ({ id: s.id, geometry: old.get(s.id), ...occupant(s) })),
+                place: removed.map((s) => ({ vehicle_id: s.vehId, geometry: old.get(s.id), label: s.spotLabel || undefined, undo_of_spot: s.id })) };
+            arrangements.push(rec);
+            const out = await writeBatch({ op: rec.op, hall_rev: rev,
                 spots: moved.map(({ s, g }) => ({ id: s.id, geometry: spotGeom(s, g), ...held(s) })),
                 remove: removed.map((s) => ({ id: s.id, ...held(s) })) });
-            if (!ans) return;
-            const versions = ans.versions || {};
-            // Only a way back that names each write it takes back.
-            keepArranged(res.undoable && moved.every(({ s }) => versions[s.id]) ? { rev,
-                spots: moved.map(({ s }) => ({ id: s.id, geometry: old.get(s.id), expect_version: versions[s.id], ...occupant(s) })),
-                place: removed.map((s) => ({ vehicle_id: s.vehId, geometry: old.get(s.id), label: s.spotLabel || undefined })) } : null);
+            if (out.versions) settleArranged(rec, out.versions);
+            else if (out.lost) rec.state = 'lost';
+            else dropArranged(rec);
+            tellNext();
+            if (!out.versions || !alive) return;
+            await refresh({ quiet: true });
             if (!alive) return;
             const done = count(moved.length) + ' umgestellt' + (removed.length ? ' · ' + removed.length + ' unter „Nicht platziert“' : '');
             toast(done, 'success');
         } finally { busyAll = false; if (alive) paintList(); }
     }
     async function undoArrange() {
-        const u = mem.arranged;
+        const u = lastArranged();
         if (!u || busyAll || !alive) return;
         if (mode) { toast('Erst das Umsetzen abschließen oder abbrechen.', ''); return; }
         busyAll = true; paintList();
         try {
-            const ans = await writeBatch({ hall_rev: u.rev, spots: u.spots, place: u.place });
+            const out = await writeBatch({ op: u.undoOp, hall_rev: u.rev, spots: u.spots, place: u.place });
             // Carried out, or refused because a vehicle or the layout was changed since: there is
             // nothing left to take back. It stays when someone merely stands in the way, and
-            // without an answer: a second try cannot undo twice (the versions it names are gone
-            // by then).
-            if (ans || (refused && refused !== 'occupied')) keepArranged(null);
-            if (ans && alive) toast('Anordnung zurückgenommen', 'success');
+            // without an answer: a second try names the same op, so it cannot undo twice.
+            if (out.versions || (out.refused && !['occupied', 'error'].includes(out.refused))) dropArranged(u);
+            else if (out.lost) u.undoLost = true;
+            tellNext();
+            if (!out.versions || !alive) return;
+            await refresh({ quiet: true });
+            if (alive) toast('Anordnung zurückgenommen', 'success');
         } finally { busyAll = false; if (alive) paintList(); }
     }
 
@@ -1010,6 +1060,7 @@ export function mountHallView(page, ctx) {
 
     // ---------- start ----------
     apply(ctx.data, ctx.unplaced);
+    settleLost();
     const start = ctx.start || {};
     if (incoming && incoming.target === hallId && canAct) {
         const s = incoming.s;

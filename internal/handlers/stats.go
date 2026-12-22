@@ -1335,8 +1335,9 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := tx.Query(ctx,
 		`SELECT h.id, h.name, g.name, count(v.id) FILTER (WHERE v.archived = false),
+		        -- excl as stored: stripped inside, a null size would count as a missing one.
 		        jsonb_strip_nulls(jsonb_build_object('Wm', h.geometry->'Wm', 'Hm', h.geometry->'Hm',
-		                          'floor', h.geometry->'floor', 'excl', h.geometry->'excl')),
+		                          'floor', h.geometry->'floor')) || jsonb_build_object('excl', h.geometry->'excl'),
 		        jsonb_strip_nulls(jsonb_build_object('Wm', h.geometry->'Wm', 'Hm', h.geometry->'Hm',
 		                          'shape', h.geometry->'shape', 'floor', h.geometry->'floor'))
 		   FROM halls h
@@ -1384,7 +1385,11 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range resp.Halls {
 		ho := &resp.Halls[i]
-		ho.UsedM2 = math.Round(used[ho.HallID]*100) / 100
+		m2 := math.Round(used[ho.HallID]*100) / 100
+		if !finite(m2) {
+			continue // a stored size past any figure: no occupancy for this hall
+		}
+		ho.UsedM2 = m2
 		if park := net[ho.HallID]; park != nil {
 			m2 := round2(*park)
 			ho.ParkM2, ho.Pct = &m2, areaPct(used[ho.HallID], park)
