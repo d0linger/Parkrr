@@ -557,7 +557,9 @@ export function mountHallEditor(page, ctx) {
             else sel = null;
             redraw(); paintInsp();
         },
-        dragStart(ev, w) {
+        // The panel shows at once what the drag has picked up: its controls act on the selection.
+        dragStart(ev, w) { const was = sel, drag = this.pick(ev, w); if (sel !== was) paintInsp(); return drag; },
+        pick(ev, w) {
             if (!ready) return null;
             const t = ev.target, ds = (t && t.dataset) || {};
             const done = () => { guides = []; preview = null; commit(); };
@@ -679,7 +681,8 @@ export function mountHallEditor(page, ctx) {
     // With the pointer on its way to a control of the panel, the draw waits for the release too:
     // a button replaced between press and release gets no click. A select has its list open
     // then, so there it waits until the select is left; a choice made in it draws at once.
-    // It is the release of that pointer: another one may be on the plan.
+    // It is the release of that pointer: another one may be on the plan. A select that got no
+    // focus from it (a second finger) has no list open, so it does not wait either.
     let pressed = null;
     const onPress = (e) => {
         pressed = insp.contains(e.target) ? { on: e.target, id: e.pointerId } : null;
@@ -692,8 +695,10 @@ export function mountHallEditor(page, ctx) {
         if (now || !onTheWay) { keepFocus(insp, drawInsp); return; }
         const draw = () => setTimeout(() => { if (alive) paintInsp(); });
         if (!pressed) { draw(); return; }
-        const { on, id } = pressed, box = on.closest('select'), wait = new AbortController();
-        for (const t of box ? ['blur'] : ['pointerup', 'pointercancel']) (box || document).addEventListener(t, (e) => { if (box || e.pointerId === id) { wait.abort(); draw(); } }, { signal: wait.signal });
+        const { on, id } = pressed, box = on.closest('select'), wait = new AbortController(), opt = { signal: wait.signal };
+        const go = () => { wait.abort(); draw(); };
+        if (box) box.addEventListener('blur', go, opt);
+        for (const t of ['pointerup', 'pointercancel']) document.addEventListener(t, (e) => { if (e.pointerId === id && document.activeElement !== box) go(); }, opt);
     }
     function drawInsp() {
         insp.replaceChildren();

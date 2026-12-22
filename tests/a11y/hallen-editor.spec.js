@@ -1522,6 +1522,55 @@ test.describe('a drag held while something else happens', () => {
     expect(errors).toEqual([]);
   });
 
+  test('the panel shows what the drag has picked up, also while it is held', async ({ page }) => {
+    const w = world(), errors = errorsOf(page), number = page.locator('.he-insp .he-field', { hasText: 'Platznummer' }).locator('input');
+    w.hall.geometry.excl.push({ kind: 'stell', x: 10, y: 8, w: 3, h: 3.5, rot: 0, label: 'Stellplatz', zid: 'za2', name: 'A2' });
+    await open(page, w); await ready(page);
+    await page.locator('[data-zone="za1"]').first().click();
+    await expect(number).toHaveValue('A1');
+    await hold(page, [11.5, 9.5], [13, 7]);
+    await expect(number).toHaveValue('A2');
+    // Ein zweiter Finger auf einer Auswahlliste gibt ihr keinen Fokus; gezeichnet wird trotzdem.
+    await goOn(page, [11.5, 9.5]);
+    const width = page.locator('.he-insp .he-field', { hasText: 'Breite' }).locator('input');
+    await hold(page, [13, 11.5], [15, 11.5]);
+    await expect(width).toHaveValue('5');
+    for (const type of ['pointerdown', 'pointerup']) await page.locator('.he-insp select').dispatchEvent(type, { pointerId: 7, pointerType: 'touch' });
+    await expect(width).toHaveValue('3');
+    await goOn(page, [16, 11.5]);
+    await expect(width).toHaveValue('3');
+    await ready(page);
+    expect(errors).toEqual([]);
+  });
+
+  test('Escape puts back a floor corner, an opening and the building plan', async ({ page }) => {
+    const w = world(), errors = errorsOf(page);
+    await openForPlan(page, w);
+    await choosePlan(page, 40); await reading(page); await page.evaluate(() => window.readOn());
+    await expect(page.locator('.pl-ubox')).toBeVisible();
+    // Was gezogen wird, wo es angefasst wird und woran man seine Lage erkennt.
+    const back = async (grab, by, where) => {
+      const box = await grab.boundingBox(), x = box.x + box.width / 2, y = box.y + box.height / 2, before = await where();
+      await page.mouse.move(x, y); await page.mouse.down(); await page.mouse.move(x + by[0], y + by[1], { steps: 4 });
+      expect(await where()).not.toEqual(before);
+      await page.keyboard.press('Escape');
+      expect(await where()).toEqual(before);
+      await page.mouse.move(x + 2 * by[0], y + 2 * by[1], { steps: 3 }); await page.mouse.up();
+      expect(await where()).toEqual(before);
+    };
+    const attrs = (sel, names) => () => page.locator(sel).evaluateAll((l, ns) => l.map((n) => ns.map((k) => n.getAttribute(k))), names);
+    const plan = attrs('.pl-ubox', ['x', 'y', 'width', 'height']);
+    await back(page.locator('.pl-ubox'), [40, 20], plan);
+    await back(page.locator('[data-uh="se"]'), [-60, -30], plan);
+    await page.keyboard.press('b');
+    await back(page.locator('.pl-fv').nth(2), [-50, -40], attrs('.pl-fv', ['x', 'y']));
+    await rectHall(page);
+    await page.keyboard.press('v');
+    await expect(page.locator('.pl-open')).toHaveCount(1); // das Tor
+    await back(page.locator('.pl-open'), [90, 60], () => page.locator('.pl-open').evaluate((n) => n.innerHTML));
+    expect(errors).toEqual([]);
+  });
+
   // Aus Zeichenprogrammen gewohnt: Leertaste oder H (Ansicht) halten und mit der Maus schieben.
   test('a key kept down from before does not stop the drag', async ({ page }) => {
     const w = world();
