@@ -104,7 +104,7 @@ func TestNamedSpotBatchResult(t *testing.T) {
 	}
 }
 
-// Cancelling keeps nothing about the request, which the server has never seen, and is final
+// Canceling keeps nothing about the request, which the server has never seen, and is final
 // all the same: whatever was sent from an older plan is refused, however many cancellations
 // ago. A plan loaded since carries the new epoch.
 func TestCancelledSpotBatchStaysRefused(t *testing.T) {
