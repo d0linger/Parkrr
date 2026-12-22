@@ -306,8 +306,7 @@ export function mountHallView(page, ctx) {
             headActions.append(b);
         }
         headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-export', title: 'Hallenplan als Bild, PDF oder CAD-Datei speichern', onclick: () => openExport({ m, app, root, date: app.fmtDate(app.today()) }) }, 'Exportieren'));
-        if (canEdit) headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-icons', title: 'Eigene Draufsicht-Symbole für Gefährte verwalten', onclick: async () => { await app.iconsDialog(); if (alive) refresh({ quiet: true }); } }, 'Icons'));
-        headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-classic', title: 'Zur bisherigen Planer-Ansicht wechseln', onclick: () => app.openClassic(hallId) }, 'Bisherige Ansicht'));
+        if (canEdit) headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-icons', title: 'Eigene Draufsicht-Symbole für Gefährte verwalten', onclick: async () => { await app.iconsDialog(); if (alive) { loadSymbols(); refresh({ quiet: true }); } } }, 'Icons'));
     }
     function paintPanes() {
         const pane = root.dataset.pane;
@@ -511,7 +510,7 @@ export function mountHallView(page, ctx) {
         const acts = el('div', { class: 'hv-acts' });
         if (canAct) {
             acts.append(btn('Umsetzen', () => startMove(s), 'btn-primary hv-act-move'));
-            if (s.vehId) acts.append(btn('Übergabe', () => handover(s)));
+            if (s.vehId) acts.append(btn('Übergabe', (e) => handover(s, e.currentTarget)));
             if (s.vehId) acts.append(s.pauseId ? btn('Wieder da', () => comeBack(s)) : btn('Kurz weg', () => app.pauseSheet({ id: s.vehId, label: s.label, license_plate: s.plate })));
             if (s.vehId) acts.append(btn('Maße', () => dimForm(s)));
         }
@@ -523,18 +522,39 @@ export function mountHallView(page, ctx) {
             Object.entries(STATUS).forEach(([k, lab]) => seg.append(el('button', { type: 'button', class: 'hv-seg-btn' + (s.status === k ? ' on' : ''), 'aria-pressed': String(s.status === k), onclick: () => (s.status === k ? null : saveSpot(s, { status: k })) }, lab)));
             detail.append(el('div', { class: 'hv-d-sec' }, el('span', { class: 'hv-d-lab' }, 'Stellplatz'), seg));
             if (m.settings.buffer) detail.append(el('label', { class: 'hv-check' }, (() => { const c = el('input', { type: 'checkbox' }); c.checked = !!s.noBuf; c.addEventListener('change', () => saveSpot(s, { noBuf: c.checked })); return c; })(), ' ohne Abstand zu den Nachbarn'));
-            if (s.vehId) detail.append(el('label', { class: 'hv-check hv-power' }, (() => { const c = el('input', { type: 'checkbox' }); c.checked = s.needsPower; c.addEventListener('change', async () => {
-                const want = c.checked;
-                lendFocus(detail); c.disabled = true;
-                // The saved value goes into the plan at once: the reload after it may fail.
-                await act(async () => { const res = await api.put('/vehicles/' + s.vehId + '/planner', { needs_power: want, partial: true }); s.needsPower = want; return res; });
-                if (alive) paint();
-            }); return c; })(), ' braucht Strom'));
+            if (s.vehId) {
+                const power = el('input', { type: 'checkbox' }), symbol = symbolSelect(s);
+                power.checked = s.needsPower;
+                const save = (change, shown) => { lendFocus(detail); power.disabled = symbol.disabled = true; saveAttrs(s, change, shown); };
+                power.addEventListener('change', () => save({ needs_power: power.checked }, { needsPower: power.checked }));
+                symbol.addEventListener('change', () => save({ planner_symbol: symbol.value || null }, { symbol: symbol.value || null }));
+                detail.append(el('label', { class: 'hv-check hv-power' }, power, ' braucht Strom'), el('label', { class: 'hv-check hv-symbol' }, 'Symbol', symbol));
+            }
             const more = el('div', { class: 'hv-acts hv-acts-quiet' });
             if (halls.length > 1) more.append(btn('In andere Halle', () => toOtherHall(s), 'btn-ghost'));
             more.append(btn('Aus dem Plan nehmen', () => removeSpot(s), 'btn-ghost hv-act-remove'));
             detail.append(more);
         }
+    }
+    // The symbols to choose from, the same list as in the vehicle form.
+    let symbols = [{ value: '', label: 'Automatisch (aus Typ)' }];
+    function loadSymbols() {
+        return app.symbolOptions().then((list) => { symbols = list; if (alive && detail.querySelector('.hv-symbol')) paintDetail(); });
+    }
+    function symbolSelect(s) {
+        const own = s.symbol || '', all = symbols.some((o) => o.value === own) ? symbols : symbols.concat({ value: own, label: own.startsWith('custom:') ? 'Eigenes Symbol' : own });
+        return el('select', {}, ...all.map((o) => { const n = el('option', { value: o.value }, o.label); n.selected = o.value === own; return n; }));
+    }
+    // Need for power or symbol. Only what was changed goes out: the server keeps the other as
+    // it stands, whoever set it last.
+    async function saveAttrs(s, change, shown) {
+        await act(async () => {
+            const res = await api.put('/vehicles/' + s.vehId + '/planner', { ...change, partial: true });
+            // The saved value goes into the plan at once: the reload after it may fail.
+            for (const x of m.spots) if (x.vehId === s.vehId) Object.assign(x, shown);
+            return res;
+        });
+        if (alive) { R.redrawVehicles(); paint(); }
     }
     function paintGroupDetail() {
         const items = group.map(vehOf);
@@ -627,13 +647,30 @@ export function mountHallView(page, ctx) {
     }
     const pick = (sg) => ({ x: sg.x, y: sg.y, rot: sg.rot });
     function leave() { mode = null; root.classList.remove('in-mode'); banner.hidden = true; pointer.cancelDrag(); paintDetail(); paintPlanState(); }
-    function startPlace(v, place = null) {
+    // from: the position the user already chose for it; the new footprint keeps its centre.
+    function startPlace(v, place = null, from = null) {
         const f = footOf(v), c0 = cam.toWorld(cam.vw / 2, cam.vh / 2);
         let cand = { x: r2(c0.x - f.w / 2), y: r2(c0.y - f.h / 2), w: f.w, h: f.h, rot: 0 };
         let keep = false;
         if (place) { const z = fitInZone(place.zone, f.w, f.h); cand = { ...cand, x: z.x, y: z.y, rot: z.rot }; keep = true; }
+        if (from) { const c = centre(from); cand = { ...cand, x: r2(c.x - f.w / 2), y: r2(c.y - f.h / 2), rot: from.rot }; keep = true; }
         dropGroup(); sel = null; placeHi = null;
-        enter({ type: 'place', title: v.label + ' einstellen', veh: v, cand, keep, selfId: null, needsPower: !!v.needs_power, urgency: urgencyOf(v.end_date), okLabel: 'Hier einstellen' });
+        enter({ type: 'place', title: v.label + ' einstellen', veh: v, numbered: place, touched: !!from, cand, keep, selfId: null, needsPower: !!v.needs_power, urgency: urgencyOf(v.end_date), okLabel: 'Hier einstellen' });
+    }
+    // Its size decides where a vehicle fits, so it can be entered before it is placed: the
+    // suggestions are then worked out for the new size.
+    async function sizeFirst() {
+        const at = mode, v = at.veh;
+        const dims = await dimForm({ vehId: v.id, label: v.label, L: v.length_m, W: v.width_m, H: v.height_m, t: v.weight_t });
+        if (!dims || !alive || mode !== at) return;
+        const again = (x) => startPlace(x, at.numbered, mode.touched ? mode.cand : null);
+        // The saved size counts from here on, not only after the reload (which may take long or
+        // fail): whatever is confirmed meanwhile stands with it.
+        again({ ...v, ...dims });
+        const placing = mode;
+        // For a size left empty the list, once loaded again, names the default of the category.
+        const now = await latest && alive && mode === placing && unplaced.find((x) => x.id === v.id);
+        if (now && (now.length_m !== placing.veh.length_m || now.width_m !== placing.veh.width_m)) again(now);
     }
     // 0 = stays long, 1 = is collected soon: early pick-ups go near the gate.
     function urgencyOf(end) { const d = dueDays(end ? String(end).slice(0, 10) : null); return d == null || !Number.isFinite(d) ? 0 : Math.max(0, Math.min(1, 1 - (d - 30) / 150)); }
@@ -726,13 +763,14 @@ export function mountHallView(page, ctx) {
             el('span', { class: 'hv-sugg-no' }, String(i + 1)), el('span', { class: 'hv-sugg-txt' }, sg.prev ? sg.prev : sg.place ? 'Platz ' + sg.place : ((sg.reasons || []).filter((r) => r !== 'Strom').join(' · ') || 'Freie Fläche')), sg.power ? el('span', { class: 'hv-chip hv-chip-ok' }, 'Strom') : null)));
         else sugg.append(el('p', { class: 'hv-note' }, mode.cx && mode.cx.on ? 'Kein freier Vorschlag mit Weg zur Fahrstraße für diese Größe. Stelle auf dem Plan antippen.' : 'Kein freier Vorschlag für diese Größe. Stelle auf dem Plan antippen.'));
         detail.append(
-            el('div', { class: 'hv-d-head' }, el('div', { class: 'hv-d-title' }, el('h3', {}, mode.title), el('p', {}, fmtM(mode.cand.w) + ' × ' + fmtM(mode.cand.h) + ' m' + (mode.from ? ' · aus ' + mode.from : '')))),
+            el('div', { class: 'hv-d-head' }, el('div', { class: 'hv-d-title' }, el('h3', {}, mode.title), el('p', {}, fmtM(mode.cand.w) + ' × ' + fmtM(mode.cand.h) + ' m' + (mode.veh && !(mode.veh.length_m && mode.veh.width_m) ? ' · Maße offen' : '') + (mode.from ? ' · aus ' + mode.from : '')))),
             el('p', { class: 'hv-mode-why' }),
             el('span', { class: 'hv-d-lab' }, 'Vorschläge'), sugg,
             el('p', { class: 'hv-note hv-mode-hint' }, 'Oder die Stelle auf dem Plan antippen und das Gefährt dorthin ziehen. Es rastet an Wänden und Nachbarn ein; der runde Griff dreht es, auch schräg.'),
             el('div', { class: 'hv-acts' },
                 btn(mode.okLabel, confirmMode, 'btn-primary hv-mode-ok'),
                 btn('Drehen', () => setCand({ ...mode.cand, rot: ((mode.cand.rot || 0) + 90) % 360 }), 'hv-mode-rot'),
+                mode.veh ? btn('Maße', sizeFirst, 'hv-mode-size') : null,
                 btn('Abbrechen', cancelMode, 'btn-ghost hv-mode-cancel')));
         if (mode.type === 'group') {
             detail.querySelectorAll('.hv-sugg,.hv-mode-rot').forEach((n) => n.remove());
@@ -1197,9 +1235,18 @@ export function mountHallView(page, ctx) {
         else if (s.vehId) app.toastAction(s.label + ' aus dem Plan genommen', 'Rückgängig', () => act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: s.vehId, geometry: geom, hall_rev: rev, ...undoOf(s) })), 7000);
         else toast('Stellplatz entfernt', 'success');
     }
-    async function handover(s) { await app.handoverForm(s.vehId, { person_id: s.personId }, { rerender: false }); refresh({ quiet: true }); }
+    // The form loads first: it opens only while the same vehicle is still selected.
+    async function handover(s, button) {
+        if (button.getAttribute('aria-busy') === 'true') return;
+        button.setAttribute('aria-busy', 'true');
+        try { await app.handoverForm(s.vehId, { person_id: s.personId }, { rerender: false, still: () => alive && sel === s.id }); }
+        finally { button.removeAttribute('aria-busy'); }
+        refresh({ quiet: true });
+    }
     const comeBack = (s) => act(() => api.post('/vehicle-pauses/' + s.pauseId + '/return', {}), s.label + ' ist wieder da');
+    // Resolves with the sizes saved, or null if the form was closed without.
     async function dimForm(s) {
+        let saved = null;
         const vf = [['length_m', 'Länge (m)', s.L], ['width_m', 'Breite (m)', s.W], ['height_m', 'Höhe (m)', s.H], ['weight_t', 'Gewicht (t)', s.t]];
         // The stand the form was opened on, which the write names: the spot's version and the
         // layout the new footprint is worked out against. Not m.rev at save time: a reload in
@@ -1235,11 +1282,12 @@ export function mountHallView(page, ctx) {
                     if (!fit.ok) throw new Error('Die neue Größe passt hier nicht (' + fit.text + '). Nichts gespeichert – bitte ' + s.label + ' zuerst an eine Stelle mit genug Platz umsetzen.');
                     Object.assign(req, { spot_geometry: g, hall_rev: rev });
                 }
-                try { await api.put('/vehicles/' + s.vehId + '/dimensions', req); }
+                try { await api.put('/vehicles/' + s.vehId + '/dimensions', req); saved = body; }
                 catch (err) { throw new Error(await reason(err)); }
             },
         });
-        refresh({ quiet: true });
+        if (alive) refresh({ quiet: true });
+        return saved;
     }
     async function toOtherHall(s) {
         const others = halls.filter((h) => h.id !== hallId);
@@ -1251,7 +1299,7 @@ export function mountHallView(page, ctx) {
         });
         if (!target) return;
         incoming = { by: app.userId, spotId: s.id, from: m.name, target, s: { ...s } };
-        app.navigate('hall/' + target + '?ansicht=neu');
+        app.navigate('hall/' + target);
     }
     async function hallSettings() {
         // The revision the form's values come from. The plan may be reloaded while the form is
@@ -1299,8 +1347,6 @@ export function mountHallView(page, ctx) {
         if (mh) {
             const name = new URLSearchParams(mh[2] || '').get('platz');
             if (Number(mh[1]) === hallId && name && showPlace(name, true)) return true;
-            // A place link opens in this view for this one navigation; the route does not store
-            // that as the browser's choice of view.
             app.navigate('hall/' + mh[1] + (name ? '?platz=' + encodeURIComponent(name) : ''));
             return true;
         }
@@ -1379,6 +1425,7 @@ export function mountHallView(page, ctx) {
     // ---------- start ----------
     apply(ctx.data, ctx.unplaced);
     settle();
+    if (canAct) loadSymbols();
     const start = ctx.start || {};
     if (incoming && incoming.by === app.userId && incoming.target === hallId && canAct) {
         const s = incoming.s;

@@ -76,8 +76,8 @@ cancellations that name the cancelled number, never silent edits.
 
 - A to-scale floor plan per hall, structured as garages → halls → spots. Draw walls, mark exclusion zones, and import a **DXF or image** as a calibrated underlay.
 - Place and rotate each vehicle by drag or tap, with live fit checks: footprint inside the hall, height ≤ door, weight ≤ floor load. Invalid positions are never saved.
-- **Suggest a spot** ranks three valid spots by power supply, pickup date and dense packing, starting with last season's spot. **Auto-arrange** packs the hall and checks that every vehicle can still drive out.
-- Area utilisation (used m² of usable area), a measuring tool, wall templates, spot occupancy history, and export as PNG, PDF, SVG or DXF.
+- **Suggest a spot** ranks up to four valid spots by power supply, pickup date and dense packing, starting with last season's spot. **Auto-arrange** packs the hall and checks that every vehicle can still drive out.
+- Area utilisation (used m² of usable area), a measuring tool, spot occupancy history, and export as PNG, PDF, SVG or DXF.
 - Default dimensions per tariff, so an unmeasured vehicle still gets a sensible first fit check.
 
 **Billing and payments**

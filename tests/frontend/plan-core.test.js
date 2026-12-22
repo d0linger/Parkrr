@@ -114,7 +114,7 @@ test('plan: a spot keeps its version exactly as the server sent it', async () =>
   assert.equal(m.rev, 4);
 });
 
-test('layout: wall blocks typed by the previous planner keep their type', async () => {
+test('layout: wall blocks typed in older layouts keep their type', async () => {
   const { parseLayout, layoutOut, checkPlacement } = await core();
   const g = geometry({ buffer: false, bufferM: 1, extra: 'x' });
   g.excl.push({ kind: 'wall_fire', x: 10, y: 0, w: 5, h: 0.3, rot: 0, label: 'Brandwand', mat: 'stahlbeton', note: 'F90' });
@@ -348,7 +348,7 @@ test('walls: one drawn wall that is a partition along one part and an outer wall
   assert.ok(Math.min(upper.ax, upper.bx) >= 10 - 1e-9, 'upper body x ' + upper.ax);
   // Ein Fahrzeug links, bündig an der Wand neben dem Außenstück, passt.
   assert.deepEqual(checkPlacement(m, { id: 'n', x: 5, y: 11, w: 5, h: 2.5, rot: 0 }, null, walls), { ok: true });
-  // Das Trennstück läuft in der Flucht des Außenstücks weiter (wie im bisherigen Planer).
+  // Das Trennstück läuft in der Flucht des Außenstücks weiter.
   const lower = parts.find((w) => w.t0 === 0);
   assert.ok(Math.abs(lower.ax - upper.ax) < 1e-9);
 });

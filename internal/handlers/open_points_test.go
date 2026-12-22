@@ -117,44 +117,6 @@ func TestOccupancyGivesWhatTheAreaNeeds(t *testing.T) {
 	same("odd sizes", got[huge].Geometry, `{"Wm":1e200,"Hm":null}`)
 }
 
-// PUT /api/halls/{id}/park-area schreibt nur geometry.park und prüft den Wert.
-func TestSetHallParkArea(t *testing.T) {
-	h := testHandler(t)
-	ctx := context.Background()
-	garage, _ := testGarage(t, h)
-	open := testHall(t, h, garage, "Parkfläche", `{"floor":[[0,0],[6,0],[6,6],[0,6]]}`)
-	set := func(id int64, body string) *httptest.ResponseRecorder {
-		return callJSONRaw(h, h.SetHallParkArea, http.MethodPut, "/api/halls/x/park-area", strconv.FormatInt(id, 10), body)
-	}
-	if w := set(open, `{"park_m2":20}`); w.Code != http.StatusOK {
-		t.Fatalf("park-area: %d %s", w.Code, w.Body.String())
-	}
-	var floorLen int
-	if err := h.Pool.QueryRow(ctx, `SELECT jsonb_array_length(geometry->'floor') FROM halls WHERE id = $1`, open).Scan(&floorLen); err != nil || floorLen != 4 {
-		t.Fatalf("der übrige Grundriss bleibt: %d %v", floorLen, err)
-	}
-	var audits int
-	_ = h.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE entity = 'hall' AND entity_id = $1 AND summary LIKE 'Parkfläche aus dem Planer%'`, open).Scan(&audits)
-	if audits != 1 {
-		t.Fatalf("Protokoll: %d Einträge, want 1", audits)
-	}
-	if w := set(open, `{"park_m2":20.001}`); w.Code != http.StatusOK {
-		t.Fatalf("gleicher Wert: %d", w.Code)
-	}
-	_ = h.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE entity = 'hall' AND entity_id = $1 AND summary LIKE 'Parkfläche aus dem Planer%'`, open).Scan(&audits)
-	if audits != 1 {
-		t.Fatalf("unveränderte Fläche schreibt kein zweites Protokoll: %d", audits)
-	}
-	for body, want := range map[string]int{`{"park_m2":-1}`: 400, `{}`: 400, `{"park_m2":"x"}`: 400, `{"park_m2":2000000}`: 400} {
-		if w := set(open, body); w.Code != want {
-			t.Errorf("%s: %d, want %d", body, w.Code, want)
-		}
-	}
-	if w := set(open+1000000, `{"park_m2":10}`); w.Code != http.StatusNotFound {
-		t.Errorf("unbekannte Halle: %d", w.Code)
-	}
-}
-
 // O3: Die Kopie aus „Erneut einstellen“ kennt ihren Vorgänger; die Ablageleiste nennt
 // dessen letzten Platz, solange es ihn gibt.
 func TestPaletteNamesPreviousSeasonSpot(t *testing.T) {

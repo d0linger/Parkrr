@@ -1,108 +1,11 @@
-// AR2 — unit tests for the planner's pure geometry (web/static/js/geometry.js),
-// the module the SPA uses for per-room m². Run: `node --test tests/geometry/`.
-// These pin the exact behaviour of the area/face fixes: areas are derived from
-// topology + Bezug (no fragile raster probe), so they're exact AND invariant to
-// collinear helper points on a straight wall.
+// Unit tests for the pure geometry of the hall plan (web/static/js/geometry.js): DXF reading,
+// packing, the way out and suggestions. Run: `node --test tests/geometry/`.
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
 const PG = require('../../web/static/js/geometry.js');
 
-const T = 0.24;
 const near = (a, b, eps = 1e-3) => Math.abs(a - b) <= eps;
-const areas = (rooms) => rooms.map((r) => r.area);
-
-const rect5 = { N: [{ x: 0, y: 0 }, { x: 5, y: 0 }, { x: 5, y: 5 }, { x: 0, y: 5 }], E: [{ a: 0, b: 1, thick: T }, { a: 1, b: 2, thick: T }, { a: 2, b: 3, thick: T }, { a: 3, b: 0, thick: T }] };
-
-test('5x5 single room — area per Bezug', () => {
-    const inner = PG.roomAreas(rect5.N, rect5.E, 'inner');
-    const axis = PG.roomAreas(rect5.N, rect5.E, 'axis');
-    const outer = PG.roomAreas(rect5.N, rect5.E, 'outer');
-    assert.equal(inner.length, 1); assert.equal(axis.length, 1); assert.equal(outer.length, 1);
-    assert.ok(near(inner[0].area, 25.0), 'inner ' + inner[0].area);          // drawn = inner face
-    assert.ok(near(axis[0].area, 4.76 * 4.76), 'axis ' + axis[0].area);      // 22.6576
-    assert.ok(near(outer[0].area, 4.52 * 4.52), 'outer ' + outer[0].area);   // 20.4304
-});
-
-test('exact + STABLE: a collinear helper point on a straight wall does not change the area', () => {
-    const t = 0.30;
-    const clean = { N: [{ x: 0, y: 0 }, { x: 36.1, y: 0 }, { x: 36.1, y: 12.8 }, { x: 0, y: 12.8 }], E: [{ a: 0, b: 1 }, { a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 0 }].map((e) => ({ ...e, thick: t })) };
-    const split = { N: [{ x: 0, y: 0 }, { x: 18.05, y: 0 }, { x: 36.1, y: 0 }, { x: 36.1, y: 12.8 }, { x: 0, y: 12.8 }], E: [{ a: 0, b: 1 }, { a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 4, b: 0 }].map((e) => ({ ...e, thick: t })) };
-    const a1 = PG.roomAreas(clean.N, clean.E, 'inner')[0].area;
-    const a2 = PG.roomAreas(split.N, split.E, 'inner')[0].area;
-    assert.ok(near(a1, 36.1 * 12.8), 'clean inner = 462.08, got ' + a1);
-    assert.ok(near(a1, a2, 1e-6), 'collinear point changed the area: ' + a1 + ' vs ' + a2);
-});
-
-test('multi-room — 8x6 split by a shared interior wall = two equal rooms (½-thick each side)', () => {
-    const N = [{ x: 0, y: 0 }, { x: 4, y: 0 }, { x: 8, y: 0 }, { x: 8, y: 6 }, { x: 4, y: 6 }, { x: 0, y: 6 }];
-    const E = [{ a: 0, b: 1 }, { a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 4, b: 5 }, { a: 5, b: 0 }, { a: 1, b: 4 }].map((e) => ({ ...e, thick: T }));
-    const rooms = PG.roomAreas(N, E, 'axis');
-    assert.equal(rooms.length, 2);
-    rooms.forEach((r) => assert.ok(near(r.area, 3.76 * 5.76, 5e-3), 'room ' + r.area)); // 21.6576
-});
-
-test('robustness — bow-tie / self-intersecting ring yields no room', () => {
-    const N = [{ x: 0, y: 0 }, { x: 5, y: 5 }, { x: 5, y: 0 }, { x: 0, y: 5 }];
-    const E = [{ a: 0, b: 1 }, { a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 0 }].map((e) => ({ ...e, thick: T }));
-    assert.equal(PG.roomAreas(N, E, 'inner').length, 0);
-});
-
-test('robustness — a dangling stub + T-junctions does not throw and finds the room', () => {
-    const N = [{ x: 0, y: 0 }, { x: 6, y: 0 }, { x: 6, y: 4 }, { x: 3, y: 4 }, { x: 3, y: 7 }, { x: 0, y: 7 }, { x: 3, y: 2 }];
-    const E = [{ a: 0, b: 1 }, { a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 4, b: 5 }, { a: 5, b: 0 }, { a: 3, b: 6 }].map((e) => ({ ...e, thick: T }));
-    const rooms = PG.roomAreas(N, E, 'axis');
-    assert.ok(rooms.length >= 1);
-    rooms.forEach((r) => { assert.ok(Number.isFinite(r.area) && r.area > 0); assert.ok(Number.isFinite(r.cx) && Number.isFinite(r.cy)); });
-});
-
-test('collinear partition continuing a perimeter wall keeps the room flush (idea ②)', () => {
-    // A 10x5 room with a 4x3 room appended below its LEFT half. The shared wall (x0..4 at y=5) is a
-    // partition that CONTINUES the perimeter bottom wall (x4..10 at y=5) on the same line, so it must
-    // inherit that perimeter's inset and NOT eat into the big room — otherwise the big room reads
-    // 50 - 0.12*4 = 49.52 instead of the correct flush 50.
-    const N = [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 5 }, { x: 4, y: 5 }, { x: 0, y: 5 }, { x: 0, y: 8 }, { x: 4, y: 8 }];
-    const E = [{ a: 0, b: 1 }, { a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 4, b: 0 }, { a: 4, b: 5 }, { a: 5, b: 6 }, { a: 6, b: 3 }].map((e) => ({ ...e, thick: T }));
-    const rooms = PG.roomAreas(N, E, 'inner').sort((a, b) => b.area - a.area);
-    assert.equal(rooms.length, 2);
-    assert.ok(near(rooms[0].area, 50.0), 'big room stays flush (got ' + rooms[0].area.toFixed(2) + '), not reduced by the collinear partition');
-});
-
-test('collinear inheritance propagates along a long, reversed chain of >6 partitions', () => {
-    // Big room (16x3) above a below-room (14x3). The shared bottom wall = a perimeter piece (x14..16,
-    // exterior below) + a chain of 7 collinear partition pieces (x0..14). The chain is LISTED far→near,
-    // so propagation needs one pass per hop (7 passes) — a fixed 6-pass cap would leave the far piece
-    // centred and shrink the big room. The big-room area must not depend on how many pieces the wall is
-    // cut into, in every Bezug — compare against the same layout with a single partition piece.
-    const Ns = [{ x: 0, y: 0 }, { x: 16, y: 0 }, { x: 16, y: 3 }, { x: 14, y: 3 }, { x: 0, y: 3 }, { x: 0, y: 6 }, { x: 14, y: 6 }];
-    const Es = [{ a: 0, b: 1 }, { a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 4, b: 0 }, { a: 4, b: 5 }, { a: 5, b: 6 }, { a: 6, b: 3 }].map((e) => ({ ...e, thick: T }));
-    const Nl = [{ x: 0, y: 0 }, { x: 16, y: 0 }, { x: 16, y: 3 }, { x: 14, y: 3 }, { x: 12, y: 3 }, { x: 10, y: 3 }, { x: 8, y: 3 }, { x: 6, y: 3 }, { x: 4, y: 3 }, { x: 2, y: 3 }, { x: 0, y: 3 }, { x: 0, y: 6 }, { x: 14, y: 6 }];
-    const El = [{ a: 0, b: 1 }, { a: 1, b: 2 }, { a: 2, b: 3 }, // top, right, perimeter (x14..16)
-        { a: 9, b: 10 }, { a: 8, b: 9 }, { a: 7, b: 8 }, { a: 6, b: 7 }, { a: 5, b: 6 }, { a: 4, b: 5 }, { a: 3, b: 4 }, // 7 partitions, far→near
-        { a: 10, b: 0 }, { a: 10, b: 11 }, { a: 11, b: 12 }, { a: 12, b: 3 }].map((e) => ({ ...e, thick: T }));
-    const bigArea = (N, E, bez) => PG.roomAreas(N, E, bez).sort((a, b) => b.area - a.area)[0].area;
-    for (const bez of ['inner', 'axis', 'outer']) {
-        const s = bigArea(Ns, Es, bez), l = bigArea(Nl, El, bez);
-        assert.ok(near(l, s, 1e-2), bez + ': long-chain big room (' + l.toFixed(3) + ') must match the single-piece layout (' + s.toFixed(3) + ')');
-    }
-    assert.ok(near(bigArea(Nl, El, 'inner'), 48.0), 'inner: big room stays fully flush (48) across the long chain');
-});
-
-test('insetRing — concave (reflex) corner does not spike out of bounds', () => {
-    const L = [{ x: 0, y: 0 }, { x: 6, y: 0 }, { x: 6, y: 3 }, { x: 3, y: 3 }, { x: 3, y: 6 }, { x: 0, y: 6 }];
-    const ring = PG.insetRing(L, L.map(() => 0.12));
-    assert.ok(ring.every((p) => Math.abs(p.x) <= 8 && Math.abs(p.y) <= 8), 'no runaway vertex');
-});
-
-test('pointInPoly + ringAreaS basics', () => {
-    assert.equal(PG.pointInPoly(2.5, 2.5, rect5.N), true);
-    assert.equal(PG.pointInPoly(-1, 2.5, rect5.N), false);
-    assert.ok(near(Math.abs(PG.ringAreaS(rect5.N)), 25.0));
-});
-
-// FE3 — minimal ASCII-DXF reader: LINE, LWPOLYLINE (open/closed), legacy
-// POLYLINE/VERTEX and CIRCLE become polylines; bbox spans every point; unknown
-// entities (TEXT/INSERT) are ignored.
 const dxf = (body) => '0\nSECTION\n2\nENTITIES\n' + body + '0\nENDSEC\n0\nEOF\n';
 
 test('parseDXF — LINE entity → one 2-point segment + bbox', () => {

@@ -1,9 +1,7 @@
 const { test, expect } = require('@playwright/test');
-const { mockUI, origin, classicHallView } = require('./helpers/ui-fixture');
+const { mockUI, origin } = require('./helpers/ui-fixture');
 const { overrides } = require('./helpers/overhaul-fixture');
 
-// Diese Datei prüft den bisherigen Planer; Standard ist inzwischen die neue Hallenansicht.
-test.beforeEach(async ({ page }) => { await classicHallView(page); });
 
 test.use({ serviceWorkers: 'block', locale: 'de-DE', timezoneId: 'Europe/Vienna', reducedMotion: 'reduce' });
 
@@ -79,20 +77,13 @@ for (const outcome of ['success', 'failure', 'cancel']) {
 }
 
 for (const role of ['hallendienst', 'editor']) {
-  test(`planner tools respect ${role} permissions`, async ({ page }) => {
+  test(`hall tools respect ${role} permissions`, async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 1000 });
     await mockUI(page, { role, overrides });
     await open(page, 'hall/1');
-    const icons = page.getByRole('button', { name: 'Eigene Planer-Icons verwalten', exact: true });
-    const templates = page.getByRole('button', { name: 'Wand-Layouts speichern & wiederverwenden', exact: true });
-    if (role === 'hallendienst') {
-      await expect(icons).toHaveCount(0);
-      await expect(templates).toHaveCount(0);
-      await expect(page.locator('.gp-vpick').first()).toBeVisible();
-    } else {
-      await expect(icons).toBeVisible();
-      await expect(templates).toBeVisible();
-    }
+    await expect(page.locator('.hv')).toBeVisible();
+    for (const tool of ['.hv-icons', '.hv-edit']) await expect(page.locator(tool)).toHaveCount(role === 'editor' ? 1 : 0);
+    await expect(page.locator('.hv-tab', { hasText: 'Nicht platziert' })).toBeVisible();
   });
 }
 
@@ -117,11 +108,9 @@ for (const [endDate, expected] of [['2026-11-01', 1], ['2026-11-01T00:00:00Z', 1
     const palette = overrides['/vehicles/unassigned'].map((v, i) => i === 0 ? { ...v, end_date: endDate } : v);
     await mockUI(page, { role: 'editor', overrides: { ...overrides, '/vehicles/unassigned': palette } });
     await open(page, 'hall/1');
-    const pick = page.locator('.gp-vehc', { hasText: palette[0].label }).locator('.gp-vpick');
-    await pick.press('Enter');
-    await expect(pick).toHaveAttribute('aria-pressed', 'true');
-    // Die Vorschläge kommen mit dem bereiten Gefährt, ohne Tipp auf „Platz vorschlagen“.
+    await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+    await page.locator('.hv-row', { hasText: palette[0].label }).click();
     await expect.poll(() => page.evaluate(() => window.__urgencies)).toEqual([expected]);
-    await expect(page.locator('.gp-suggest').first()).toBeVisible();
+    await expect(page.locator('.hv-sugg-btn').first()).toBeVisible();
   });
 }

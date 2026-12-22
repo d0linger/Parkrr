@@ -1,5 +1,5 @@
 const { test: base, expect } = require('@playwright/test');
-const { mockUI, origin, classicHallView } = require('./helpers/ui-fixture');
+const { mockUI, origin } = require('./helpers/ui-fixture');
 const { overrides } = require('./helpers/overhaul-fixture');
 
 // Arbeit am Gefährt und unterwegs: Vorschläge ohne Extratipp, Löschen mit Vorschau,
@@ -14,8 +14,6 @@ const test = base.extend({
 });
 test.use({ serviceWorkers: 'block', locale: 'de-DE', timezoneId: 'Europe/Vienna', reducedMotion: 'reduce' });
 test.beforeEach(async ({ page }) => {
-  // Diese Datei prüft den bisherigen Planer; Standard ist inzwischen die neue Hallenansicht.
-  await classicHallView(page);
   await page.clock.setFixedTime(new Date('2026-12-17T10:00:00Z'));
 });
 async function open(page, route) {
@@ -24,20 +22,6 @@ async function open(page, route) {
 }
 const json = (body, status = 200) => route => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 const bodyOf = route => JSON.parse(route.request().postData() || '{}');
-
-test('Planer: die Vorschläge stehen mit dem bereiten Gefährt da, ein Tipp legt es ab', async ({ page }) => {
-  const unassigned = overrides['/vehicles/unassigned'];
-  let posted = null;
-  await mockUI(page, { role: 'admin', overrides: { ...overrides,
-    '/halls/1/placements': route => { posted = bodyOf(route); return json({ id: 50, label: 'Demo #2', version: 'v50' }, 201)(route); } } });
-  await open(page, 'hall/1');
-  await page.locator('.gp-vehc', { hasText: unassigned[0].label }).locator('.gp-vpick').click();
-  // Kein Tipp auf „Platz vorschlagen“ dazwischen.
-  await expect(page.locator('.gp-suggest')).toHaveCount(3);
-  await page.getByRole('button', { name: /^Vorschlag 1 übernehmen/ }).click();
-  await expect.poll(() => posted).not.toBeNull();
-  await expect(page.locator('.gp-suggest')).toHaveCount(0);
-});
 
 test('Gefährt löschen: die Rückfrage nennt Kennzeichen und Person', async ({ page }) => {
   const fleet = overrides['/vehicles'];
@@ -319,7 +303,7 @@ test('Übergabeprotokoll speichert für die Person, für die es geöffnet wurde'
   await expect.poll(() => returned).toEqual({ loan_id: 71 });
 });
 
-test('Planer: ein Übergabeprotokoll geht nicht mehr auf, wenn die Auswahl gewechselt hat', async ({ page }) => {
+test('Hallenansicht: ein Übergabeprotokoll geht nicht mehr auf, wenn die Auswahl gewechselt hat', async ({ page }) => {
   let release;
   const held = new Promise(resolve => { release = resolve; });
   let asked = 0, vehicleId = 0;
@@ -333,22 +317,12 @@ test('Planer: ein Übergabeprotokoll geht nicht mehr auf, wenn die Auswahl gewec
     return route.fallback();
   });
   await open(page, 'hall/1');
-  const blocks = page.locator('.gp-block');
-  await blocks.nth(0).click();
-  // Der Knopf ist beschäftigt, solange das Öffnen läuft. Den Knopf selbst festhalten:
-  // mit dem Aufheben der Auswahl verschwindet er aus der Seite, sein Zustand bleibt lesbar.
-  // Der Planer zeichnet nach der Auswahl noch einmal; ein Knopf von davor ist dann nicht
-  // mehr in der Seite. Ein Klick auf so einen Knopf scheitert, ohne etwas auszulösen,
-  // also wird mit dem Knopf von jetzt wiederholt.
-  let first;
-  await expect(async () => {
-    first = await page.getByRole('button', { name: 'Übergabeprotokoll' }).elementHandle({ timeout: 2000 });
-    await first.click({ timeout: 2000 });
-  }).toPass({ timeout: 15000 });
+  const row = page.locator('.hv-list .hv-row').first(), handover = page.locator('.hv-detail').getByRole('button', { name: 'Übergabe', exact: true });
+  await row.click();
+  await handover.click();
   await expect.poll(() => asked).toBe(1);
-  expect(await first.getAttribute('aria-busy')).toBe('true');
   await page.keyboard.press('Escape'); // Auswahl aufheben; die Seite wird dabei nicht neu aufgebaut
-  await expect(page.getByRole('button', { name: 'Übergabeprotokoll' })).toHaveCount(0);
+  await expect(handover).toHaveCount(0);
   // Erst wenn auch die Folgeabrufe des ersten Öffnens beantwortet sind, steht fest,
   // dass es nicht mehr aufgeht.
   // Alle vier: nach ihnen prüft das Formular die Auswahl. finished() heißt, der Inhalt
@@ -360,13 +334,12 @@ test('Planer: ein Übergabeprotokoll geht nicht mehr auf, wenn die Auswahl gewec
   ].map(path => page.waitForResponse(r => new URL(r.url()).pathname === path).then(r => r.finished())));
   release();
   await followUps;
-  // Das Signal: das erste Öffnen ist ganz durchgelaufen, samt Prüfung der Auswahl.
-  await page.waitForFunction(button => button.getAttribute('aria-busy') === null, first);
+  await page.waitForTimeout(300);
   await expect(page.locator('#modal')).toBeHidden();
 
   // Ohne Wechsel der Auswahl geht es wie gewohnt auf und nennt das Gefährt.
-  await blocks.nth(0).click();
-  await page.getByRole('button', { name: 'Übergabeprotokoll' }).click();
+  await row.click();
+  await handover.click();
   await expect(page.locator('#modal-title')).toHaveText('Übergabeprotokoll');
   const selected = overrides['/vehicles'].find(v => v.id === vehicleId);
   await expect(page.locator('#modal .ho-for')).toContainText(selected.label);

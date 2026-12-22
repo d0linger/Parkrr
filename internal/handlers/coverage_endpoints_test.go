@@ -269,7 +269,6 @@ func TestCoverageMiscReads(t *testing.T) {
 	pid := createIntegrationPerson(t, h)
 
 	mustNot5xx(t, callJSON(h, h.GetBillingSettings, http.MethodGet, "/api/billing/settings", "", nil), "GetBillingSettings")
-	mustNot5xx(t, callJSON(h, h.ListWallTemplates, http.MethodGet, "/api/wall-templates", "", nil), "ListWallTemplates")
 	mustNot5xx(t, callJSON(h, h.OpenItems, http.MethodGet, "/api/persons/x/open-items", strconv.FormatInt(pid, 10), nil), "OpenItems")
 }
 

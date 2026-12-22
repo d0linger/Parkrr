@@ -1,4 +1,4 @@
-/* Print stylesheet for the Garagenplaner PDF/print popup (exportPlanPDF).
+/* Print stylesheet for the PDF/print popup of a hall plan (plan-export.js).
    Loaded as an EXTERNAL same-origin stylesheet so it complies with the app's
    strict `style-src 'self'` CSP, which the popup inherits from its opener — an
    inline <style> block or style="" attribute would be blocked there. */

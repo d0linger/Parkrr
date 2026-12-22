@@ -234,23 +234,10 @@ A green-tinted slate in two themes, one petrol voice for action, one copper voic
 ### State
 - **Success** (#4CC985, text #7BD8A4; on paper #1B7F4D / #14663E): paid, stored, healthy backup.
 - **Amber** (#D9A03F, text #E5B85C; on paper #B87700 / #7A5200): reserved, overdue-soon, needs a look. Never decoration.
-- **Danger** (#E4606E, bright #F2909B; on paper #B42331 / #9C1F2B): irreversible actions, failures, invalid placements outside the planner.
+- **Danger** (#E4606E, bright #F2909B; on paper #B42331 / #9C1F2B): irreversible actions, failures, invalid placements.
 
 ### Hallenplan
-The planner's plan surface stays dark in both themes so vehicles, walls and clearances read like a blueprint: ground #070D14 / #0A141E, ink #EEF4FB, teal #2EE6CF / #16B7A3, and status hues for the hall (#26A56B), occupied (#2F9E63), ok (#6FE0A6), reserved (#EAB452), invalid (#F26B63) and moving (#4EA8F5). Around the plan, the planner's toolbar and side cards take the app's own tokens.
-
-**Fixed planner palette.** Every fixed color in the planner rules has a name, `--gpc-<family>-<lightness %>[-a<opacity %>]`, defined once on `:root` at the top of the planner section in `style.css` with exactly the value it had before (October 2026; screenshots and computed colors unchanged in both themes). Equal values share one name; a palette change is now an edit in one place. The theme-dependent planner colors stay the `--gp*` tokens on `.gp`. Colors the planner writes as SVG attributes from script live in named tables in `app.js` (`WALLCOL`, `OPENCOL`, `ZONECOL`, the vehicle symbol inks), and the printable SVG export keeps its own light print colors.
-
-- **Teal** (`--gpc-teal-…`): `04-a70` rgba(4,16,12,.7), `04-a78` rgba(4,16,12,.78), `04-a82` rgba(4,16,12,.82), `04-a85` rgba(4,16,12,.85), `05` #04140c, `05-a70` rgba(4,20,16,.7), `05-a90` rgba(4,20,16,.9), `07` #0c1a14, `08` #06231d, `13` #123028, `34` #2f7d63, `40` #26a56b, `40-a22` rgba(38,165,107,.22), `42-a14` rgba(34,180,120,.14), `44` #2bb47a, `50-a12` rgba(45,212,191,.12), `50-a18` rgba(45,212,191,.18), `54-a06` rgba(46,230,207,.06), `54-a08` rgba(46,230,207,.08), `54-a10` rgba(46,230,207,.1), `54-a14` rgba(46,230,207,.14), `54-a30` rgba(46,230,207,.3), `54-a40` rgba(46,230,207,.4), `54-a50` rgba(46,230,207,.5), `54-a55` rgba(46,230,207,.55), `61` #5adcb4, `61-a30` rgba(90,220,180,.3), `72` #8fe0d4, `75` #8ff0e0, `76` #8ff3e7, `79` #a8ead4, `85` #cfe4dd
-- **Green** (`--gpc-green-…`): `14` #0f3a20, `73` #8fe6b0
-- **Blue** (`--gpc-blue-…`): `04-a60` rgba(4,10,18,.6), `05` #060b11, `05-a04` rgba(6,12,20,.04), `05-a74` rgba(6,12,20,.74), `08` #0b1620, `10` #0c1a26, `12` #12202d, `14` #0f2a3a, `15` #102c3a, `63` #4ea8f5, `63-a35` rgba(78,168,245,.35), `72-a28` rgba(120,190,245,.28), `87` #bcdcff, `95` #eaf1f8, `96` #eaf6ff
-- **Slate** (`--gpc-slate-…`): `08` #0c141d, `13` #151f2b, `14` #16222f, `14b` #1a232e, `19` #26313d, `21` #243547, `21b` #2b3540, `23` #2a3b4d, `29` #3c4a5a, `35` #46586c, `42` #5b6b7d, `67` #93a9c2, `70` #9fb2c4, `86` #cfdae6
-- **Amber** (`--gpc-amber-…`): `05-a78` rgba(24,16,3,.78), `15` #392c12, `35` #8a6b2a, `60` #e0b452, `62-a25` rgba(234,180,82,.25), `65` #f0b45a, `65-a14` rgba(240,180,90,.14), `68` #ffd35b, `68-a12` rgba(255,211,91,.12), `76` #f0d194, `77` #ffd98a, `77b` #f4d894, `82` #ffe7a3
-- **Orange** (`--gpc-orange-…`): `18` #3a2c22, `28` #5a4433
-- **Red** (`--gpc-red-…`): `12` #2a1211, `17` #3a1c1c, `36` #8a3030, `57-a22` rgba(220,80,70,.22), `59-a15` rgba(229,72,77,.15), `67-a22` rgba(242,107,99,.22), `67-a40` rgba(242,107,99,.4), `84` #ffb4ad, `88` #ffc7c0
-- **Gray** (`--gpc-gray-…`): `04-a60` rgba(6,12,10,.6), `04-a62` rgba(8,14,11,.62), `04-a66` rgba(8,14,11,.66), `97-a70` rgba(242,247,251,.7), `97-a92` rgba(242,247,251,.92)
-- **White** (`--gpc-white-…`): `--gpc-white` #ffffff, `a05` rgba(255,255,255,.05), `a06` rgba(255,255,255,.06), `a10` rgba(255,255,255,.1), `a50` rgba(255,255,255,.5), `a80` rgba(255,255,255,.8)
-- **Black** (`--gpc-black-…`): `--gpc-black` #000000, `a05` rgba(0,0,0,.05), `a18` rgba(0,0,0,.18), `a36` rgba(0,0,0,.36), `a42` rgba(0,0,0,.42), `a50` rgba(0,0,0,.5), `a55` rgba(0,0,0,.55), `a60` rgba(0,0,0,.6), `a65` rgba(0,0,0,.65)
+The plan in the hall view and the layout editor uses the app's own tokens and follows the theme; its rules are the `.pl-*` classes in `style.css`. Colors written into an exported plan are in `plan-export.js`. Only the hall miniatures keep the dark blueprint ground in both themes.
 
 ### Charts and status fills
 Money charts use their own series tokens, defined per theme at the end of `style.css` (`--c-rev`, `--c-prev`, `--c-fc`, `--sb-*`) and measured with the dataviz palette check in both themes:
@@ -295,7 +282,7 @@ The standalone dossiers add emphasis #1E2B28, rules #293A36 / #3A504A and muted 
 - **Micro** (JetBrains Mono 700, 0.625rem, 0.12em, uppercase): menu group headings.
 - **Workbench Display / Body** (800 clamp(2.4rem, 5.4vw, 4.6rem), 0.98 · 400 15px, 1.55): thesis headlines and reading text in the standalone dossiers.
 
-**The Ladder Rule.** Every size comes from the nine app steps above. Three exceptions are deliberate: the planner's zoom-dependent block labels (0.5–0.58rem), the icon-button glyph and invoice title (1.2rem), and single display figures between 1.3 and 2.5rem that each carry their own level of the hierarchy.
+**The Ladder Rule.** Every size comes from the nine app steps above. Two exceptions are deliberate: the icon-button glyph and invoice title (1.2rem), and single display figures between 1.3 and 2.5rem that each carry their own level of the hierarchy.
 
 **The Tabular Rule.** Money, counts and dates that line up use tabular numerals.
 
@@ -303,7 +290,7 @@ The standalone dossiers add emphasis #1E2B28, rules #293A36 / #3A504A and muted 
 
 Mobile-first. Below 1024px a glass tab bar (64px) carries the five main destinations at the bottom and secondary places live in the menu sheet; from 1024px the same tab bar becomes a 224px left rail. The header is 56px. Page content is a single column up to 900px with 16px minimum side gutters; the planner takes the full width.
 
-Breakpoints: 640px (two-column forms and KPI grids), 900px (planner switches to plan-first with a swipeable "not placed" strip and rare tools behind "Mehr"), 1024px (rail navigation). Tab labels shorten (Übers., Pers., Stellpl.) exactly when they no longer fit and give way to icons only below that, always keeping the full name as the accessible name. Status rows put name and value on top and the bar below when a row gets too narrow.
+Breakpoints: 640px (two-column forms and KPI grids), 900px (the hall view switches between list and plan), 1024px (rail navigation). Tab labels shorten (Übers., Pers., Stellpl.) exactly when they no longer fit and give way to icons only below that, always keeping the full name as the accessible name. Status rows put name and value on top and the bar below when a row gets too narrow.
 
 A tiled garage-plan pattern (parking bays, dashed lane centre lines, direction arrows) sits fixed behind all pages at 7–9% opacity, with a soft petrol glow at the top. Page heads and subtitles get a blurred scrim in the canvas color so linework never crosses text.
 
@@ -350,7 +337,7 @@ Crisp but friendly. Cards 14px, larger surfaces 16px, buttons and fields 12px, q
 Pill toasts at the bottom (top on phones). Destructive actions ask first and then still offer "Rückgängig" while the toast is visible; the server call runs only when the toast expires.
 
 ### Hall planner (signature)
-A scale floor plan on the dark plan ground: vehicles as true-to-size blocks, walls as mitred polygons, clearance buffers, a 0.1–1m snap grid. Vehicles can be placed by dragging or by tapping (select, then tap the floor or press Enter); invalid positions stay red and are never saved.
+A scale floor plan: vehicles as true-to-size blocks, walls as mitred polygons, numbered places. A vehicle is placed by picking a suggestion or tapping the plan, adjusted by dragging, and saved only with an explicit confirmation; an invalid position is red, names its reason and cannot be saved.
 
 ### Figures, bars and the register (Hallenblick)
 - **Key figures band:** one lead figure (Display step) with its comparison chip, at most two supporting figures with their own encoding (pips for "4 von 10", a two-part bar for placed/unplaced), counts as one inline row of buttons, a status line (backup) last. No row of identical tiles.

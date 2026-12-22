@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-// The previous planner sends every spot write with what it was based on: the
+// A client sends every spot write with what it was based on: the
 // spot's version, the layout revision, who stands on the spot. The server
 // refuses a write whose basis is gone, and the auto-arrange is one request.
 

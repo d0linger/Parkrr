@@ -204,7 +204,7 @@ func TestPausedVehicleKeepsItsSpot(t *testing.T) {
 	}
 	seen = "?expect_version=" + url.QueryEscape(spotVersion(t, h, hall, spot))
 
-	// A ist kurz weg und wird über den bisherigen Planer wieder auf denselben Platz
+	// A ist kurz weg und wird in zwei Schritten wieder auf denselben Platz
 	// gesetzt: Stand und Gefährt stimmen, das Undo nimmt den Platz trotzdem nicht weg.
 	p = release(vidA)
 	assign(spot, vidA)

@@ -1,6 +1,6 @@
 const { test: base, expect } = require('@playwright/test');
 const AxeBuilder = require('@axe-core/playwright').default;
-const { mockUI, origin, classicHallView } = require('./helpers/ui-fixture');
+const { mockUI, origin } = require('./helpers/ui-fixture');
 const { overrides } = require('./helpers/overhaul-fixture');
 
 // Ausbauplan Paket 8: Rollen Buchhaltung und Hallendienst. Die Rechte prüft der
@@ -17,8 +17,6 @@ const test = base.extend({
 });
 test.use({ serviceWorkers: 'block', locale: 'de-DE', timezoneId: 'Europe/Vienna', reducedMotion: 'reduce' });
 test.beforeEach(async ({ page }) => {
-  // Diese Datei prüft den bisherigen Planer; Standard ist inzwischen die neue Hallenansicht.
-  await classicHallView(page);
   await page.clock.setFixedTime(new Date('2026-10-16T10:00:00Z'));
 });
 async function open(page, route) {
@@ -78,11 +76,15 @@ test('Buchhaltung: Steuerjahr im Menü, aber keine Bearbeiten-Knöpfe', async ({
   await expect(menu.getByRole('button', { name: 'Benutzer' })).toHaveCount(0);
 });
 
-test('Hallendienst: Planer platziert Gefährte, den Grundriss gibt es nicht', async ({ page }) => {
+test('Hallendienst: Hallenansicht platziert Gefährte, den Grundriss gibt es nicht', async ({ page }) => {
   await mockUI(page, { role: 'hallendienst', overrides: hallOverrides });
   await open(page, 'hall/1');
-  const modes = page.getByRole('group', { name: 'Planermodus' });
-  await expect(modes.getByRole('button', { name: 'Stellplätze' })).toBeVisible();
-  await expect(modes.getByRole('button', { name: 'Garagenplaner' })).toHaveCount(0);
-  await expect(page.locator('.gp-vehc .gp-vpick').first()).toBeVisible();
+  await expect(page.locator('.hv')).toBeVisible();
+  await expect(page.locator('.hv-edit')).toHaveCount(0);
+  await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+  await page.locator('.hv-list .hv-row').first().click();
+  await expect(page.locator('.hv-mode-ok')).toBeVisible();
+  // Auch die Adresse des Editors führt zur Hallenansicht.
+  await open(page, 'hall/1?grundriss=1');
+  await expect(page.locator('.he')).toHaveCount(0);
 });

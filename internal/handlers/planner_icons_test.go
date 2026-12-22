@@ -146,3 +146,35 @@ func TestPlannerIconUploadRejectsNonImage(t *testing.T) {
 		t.Error("Panik im Handler")
 	}
 }
+
+// Need for power and symbol are written one by one: what a request leaves out stays, whoever
+// set it last. A null symbol means "automatic".
+func TestVehiclePlannerKeepsWhatIsLeftOut(t *testing.T) {
+	h := testHandler(t)
+	_, vid, _ := seasonFixture(t, h, "")
+	id := strconv.FormatInt(vid, 10)
+	for _, c := range []struct {
+		body   string
+		code   int
+		power  bool
+		symbol string
+	}{
+		{`{"needs_power":true}`, http.StatusNoContent, true, ""},
+		{`{"planner_symbol":"PKW"}`, http.StatusNoContent, true, "PKW"},
+		{`{"needs_power":false}`, http.StatusNoContent, false, "PKW"},
+		{`{"planner_symbol":"nichts"}`, http.StatusBadRequest, false, "PKW"},
+		{`{"planner_symbol":7}`, http.StatusBadRequest, false, "PKW"},
+		{`{"needs_power":true,"planner_symbol":null}`, http.StatusNoContent, true, ""},
+		{`{}`, http.StatusBadRequest, true, ""},
+	} {
+		rec := callJSONRaw(h, h.UpdateVehiclePlanner, http.MethodPut, "/api/vehicles/x/planner", id, c.body)
+		var power bool
+		var symbol string
+		if err := h.Pool.QueryRow(t.Context(), `SELECT needs_power, COALESCE(planner_symbol,'') FROM vehicles WHERE id=$1`, vid).Scan(&power, &symbol); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != c.code || power != c.power || symbol != c.symbol {
+			t.Errorf("%s: %d power=%v symbol=%q, want %d %v %q", c.body, rec.Code, power, symbol, c.code, c.power, c.symbol)
+		}
+	}
+}

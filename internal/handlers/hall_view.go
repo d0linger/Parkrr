@@ -17,9 +17,8 @@ import (
 // Hallenansicht and layout editor: placing and moving a Gefährt as ONE
 // transaction each, and the layout draft.
 //
-// The old planner places in two requests (create the spot, then link the
-// vehicle) and rolls the spot back from the browser when the second fails. A
-// lost connection between the two left an empty spot behind. Here the server
+// Placed in two requests (create the spot, then link the vehicle), a lost
+// connection between the two would leave an empty spot behind. Here the server
 // does both or neither.
 
 type placementRequest struct {
@@ -96,7 +95,7 @@ func lastLeftSpot(ctx context.Context, tx pgx.Tx, vehicleID, spotID int64) (bool
 }
 
 // spotLabelFor is the hall-unique label of a placement: the vehicle's display
-// label plus its id, as the old planner writes it. The label part gives way so
+// label plus its id. The label part gives way so
 // that the whole stays within what a spot edit accepts (maxNameLen bytes): a
 // label of umlauts is longer in bytes than in characters.
 func spotLabelFor(label string, vehicleID int64) string {
@@ -1057,15 +1056,9 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 		c.write(w)
 		return
 	}
-	// geometry.park is not part of what the editor edits: the classic planner
-	// derives it and stores it without a new revision (SetHallParkArea). The
-	// editor's snapshot may carry an older value or none, so the stored one stays.
 	var newGeom []byte
 	if err := tx.QueryRow(ctx,
-		`UPDATE halls SET geometry = CASE WHEN jsonb_typeof(geometry->'park') = 'number'
-		                                 THEN jsonb_set($1::jsonb, '{park}', geometry->'park')
-		                                 ELSE $1::jsonb END,
-		        rev=rev+1, updated_at=now(),
+		`UPDATE halls SET geometry=$1::jsonb, rev=rev+1, updated_at=now(),
 		        draft_geometry=NULL, draft_by=NULL, draft_by_name='', draft_at=NULL, draft_base_rev=NULL
 		  WHERE id=$2 RETURNING geometry`, geom, id).Scan(&newGeom); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not apply draft")

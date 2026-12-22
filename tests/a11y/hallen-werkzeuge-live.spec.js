@@ -994,6 +994,7 @@ test('an older arrangement can still be taken back after a later move was', asyn
 });
 
 test('a vehicle without room leaves the plan and comes back with the undo', async ({ page, context }) => {
+  test.slow(); // rund fünfzig Aufrufe nur für den Aufbau
   // Sechzehn Gefährte in Doppelreihen, von denen nicht alle einen Platz mit Weg zur Fahrstraße finden.
   const many = []; for (let i = 0; i < 4; i++) for (const y of [0.05, 2.1, 7.9, 9.95]) many.push([i * 5, y]);
   await withHall(page, context, many, async ({ hall, where }) => {

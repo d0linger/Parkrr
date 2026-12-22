@@ -487,13 +487,11 @@ Rolle getestet.
 - **Flächenauslastung:** Startseite und Hallenansicht zeigen dieselbe Zahl, belegte
   m² (alle Plätze im Plan, auch leere) geteilt durch die nutzbare Fläche (Hallenfläche
   ohne Fahrstraßen und Sperrflächen). Sie wird jedes Mal aus dem gespeicherten Grundriss gerechnet. Ohne
-  Grundriss zeigt die Startseite nur die Zahl der Gefährte. Der bisherige Planer
-  rechnet etwas anders und kann leicht abweichen.
+  Grundriss zeigt die Startseite nur die Zahl der Gefährte.
 - **Platz vorschlagen** (Hallenansicht, beim Einstellen): bis zu vier gültige Stellen,
   bewertet nach Strom, Abholtermin und dichtem Packen. Steht der Platz vom
   letzten Mal noch leer in der Halle, kommt er zuerst; beim Saisonwechsel ist das
-  der Platz des Vorjahres. Die Vorschläge erscheinen von selbst. Im bisherigen Planer
-  sind es bis zu drei; dort rechnet ein Knopf sie neu, etwa nach einem Umstellen.
+  der Platz des Vorjahres. Die Vorschläge erscheinen von selbst.
 - **Zustandsfotos** gehören zur Übergabe, mit festen Ansichten und einer
   Schadenliste (siehe §6).
 - **Serviceaufgaben** (Menü): fällig nach Intervall, je Gefährt, Tarif, für alle
@@ -599,21 +597,21 @@ vollständig; für den Rechnungsversand außerdem der automatische Rechnungslauf
 
 ## Hallenansicht
 
-Jede Halle öffnet in der Hallenansicht. Der bisherige Planer bleibt vorerst als
-Ausweichansicht erhalten; umgeschaltet wird je Browser, und die Wahl bleibt, bis man
-zurückwechselt:
+Jede Halle öffnet in der Hallenansicht:
 
-- **Zum bisherigen Planer:** oben „Bisherige Ansicht“. **Zurück:** im Planer oben
-  „Neue Ansicht“.
 - **Finden:** links die Liste, oben das Suchfeld (Name, Kennzeichen, Person,
   Platznummer). Treffer sind im Plan hervorgehoben. Am Telefon zuerst die Liste;
   ein Tipp öffnet den Plan mit dem Gefährt.
 - **Einstellen:** Reiter „Nicht platziert“, Gefährt antippen. Der Plan zeigt bis zu
   vier freie Stellen; eine antippen oder selbst auf den Plan tippen, dann „Hier
   einstellen“. Rot heißt: hier geht es nicht, der Grund steht dabei.
+  Fehlen die Maße oder stimmen sie nicht: „Maße“ im selben Feld, die Vorschläge
+  richten sich danach.
   Ist der letzte Platz des Gefährts noch leer im Plan dieser Halle, etwa nach einer
   Abholung, und passt es dorthin, steht er als „Bisheriger Platz“ oben, nach „Erneut
   einstellen“ als „Vorjahresplatz“. Nach „Aus dem Plan nehmen“ gibt es ihn nicht mehr.
+- **Symbol und Strom:** Gefährt antippen; unten im Feld stehen „braucht Strom“ und
+  das Symbol, mit dem es im Plan gezeichnet wird.
 - **Umsetzen:** Gefährt antippen, „Umsetzen“. Gespeichert wird erst mit „Hier
   abstellen“; danach gibt es einige Sekunden „Rückgängig“, außer die alte Stelle war
   ungültig.
@@ -682,8 +680,7 @@ zurückwechselt:
 - **Icons:** eigene Draufsicht-Bilder für Gefährte (nur Administrator und Bearbeiter,
   nicht am Telefon).
 - **Bauplan** (Grundriss-Editor, Taste U): Bild oder DXF hinter den Grundriss legen,
-  verschieben, auf Maß ziehen, Deckkraft wählen. In der Hallenansicht ist er nicht zu
-  sehen, nur im Editor und im bisherigen Planer.
+  verschieben, auf Maß ziehen, Deckkraft wählen. Nur im Editor zu sehen.
 - **Halle duplizieren:** auf der Seite der Garage „Duplizieren“. Die neue Halle bekommt
   den ganzen gültigen Grundriss mit Flächen und Plätzen, aber keine Gefährte; ein
   offener Entwurf wird nicht kopiert.

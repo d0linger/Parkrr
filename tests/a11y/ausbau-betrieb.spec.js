@@ -1,6 +1,6 @@
 const { test: base, expect } = require('@playwright/test');
 const AxeBuilder = require('@axe-core/playwright').default;
-const { mockUI, origin, classicHallView } = require('./helpers/ui-fixture');
+const { mockUI, origin } = require('./helpers/ui-fixture');
 const { overrides, hall } = require('./helpers/overhaul-fixture');
 
 // Ausbauplan Paket 3 (Betrieb): unvollständige Gefährte und Strom in der Heute-Liste,
@@ -17,8 +17,6 @@ const test = base.extend({
 });
 test.use({ serviceWorkers: 'block', locale: 'de-DE', timezoneId: 'Europe/Vienna', reducedMotion: 'reduce' });
 test.beforeEach(async ({ page }) => {
-  // Diese Datei prüft den bisherigen Planer; Standard ist inzwischen die neue Hallenansicht.
-  await classicHallView(page);
   await page.clock.setFixedTime(new Date('2026-10-16T10:00:00Z'));
 });
 async function open(page, route) {
@@ -44,25 +42,25 @@ test('Heute-Liste: Ladebedarf ohne Strom, fehlende Maße und Kennzeichen führen
   await expect(page.locator('#page .card')).toHaveCount(1);
 });
 
-test('Planer: Stromzone ist ein Werkzeug, Ladebedarf außerhalb warnt, innerhalb nicht', async ({ page }) => {
+test('Hallenansicht: Ladebedarf außerhalb der Stromzone warnt, innerhalb nicht', async ({ page }) => {
   const plan = (zone) => ({ ...overrides['/halls/1/plan'],
     hall: { ...hall, geometry: { ...hall.geometry, excl: [{ kind: 'power', x: zone.x, y: zone.y, w: 3, h: 3, rot: 0, label: 'Strom' }] } },
     spots: overrides['/halls/1/plan'].spots.map(s => ({ ...s, needs_power: true })) });
+  const warning = page.locator('.hv-detail').getByText('Braucht Strom, steht aber außerhalb des Strombereichs.');
   // Zone weit weg von der Gefährtmitte (4 | 2,2): Warnung.
   // Dieselbe Attrappe für beide Stände: ohne sie ginge eine Anfrage dazwischen ins Netz.
   let zone = { x: 10, y: 5 };
   await mockUI(page, { role: 'admin', overrides: { ...overrides, '/halls/1/plan': route => json(plan(zone))(route) } });
   await open(page, 'hall/1');
-  await expect(page.locator('.gp-power.gp-power-miss')).toHaveText('⚡ ohne Strom');
-  // Das Werkzeug steht in der Grundriss-Bearbeitung ("Garagenplaner") neben Stellfläche & Co.
-  await page.getByRole('button', { name: 'Garagenplaner', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Strom', exact: true })).toBeVisible();
-  // Zone um die Mitte: nur das Ladesymbol.
+  await page.locator('.hv-list .hv-row').first().click();
+  await expect(warning).toBeVisible();
+  // Zone um die Mitte: keine.
   zone = { x: 3, y: 1 };
   await page.reload();
   await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
-  await expect(page.locator('.gp-power')).toHaveText('⚡');
-  await expect(page.locator('.gp-power-miss')).toHaveCount(0);
+  await page.locator('.hv-list .hv-row').first().click();
+  await expect(page.locator('.hv-detail h3')).toBeVisible();
+  await expect(warning).toHaveCount(0);
 });
 
 test('Garage: Etikettenbogen nur für Hallen mit Gefährten; Kalender: Woche als PDF', async ({ page }) => {

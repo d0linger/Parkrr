@@ -1,9 +1,7 @@
 const { test, expect } = require('@playwright/test');
-const { mockUI, origin, persons, classicHallView } = require('./helpers/ui-fixture');
+const { mockUI, origin, persons } = require('./helpers/ui-fixture');
 const { overrides } = require('./helpers/overhaul-fixture');
 
-// Diese Datei prüft den bisherigen Planer; Standard ist inzwischen die neue Hallenansicht.
-test.beforeEach(async ({ page }) => { await classicHallView(page); });
 const truncatedPersons = route => route.fulfill({ json: persons, headers: { 'X-Total-Count': '3200' } });
 
 test('login defers route-only modules until a relevant page opens', async ({ page }) => {
@@ -14,7 +12,7 @@ test('login defers route-only modules until a relevant page opens', async ({ pag
   await mockUI(page, { loggedIn: false });
   await page.goto(origin);
   await expect(page.locator('#login-form')).toBeVisible();
-  for (const name of ['geometry', 'tax-review', 'tax-import', 'revenue-chart']) {
+  for (const name of ['geometry', 'hall-view', 'hall-editor', 'tax-review', 'tax-import', 'revenue-chart']) {
     expect(modules).not.toContain('/js/' + name + '.js');
   }
 });
@@ -25,7 +23,7 @@ test('retry recovers the hall route after its deferred module fails to load', as
   await page.goto(origin + '/#/hall/1');
   await expect(page.getByRole('heading', { name: 'Ansicht nicht geladen', level: 2 })).toBeVisible();
   await page.getByRole('button', { name: 'Erneut versuchen' }).click();
-  await expect(page.getByRole('region', { name: 'Hallenplan', exact: true })).toBeVisible();
+  await expect(page.locator('.hv')).toBeVisible();
 });
 
 test('direct vehicle detail and editing retain an owner outside the first lookup page', async ({ page }) => {
@@ -105,23 +103,29 @@ for (const [route, button] of [['vehicles', '+ Gefährt'], ['finance', '+ Positi
 test('planner help contains focus and shields editing shortcuts', async ({ page }) => {
   const requests = await mockUI(page, { overrides });
   await page.goto(origin + '/#/hall/1');
-  const planner = page.getByRole('region', { name: 'Hallenplan', exact: true });
+  const planner = page.locator('.hv-tab').first();
   await planner.focus();
   await page.keyboard.press('?');
   const dialog = page.getByRole('dialog', { name: 'Tastaturkürzel' });
-  await expect(dialog.getByRole('button', { name: 'Schließen' })).toBeFocused();
+  const view = () => page.locator('.hv .pl-world').first().getAttribute('transform');
+  const before = await view();
+  await expect(dialog.locator('.kbd-help')).toContainText('Position übernehmen');
+  await expect(dialog.locator(':focus')).toHaveCount(1);
   for (const shortcut of ['Control+k', 'Meta+k']) {
     await page.keyboard.press(shortcut);
     await expect(page.locator('#cmdk')).toHaveCount(0);
-    await expect(dialog.getByRole('button', { name: 'Schließen' })).toBeFocused();
+    await expect(dialog.locator(':focus')).toHaveCount(1);
   }
-  await page.keyboard.press('f');
-  await expect(page.locator('#toast')).not.toHaveText('Eingepasst');
+  await page.keyboard.press('+');
   await page.keyboard.press('Delete');
   await page.keyboard.press('Control+z');
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
   await expect(planner).toBeFocused();
+  // Hinter der Hilfe hat keine Taste gewirkt, danach wirken sie wieder.
+  expect(await view()).toBe(before);
+  await page.keyboard.press('+');
+  await expect.poll(view).not.toBe(before);
   await page.keyboard.press('Control+k');
   await expect(page.getByRole('dialog', { name: 'Suche' })).toBeVisible();
   await page.keyboard.press('Escape');

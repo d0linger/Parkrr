@@ -586,14 +586,6 @@ func TestInputLengthValidation(t *testing.T) {
 			errMsg:     "label is too long",
 		},
 		{
-			name:       "CreateWallTemplate: Name too long",
-			path:       "/api/wall-templates",
-			method:     "POST",
-			body:       wallTemplateReq{Name: longName},
-			wantStatus: http.StatusBadRequest,
-			errMsg:     "name is too long",
-		},
-		{
 			name:       "ReverseTaxExpense: id parameter too long",
 			path:       "/api/tax/expenses/" + longTaxID + "/reverse",
 			method:     "POST",
@@ -690,8 +682,6 @@ func TestInputLengthValidation(t *testing.T) {
 			case "CreateSpot: Label too long":
 				req.SetPathValue("id", "1")
 				h.CreateSpot(w, req)
-			case "CreateWallTemplate: Name too long":
-				h.CreateWallTemplate(w, req)
 			case "CreateHandoverTemplate: Name too long", "CreateHandoverTemplate: Content too long":
 				h.CreateHandoverTemplate(w, req)
 			case "UpdateHandoverTemplate: Name too long", "UpdateHandoverTemplate: Content too long":

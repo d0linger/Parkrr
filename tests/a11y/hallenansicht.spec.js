@@ -80,21 +80,14 @@ async function open(page, w, { role = 'admin', width = 1440, height = 900, route
 }
 const writesOf = (requests) => requests.filter((r) => r.method !== 'GET').map((r) => r.method + ' ' + r.path);
 
-test('the new hall view is the default; the previous planner is one press away and remembered per browser', async ({ page }) => {
+test('the hall view opens for every hall link, also one that names the previous planner', async ({ page }) => {
   const w = world();
-  await open(page, w, { route: 'hall/1' });
-  await expect(page.locator('.hv')).toBeVisible();
-  await expect(page.locator('.gp')).toHaveCount(0);
-  expect(await page.evaluate(() => localStorage.getItem('parkrr-hall-ui'))).toBe(null);
-  await page.locator('.hv-classic').click();
-  await expect(page.locator('.gp')).toBeVisible();
-  expect(await page.evaluate(() => localStorage.getItem('parkrr-hall-ui'))).toBe('alt');
-  // Die Wahl hält über ein Neuladen.
-  await page.reload();
-  await expect(page.locator('.gp')).toBeVisible();
-  await page.locator('.gp-newview').click();
-  await expect(page.locator('.hv')).toBeVisible();
-  expect(await page.evaluate(() => localStorage.getItem('parkrr-hall-ui'))).toBe('neu');
+  await page.addInitScript(() => { localStorage.setItem('parkrr-hall-ui', 'alt'); });
+  for (const route of ['hall/1', 'hall/1?ansicht=alt', 'hall/1?ansicht=neu']) {
+    await open(page, w, { route });
+    await expect(page.locator('.hv')).toBeVisible();
+    await expect(page.locator('#page-title')).toHaveText('Halle Nord');
+  }
 });
 
 test('view: counts, list, search highlight, place numbers and detail without any write', async ({ page }) => {
@@ -855,6 +848,120 @@ test('several at once: a reader selects one, never a group', async ({ page }) =>
   await expect(page.locator('.hv-many')).toHaveCount(0);
 });
 
+for (const role of ['admin', 'hallendienst']) {
+  test('Maße before placing, as ' + role + ': the suggestions use the size just entered', async ({ page }) => {
+    const w = world(), sent = [];
+    Object.assign(w.unplaced[0], { length_m: null, width_m: null });
+    w.overrides['/vehicles/3/dimensions'] = (route) => {
+      const b = route.request().postDataJSON(); sent.push(b);
+      Object.assign(w.unplaced[0], { length_m: b.length_m, width_m: b.width_m, height_m: b.height_m });
+      return w.json(route, 200, { status: 'ok' });
+    };
+    await open(page, w, { role });
+    await page.getByRole('tab', { name: /^Nicht platziert/ }).click();
+    await page.locator('.hv-row', { hasText: 'Demo Käfer' }).click();
+    const size = page.locator('.hv-d-title p');
+    await expect(size).toContainText('Maße offen');
+    // Geschlossen ohne Speichern bleibt alles, wie es war.
+    await page.locator('.hv-mode-size').click();
+    await page.keyboard.press('Escape');
+    await expect(size).toContainText('Maße offen');
+    expect(sent).toEqual([]);
+    await page.locator('.hv-mode-size').click();
+    await page.fill('#f_length_m', '7.5'); await page.fill('#f_width_m', '2.4');
+    await page.locator('#modal-submit').click();
+    await expect(size).toHaveText('7,5 × 2,4 m');
+    expect(sent).toEqual([{ length_m: 7.5, width_m: 2.4, height_m: null, weight_t: null, expect_dims: { length_m: null, width_m: null } }]);
+    await page.locator('.hv-mode-ok').click();
+    await expect.poll(() => w.writes.map((x) => [x[0], x[1].vehicle_id, x[1].geometry.w, x[1].geometry.h])).toEqual([['place', 3, 7.5, 2.4]]);
+  });
+}
+
+test('Maße before placing: the spot already chosen keeps its centre, a failed reload the new size', async ({ page }) => {
+  const w = world();
+  w.overrides['/vehicles/3/dimensions'] = (route) => { w.failPlan = true; return w.json(route, 200, { status: 'ok' }); };
+  await open(page, w);
+  await page.getByRole('tab', { name: /^Nicht platziert/ }).click();
+  await page.locator('.hv-row', { hasText: 'Demo Käfer' }).click();
+  await page.locator('.hv-mode-rot').click();
+  await page.keyboard.press('Shift+ArrowRight');
+  const ghost = () => page.locator('.pl-ghost').getAttribute('transform');
+  const at = await ghost();
+  await page.locator('.hv-mode-size').click();
+  await page.fill('#f_length_m', '5');
+  await page.locator('#modal-submit').click();
+  await expect(page.locator('.hv-offline')).toBeVisible();
+  await page.evaluate(() => new Promise((r) => setTimeout(r)));
+  await expect(page.locator('.hv-d-title p')).toHaveText('5,0 × 1,7 m');
+  expect(await ghost()).toBe(at);
+});
+
+test('Maße before placing: what is confirmed while the plan still reloads has the new size', async ({ page }) => {
+  const w = world();
+  w.overrides['/vehicles/3/dimensions'] = (route) => { w.hold = new Promise((r) => { w.release = r; }); Object.assign(w.unplaced[0], { length_m: 7.5 }); return w.json(route, 200, { status: 'ok' }); };
+  await open(page, w);
+  await page.getByRole('tab', { name: /^Nicht platziert/ }).click();
+  await page.locator('.hv-row', { hasText: 'Demo Käfer' }).click();
+  await page.locator('.hv-mode-size').click();
+  await page.fill('#f_length_m', '7.5');
+  await page.locator('#modal-submit').click();
+  await expect.poll(() => w.held).toBe(1);
+  await expect(page.locator('.hv-d-title p')).toHaveText('7,5 × 1,7 m');
+  await page.locator('.hv-mode-ok').click();
+  await expect.poll(() => w.writes.map((x) => [x[0], x[1].geometry.w, x[1].geometry.h])).toEqual([['place', 7.5, 1.7]]);
+  w.release(); w.hold = null;
+});
+
+test('Maße before placing: a size left empty gives the default of the category', async ({ page }) => {
+  const w = world();
+  w.overrides['/vehicles/3/dimensions'] = (route) => { Object.assign(w.unplaced[0], { length_m: 5.5, width_m: 2 }); return w.json(route, 200, { status: 'ok' }); };
+  await open(page, w);
+  await page.getByRole('tab', { name: /^Nicht platziert/ }).click();
+  await page.locator('.hv-row', { hasText: 'Demo Käfer' }).click();
+  await page.locator('.hv-mode-size').click();
+  await page.fill('#f_length_m', ''); await page.fill('#f_width_m', '');
+  await page.locator('#modal-submit').click();
+  await expect(page.locator('.hv-d-title p')).toHaveText('5,5 × 2,0 m');
+});
+
+test('symbol per vehicle: chosen in the detail, together with the need for power', async ({ page }) => {
+  const w = world(), sent = [];
+  w.overrides['/planner-icons'] = [{ id: 7, name: 'Oldtimer' }];
+  w.overrides['/planner-icons/7'] = (route) => route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="4"/>' });
+  w.overrides['/vehicles/1/planner'] = (route) => {
+    const b = route.request().postDataJSON(); sent.push(b);
+    Object.assign(w.spots[0], b);
+    return w.json(route, 200, { status: 'ok' });
+  };
+  await open(page, w, { role: 'hallendienst' });
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  const symbol = page.locator('.hv-symbol select');
+  await expect(symbol).toHaveValue('');
+  await symbol.selectOption({ label: 'Eigenes: Oldtimer' });
+  await expect(symbol).toBeEnabled();
+  await expect(symbol).toHaveValue('custom:7');
+  await expect(page.locator('.hv-svg image[href="/api/planner-icons/7"]')).toHaveCount(1);
+  await page.locator('.hv-power input').click();
+  await expect(page.locator('.hv-power input')).toBeChecked();
+  await expect(symbol).toBeEnabled();
+  await symbol.selectOption('');
+  // Nur das Geänderte: was jemand anders am zweiten geändert hat, bleibt.
+  await expect.poll(() => sent).toEqual([{ planner_symbol: 'custom:7', partial: true }, { needs_power: true, partial: true }, { planner_symbol: null, partial: true }]);
+  await expect(symbol).toHaveValue('');
+});
+
+test('symbol per vehicle: a refused one is taken back', async ({ page }) => {
+  const w = world();
+  w.overrides['/vehicles/1/planner'] = (route) => w.json(route, 400, { error: 'unknown symbol' });
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  const symbol = page.locator('.hv-symbol select');
+  await symbol.selectOption('PKW');
+  await expect(page.locator('#toast')).toBeVisible();
+  await expect(symbol).toBeEnabled();
+  await expect(symbol).toHaveValue('');
+});
+
 test('Maße: a refused value keeps the form open with the message, and nothing else is written', async ({ page }) => {
   const w = world();
   const dlg = await openDims(page, w, { dims: (route) => w.json(route, 400, { error: 'dimension out of range' }), spotPut: (route) => w.json(route, 200, {}) });
@@ -995,20 +1102,15 @@ test('scanner: a place sign of this hall shows the place', async ({ page }) => {
   await expect(page.locator('.hv-detail h3')).toHaveText('Platz A2');
   await expect(page.locator('.pl-zone.is-hit')).toHaveCount(1);
 });
-test('scanner: a place sign of another hall opens in the new view, whatever view this browser last chose', async ({ page }) => {
+test('scanner: a place sign of another hall opens that hall', async ({ page }) => {
   const w = world();
   w.overrides['/halls/2/plan'] = { hall: { id: 2, garage_id: 1, name: 'Halle Süd', geometry: geometry(), sort_order: 1, rev: 0 }, garage_name: 'Demo-Garage', spots: [] };
   await fakeCamera(page, ['https://parkrr.example/#/hall/2?ansicht=neu&platz=A2']);
   await open(page, w);
-  // In einem anderen Tab wurde inzwischen „Bisherige Ansicht“ gewählt.
-  await page.evaluate(() => localStorage.setItem('parkrr-hall-ui', 'alt'));
   await page.locator('.hv-scan-btn').click();
   await expect(page.locator('.hv-name')).toHaveText('Halle Süd');
   await expect(page.locator('.hv-detail h3')).toHaveText('Platz A2');
-  await expect(page.locator('.gp')).toHaveCount(0);
-  // Der Weg nennt nur den Platz; die gemerkte Wahl der Ansicht bleibt, wie sie war.
   expect(page.url()).toMatch(/#\/hall\/2\?platz=A2$/);
-  expect(await page.evaluate(() => localStorage.getItem('parkrr-hall-ui'))).toBe('alt');
 });
 test('scanner: a camera granted after the view was left is switched off again', async ({ page }) => {
   const w = world();
@@ -1718,4 +1820,40 @@ test('a press on a vehicle selects it, also when the plan is loaded again meanwh
   await page.mouse.up();
   await expect(page.locator('.hv-detail h3')).toBeVisible();
   await expect(page.locator('.hv-row.on')).toHaveAttribute('data-spot', '11');
+});
+
+// Wer weitergeht, während die Halle noch lädt, bekommt sie nicht mehr eingehängt: keine
+// weiteren Abfragen, kein Dialog des Editors auf der neuen Seite.
+for (const [name, hash, later] of [['Hallenansicht', '#/hall/1', '/vehicles/unassigned'], ['Editor', '#/hall/1?grundriss=1', '/halls/1/draft']]) {
+  test(name + ': wer während des Ladens weitergeht, bekommt die Halle nicht mehr eingehängt', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const w = world(), plan = { hall: w.hall, garage_name: 'Demo-Garage', spots: w.spots };
+    let release; const held = new Promise(resolve => { release = resolve; });
+    const requests = await mockUI(page, { role: 'admin', overrides: { ...w.overrides,
+      '/halls/1/plan': async route => { await held; return w.json(route, 200, plan); },
+      // Ein fremder Entwurf: der Editor fragte beim Einhängen, ob man ihn übernimmt.
+      '/halls/1/draft': (route) => w.json(route, 200, { geometry: geometry(), draft: { by_id: 2, by_name: 'Anna', at: '2026-12-17T09:00:00Z', base_rev: 3 }, rev: 3 }) } });
+    await page.goto(origin + '/' + hash);
+    await expect.poll(() => requests.some(r => r.path === '/halls/1/plan')).toBe(true);
+    await page.evaluate(() => { location.hash = '#/persons'; });
+    await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+    const answered = page.waitForResponse(r => new URL(r.url()).pathname === '/api/halls/1/plan');
+    release();
+    await answered;
+    // Zeit für alles, was die überholte Route nach der Antwort noch anstoßen würde.
+    await page.waitForTimeout(500);
+    expect(requests.filter(r => r.path === later)).toEqual([]);
+    await expect(page.locator('dialog[open]')).toHaveCount(0);
+    await expect(page.locator('.hv, .he')).toHaveCount(0);
+    expect(await page.evaluate(() => location.hash)).toBe('#/persons');
+  });
+}
+
+test('a tap in the middle of a vehicle that is away selects it', async ({ page }) => {
+  const w = world(); w.spots[0].away = true;
+  await open(page, w);
+  const veh = page.locator('.pl-veh.is-away'), box = await veh.locator('.pl-veh-body').boundingBox();
+  // Knapp neben der Mitte: dort liegt kein Zeichen, nur die Fläche des Gefährts.
+  await page.mouse.click(box.x + box.width * 0.2, box.y + box.height * 0.5);
+  await expect(veh).toHaveClass(/is-sel/);
 });

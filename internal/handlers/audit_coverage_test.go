@@ -31,8 +31,8 @@ import (
 // Any audit spelling other than auditDeleted, recording action "delete". The
 // argument prefix before `r` varies (ctx/tx, r.Context()/tx, none), and the earlier
 // version of this pattern pinned it too tightly: it matched only `h.audit(r,` and
-// `h.audit…(ctx, tx, r,`, so a live `h.auditChange(r, "delete", …)` in
-// wall_templates.go slipped straight past the guard that exists to catch it.
+// `h.audit…(ctx, tx, r,`, so a live `h.auditChange(r, "delete", …)`
+// slipped straight past the guard that exists to catch it.
 // Matching on the helper name plus the "delete" literal keeps it spelling-agnostic.
 var reBareDelete = regexp.MustCompile(`h\.(?:audit|auditTx|auditAs|auditChange|auditChangeTx|auditInsert)\([^)]*?"delete"`)
 

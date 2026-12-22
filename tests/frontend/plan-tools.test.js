@@ -1,5 +1,5 @@
 'use strict';
-// Was die Hallenansicht vom bisherigen Planer übernommen hat: Export, Bauplan-Unterlage
+// Werkzeuge der Hallenansicht: Export, Bauplan-Unterlage
 // und „Neu anordnen“, jeweils der Teil ohne Browser.
 const test = require('node:test');
 const assert = require('node:assert/strict');

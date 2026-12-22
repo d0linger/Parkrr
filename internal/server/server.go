@@ -396,7 +396,6 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	route("GET /api/halls/{id}/place-labels", authed(hf(h.HallPlaceLabels)))
 	route("POST /api/halls/{id}/placements", hall(hf(h.PlaceVehicle)))
 	route("POST /api/spots/{id}/move", hall(hf(h.MoveSpot)))
-	route("PUT /api/halls/{id}/park-area", editor(hf(h.SetHallParkArea)))
 	route("DELETE /api/halls/{id}", editor(hf(h.DeleteHall)))
 	route("GET /api/halls/{id}/plan", authed(hf(h.GetHallPlan)))
 	route("POST /api/halls/{id}/spots", hall(hf(h.CreateSpot)))
@@ -420,9 +419,6 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	route("GET /api/planner-icons/{id}", authed(hf(h.GetPlannerIcon)))
 	route("PUT /api/planner-icons/{id}", editor(hf(h.UpdatePlannerIcon)))
 	route("DELETE /api/planner-icons/{id}", editor(hf(h.DeletePlannerIcon)))
-	route("GET /api/wall-templates", authed(hf(h.ListWallTemplates)))
-	route("POST /api/wall-templates", editor(hf(h.CreateWallTemplate)))
-	route("DELETE /api/wall-templates/{id}", editor(hf(h.DeleteWallTemplate)))
 
 	// --- Service catalog ---
 	route("GET /api/services", authed(hf(h.ListServiceTypes)))

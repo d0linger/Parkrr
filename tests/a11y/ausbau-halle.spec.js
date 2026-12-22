@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { test: base, expect } = require('@playwright/test');
 const AxeBuilder = require('@axe-core/playwright').default;
-const { mockUI, origin, classicHallView } = require('./helpers/ui-fixture');
+const { mockUI, origin } = require('./helpers/ui-fixture');
 const { overrides, hall } = require('./helpers/overhaul-fixture');
 
 // Ausbauplan Paket 6 (Halle): Zustandsfotos an der Übergabe, Serviceaufgaben,
@@ -18,8 +18,6 @@ const test = base.extend({
 });
 test.use({ serviceWorkers: 'block', locale: 'de-DE', timezoneId: 'Europe/Vienna', reducedMotion: 'reduce' });
 test.beforeEach(async ({ page }) => {
-  // Diese Datei prüft den bisherigen Planer; Standard ist inzwischen die neue Hallenansicht.
-  await classicHallView(page);
   await page.clock.setFixedTime(new Date('2026-10-16T10:00:00Z'));
 });
 async function open(page, route) {
@@ -126,7 +124,7 @@ test('Schlüsselbuch: frei ausgeben, ausgegebene zurücknehmen; Heute-Liste meld
   await expect(page.getByText('1 Serviceaufgabe fällig')).toBeVisible();
 });
 
-test('Planer: Platz vorschlagen legt das Gefährt mit Ladebedarf in die Stromzone', async ({ page }) => {
+test('Hallenansicht: der erste Vorschlag legt das Gefährt mit Ladebedarf in die Stromzone', async ({ page }) => {
   const zone = { kind: 'power', x: 8, y: 5, w: 6, h: 4, rot: 0, label: 'Strom' };
   const unassigned = overrides['/vehicles/unassigned'].map((v, i) => i === 0 ? { ...v, needs_power: true, end_date: null } : v);
   let posted = null;
@@ -135,14 +133,11 @@ test('Planer: Platz vorschlagen legt das Gefährt mit Ladebedarf in die Stromzon
     '/halls/1/plan': { ...overrides['/halls/1/plan'], hall: { ...hall, geometry: { ...hall.geometry, excl: [zone] } } },
     '/halls/1/placements': route => { posted = bodyOf(route); return json({ id: 50, label: 'Demo #2', version: 'v50' }, 201)(route); } } });
   await open(page, 'hall/1');
-  const pick = page.locator('.gp-vehc', { hasText: unassigned[0].label }).locator('.gp-vpick');
-  await pick.press('Enter');
-  await expect(pick).toHaveAttribute('aria-pressed', 'true');
-  await page.getByRole('button', { name: 'Platz vorschlagen' }).click();
-  await expect(page.locator('.gp-suggest')).toHaveCount(3);
-  const first = page.getByRole('button', { name: /^Vorschlag 1 übernehmen/ });
-  await expect(first).toHaveAccessibleName(/Strom/);
-  await first.click();
+  await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+  await page.locator('.hv-row', { hasText: unassigned[0].label }).click();
+  await expect(page.locator('.hv-sugg-btn')).toHaveCount(4);
+  await expect(page.getByRole('button', { name: /^Vorschlag 1\b/ })).toHaveAccessibleName(/mit Strom/);
+  await page.locator('.hv-mode-ok').click();
   await expect.poll(() => posted).not.toBeNull();
   const g = posted.geometry;
   const turned = g.rot === 90;

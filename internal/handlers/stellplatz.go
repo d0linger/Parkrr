@@ -316,7 +316,7 @@ func (h *Handler) CreateHall(w http.ResponseWriter, r *http.Request) {
 // A layout save may carry "spots": spots of the hall moved together with the
 // layout. They are written in the same transaction with the checks of the
 // batch's "spots" entries; any refusal answers 409 with its code and nothing is
-// saved. It may also carry "shift": {dx, dy}, the previous planner moving its
+// saved. It may also carry "shift": {dx, dy}, a client moving its
 // origin. Then every spot of the hall moves by it in the same transaction, the
 // ones the client never saw included, so the floor and its spots stay in one
 // coordinate frame; the "spots" entries are in the new frame.
@@ -532,9 +532,7 @@ func (p *hallSettingsPatch) UnmarshalJSON(b []byte) error {
 
 // UpdateHallSettings merges those settings into geometry.settings:
 // PUT /api/halls/{id}/settings. Everything else in the stored geometry stays as it
-// is, in particular geometry.park, which the classic planner rewrites without a
-// new revision (SetHallParkArea): a full layout save from a plan loaded before
-// that would put the older value back. Same revision check and answer as the
+// is. Same revision check and answer as the
 // layout save (UpdateHall), and it advances rev like one.
 func (h *Handler) UpdateHallSettings(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
@@ -864,7 +862,7 @@ type spotRequest struct {
 	Label    string          `json:"label"`
 	Geometry json.RawMessage `json:"geometry"`
 	// HallRev, when present, is the revision of the hall's layout the client
-	// checked the position against (the previous planner sends it). The write then
+	// checked the position against. The write then
 	// runs under the hall lock and is refused when another layout stands by now.
 	HallRev *int `json:"hall_rev"`
 }
@@ -1078,9 +1076,8 @@ func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 // Away and Placeable come with a batch only (spotBatchRemove).
 // Undo of a placement sends them, so it does not take away a placement another
 // operator has moved or re-assigned since. hall_rev is the layout revision of the
-// spot's hall the client decided against: the previous planner's auto-arrange
-// sends it, so a delete does not go through when the batch it prepares would be
-// refused for a layout that changed.
+// spot's hall the client decided against; the delete is refused when
+// another one stands by now.
 type spotDeleteExpect struct {
 	Version   *time.Time
 	VehicleID *int64
@@ -1205,7 +1202,7 @@ func checkAway(ctx context.Context, tx pgx.Tx, want map[int64]bool) error {
 // when the client's preconditions still hold, and writes the audit entry. It
 // refuses with a *spotConflict ("changed", or "layout_changed" for expect.HallRev)
 // and also when a running pause names the spot as the place its vehicle returns
-// to. The batch of the previous planner uses it for its removes as well.
+// to. The spot batch uses it for its removes as well.
 func (h *Handler) removeSpotTx(ctx context.Context, tx pgx.Tx, r *http.Request, id int64, locked lockedSpot, expect spotDeleteExpect) error {
 	if !versionMatches(expect.Version, locked.Version) {
 		return changedConflict("the spot was moved again in the meantime")
@@ -1311,8 +1308,8 @@ type assignRequest struct {
 	// ExpectSize, when present, is the vehicle's size the geometry was made for.
 	ExpectSize *vehicleSize `json:"expect_size"`
 	// Geometry and Label, when present, are written to the spot in the same
-	// transaction, after the checks and before the link: the previous planner
-	// cuts the spot to the vehicle's footprint as it places it, and a cut without
+	// transaction, after the checks and before the link: the hall view
+	// cuts a previous spot to the vehicle's footprint as it places it, and a cut without
 	// the link (or the other way round) is not what the operator did.
 	Geometry json.RawMessage `json:"geometry"`
 	Label    *string         `json:"label"`
@@ -1940,7 +1937,7 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 // Label-Schreiben kann der Batch nicht in die Hallen-Eindeutigkeit
 // (uq_spots_hall_label) laufen. Einzel-Umbenennungen bleiben bei UpdateSpot.
 //
-// The previous planner sends its whole auto-arrange as this one request: "remove"
+// "Neu anordnen" and its undo in the hall view are one such request each: "remove"
 // takes away the spots that no longer fit (each with the checks of a conditional
 // DELETE, the pause reference included), "spots" moves the others (each with an
 // optional expect_version and expected occupant), "place" puts staged vehicles on
@@ -2101,8 +2098,7 @@ type spotBatchPlace struct {
 	removalUndo
 }
 
-// maxBatchSpots: dieselbe Obergrenze wie maxWallTemplates-artige Deckel anderswo:
-// der Batch ist für EINE Halle gedacht, nicht als Massen-Schreib-API.
+// maxBatchSpots: der Batch ist für EINE Halle gedacht, nicht als Massen-Schreib-API.
 const maxBatchSpots = 500
 
 // spotBatch is a validated batch: what to remove, move and place, and the ids of
