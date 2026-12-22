@@ -863,7 +863,7 @@ export function mountHallView(page, ctx) {
     function undone(rec, { versions = {}, placed = [] }) {
         const i = arrangements.indexOf(rec);
         if (i < 0) return;
-        const now = new Map(rec.moved.map((x) => [x.id, { id: x.id, version: versions[x.id] }]));
+        const now = new Map(rec.spots.map((x) => [x.id, { id: x.id, version: versions[x.id] }]));
         rec.place.forEach((p) => { const n = placed.find((x) => x.vehicle_id === p.vehicle_id); now.set(p.undo_of_spot, { id: n && n.id, version: n && n.version }); });
         const before = new Map(rec.was), fresh = new Set(now.keys()), older = [];
         for (const o of arrangements.slice(0, i).reverse()) {
@@ -888,25 +888,26 @@ export function mountHallView(page, ctx) {
     const askBatch = async (op) => { try { return await api.get('/halls/' + hallId + '/spots/batches/' + op); } catch (err) { return null; } };
     // Requests whose answer never came are settled at once if the server can be reached,
     // else with the next plan that loads.
-    let settling = false;
-    async function settleLost() {
+    // One that was not carried out so far may still arrive: it is asked for again with
+    // every plan. Returns whether the server answered for all of them.
+    let settling = null;
+    const settleLost = () => settling || (settling = settle().finally(() => { settling = null; }));
+    async function settle() {
         const open = arrangements.filter((r) => r.state === 'lost' || r.undoLost);
-        if (settling || !open.length) return;
-        settling = true;
-        let done = false;
-        try {
-            for (const r of open) {
-                const res = await askBatch(r.undoLost ? r.undoOp : r.op);
-                if (!res) break;
-                done = done || res.done;
-                if (r.undoLost) { r.undoLost = false; if (res.done) undone(r, res); }
-                else if (res.done) settleArranged(r, res.versions || {});
-                // Not carried out so far. It may still arrive, so it is asked for again.
-                else r.absent = true;
-            }
-        } finally { settling = false; if (alive) paintList(); }
+        if (!open.length) return true;
+        let done = false, all = true;
+        for (const r of open) {
+            const res = await askBatch(r.undoLost ? r.undoOp : r.op);
+            if (!res) { all = false; break; }
+            done = done || res.done;
+            if (r.undoLost) { if (res.done) undone(r, res); }
+            else if (res.done) settleArranged(r, res.versions || {});
+            else r.absent = true;
+        }
+        if (alive) paintList();
         // The plan on screen may have been read before that request was carried out.
         if (done && alive) refresh({ quiet: true });
+        return all;
     }
     const MAX_BATCH = 500; // the server takes no more entries in one request
     // One request that changes many spots, then the truth from the server. Without an answer
@@ -1013,6 +1014,10 @@ export function mountHallView(page, ctx) {
         if (mode) { toast('Erst das Umsetzen abschließen oder abbrechen.', ''); return; }
         setBusy(true);
         try {
+            // An older undo still without an answer comes first: were it carried out meanwhile,
+            // it names the spot this one stands on before this one gives it a newer version.
+            if (arrangements.some((x) => x !== u && x.undoLost) && !await settleLost()) { toast('Keine Antwort vom Server. Es wurde nichts geändert.', 'error'); return; }
+            if (!alive) return;
             const out = await writeBatch({ op: u.undoOp, hall_rev: u.rev, spots: u.spots, place: u.place });
             // Carried out, or refused because a vehicle or the layout was changed since: there is
             // nothing left to take back. It stays when someone merely stands in the way, and

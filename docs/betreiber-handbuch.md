@@ -440,7 +440,7 @@ unempfindlich — nachschärfen gehört zum Betrieb.
 | Backup-Kachel rot | Änderungsprotokoll → Aktion „Backup fehlgeschlagen": dort steht die Stufe (Dump, Prüfung, Upload) samt Fehler. |
 | Mail kommt nicht an | Audit-Log → „E-Mail-Versand": jeder Versuch mit SMTP-Diagnose. |
 | Rechnung oder Mahnung ging nicht automatisch raus | Mail-Automatik eingeschaltet (§10)? Für Rechnungen außerdem: Läuft der automatische Rechnungslauf (`PARKRR_AUTO_INVOICE_CRON`, §4)? Bei der Person „Nicht automatisch mahnen" gesetzt? Danach Audit-Log → „E-Mail-Versand". Eine Sendung mit „Zustellung unklar" wiederholt Parkrr absichtlich nicht von selbst, damit nichts doppelt ankommt; bei Bedarf von Hand erneut senden. |
-| Startseite zeigt bei einer Halle keine Prozent | Die Halle war seit dem Update nicht im Planer offen. Einmal als Bearbeiter öffnen; der Planer trägt die nutzbare Fläche nach. |
+| Startseite zeigt bei einer Halle keine Prozent | Der Text daneben nennt den Grund: Der Grundriss ist noch nicht gezeichnet, er lässt keine nutzbare Fläche übrig, oder sie lässt sich nicht berechnen (mehr als 200 Sperrflächen oder unmögliche Maße). Im Grundriss-Editor beheben. |
 | Ruhezeit lässt sich nicht eintragen (409) | Der Monat ist schon abgerechnet; die Meldung nennt den frühesten möglichen Tag. Eine Korrektur geht über Storno und Gutschrift. |
 | Hallendienst sieht keine Beträge | Gewollt (§10, Rollen). |
 
@@ -473,11 +473,10 @@ Rolle getestet.
 
 ### Halle und Betrieb
 
-- **Flächenauslastung:** Startseite, Planer-Kopfzeile und Kennzahlen zeigen
+- **Flächenauslastung:** Startseite, Hallenansicht und Kennzahlen zeigen
   dieselbe Zahl, belegte m² geteilt durch die nutzbare Fläche (ohne Wände,
-  Fahrstraßen und Sperrflächen). Die Fläche rechnet der Planer und speichert sie
-  mit dem Grundriss. Eine Halle aus der Zeit davor trägt sie beim ersten Öffnen
-  durch einen Bearbeiter nach; bis dahin zeigt die Startseite nur die Zahl der
+  Fahrstraßen und Sperrflächen). Der Server rechnet sie aus dem gespeicherten
+  Grundriss. Bei einer Halle ohne Grundriss zeigt die Startseite nur die Zahl der
   Gefährte.
 - **Platz vorschlagen** (Planer, beim bereiten Gefährt): drei gültige Plätze,
   bewertet nach Strom, Abholtermin und dichtem Packen. Steht der Platz vom
@@ -567,10 +566,9 @@ Alles ist freiwillig; was du nicht nutzt, bleibt einfach aus.
 1. Update eingespielt (§3), Backup-Kachel grün.
 2. Bei Bedarf Konten für Buchhaltung und Hallendienst anlegen und mit dem
    Hallendienst-Konto einmal ausprobieren.
-3. Jede Halle einmal als Bearbeiter im Planer öffnen (Flächenauslastung).
-4. Serviceaufgaben anlegen, Schlüsselbuch füllen.
-5. Einen Kontoauszug einlesen und die Vorschläge prüfen.
-6. Wertsicherung: VPI-Werte eintragen und die Vorschau ansehen, noch nichts
+3. Serviceaufgaben anlegen, Schlüsselbuch füllen.
+4. Einen Kontoauszug einlesen und die Vorschläge prüfen.
+5. Wertsicherung: VPI-Werte eintragen und die Vorschau ansehen, noch nichts
    anpassen.
 7. Ab und zu Audit-Log → „E-Mail-Versand“ ansehen: Nichts darf hängen bleiben.
 
@@ -651,6 +649,7 @@ zurückwechselt:
 - **Icons:** eigene Draufsicht-Bilder für Gefährte (nur Administrator und Bearbeiter).
 - **Bauplan** (Grundriss-Editor, Taste U): Bild oder DXF hinter den Grundriss legen,
   verschieben, auf Maß ziehen, Deckkraft wählen. Nur im Editor zu sehen.
+- **Halle duplizieren:** auf der Seite der Garage „Duplizieren“. Die neue Halle bekommt
+  den ganzen Grundriss mit Flächen und Plätzen, aber keine Gefährte.
 
-Nur im bisherigen Planer: Vorlagen für Wände. „Halle duplizieren“ in der Garage
-übernimmt einen ganzen Grundriss.
+Nur im bisherigen Planer: Vorlagen für Wände.

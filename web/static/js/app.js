@@ -9902,6 +9902,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                         hl.spot_count ? el('a', { class: 'btn btn-ghost btn-sm', href: '/api/halls/' + hl.id + '/labels', target: '_blank', rel: 'noopener',
                             title: 'Etiketten mit QR-Code für alle Gefährte dieser Halle', 'aria-label': 'Etiketten für ' + hl.name + ' drucken' }, '🖶 Etiketten') : null,
                         canManage() && el('button', { class: 'btn btn-ghost btn-sm', title: 'Umbenennen', 'aria-label': hl.name + ' umbenennen', onclick: () => hallForm(id, hl) }, icon('edit')),
+                        canManage() && el('button', { class: 'btn btn-ghost btn-sm', title: 'Grundriss in eine neue Halle übernehmen', 'aria-label': hl.name + ' duplizieren', onclick: () => copyHall(id, hl) }, 'Duplizieren'),
                         canManage() && el('button', { class: 'btn btn-ghost btn-sm', title: 'Löschen', 'aria-label': hl.name + ' löschen', onclick: (e) => delHall(hl, e.currentTarget.closest('.card')) }, icon('trash'))),
                     cardChev()),
                 hallPlanFrame(hl, 'hall-card-plan')));
@@ -9916,6 +9917,18 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 else await api.post('/garages/' + garageID + '/halls', { name: d.name.trim(), geometry: { floor: gpShape('rect', 14, 9), Wm: 14, Hm: 9, tor: 3, load: 5, shape: 'rect', excl: [] } });
             } });
         render();
+    }
+    // Eine neue Halle mit demselben Grundriss, samt Flächen und Plätzen, ohne die Gefährte.
+    async function copyHall(garageID, hl) {
+        let made = false;
+        await formModal({ title: 'Halle duplizieren', submitLabel: 'Duplizieren',
+            fields: [{ name: 'name', label: 'Name der neuen Halle', required: true, value: hl.name + ' (Kopie)' }],
+            save: async (d) => {
+                const plan = await api.get('/halls/' + hl.id + '/plan');
+                await api.post('/garages/' + garageID + '/halls', { name: d.name.trim(), geometry: plan.hall.geometry });
+                made = true;
+            } });
+        if (made) { toast('Grundriss übernommen, ohne Gefährte', 'success'); render(); }
     }
     function delHall(hl, node) {
         deleteWithUndo('Halle löschen?', `„${hl.name}" samt Stellplätzen wird entfernt. Zugewiesene Gefährte werden freigegeben.`,

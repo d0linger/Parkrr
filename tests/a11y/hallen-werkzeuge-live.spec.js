@@ -42,7 +42,10 @@ async function withHall(page, context, places, fn) {
     await fn({ call, hall, vehicles, plan, where, tag });
   } finally {
     // Bleibt etwas liegen, sagt es der Test, ohne den eigentlichen Fehler zu verdecken.
-    for (const p of made) { const res = await page.request.fetch('/api' + p, { method: 'DELETE', headers: await headers() }).catch(() => null); expect.soft(res && res.status(), 'DELETE ' + p).toBe(200); }
+    for (const p of made) {
+      const status = await (async () => (await page.request.fetch('/api' + p, { method: 'DELETE', headers: await headers() })).status())().catch((e) => String(e));
+      expect.soft(status, 'DELETE ' + p).toBe(200);
+    }
   }
 }
 const openHall = async (page, id) => { await page.goto('/#/hall/' + id + '?ansicht=neu'); await expect(page.locator('.hv')).toBeVisible(); await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false'); };
@@ -269,6 +272,78 @@ test('several at once: moved and removed in one request each, and taken back one
     await page.getByRole('button', { name: 'Verschieben rückgängig' }).click();
     await expect.poll(where).toEqual(before);
     await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+  });
+});
+
+// Zwei Gefährte wählen und gemeinsam 10 cm nach rechts stellen.
+const chooseBoth = async (page) => { for (const i of [1, 2]) await page.locator('.hv-row', { hasText: 'W' + i + ' ' }).click({ modifiers: ['Shift'] }); };
+const nudgeBoth = async (page, where) => {
+  const before = await where();
+  if (!await page.locator('.hv-group-move').isVisible()) await chooseBoth(page);
+  await page.locator('.hv-group-move').click();
+  await page.keyboard.press('ArrowRight');
+  await page.locator('.hv-mode-ok').click();
+  await expect.poll(where).not.toEqual(before);
+  await expect(page.locator('.hv-unarrange')).toBeEnabled();
+  return where();
+};
+const removeBoth = async (page, where) => {
+  await page.locator('.hv-group-remove').click();
+  await page.locator('#confirm-ok').click();
+  await expect.poll(where).toEqual({});
+  await expect(page.locator('.hv-unarrange')).toBeEnabled();
+};
+
+test('two moves and a removal go back one after the other, on the spots the removal made anew', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1]], async ({ hall, where }) => {
+    await openHall(page, hall.id);
+    const stands = [await where()];
+    stands.push(await nudgeBoth(page, where)); stands.push(await nudgeBoth(page, where));
+    await removeBoth(page, where);
+    for (const back of [2, 1, 0]) {
+      await expect(page.locator('.hv-unarrange')).toBeEnabled();
+      await page.locator('.hv-unarrange').click();
+      await expect.poll(where).toEqual(stands[back]);
+    }
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+  });
+});
+
+test('an undo that arrives late still leads back to the steps before it, after a move in between', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1]], async ({ call, hall, where }) => {
+    await openHall(page, hall.id);
+    const stands = [await where()];
+    stands.push(await nudgeBoth(page, where));
+    await removeBoth(page, where);
+    // Das Zurücknehmen bleibt unterwegs hängen; der Server weiß bei der Nachfrage noch nichts davon.
+    let late = null;
+    await page.route('**/spots/geometry', (route) => { if (late) return route.fallback(); late = route.request().postDataJSON(); return route.abort(); });
+    await page.locator('.hv-unarrange').click();
+    await expect.poll(() => late).toBeTruthy(); await expect(page.locator('.hv-unarrange')).toBeEnabled(); expect(await where()).toEqual({});
+    await call('PUT', '/halls/' + hall.id + '/spots/geometry', late);
+    await page.evaluate(() => { window.dispatchEvent(new Event('online')); });
+    await expect(page.locator('.hv-list .hv-row')).toHaveCount(2);
+    const between = await nudgeBoth(page, where);
+    expect(between).not.toEqual(stands[1]);
+    for (const back of [1, 0]) {
+      await expect(page.locator('.hv-unarrange')).toBeEnabled();
+      await page.locator('.hv-unarrange').click();
+      await expect.poll(where).toEqual(stands[back]);
+    }
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+  });
+});
+
+test('a hall is copied from the garage page: the whole layout, no vehicles', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1]], async ({ call, hall, tag, plan }) => {
+    await page.goto('/#/garage/' + hall.garage_id);
+    await page.getByRole('button', { name: hall.name + ' duplizieren' }).click();
+    await page.getByLabel('Name der neuen Halle').fill('Zweite ' + tag);
+    await page.locator('dialog[open]').getByRole('button', { name: 'Duplizieren', exact: true }).click();
+    await expect(page.getByRole('link', { name: 'Zweite ' + tag })).toBeVisible();
+    const halls = await call('GET', '/garages/' + hall.garage_id + '/halls'), copy = await call('GET', '/halls/' + halls.find((h) => h.name === 'Zweite ' + tag).id + '/plan');
+    expect(copy.hall.geometry).toEqual((await plan()).hall.geometry);
+    expect(copy.spots).toEqual([]);
   });
 });
 
