@@ -97,8 +97,9 @@ Die bisherige einfache Jahreshochrechnung heißt **Lineare Hochrechnung**.
 - **Hallenminiaturen:** Die Belegung zeigt je Halle ihren Grundriss mit den
   platzierten Gefährten (leere Plätze gestrichelt). Gefährt-Zeilen im Register und
   der Standort-Knopf der Gefährtkarten zeigen die Halle mit dem eigenen Platz
-  hervorgehoben; die Gefährtseite zeigt ihn größer. Eine Halle, die noch nie im
-  Planer offen war, hat keinen Grundriss und deshalb keine Miniatur. Auf
+  hervorgehoben; die Gefährtseite zeigt ihn größer. Eine neue Halle beginnt als Rechteck
+  von 14 × 9 m; Miniatur und Auslastung gelten dafür, bis der Grundriss gezeichnet
+  ist. Auf
   „Stellplätze“ und auf der Seite eines Standorts steht jede Halle ebenso als
   Grundriss.
 - **Tarife:** Jeder Tarif nennt neben seinen Standardmaßen, wie viele Gefährte
@@ -465,7 +466,7 @@ Rolle):
 
 - **Buchhaltung** liest alles, dazu Steuerbereich und Exporte, und schreibt sonst
   nichts. Gedacht für Steuerberatung oder Buchhaltung.
-- **Hallendienst** platziert Gefährte im Planer, macht Übergaben und Fotos,
+- **Hallendienst** platziert Gefährte in der Hallenansicht, macht Übergaben und Fotos,
   erledigt Serviceaufgaben, gibt Schlüssel aus und tippt bei Rückkehr aus einer
   Ruhezeit „Ist zurück“. Beträge sieht er nirgends; der Server schwärzt sie und
   lehnt Geld-Seiten ab. Seine Startseite ist „Heute in der Halle“. Den Grundriss
@@ -477,23 +478,26 @@ Rolle getestet.
 ### Halle und Betrieb
 
 - **Flächenauslastung:** Startseite und Hallenansicht zeigen dieselbe Zahl, belegte
-  m² geteilt durch die nutzbare Fläche (Hallenfläche ohne Fahrstraßen und
-  Sperrflächen). Sie wird jedes Mal aus dem gespeicherten Grundriss gerechnet. Ohne
+  m² (alle Plätze im Plan, auch leere) geteilt durch die nutzbare Fläche (Hallenfläche
+  ohne Fahrstraßen und Sperrflächen). Sie wird jedes Mal aus dem gespeicherten Grundriss gerechnet. Ohne
   Grundriss zeigt die Startseite nur die Zahl der Gefährte. Der bisherige Planer
   rechnet etwas anders und kann leicht abweichen.
-- **Platz vorschlagen** (Planer, beim bereiten Gefährt): drei gültige Plätze,
+- **Platz vorschlagen** (Hallenansicht, beim Einstellen): bis zu vier gültige Stellen,
   bewertet nach Strom, Abholtermin und dichtem Packen. Steht der Platz vom
   letzten Mal noch leer in der Halle, kommt er zuerst; beim Saisonwechsel ist das
-  der Platz des Vorjahres. Die Vorschläge erscheinen von selbst, sobald ein
-  Gefährt bereitsteht; der Knopf rechnet sie neu, etwa nach einem Umstellen.
+  der Platz des Vorjahres. Die Vorschläge erscheinen von selbst. Im bisherigen Planer
+  sind es bis zu drei; dort rechnet ein Knopf sie neu, etwa nach einem Umstellen.
 - **Zustandsfotos** gehören zur Übergabe, mit festen Ansichten und einer
   Schadenliste (siehe §6).
-- **Serviceaufgaben** (Menü): fällig nach Intervall, je Gefährt, Tarif oder für
-  alle mit Ladebedarf. „Erledigt“ kann eine Leistung als Zusatzkosten buchen.
+- **Serviceaufgaben** (Menü): fällig nach Intervall, je Gefährt, Tarif, für alle
+  eingelagerten oder alle mit Ladebedarf. „Erledigt“ hakt nur ab; „Erledigt + Betrag“
+  bucht die Leistung zusätzlich als Zusatzkosten (nur Administrator und Bearbeiter).
 - **Schlüsselbuch** (Menü): Schlüssel, Handsender und Karten mit Ausgabe und
-  Rückgabe. Es speichert nie einen Code. Eine Person mit offenem Zugangsmittel
+  Rückgabe. Bei Codes nur die Bezeichnung eintragen („Tor Nord“), nie den Code selbst.
+  Eine Person mit offenem Zugangsmittel
   lässt sich nicht löschen.
-- **Wochenliste** (Kalender) und **Etikettenbogen** (je Halle) als PDF.
+- **Wochenliste** (Kalender, „Woche als PDF“) und **Etikettenbogen** (Seite der Garage,
+  je Halle „Etiketten“) als Seite zum Ausdrucken.
 - **Kalender-Abo** (Einstellungen): Abholungen und Einlagerungen im eigenen
   Kalender, ohne Namen und Beträge. Die Adresse ist ein Geheimnis wie ein
   Portal-Link; gespeichert wird nur ihr Hash, widerrufen geht jederzeit.
@@ -623,8 +627,12 @@ zurückwechselt:
 - **Plätze bei „Kurz weg“:** Bleibt der Platz reserviert, steht das Gefährt weiter im
   Plan. Einzeln angetippt lässt es sich nach einer Rückfrage aus dem Plan nehmen; bei
   der Rückkehr braucht es dann einen neuen Platz. Wurde der Platz bei „Kurz weg“
-  freigegeben, ist er im Plan ohne Gefährt zu sehen und lässt sich nicht entfernen, bis
-  das Gefährt zurück ist.
+  freigegeben, bleibt er als leerer Platz im Plan, weiter mit dem Namen des Gefährts. Er
+  zählt als belegt, und ein anderes Gefährt lässt sich dort nicht einstellen. Umsetzen
+  lässt er sich; entfernen erst, wenn das Gefährt zurück oder „Doch abgeholt“ ist.
+- **Leere Plätze:** Nach einer Abholung bleibt der Platz leer im Plan stehen und zählt
+  weiter als belegt. Antippen und „Aus dem Plan nehmen“ macht die Stelle für andere frei;
+  den „Bisherigen Platz“ gibt es für das Gefährt dann nicht mehr.
 - **Drehen und Einrasten:** das gewählte Gefährt direkt ziehen; es rastet bündig an
   Wänden, Flächen und Nachbarn ein (mit Mindestabstand, wenn er eingeschaltet ist).
   Der runde Griff dreht es in 15°-Schritten, mit Alt frei; „Drehen“ dreht um 90°.
