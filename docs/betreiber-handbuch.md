@@ -684,6 +684,3 @@ Jede Halle öffnet in der Hallenansicht:
 - **Halle duplizieren:** auf der Seite der Garage „Duplizieren“. Die neue Halle bekommt
   den ganzen gültigen Grundriss mit Flächen und Plätzen, aber keine Gefährte; ein
   offener Entwurf wird nicht kopiert.
-
-Nur im bisherigen Planer: Vorlagen und Material für Wände, die Fläche je Raum und
-„Zuparken erlaubt“.

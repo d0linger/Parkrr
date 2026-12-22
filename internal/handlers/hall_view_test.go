@@ -585,6 +585,13 @@ func TestCollectedVehicleIsNotPlaceable(t *testing.T) {
 	if u := listed(); u == nil || plate == "" || u.Plate != plate || u.Label == plate {
 		t.Fatalf("unplaced vehicle: %+v, want plate %q next to its label", u, plate)
 	}
+	// Ein eigens gewähltes Symbol steht auch in der Liste.
+	if rec := callJSONRaw(h, h.UpdateVehiclePlanner, http.MethodPut, "/api/vehicles/x/planner", idStr(vid), `{"planner_symbol":"PKW"}`); rec.Code != http.StatusNoContent {
+		t.Fatalf("symbol: %d %s", rec.Code, rec.Body.String())
+	}
+	if u := listed(); u == nil || u.PlannerSymbol == nil || *u.PlannerSymbol != "PKW" {
+		t.Fatalf("unplaced vehicle: %+v, want symbol PKW", u)
+	}
 	first := place(`{"x":1,"y":1,"w":5,"h":2,"rot":0}`)
 	if first.Code != http.StatusCreated {
 		t.Fatalf("place: %d %s", first.Code, first.Body.String())

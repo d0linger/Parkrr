@@ -308,11 +308,11 @@ test('Hallenansicht: ein Übergabeprotokoll geht nicht mehr auf, wenn die Auswah
   const held = new Promise(resolve => { release = resolve; });
   let asked = 0, vehicleId = 0;
   await mockUI(page, { role: 'admin', overrides });
-  // Der Abruf des Gefährts hängt, bis die Auswahl gewechselt hat.
-  await page.route('**/api/vehicles/*', async route => {
-    if (route.request().method() !== 'GET' || !/\/api\/vehicles\/\d+$/.test(new URL(route.request().url()).pathname)) return route.fallback();
+  // Das Gefährt ist geladen, die früheren Protokolle hängen, bis die Auswahl gewechselt hat.
+  // (Hängt schon das Gefährt, fragt das Formular nichts weiter ab: nächster Test.)
+  await page.route('**/api/vehicles/*/handovers', async route => {
     asked++;
-    vehicleId = Number(new URL(route.request().url()).pathname.split('/').pop());
+    vehicleId = Number(new URL(route.request().url()).pathname.split('/').at(-2));
     await held;
     return route.fallback();
   });
@@ -323,17 +323,12 @@ test('Hallenansicht: ein Übergabeprotokoll geht nicht mehr auf, wenn die Auswah
   await expect.poll(() => asked).toBe(1);
   await page.keyboard.press('Escape'); // Auswahl aufheben; die Seite wird dabei nicht neu aufgebaut
   await expect(handover).toHaveCount(0);
-  // Erst wenn auch die Folgeabrufe des ersten Öffnens beantwortet sind, steht fest,
-  // dass es nicht mehr aufgeht.
-  // Alle vier: nach ihnen prüft das Formular die Auswahl. finished() heißt, der Inhalt
-  // ist ganz beim Browser angekommen.
-  const owner = overrides['/vehicles'].find(v => v.id === vehicleId).person_id;
-  const followUps = Promise.all([
-    '/api/handover-templates', '/api/vehicles/' + vehicleId + '/handovers',
-    '/api/persons/' + owner + '/access-media', '/api/persons/' + owner + '/deposits',
-  ].map(path => page.waitForResponse(r => new URL(r.url()).pathname === path).then(r => r.finished())));
+  // Danach prüft das Formular die Auswahl. finished() heißt, der Inhalt ist ganz beim
+  // Browser angekommen.
+  const last = page.waitForResponse(r => new URL(r.url()).pathname === '/api/vehicles/' + vehicleId + '/handovers').then(r => r.finished());
   release();
-  await followUps;
+  await last;
+  await page.waitForLoadState('networkidle');
   await page.waitForTimeout(300);
   await expect(page.locator('#modal')).toBeHidden();
 
@@ -353,4 +348,31 @@ test('Übergabeprotokoll: lässt sich das Gefährt nicht laden, geht kein Formul
   await page.getByRole('button', { name: 'Übergabeprotokoll für ' + v.label, exact: true }).click();
   await expect(page.locator('#toast')).toContainText('ließ sich nicht laden');
   await expect(page.locator('#modal')).toBeHidden();
+});
+
+test('Hallenansicht: der Hinweis auf eine andere Person erscheint nicht über einer anderen Auswahl', async ({ page }) => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await mockUI(page, { role: 'admin', overrides });
+  await page.route('**/api/vehicles/*', async route => {
+    const id = Number(new URL(route.request().url()).pathname.split('/').pop()), v = overrides['/vehicles'].find(x => x.id === id);
+    if (route.request().method() !== 'GET' || !v) return route.fallback();
+    await held;
+    return json({ ...v, person_id: v.person_id + 500, person_name: 'Neue Halterin' })(route);
+  });
+  await open(page, 'hall/1');
+  const handover = page.locator('.hv-detail').getByRole('button', { name: 'Übergabe', exact: true });
+  await page.locator('.hv-list .hv-row').first().click();
+  await handover.click();
+  await page.keyboard.press('Escape');
+  await expect(handover).toHaveCount(0);
+  const answered = page.waitForResponse(r => /\/api\/vehicles\/\d+$/.test(new URL(r.url()).pathname));
+  release();
+  await (await answered).finished();
+  await page.evaluate(() => new Promise(r => setTimeout(r, 100)));
+  await expect(page.locator('#confirm')).toBeHidden();
+  // Bleibt die Auswahl, steht er da.
+  await page.locator('.hv-list .hv-row').first().click();
+  await handover.click();
+  await expect(page.locator('#confirm-title')).toHaveText('Gefährt gehört inzwischen einer anderen Person');
 });

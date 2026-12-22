@@ -396,14 +396,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     $('#toast').addEventListener('focusin', pauseToast);
     $('#toast').addEventListener('focusout', () => setTimeout(resumeToast, 0));
     // Strg+Z / ⌘Z nimmt die letzte Änderung zurück, solange ihr Hinweis sichtbar ist.
-    // Nicht in Eingabefeldern (dort gehört Strg+Z dem Text) und nicht im Planer, der
-    // ein eigenes Rückgängig führt.
+    // Nicht in Eingabefeldern (dort gehört Strg+Z dem Text) und nicht im Grundriss-Editor,
+    // der ein eigenes Rückgängig führt.
     document.addEventListener('keydown', (e) => {
         if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== 'z') return;
         const it = toastCur;
         if (!it || !it.undo || !it.action) return;
         if (e.target && e.target.closest && e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
-        if (parseHash().name === 'hall') return;
+        if (document.querySelector('#page .he')) return;
         e.preventDefault();
         it.action(); hideToast();
     });
@@ -7124,6 +7124,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             if (seq === renderSeq && (!still || still())) toast('Das Gefährt ließ sich nicht laden – bitte erneut versuchen.', 'error');
             return;
         }
+        // Auch der Hinweis unten gehört zu dem Gefährt, für das geöffnet wurde: nicht über eine
+        // andere Ansicht oder Auswahl legen.
+        if (seq !== renderSeq || (still && !still())) return;
         const ownerId = (fresh && fresh.person_id) || (vehicle && vehicle.person_id) || null;
         // Zeigt die Ansicht noch eine andere Person als der Server, wird nicht still
         // umgeschwenkt: wer gleich unterschreibt, soll wissen, in wessen Akte. Erst die

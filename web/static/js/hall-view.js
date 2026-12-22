@@ -662,13 +662,14 @@ export function mountHallView(page, ctx) {
     async function sizeFirst() {
         const at = mode, v = at.veh;
         const dims = await dimForm({ vehId: v.id, label: v.label, L: v.length_m, W: v.width_m, H: v.height_m, t: v.weight_t });
-        if (!dims || !alive || mode !== at) return;
+        if (!alive || mode !== at) return;
         const again = (x) => startPlace(x, at.numbered, mode.touched ? mode.cand : null);
         // The saved size counts from here on, not only after the reload (which may take long or
         // fail): whatever is confirmed meanwhile stands with it.
-        again({ ...v, ...dims });
+        if (dims) again({ ...v, ...dims });
         const placing = mode;
-        // For a size left empty the list, once loaded again, names the default of the category.
+        // The list, once loaded again, names the default of the category for a size left empty,
+        // and a size that was stored although the form got no answer and was closed.
         const now = await latest && alive && mode === placing && unplaced.find((x) => x.id === v.id);
         if (now && (now.length_m !== placing.veh.length_m || now.width_m !== placing.veh.width_m)) again(now);
     }

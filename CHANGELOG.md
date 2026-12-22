@@ -11,9 +11,32 @@ der Implementierung („neue Spalte in export.go").
 
 ## [Unreleased]
 
+### Hallenansicht statt Planer · 22. Dezember 2026
+
+- Die Hallenansicht ersetzt den bisherigen Planer; der Wechsel „Bisherige Ansicht“
+  entfällt, gespeicherte Links öffnen die Hallenansicht. Der Grundriss wird im
+  eigenen Editor als Entwurf bearbeitet und erst mit „Übernehmen“ für alle gültig.
+- „Neu anordnen“ stellt die Gefährte einer Halle platzsparend um. „Rückgängig“ bleibt
+  danach stehen und nimmt alles in einem Schritt zurück, auch die Gefährte, die dabei
+  aus dem Plan kamen. Hat inzwischen jemand anderes umgestellt, ändert sich nichts.
+- Mehrere Gefährte lassen sich zusammen wählen, verschieben und aus dem Plan nehmen.
+- Ein Bauplan (Bild oder DXF) lässt sich im Grundriss-Editor als Unterlage
+  hinterlegen; zu sehen ist er nur dort. Der Plan lässt sich als PNG, PDF, SVG und
+  DXF ausgeben.
+- Gefährte erscheinen wahlweise als Symbol, Foto oder Rechteck. Symbol, „braucht
+  Strom“ und Maße lassen sich direkt am Plan ändern, die Maße auch schon beim
+  Einstellen.
+- Beim Einstellen steht der bisherige oder der Vorjahresplatz zuerst, wenn er frei ist.
+- Eine Halle lässt sich auf der Garagenseite duplizieren. Das ersetzt die
+  Wandvorlagen; gespeicherte Vorlagen bleiben in der Datenbank.
+- Was jemand anderes inzwischen geändert hat, wird im Plan nicht mehr überschrieben:
+  Parkrr lehnt ab, sagt den Grund und lädt den Plan neu.
+- Es entfallen die Wahl des Wandmaterials (gespeicherte Angaben bleiben), die Fläche
+  je Raum und „Zuparken erlaubt“.
+
 ### Arbeit am Gefährt und unterwegs · 17. Dezember 2026
 
-- Im Planer stehen die drei Platzvorschläge sofort da, sobald ein Gefährt
+- In der Hallenansicht stehen die Platzvorschläge sofort da, sobald ein Gefährt
   bereitsteht; der Tipp auf „Platz vorschlagen“ davor entfällt.
 - Löschen sagt vorher, was Sache ist: Die Rückfrage nennt beim Gefährt Kennzeichen
   und Person und zählt bei einer Person die Gefährte auf, die mitgehen. Steht dem
@@ -29,8 +52,8 @@ der Implementierung („neue Spalte in export.go").
   Start aus dem Offline-Speicher), zeigt Parkrr das an und meldet beim Speichern
   die fehlende Verbindung in einem Satz; die Eingabe bleibt stehen. Der Hinweis
   verschwindet von selbst, sobald der Server wieder antwortet.
-- Das Übergabeprotokoll lässt sich direkt von der Gefährtkarte und im Planer am
-  ausgewählten Gefährt anlegen, ohne erst die Detailseite zu öffnen.
+- Das Übergabeprotokoll lässt sich direkt von der Gefährtkarte und in der Hallenansicht
+  am ausgewählten Gefährt anlegen, ohne erst die Detailseite zu öffnen.
   Es wird für die Person gespeichert, für die es geöffnet wurde; hat das Gefährt
   inzwischen die Person gewechselt, sagt Parkrr das, statt das Protokoll falsch
   abzulegen.

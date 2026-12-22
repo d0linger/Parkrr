@@ -50,20 +50,8 @@ colors:
   plan-ground-raised: "#0A141E"
   plan-ink: "#EEF4FB"
   plan-teal: "#2EE6CF"
-  plan-teal-deep: "#16B7A3"
-  plan-teal-ink: "#05201D"
-  plan-muted: "#8BA0B6"
   plan-faint: "#5F7488"
-  plan-soft: "#A8B8C8"
-  plan-exclusion: "#6B829A"
-  plan-hall: "#26A56B"
   plan-occupied: "#2F9E63"
-  plan-ok: "#6FE0A6"
-  plan-reserved: "#EAB452"
-  plan-invalid: "#F26B63"
-  plan-move: "#4EA8F5"
-  plan-danger-text: "#FFB4AD"
-  plan-chip-text: "#BFF3EC"
   calendar-due: "#B4552F"
   chart-revenue: "#2FB3A8"
   chart-revenue-on-papier: "#008A7E"
@@ -362,7 +350,7 @@ Filter rail, compact register and dossier for large inspectable sets. Rows lead 
 ### Do:
 - **Do** keep copper for money and amber for state, and pair every color with text, an icon or a position.
 - **Do** use the nine-step type ladder and tabular numerals for figures that line up.
-- **Do** make the common action one tap: sliders, whole-card targets, tap-to-place in the planner.
+- **Do** make the common action one tap: sliders, whole-card targets, tap-to-place in the hall plan.
 - **Do** keep icons in the shared SVG set and draw new ones with the same 1.8px stroke.
 - **Do** let the garage-plan linework sit behind content, with a scrim under page heads.
 - **Do** design dark and light separately and measure every ink/ground pair (WCAG AA).

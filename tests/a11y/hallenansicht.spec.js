@@ -896,6 +896,41 @@ test('Maße before placing: the spot already chosen keeps its centre, a failed r
   expect(await ghost()).toBe(at);
 });
 
+test('Maße before placing: a size stored without an answer counts once the form is closed', async ({ page }) => {
+  const w = world(); let asked = 0;
+  // Der Server speichert, die Antwort geht verloren; der zweite Versuch nennt noch die alten Maße.
+  w.overrides['/vehicles/3/dimensions'] = (route) => {
+    if (asked++) return w.json(route, 409, { error: 'the vehicle has another size by now', code: 'resized' });
+    const b = route.request().postDataJSON(); Object.assign(w.unplaced[0], { length_m: b.length_m, width_m: b.width_m });
+    return route.abort();
+  };
+  await open(page, w);
+  await page.getByRole('tab', { name: /^Nicht platziert/ }).click();
+  await page.locator('.hv-row', { hasText: 'Demo Käfer' }).click();
+  await page.locator('.hv-mode-size').click();
+  await page.fill('#f_length_m', '7.5'); await page.fill('#f_width_m', '2.4');
+  await page.locator('#modal-submit').click();
+  await expect(page.locator('#modal-form-error')).toBeVisible();
+  await page.locator('#modal-submit').click();
+  await expect(page.locator('#modal-form-error')).toContainText('neu vermessen');
+  await page.keyboard.press('Escape');
+  await page.locator('#confirm-ok').click();
+  await expect(page.locator('.hv-d-title p')).toHaveText('7,5 × 2,4 m');
+  await page.locator('.hv-mode-ok').click();
+  await expect.poll(() => w.writes.map((x) => [x[0], x[1].vehicle_id, x[1].geometry.w, x[1].geometry.h])).toEqual([['place', 3, 7.5, 2.4]]);
+});
+
+test('Strg+Z takes the last step back while its notice offers it', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-act-remove').click();
+  await expect(page.locator('.toast')).toContainText('aus dem Plan genommen');
+  w.writes.length = 0;
+  await page.keyboard.press('Control+z');
+  await expect.poll(() => w.writes.map((x) => [x[0], x[1].vehicle_id])).toEqual([['place', 1]]);
+});
+
 test('Maße before placing: what is confirmed while the plan still reloads has the new size', async ({ page }) => {
   const w = world();
   w.overrides['/vehicles/3/dimensions'] = (route) => { w.hold = new Promise((r) => { w.release = r; }); Object.assign(w.unplaced[0], { length_m: 7.5 }); return w.json(route, 200, { status: 'ok' }); };

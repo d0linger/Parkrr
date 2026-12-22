@@ -724,51 +724,6 @@
           "#BAFFF2"
         ]
       },
-      "plan-teal-deep": {
-        "role": "planner",
-        "displayName": "Hallenplan · Teal Deep",
-        "canonical": "oklch(70% 0.123 181.1)",
-        "tonalRamp": [
-          "#000F0C",
-          "#002B25",
-          "#044B42",
-          "#066D60",
-          "#069584",
-          "#25BDA9",
-          "#5BE5CF",
-          "#BAFFF1"
-        ]
-      },
-      "plan-teal-ink": {
-        "role": "planner",
-        "displayName": "Hallenplan · Teal Ink",
-        "canonical": "oklch(22.2% 0.033 185)",
-        "tonalRamp": [
-          "#000F0D",
-          "#0E2926",
-          "#2B4642",
-          "#486460",
-          "#6A8783",
-          "#8EACA7",
-          "#B3D2CD",
-          "#D7F6F1"
-        ]
-      },
-      "plan-muted": {
-        "role": "planner",
-        "displayName": "Hallenplan · Muted",
-        "canonical": "oklch(69.7% 0.04 249.6)",
-        "tonalRamp": [
-          "#000C1B",
-          "#142537",
-          "#2F4254",
-          "#4C6074",
-          "#6E8398",
-          "#92A7BD",
-          "#B7CDE4",
-          "#E3F0FF"
-        ]
-      },
       "plan-faint": {
         "role": "planner",
         "displayName": "Hallenplan · Faint",
@@ -784,51 +739,6 @@
           "#E2F0FE"
         ]
       },
-      "plan-soft": {
-        "role": "planner",
-        "displayName": "Hallenplan · Soft",
-        "canonical": "oklch(77.5% 0.029 248.2)",
-        "tonalRamp": [
-          "#030C17",
-          "#192532",
-          "#34414F",
-          "#515F6E",
-          "#738291",
-          "#97A7B6",
-          "#BCCDDD",
-          "#E2F0FF"
-        ]
-      },
-      "plan-exclusion": {
-        "role": "planner",
-        "displayName": "Hallenplan · Exclusion",
-        "canonical": "oklch(59.7% 0.045 249.7)",
-        "tonalRamp": [
-          "#000C1C",
-          "#112539",
-          "#2D4257",
-          "#4A6077",
-          "#6C839B",
-          "#8FA7C1",
-          "#B5CEE8",
-          "#E3F0FE"
-        ]
-      },
-      "plan-hall": {
-        "role": "planner",
-        "displayName": "Hallenplan · Hall",
-        "canonical": "oklch(64.1% 0.138 157.9)",
-        "tonalRamp": [
-          "#000F06",
-          "#002C18",
-          "#004D2D",
-          "#007044",
-          "#0A985F",
-          "#47BE83",
-          "#72E6A8",
-          "#C4FFDB"
-        ]
-      },
       "plan-occupied": {
         "role": "planner",
         "displayName": "Hallenplan · Occupied",
@@ -842,96 +752,6 @@
           "#53BD80",
           "#7CE4A5",
           "#C5FFD9"
-        ]
-      },
-      "plan-ok": {
-        "role": "planner",
-        "displayName": "Hallenplan · Ok",
-        "canonical": "oklch(82.5% 0.134 159.1)",
-        "tonalRamp": [
-          "#000F06",
-          "#002C19",
-          "#034D2F",
-          "#027046",
-          "#129862",
-          "#4ABE86",
-          "#74E5AB",
-          "#C4FFDC"
-        ]
-      },
-      "plan-reserved": {
-        "role": "planner",
-        "displayName": "Hallenplan · Reserved",
-        "canonical": "oklch(80.1% 0.13 79.8)",
-        "tonalRamp": [
-          "#120900",
-          "#322000",
-          "#553A01",
-          "#7A5603",
-          "#A77601",
-          "#CF9A35",
-          "#F7C15F",
-          "#FEECCE"
-        ]
-      },
-      "plan-invalid": {
-        "role": "planner",
-        "displayName": "Hallenplan · Invalid",
-        "canonical": "oklch(69.1% 0.168 25.8)",
-        "tonalRamp": [
-          "#1F0001",
-          "#4B0004",
-          "#7C000D",
-          "#A82426",
-          "#D24E48",
-          "#FC746C",
-          "#FEB5AE",
-          "#FEE9E6"
-        ]
-      },
-      "plan-move": {
-        "role": "planner",
-        "displayName": "Hallenplan · Move",
-        "canonical": "oklch(71.1% 0.142 247.3)",
-        "tonalRamp": [
-          "#000C1B",
-          "#012643",
-          "#004270",
-          "#0361A0",
-          "#2685D0",
-          "#51ABF8",
-          "#9ED0FF",
-          "#E2F0FE"
-        ]
-      },
-      "plan-danger-text": {
-        "role": "planner",
-        "displayName": "Hallenplan · Danger Text",
-        "canonical": "oklch(83.9% 0.089 25.1)",
-        "tonalRamp": [
-          "#1F0001",
-          "#460B0C",
-          "#672A27",
-          "#894844",
-          "#AF6B65",
-          "#D78F88",
-          "#FEB5AE",
-          "#FFE9E6"
-        ]
-      },
-      "plan-chip-text": {
-        "role": "planner",
-        "displayName": "Hallenplan · Chip Text",
-        "canonical": "oklch(92.6% 0.054 186.2)",
-        "tonalRamp": [
-          "#000F0D",
-          "#002B27",
-          "#164944",
-          "#376862",
-          "#5A8B85",
-          "#7EB0AA",
-          "#A3D6D0",
-          "#C7FBF4"
         ]
       },
       "calendar-due": {
@@ -1156,7 +976,7 @@
         "value": "640px"
       },
       {
-        "name": "planner-plan-first",
+        "name": "hall-view-panes",
         "value": "900px"
       },
       {
@@ -1264,7 +1084,7 @@
       },
       {
         "name": "The Ladder Rule",
-        "body": "Every size comes from the nine app steps above. Three exceptions are deliberate: the planner's zoom-dependent block labels (0.5–0.58rem), the icon-button glyph and invoice title (1.2rem), and single display figures between 1.3 and 2.5rem that each carry their own level of the hierarchy.",
+        "body": "Every size comes from the nine app steps above. Two exceptions are deliberate: the icon-button glyph and invoice title (1.2rem), and single display figures between 1.3 and 2.5rem that each carry their own level of the hierarchy.",
         "section": "typography"
       },
       {
@@ -1281,7 +1101,7 @@
     "dos": [
       "**Do** keep copper for money and amber for state, and pair every color with text, an icon or a position.",
       "**Do** use the nine-step type ladder and tabular numerals for figures that line up.",
-      "**Do** make the common action one tap: sliders, whole-card targets, tap-to-place in the planner.",
+      "**Do** make the common action one tap: sliders, whole-card targets, tap-to-place in the hall plan.",
       "**Do** keep icons in the shared SVG set and draw new ones with the same 1.8px stroke.",
       "**Do** let the garage-plan linework sit behind content, with a scrim under page heads.",
       "**Do** design dark and light separately and measure every ink/ground pair (WCAG AA)."
