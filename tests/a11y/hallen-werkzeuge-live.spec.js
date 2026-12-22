@@ -544,7 +544,10 @@ test('a vehicle that went away after the plan was loaded is not moved, neither f
     await expect(page.locator('.hv-unarrange')).toBeEnabled();
     await page.locator('.hv-unarrange').click();
     await expect.poll(where).toEqual(before);
-    // Gemeinsam und einzeln verschieben.
+    // Gemeinsam und einzeln verschieben. Neu geöffnet: nach dem Zurücknehmen lädt der Plan noch
+    // einmal und wüsste sonst je nach Tempo schon, dass das Gefährt weg ist.
+    await page.reload();
+    await expect(page.locator('.hv-row', { hasText: 'W1 ' })).toBeVisible();
     pause = await leave();
     await chooseBoth(page);
     await page.locator('.hv-group-move').click();

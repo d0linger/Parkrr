@@ -49,15 +49,16 @@ test('Planer: Stromzone ist ein Werkzeug, Ladebedarf außerhalb warnt, innerhalb
     hall: { ...hall, geometry: { ...hall.geometry, excl: [{ kind: 'power', x: zone.x, y: zone.y, w: 3, h: 3, rot: 0, label: 'Strom' }] } },
     spots: overrides['/halls/1/plan'].spots.map(s => ({ ...s, needs_power: true })) });
   // Zone weit weg von der Gefährtmitte (4 | 2,2): Warnung.
-  await mockUI(page, { role: 'admin', overrides: { ...overrides, '/halls/1/plan': plan({ x: 10, y: 5 }) } });
+  // Dieselbe Attrappe für beide Stände: ohne sie ginge eine Anfrage dazwischen ins Netz.
+  let zone = { x: 10, y: 5 };
+  await mockUI(page, { role: 'admin', overrides: { ...overrides, '/halls/1/plan': route => json(plan(zone))(route) } });
   await open(page, 'hall/1');
   await expect(page.locator('.gp-power.gp-power-miss')).toHaveText('⚡ ohne Strom');
   // Das Werkzeug steht in der Grundriss-Bearbeitung ("Garagenplaner") neben Stellfläche & Co.
   await page.getByRole('button', { name: 'Garagenplaner', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Strom', exact: true })).toBeVisible();
   // Zone um die Mitte: nur das Ladesymbol.
-  await page.unrouteAll({ behavior: 'ignoreErrors' });
-  await mockUI(page, { role: 'admin', overrides: { ...overrides, '/halls/1/plan': plan({ x: 3, y: 1 }) } });
+  zone = { x: 3, y: 1 };
   await page.reload();
   await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
   await expect(page.locator('.gp-power')).toHaveText('⚡');

@@ -1356,3 +1356,70 @@ test('a reader cannot open the editor', async ({ page }) => {
   await open(page, w, { role: 'viewer' });
   await expect(page.locator('.he')).toHaveCount(0);
 });
+
+// Bauplan einlesen: das Lesen der Datei hält an, bis der Test es freigibt.
+const picture = (page, width) => page.evaluate((w) => { const c = document.createElement('canvas'); c.width = w; c.height = 20; return c.toDataURL('image/png').split(',')[1]; }, width);
+async function choosePlan(page, width) {
+  await page.evaluate(() => { window.readOn = null; });
+  await page.locator('.he-planfile').setInputFiles({ name: 'plan.png', mimeType: 'image/png', buffer: Buffer.from(await picture(page, width), 'base64') });
+}
+async function openForPlan(page, w) {
+  await page.addInitScript(() => { const read = FileReader.prototype.readAsDataURL; FileReader.prototype.readAsDataURL = function (file) { window.readOn = () => read.call(this, file); }; });
+  await open(page, w);
+  await loaded(page);
+  await page.keyboard.press('u');
+}
+const reading = (page) => expect.poll(() => page.evaluate(() => !!window.readOn)).toBe(true);
+
+test('building plan: a drag under way does not bring the old one back over the one just read', async ({ page }) => {
+  const w = world(), image = page.locator('.pl-under image');
+  await openForPlan(page, w);
+  await choosePlan(page, 40); await reading(page); await page.evaluate(() => window.readOn());
+  await expect(image).toHaveCount(1);
+  const first = await image.getAttribute('href');
+  await choosePlan(page, 60); await reading(page);
+  const box = await page.locator('.pl-ubox').boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await page.mouse.down(); await page.mouse.move(box.x + box.width / 2 + 40, box.y + box.height / 2, { steps: 3 });
+  await page.evaluate(() => window.readOn());
+  await expect(image).not.toHaveAttribute('href', first);
+  const second = await image.getAttribute('href');
+  await page.locator('.he svg').first().evaluate((n) => n.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 1, pointerType: 'mouse', bubbles: true })));
+  await page.mouse.up();
+  await expect(image).toHaveAttribute('href', second);
+  await expect.poll(() => w.drafts.length && w.drafts.at(-1).geometry.plan.href).toBe(second);
+});
+
+test('undo during a drag: calling the drag off afterwards does not bring the step back', async ({ page }) => {
+  const w = world(), image = page.locator('.pl-under image');
+  await openForPlan(page, w);
+  await choosePlan(page, 40); await reading(page); await page.evaluate(() => window.readOn());
+  await expect(image).toHaveCount(1);
+  const box = await page.locator('.pl-ubox').boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await page.mouse.down(); await page.mouse.move(box.x + box.width / 2 + 40, box.y + box.height / 2, { steps: 3 });
+  await page.keyboard.press('Control+z');
+  await expect(image).toHaveCount(0);
+  await page.locator('.he svg').first().evaluate((n) => n.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 1, pointerType: 'mouse', bubbles: true })));
+  await page.mouse.up();
+  await expect(image).toHaveCount(0);
+});
+
+test('building plan: read while someone else took the draft over, it is not reported as stored', async ({ page }) => {
+  const w = world(), image = page.locator('.pl-under image');
+  await openForPlan(page, w);
+  await choosePlan(page, 40); await reading(page); await page.evaluate(() => window.readOn());
+  await expect(image).toHaveCount(1);
+  await expect(page.locator('.he-status')).toHaveText(/Entwurf gespeichert/);
+  const first = await image.getAttribute('href');
+  // Eine Änderung steht noch aus, während die Datei gelesen wird; ihr Speichern trifft auf den neuen Halter.
+  w.draft.draft = { ...w.draft.draft, by_id: 2, by_name: 'Kollegin' };
+  await page.locator('.he-insp .he-field', { hasText: 'Breite' }).locator('input').fill('6'); await page.keyboard.press('Tab');
+  await choosePlan(page, 60); await reading(page);
+  await expect(page.locator('#toast')).toContainText('Ein anderer Benutzer hat den Entwurf übernommen');
+  await page.evaluate(() => window.readOn());
+  await expect(page.locator('#toast')).toContainText('Der Bauplan wurde nicht hinterlegt: ein anderer Benutzer', { timeout: 15000 });
+  await expect(image).toHaveAttribute('href', first);
+  // Danach wird gar nicht erst gelesen.
+  await choosePlan(page, 60);
+  await page.evaluate(() => new Promise((r) => setTimeout(r, 200)));
+  expect(await page.evaluate(() => window.readOn)).toBe(null);
+});

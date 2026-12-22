@@ -197,8 +197,9 @@ export function mountHallEditor(page, ctx) {
         hpos = hist.length - 1;
         touch(); redraw(); paintInsp();
     }
-    function undo() { if (busy || stale || hpos <= 0) return; hpos--; restore(hist[hpos]); opClash = opClashes(); touch(); redraw(); paintInsp(); }
-    function redo() { if (busy || stale || hpos >= hist.length - 1) return; hpos++; restore(hist[hpos]); opClash = opClashes(); touch(); redraw(); paintInsp(); }
+    // A drag still running is called off first: it would bring back the layout it began with.
+    function undo() { if (busy || stale || hpos <= 0) return; pointer.cancelDrag(); hpos--; restore(hist[hpos]); opClash = opClashes(); touch(); redraw(); paintInsp(); }
+    function redo() { if (busy || stale || hpos >= hist.length - 1) return; pointer.cancelDrag(); hpos++; restore(hist[hpos]); opClash = opClashes(); touch(); redraw(); paintInsp(); }
     function touch() { dirty = true; paintStatus(); schedule(1200); }
     // Autosave waits for a pause. While Apply or Discard run (busy) nothing is
     // scheduled: they decide themselves what is written and when.
@@ -488,16 +489,18 @@ export function mountHallEditor(page, ctx) {
     planInput.addEventListener('change', async () => {
         const file = planInput.files && planInput.files[0];
         if (!file || reading) return;
-        const refused = () => toast('Der Bauplan wurde nicht hinterlegt. Bitte versuche es noch einmal.', 'error');
+        const refused = () => toast(locked && !stale ? 'Der Bauplan wurde nicht hinterlegt: ein anderer Benutzer hat den Entwurf übernommen.' : 'Der Bauplan wurde nicht hinterlegt. Bitte versuche es noch einmal.', 'error');
         // The review shows what is about to be published: nothing is added behind it.
-        if (checking || busy || document.querySelector('dialog[open]')) { planInput.value = ''; refused(); return; }
+        if (checking || busy || locked || document.querySelector('dialog[open]')) { planInput.value = ''; refused(); return; }
         reading = true; paintInsp(); paintStatus();
         try {
             const b = layoutBounds({ ...m, spots: [], zones: [], walls: { nodes: [], edges: [] } });
             const u = await readUnderlay(file, { x: b.x0, y: b.y0, w: b.w, h: b.h });
             if (!alive) { toast('Der Bauplan wurde nicht hinterlegt, weil du den Editor vorher verlassen hast.', 'error'); return; }
-            if (!ready || busy || stale) { refused(); return; }
+            if (!ready || busy || locked) { refused(); return; }
             if (new TextEncoder().encode(JSON.stringify(layoutOut({ ...m, underlay: u }))).length > MAX_LAYOUT) throw new Error('Der Grundriss wird mit diesem Bauplan zu groß zum Speichern. Bitte einen kleineren verwenden.');
+            // A drag still running holds the plan as it was: called off later, it would bring that back.
+            pointer.cancelDrag();
             m.underlay = u;
             commit();
             toast('Bauplan hinterlegt. Jetzt so ziehen, dass er zu den Wänden passt.', 'success');

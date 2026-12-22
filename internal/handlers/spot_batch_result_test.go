@@ -21,7 +21,8 @@ import (
 func TestNamedSpotBatchResult(t *testing.T) {
 	h := testHandler(t)
 	hallID, ids := mkHallWithSpots(t, h, 2)
-	op := spotOp(0, 1)
+	op := spotOp(planEpoch(t, h, hallID), 1)
+	hex := op[strings.Index(op, "-"):]
 	ask := func(hall int64, op string) (int, bool, map[string]time.Time) {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodPost, "/api/halls/x/spots/batches/x/settle", nil)
@@ -91,7 +92,7 @@ func TestNamedSpotBatchResult(t *testing.T) {
 	if _, done, _ := ask(hallID, bad); done {
 		t.Error("a refused batch counts as carried out")
 	}
-	for _, name := range []string{"x", op + "0", op[2:], "-" + op, "00" + op[1:], strings.Repeat("9", 19) + op[1:], "0-" + strings.Repeat("0A", 16)} {
+	for _, name := range []string{"x", op + "0", hex[1:], "-" + op, "00" + hex, strings.Repeat("9", 19) + hex, "0-" + strings.Repeat("0A", 16)} {
 		if code, _, _ := ask(hallID, name); code != http.StatusBadRequest {
 			t.Errorf("op %q: %d", name, code)
 		}
@@ -405,5 +406,35 @@ func TestOccupancyAreaOfOddLayouts(t *testing.T) {
 	}
 	if _, ok := park[full]; !ok {
 		t.Error("hall missing")
+	}
+}
+
+// A hall made after an older backup was restored can have the id of one that is gone. What a
+// page still open from then settles was named before the hall was made: it stops nobody here.
+func TestNewHallIgnoresEarlierSpotBatches(t *testing.T) {
+	h := testHandler(t)
+	var before int64
+	if err := h.Pool.QueryRow(t.Context(), `SELECT `+batchEpochClock).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	hallID, spots := mkHallWithSpots(t, h, 1)
+	epoch := planEpoch(t, h, hallID)
+	if epoch <= before {
+		t.Fatalf("a new hall starts at %d, want it after %d", epoch, before)
+	}
+	for _, earlier := range []int64{0, before} {
+		op := strconv.FormatInt(earlier, 10) + "-" + strings.Repeat("a", 32)
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		req.SetPathValue("id", idStr(hallID))
+		req.SetPathValue("op", op)
+		rec := httptest.NewRecorder()
+		h.SettleSpotBatch(rec, req)
+		if rec.Code != http.StatusOK || planEpoch(t, h, hallID) != epoch {
+			t.Errorf("settling %s: %d %s, epoch %d, want it to stay %d", op, rec.Code, rec.Body.String(), planEpoch(t, h, hallID), epoch)
+		}
+	}
+	if rec := batchPut(t, h, hallID, map[string]any{"op": strconv.FormatInt(epoch, 10) + "-" + strings.Repeat("b", 32),
+		"spots": []map[string]any{{"id": spots[0], "geometry": map[string]any{"x": 60, "y": 5, "w": 2, "h": 2}}}}); rec.Code != http.StatusOK {
+		t.Errorf("work prepared here: %d %s", rec.Code, rec.Body.String())
 	}
 }
