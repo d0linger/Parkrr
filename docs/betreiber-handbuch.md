@@ -194,7 +194,9 @@ Der Weg ist: `dev` → Pull Request → `main` → Deploy (main ist Produktion).
 
 Rollback: voriges Image-Tag deployen. Migrationen sind vorwärtsgerichtet — wenn
 eine neue Version Migrationen mitbrachte, ist der saubere Rückweg die
-Wiederherstellung des Backups von vor dem Update (deshalb Schritt 1).
+Wiederherstellung des Backups von vor dem Update (deshalb Schritt 1). Danach
+offene Browser neu laden: was dort vor dem Rückweg in einer Halle verschoben
+oder neu angeordnet wurde, lässt sich nicht mehr zurücknehmen.
 
 ## 4. Die Schalter, die Verhalten ändern (alle Default AUS)
 

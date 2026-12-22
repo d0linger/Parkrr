@@ -59,7 +59,8 @@ export function mountHallView(page, ctx) {
     // The hall's batch_epoch as last heard: a request of an older one is refused, because one
     // was cancelled since (settle) or old results were cleared away. A plan asked for before the newest such answer may have an
     // older one, so that does not lower it; one asked for after it is the truth.
-    let epoch = 0, answers = 0;
+    // Without one the server is of an older version, which takes no named requests (older).
+    let epoch = 0, answers = 0, older = false;
     const heard = (res) => { if (res && res.batch_epoch != null) { answers++; epoch = Math.max(epoch, res.batch_epoch); } return res; };
     // Several vehicles selected together (spot ids). While it is filled, sel is empty.
     // picking: a plain press adds and takes out, as with Shift.
@@ -194,6 +195,7 @@ export function mountHallView(page, ctx) {
     // asked: the answers heard when this plan was asked for.
     function apply(data, free, asked) {
         m = parseHall(data, { catFoot: app.catFoot });
+        older = data.batch_epoch == null;
         epoch = asked === answers ? data.batch_epoch || 0 : Math.max(epoch, data.batch_epoch || 0);
         unplaced = free || [];
         const walls = wallBodies(m);
@@ -943,10 +945,22 @@ export function mountHallView(page, ctx) {
     mem.told = () => { if (alive) refresh({ quiet: true }); };
     // What became of a request, for good: { done, versions, placed }, or null without an answer
     // to that either. Not done means never: the server refuses it should it still arrive.
-    const askBatch = async (op) => { try { return heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', {})); } catch (err) { return null; } };
+    // unknown: the server itself (not a proxy, whose 404 is no JSON) cannot say and never will.
+    // It went back to a version without this question, or the hall is gone.
+    async function askBatch(op) {
+        try { return heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', {})); }
+        catch (err) { return err && err.status === 404 && err.data && err.data.error ? { unknown: true } : null; }
+    }
     // Enters the answer. A cancelled undo can be tried again, under a new name (undoArrange).
+    // Unknown, neither it nor the older ones on its spots can be taken back: what stands there
+    // may be either.
     function conclude(rec, op, res) {
-        if (rec.op === op && rec.state !== 'done') { if (res.done) settleArranged(rec, res.versions || {}); else dropArranged(rec); }
+        if (res.unknown) {
+            const i = arrangements.indexOf(rec);
+            if (i < 0 || (rec.state === 'done' ? rec.undoOp : rec.op) !== op) return;
+            dropWithOlder(i);
+            if (alive) toast('Ob ' + (rec.state === 'done' ? 'das Zurücknehmen' : 'die letzte Änderung') + ' gespeichert ist, lässt sich nicht mehr feststellen. Der Plan zeigt den jetzigen Stand; zurücknehmen geht dafür nicht mehr.', 'error');
+        } else if (rec.op === op && rec.state !== 'done') { if (res.done) settleArranged(rec, res.versions || {}); else dropArranged(rec); }
         else if (rec.undoOp === op) { if (res.done) undone(rec, res); else Object.assign(rec, { undo: null, undoOp: null }); }
     }
     // Settles the requests without an answer, at once if the server can be reached, else with
@@ -958,7 +972,7 @@ export function mountHallView(page, ctx) {
         while ((r = arrangements.find((x) => waits(x, all)))) {
             const op = r.state === 'done' ? r.undoOp : r.op, res = await askBatch(op);
             if (!res) break;
-            done = done || res.done;
+            done = done || res.done || res.unknown;
             conclude(r, op, res);
         }
         if (alive) paintList();
@@ -974,12 +988,12 @@ export function mountHallView(page, ctx) {
         let err;
         try { const res = await api.put('/halls/' + hallId + '/spots/geometry', body); return { versions: (res && res.versions) || {}, placed: (res && res.placed) || [] }; }
         catch (e) { err = e || {}; }
-        const lost = unclear(err), was = lost ? await askBatch(body.op) : null;
+        const lost = unclear(err), said = lost ? await askBatch(body.op) : null, was = said && !said.unknown ? said : null;
         if (was && was.done) return { versions: was.versions || {}, placed: was.placed || [] };
         const fresh = await refresh({ quiet: true });
         if (alive) {
             const none = noAnswer(err) ? 'Keine Antwort vom Server. ' : 'Der Server meldet einen Fehler. ';
-            const why = was ? none + 'Es wurde nichts geändert' : !lost ? (conflictText(err) || (err.status === 409 ? 'Der Plan wurde inzwischen geändert' : err.message) || 'Das hat nicht geklappt') + '. Es wurde nichts geändert'
+            const why = was ? none + 'Es wurde nichts geändert' : !lost ? (conflictText(err) || (older && 'Auf dem Server läuft inzwischen eine andere Version, bitte die Seite neu laden') || (err.status === 409 ? 'Der Plan wurde inzwischen geändert' : err.message) || 'Das hat nicht geklappt') + '. Es wurde nichts geändert'
                 : none + 'Ob die Änderung gespeichert ist, zeigt der Plan';
             toast(why + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
         }

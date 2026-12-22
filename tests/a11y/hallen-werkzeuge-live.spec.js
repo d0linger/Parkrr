@@ -138,14 +138,16 @@ for (const [how, answer] of [['whose answer got lost', undefined], ['answered wi
   });
 });
 
-test('without any connection the way back appears with the next plan that loads', async ({ page, context }) => {
+// Ein 404, das nicht von der Anwendung kommt (ein Proxy beim Neustart), ist auch keine Antwort.
+const proxy404 = (route) => route.fulfill({ status: 404, contentType: 'text/plain', body: '404 page not found' });
+for (const [how, none] of [['without any connection', (route) => route.abort()], ['while a proxy answers for the server', proxy404]]) test(how + ' the way back appears with the next plan that loads', async ({ page, context }) => {
   await withHall(page, context, SPREAD, async ({ hall, where }) => {
     const before = await where();
     let offline = true;
     await loseAnswers(page, () => offline);
     await openHall(page, hall.id);
-    await page.route('**/spots/batches/**', (route) => (offline ? route.abort() : route.fallback()));
-    await page.route('**/halls/*/plan', (route) => (offline ? route.abort() : route.fallback()));
+    await page.route('**/spots/batches/**', (route) => (offline ? none(route) : route.fallback()));
+    await page.route('**/halls/*/plan', (route) => (offline ? none(route) : route.fallback()));
     await page.locator('.hv-arrange').click();
     await page.locator('#confirm-ok').click();
     await expect(page.locator('#toast')).toContainText('Keine Antwort vom Server');
@@ -154,6 +156,77 @@ test('without any connection the way back appears with the next plan that loads'
     await page.getByRole('button', { name: 'Erneut laden' }).click();
     await page.locator('.hv-unarrange').click();
     await expect.poll(where).toEqual(before);
+  });
+});
+
+// Zurück auf die vorige Version, während die Halle offen ist: der Server von da kennt weder den
+// Namen einer Anfrage noch die Frage, was aus ihr wurde. Dann ist das nicht mehr zu erfahren.
+async function olderServer(page, on) {
+  await page.route('**/spots/batches/**', (route) => (on() ? route.fulfill({ status: 404, contentType: 'application/json', body: '{"error":"not found"}' }) : route.fallback()));
+  await page.route('**/spots/geometry', (route) => (on() ? route.fulfill({ status: 400, contentType: 'application/json', body: '{"error":"invalid request body"}' }) : route.fallback()));
+  await page.route('**/halls/*/plan', async (route) => {
+    if (!on()) return route.fallback();
+    const res = await route.fetch(), body = await res.json(); delete body.batch_epoch;
+    await route.fulfill({ response: res, json: body });
+  });
+}
+// Die Antwort geht verloren, gespeichert ist es, und danach läuft die vorige Version.
+async function loseToOlder(page, state) {
+  await olderServer(page, () => state.older);
+  await page.route('**/spots/geometry', async (route) => { if (!state.lose) return route.fallback(); state.lose = false; await route.fetch(); state.older = true; await route.abort(); });
+}
+const says = (page, text) => expect(page.locator('#toast')).toContainText(text, { timeout: 15000 }); // eine Meldung mit „Rückgängig“ davor steht 7 s
+
+test('the server goes back a version before it says what became of a step: the page says so and goes on', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1]], async ({ hall, where }) => {
+    const state = { older: false, lose: false }, move = async (key) => {
+      if (!await page.locator('.hv-group-move').isVisible()) await chooseBoth(page);
+      await page.locator('.hv-group-move').click();
+      await page.keyboard.press(key);
+      await page.locator('.hv-mode-ok').click();
+    };
+    await openHall(page, hall.id);
+    const before = await nudgeBoth(page, where);
+    await loseToOlder(page, state);
+    state.lose = true;
+    await move('ArrowRight');
+    await says(page, 'Ob die letzte Änderung gespeichert ist, lässt sich nicht mehr feststellen');
+    // Der Schritt davor stand auf denselben Plätzen: auch er geht nicht mehr zurück.
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    const now = await where(); expect(now).not.toEqual(before);
+    // Was dieser Server nicht annimmt, erklärt die Seite, und sie wartet auf nichts mehr.
+    await move('ArrowDown');
+    await says(page, 'andere Version');
+    expect(await where()).toEqual(now);
+    // Wieder die neue Version: alles geht wie zuvor.
+    state.older = false;
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await nudgeBoth(page, where);
+    await takeBack(page, where, now);
+  });
+});
+
+test('the server goes back a version before it says what became of an undo: the page says so and goes on', async ({ page, context }) => {
+  await withHall(page, context, SPREAD, async ({ hall, where }) => {
+    const state = { older: false, lose: false }, before = await where();
+    const arrange = async () => { await page.locator('.hv-arrange').click(); await page.locator('#confirm-ok').click(); };
+    await openHall(page, hall.id);
+    await arrange();
+    await expect(page.locator('.hv-unarrange')).toBeEnabled();
+    await loseToOlder(page, state);
+    state.lose = true;
+    await page.locator('.hv-unarrange').click();
+    await says(page, 'Ob das Zurücknehmen gespeichert ist, lässt sich nicht mehr feststellen');
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    expect(await where()).toEqual(before);
+    await arrange();
+    await says(page, 'andere Version');
+    expect(await where()).toEqual(before);
+    state.older = false;
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await arrange();
+    await expect(page.locator('.hv-unarrange')).toBeEnabled();
+    await takeBack(page, where, before);
   });
 });
 
