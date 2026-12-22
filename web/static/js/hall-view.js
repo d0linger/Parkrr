@@ -135,25 +135,25 @@ export function mountHallView(page, ctx) {
     ro.observe(svg);
 
     const pointer = bindPointer(svg, cam, {
-        tap(ev, w) {
+        tap(ev, w, on) {
             if (mode) {
-                const sg = ev.target.closest && ev.target.closest('[data-sugg]');
+                const sg = on.closest('[data-sugg]');
                 if (sg) { setCand(mode.sugg[Number(sg.dataset.sugg)]); return; }
-                if (ev.target.closest && ev.target.closest('[data-ghost],[data-rot]')) return;
+                if (on.closest('[data-ghost],[data-rot]')) return;
                 setCand(snapCand({ ...mode.cand, x: w.x - mode.cand.w / 2, y: w.y - mode.cand.h / 2 }));
                 return;
             }
-            if (ev.target.closest && ev.target.closest('[data-rot]')) return;
-            const hit = R.hit(ev.target), adds = canAct && (picking || ev.shiftKey || ev.ctrlKey || ev.metaKey);
+            if (on.closest('[data-rot]')) return;
+            const hit = R.hit(on), adds = canAct && (picking || ev.shiftKey || ev.ctrlKey || ev.metaKey);
             if (adds) { if (hit.spot) toggleGroup(hit.spot.id); return; }
             if (hit.spot) select(hit.spot.id);
             else if (hit.zone && hit.zone.kind === 'stell' && hit.zone.name) showPlace(hit.zone.name);
             else { placeHi = null; select(null); }
         },
-        dragStart(ev, w) {
+        dragStart(ev, w, on) {
             if (!canAct) return null;
             if (ev.shiftKey && !mode) return frame(w);
-            if (ev.target.closest && ev.target.closest('[data-rot]')) {
+            if (on.closest('[data-rot]')) {
                 // The handle turns the vehicle about its centre: 15° steps, free with Alt.
                 if (!mode) { const s = vehOf(sel); if (!s) return null; startMove(s, true); }
                 const c = centre(mode.cand);
@@ -167,9 +167,9 @@ export function mountHallView(page, ctx) {
                     end: done, cancel: done,
                 };
             }
-            const onGhost = mode && ev.target.closest && ev.target.closest('[data-ghost]');
+            const onGhost = mode && on.closest('[data-ghost]');
             if (!mode) {
-                const hit = R.hit(ev.target);
+                const hit = R.hit(on);
                 if (hit.spot && group.includes(hit.spot.id)) startGroupMove();
                 else if (!hit.spot || hit.spot.id !== sel) return null;
                 else startMove(hit.spot, true);

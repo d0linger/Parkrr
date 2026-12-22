@@ -1132,8 +1132,8 @@ export class Camera {
 
 // Pointer handling for a plan surface. One finger or the mouse on free floor
 // pans; two fingers pinch and pan; the wheel zooms at the cursor. `hooks`:
-//   tap(ev, world)            a press that did not move
-//   dragStart(ev, world)      return { move(ev, world), end(ev, world), cancel() } to take the drag,
+//   tap(ev, world, on)        a press that did not move; on: the element pressed (aim)
+//   dragStart(ev, world, on)  return { move(ev, world), end(ev, world), cancel() } to take the drag,
 //                             or nothing to pan the view
 //   hover(ev, world)          pointer move without a button (mouse only)
 export function bindPointer(svg, cam, hooks = {}) {
@@ -1141,6 +1141,9 @@ export function bindPointer(svg, cam, hooks = {}) {
     let drag = null, pinch = null, start = null, moved = false, panning = false;
     const local = (e) => { const r = svg.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
     const world = (e) => { const p = local(e); return cam.toWorld(p.x, p.y); };
+    // What was pressed, as it is drawn now. The plan may have been drawn anew since: a field that
+    // loses the focus by this press reports its change then, or the plan was loaded again.
+    const aim = (e) => (svg.contains(e.target) ? e.target : document.elementFromPoint(e.clientX, e.clientY) || svg);
     const pinchNow = () => { const [a, b] = [...pts.values()]; return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }; };
     const down = (e) => {
         if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
@@ -1170,7 +1173,7 @@ export function bindPointer(svg, cam, hooks = {}) {
         if (!moved) {
             if (Math.hypot(p.x - start.x, p.y - start.y) < (e.pointerType === 'mouse' ? 4 : 8)) return;
             moved = true;
-            drag = hooks.dragStart ? hooks.dragStart(start.e, start.w) || null : null;
+            drag = hooks.dragStart ? hooks.dragStart(start.e, start.w, aim(start.e)) || null : null;
             if (!drag) { panning = true; svg.classList.add('is-panning'); }
         }
         if (drag) drag.move(e, world(e));
@@ -1195,7 +1198,7 @@ export function bindPointer(svg, cam, hooks = {}) {
         if (drag) { if (cancelled && drag.cancel) drag.cancel(); else drag.end(e, world(e)); }
         // The press, not the release: with the pointer captured the release always
         // targets the <svg>, and the press is what the user aimed at.
-        else if (!moved && !cancelled && hooks.tap) hooks.tap(start.e, start.w);
+        else if (!moved && !cancelled && hooks.tap) hooks.tap(start.e, start.w, aim(start.e));
         svg.classList.remove('is-panning');
         drag = null; start = null; panning = false;
     };

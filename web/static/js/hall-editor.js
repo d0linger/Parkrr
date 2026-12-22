@@ -6,7 +6,7 @@
 // Vehicles are shown for orientation and cannot be moved here.
 
 import {
-    parseHall, parseLayout, layoutOut, toSaved, layoutBounds, checkPlacement, wallBodies, wallOutline, places, centre, quad, pointInBlock, polyArea,
+    parseHall, parseLayout, layoutOut, toSaved, layoutBounds, checkPlacement, wallBodies, wallOutline, places, centre, quad, polyArea,
     Camera, bindPointer, createRenderer, svgEl, r2, fmtM, newId, hasUnderlay, keepFocus, ZONES, WALLS, OPENINGS, seenSpots,
 } from './plan-core.js';
 import { readUnderlay, MAX_LAYOUT } from './plan-underlay.js';
@@ -534,9 +534,9 @@ export function mountHallEditor(page, ctx) {
 
     const pointer = bindPointer(svg, cam, {
         hover(ev, w) { if (tool === 'wall' || tool === 'measure') { hoverPt = w; drawOverlay(); } },
-        tap(ev, w) {
+        tap(ev, w, t) {
             if (!ready) return;
-            const t = ev.target, ds = (t && t.dataset) || {};
+            const ds = t.dataset || {};
             if (tool === 'wall') { addWallPoint(w, ev); return; }
             if (tool === 'measure') { const p = snapP(w, ev); measure = !measure || measure.b ? { a: p } : { ...measure, b: p }; drawOverlay(); return; }
             if (tool === 'open') { const h = R.hit(t); if (h.edge != null && h.op == null) addOpening(h.edge, w); else toast('Zum Einsetzen auf eine Wand klicken.', ''); return; }
@@ -558,10 +558,10 @@ export function mountHallEditor(page, ctx) {
             redraw(); paintInsp();
         },
         // The panel shows at once what the drag has picked up: its controls act on the selection.
-        dragStart(ev, w) { const was = sel, drag = this.pick(ev, w); if (sel !== was) paintInsp(); return drag; },
-        pick(ev, w) {
+        dragStart(ev, w, t) { const was = sel, drag = this.pick(ev, w, t); if (sel !== was) paintInsp(); return drag; },
+        pick(ev, w, t) {
             if (!ready) return null;
-            const t = ev.target, ds = (t && t.dataset) || {};
+            const ds = t.dataset || {};
             const done = () => { guides = []; preview = null; commit(); };
             const undoDrag = () => { const back = keep(); return () => { back(); guides = []; preview = null; redraw(); paintInsp(); }; };
             if (tool === 'zone' || tool === 'places') {
@@ -678,27 +678,35 @@ export function mountHallEditor(page, ctx) {
     }
     const ibtn = (label, fn, cls = '') => el('button', { type: 'button', class: 'btn btn-sm ' + cls, onclick: fn }, label);
     const head = (title, sub) => el('div', { class: 'he-ihead' }, el('h3', {}, title), sub ? el('p', {}, sub) : null);
-    // With the pointer on its way to a control of the panel, the draw waits for the release too:
-    // a button replaced between press and release gets no click. A select has its list open
-    // then, so there it waits until the select is left; a choice made in it draws at once.
-    // It is the release of that pointer: another one may be on the plan. A select that got no
-    // focus from it (a second finger) has no list open, so it does not wait either.
-    let pressed = null;
+    // With the pointer on its way to a control of the panel, the draw waits for its release too:
+    // a button replaced between press and release gets no click. A select that has got the focus
+    // by then has its list open, so there it waits until the select is left; a choice made in it
+    // draws at once. due: a draw is waited for. Whatever draws the panel first settles that.
+    let pressed = null, due = false;
+    const drawLater = () => setTimeout(() => { if (alive && due) paintInsp(); });
     const onPress = (e) => {
-        pressed = insp.contains(e.target) ? { on: e.target, id: e.pointerId } : null;
-        if (!svg.contains(e.target)) inField(() => pointer.cancelDrag());
+        pressed = insp.contains(e.target) ? { id: e.pointerId, box: e.target.closest('select') } : null;
+        if (!svg.contains(e.target)) { inField(() => pointer.cancelDrag()); return; }
+        // A finger does not take the focus from a field, so what was typed there would be lost
+        // with the panel. It counts from now on, before anything on the plan is picked up.
+        if (insp.contains(document.activeElement)) document.activeElement.blur();
     };
-    const onRelease = (e) => { if (pressed && pressed.id === e.pointerId) pressed = null; };
+    const onRelease = (e) => {
+        if (!pressed || pressed.id !== e.pointerId) return;
+        const open = pressed.box && document.activeElement === pressed.box;
+        pressed = null;
+        if (due && !open) drawLater();
+    };
+    insp.addEventListener('focusout', (e) => {
+        // The release of a press that opens a list does not always arrive.
+        if (pressed && pressed.box === e.target) pressed = null;
+        if (due && !pressed) drawLater();
+    });
     document.addEventListener('pointerdown', onPress, true);
     for (const t of ['pointerup', 'pointercancel']) document.addEventListener(t, onRelease, true);
     function paintInsp(now = false) {
-        if (now || !onTheWay) { keepFocus(insp, drawInsp); return; }
-        const draw = () => setTimeout(() => { if (alive) paintInsp(); });
-        if (!pressed) { draw(); return; }
-        const { on, id } = pressed, box = on.closest('select'), wait = new AbortController(), opt = { signal: wait.signal };
-        const go = () => { wait.abort(); draw(); };
-        if (box) box.addEventListener('blur', go, opt);
-        for (const t of ['pointerup', 'pointercancel']) document.addEventListener(t, (e) => { if (e.pointerId === id && document.activeElement !== box) go(); }, opt);
+        due = !now && onTheWay;
+        if (!due) { pressed = null; keepFocus(insp, drawInsp); } else if (!pressed) drawLater();
     }
     function drawInsp() {
         insp.replaceChildren();

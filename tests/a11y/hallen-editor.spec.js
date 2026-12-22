@@ -1543,6 +1543,64 @@ test.describe('a drag held while something else happens', () => {
     expect(errors).toEqual([]);
   });
 
+  test('a number typed beside the plan counts before a finger on the plan picks something up', async ({ page }) => {
+    const w = world(), errors = errorsOf(page), cdp = await page.context().newCDPSession(page);
+    const finger = (type, p) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: p ? [{ x: p[0], y: p[1], id: 1 }] : [] });
+    const areas = () => (w.drafts.length ? w.drafts.at(-1).geometry.excl.map((e) => [e.x, e.y, e.w]) : null);
+    const type = async (v) => { await page.locator('.he-insp .he-field', { hasText: 'Breite' }).locator('input').click(); await page.keyboard.press('Control+a'); await page.keyboard.type(v); };
+    w.hall.geometry.excl.push({ kind: 'stell', x: 10, y: 8, w: 3, h: 3.5, rot: 0, label: 'Stellplatz', zid: 'za2', name: 'A2' });
+    await open(page, w); await ready(page);
+    await page.locator('[data-zone="za1"]').first().click();
+    await type('5');
+    const a = await at(page, 11.5, 9.5), b = await at(page, 13.5, 7.5);
+    await finger('touchStart', a);
+    for (const k of [0.5, 1]) await finger('touchMove', [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]);
+    await page.keyboard.press('Escape');
+    await finger('touchEnd');
+    await expect.poll(areas).toEqual([[1, 8, 5], [10, 8, 3]]);
+    // Ein bloßes Antippen ebenso.
+    await type('4');
+    await finger('touchStart', await at(page, 2.5, 9.5)); await finger('touchEnd');
+    await expect.poll(areas).toEqual([[1, 8, 5], [10, 8, 4]]);
+    expect(errors).toEqual([]);
+  });
+
+  test('a number typed, then straight on to the next area by mouse: the click selects it, the drag moves it', async ({ page }) => {
+    const w = world(), number = page.locator('.he-insp .he-field', { hasText: 'Platznummer' }).locator('input');
+    const areas = () => (w.drafts.length ? w.drafts.at(-1).geometry.excl.map((e) => [e.x, e.y, e.w]) : null);
+    const type = async (v) => { await page.locator('.he-insp .he-field', { hasText: 'Breite' }).locator('input').click(); await page.keyboard.press('Control+a'); await page.keyboard.type(v); };
+    w.hall.geometry.excl.push({ kind: 'stell', x: 10, y: 8, w: 3, h: 3.5, rot: 0, label: 'Stellplatz', zid: 'za2', name: 'A2' });
+    await open(page, w); await ready(page);
+    await page.locator('[data-zone="za1"]').first().click();
+    await type('5');
+    await click(page, 11.5, 9.5);
+    await expect(number).toHaveValue('A2');
+    await type('4');
+    await page.keyboard.down('Alt'); await drag(page, [3, 9.5], [3, 5.5]); await page.keyboard.up('Alt');
+    await expect(number).toHaveValue('A1');
+    await expect.poll(areas).toEqual([[1, 4, 5], [10, 8, 4]]);
+  });
+
+  // Firefox meldet kein Verlassen, wenn das Feld mit dem Fokus entfernt wird: hier nachgestellt.
+  test('a list opened again stays open: no earlier redraw is left waiting', async ({ page }) => {
+    await page.addInitScript(() => { for (const t of ['blur', 'focusout']) window.addEventListener(t, (e) => { if (window.noBlur) e.stopImmediatePropagation(); }, true); });
+    const w = world(), kind = page.locator('.he-insp .he-field', { hasText: 'Art' }).locator('select');
+    await open(page, w); await ready(page);
+    await page.locator('[data-zone="za1"]').first().click();
+    await page.locator('.he-insp .he-field', { hasText: 'Breite' }).locator('input').click();
+    await page.keyboard.press('Control+a'); await page.keyboard.type('5');
+    const press = async () => { const r = await kind.boundingBox(); await page.mouse.move(r.x + 20, r.y + r.height / 2); await page.mouse.down(); await page.mouse.up(); };
+    await press();
+    await page.evaluate(() => { window.noBlur = true; });
+    await kind.selectOption('power');
+    await expect(page.locator('.he-insp .he-ihead h3')).toHaveText('Strom');
+    await page.evaluate(() => { window.noBlur = false; });
+    await kind.evaluate((n) => { n.dataset.same = '1'; });
+    await press();
+    await page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
+    await expect(kind).toHaveAttribute('data-same', '1');
+  });
+
   test('Escape puts back a floor corner, an opening and the building plan', async ({ page }) => {
     const w = world(), errors = errorsOf(page);
     await openForPlan(page, w);

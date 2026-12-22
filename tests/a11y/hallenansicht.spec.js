@@ -1659,3 +1659,18 @@ test('Abstand: disabled with the reason when the stored layout cannot take setti
   await expect(page.locator('.hv-head .hv-buffer')).not.toHaveAttribute('title', /.+/);
   expect(writesOf(requests)).toEqual([]);
 });
+
+// Zwischen Drücken und Loslassen neu geladen: gezeichnet ist der Plan dann neu, gemeint ist
+// weiter das Gefährt unter dem Zeiger.
+test('a press on a vehicle selects it, also when the plan is loaded again meanwhile', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  const veh = page.locator('.hv-svg g[data-spot="11"]').first(), box = await veh.boundingBox();
+  await veh.evaluate((n) => { window.before = n; });
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await page.mouse.down();
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect.poll(() => page.evaluate(() => window.before.isConnected)).toBe(false);
+  await page.mouse.up();
+  await expect(page.locator('.hv-detail h3')).toBeVisible();
+  await expect(page.locator('.hv-row.on')).toHaveAttribute('data-spot', '11');
+});
