@@ -731,6 +731,35 @@ test('a place kept for the return is not removed once the vehicle is back', asyn
   });
 });
 
+// Die zwei Fälle von „Kurz weg“, wie das Handbuch sie beschreibt.
+test('the place kept for a vehicle that is away can be given up on its own, the one freed when it left cannot be removed', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1]], async ({ call, hall, vehicles, plan, where }) => {
+    const [kept, freed] = vehicles.map((v) => v.id), toast = page.locator('#toast'), before = await where();
+    const pause = await call('POST', '/vehicles/' + kept + '/pause', { hold_spot: true });
+    await call('POST', '/vehicles/' + freed + '/pause', { hold_spot: false });
+    // Reserviert: es steht noch im Plan. Freigegeben: der Platz ist da, ohne Gefährt.
+    const spots = (await plan()).spots; expect(spots).toHaveLength(2);
+    expect(spots.map((s) => [s.vehicle_id || null, !!s.held])).toEqual(expect.arrayContaining([[kept, false], [null, true]]));
+    await openHall(page, hall.id);
+    await page.locator('.hv-row', { hasText: 'W1 ' }).click();
+    await page.locator('.hv-act-remove').click();
+    await expect(page.locator('#confirm')).toContainText('bei der Rückkehr braucht das Gefährt einen neuen');
+    await page.locator('#confirm-ok').click();
+    await expect(toast).toContainText('aus dem Plan genommen');
+    await expect.poll(async () => (await plan()).spots.map((s) => [s.vehicle_id || null, !!s.held])).toEqual([[null, true]]);
+    await call('POST', '/vehicle-pauses/' + pause.id + '/return', {});
+    expect((await call('GET', '/vehicles/unassigned')).map((v) => v.id)).toContain(kept);
+    // Der freigegebene Platz bleibt, in der Ansicht und am Server, bis das Gefährt zurück ist.
+    const [place] = (await plan()).spots;
+    await page.locator('.pl-veh[data-spot="' + place.id + '"]').click();
+    await page.locator('.hv-act-remove').click();
+    await expect(toast).toContainText('gehalten, das nur kurz weg ist', { timeout: 15000 });
+    await call('DELETE', '/spots/' + place.id + '?expect_version=' + encodeURIComponent(place.updated_at), undefined, [409]);
+    expect((await plan()).spots.map((s) => s.id)).toEqual([place.id]);
+    expect(before[freed]).toBeTruthy();
+  });
+});
+
 test('a hall is copied from the garage page: the whole layout, no vehicles', async ({ page, context }) => {
   await withHall(page, context, [[1, 1]], async ({ call, hall, tag, plan }) => {
     await page.goto('/#/garage/' + hall.garage_id);

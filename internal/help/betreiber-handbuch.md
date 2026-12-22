@@ -190,13 +190,14 @@ Der Weg ist: `dev` → Pull Request → `main` → Deploy (main ist Produktion).
    automatisch und sind per Checksumme gegen nachträgliche Veränderung gesichert
    — eine veränderte, bereits angewandte Migration stoppt den Start absichtlich.
 3. Die Anwendung meldet neuen Code den offenen Browsern selbst („Neue Version
-   verfügbar → Neu laden").
+   verfügbar“). Danach alle Parkrr-Tabs schließen und Parkrr neu öffnen.
 
 Rollback: voriges Image-Tag deployen. Migrationen sind vorwärtsgerichtet — wenn
 eine neue Version Migrationen mitbrachte, ist der saubere Rückweg die
-Wiederherstellung des Backups von vor dem Update (deshalb Schritt 1). Danach
-offene Browser neu laden: was dort vor dem Rückweg in einer Halle verschoben
-oder neu angeordnet wurde, lässt sich nicht mehr zurücknehmen.
+Wiederherstellung des Backups von vor dem Update (deshalb Schritt 1).
+In jedem Fall danach offene Browser neu laden. Die Knöpfe „… rückgängig“ der
+Hallenansicht gibt es für frühere Schritte dann nicht mehr; von Hand lassen sich
+die Gefährte weiter umstellen.
 
 ## 4. Die Schalter, die Verhalten ändern (alle Default AUS)
 
@@ -599,62 +600,78 @@ zurückwechselt:
 - **Einstellen:** Reiter „Nicht platziert“, Gefährt antippen. Der Plan zeigt bis zu
   vier freie Stellen; eine antippen oder selbst auf den Plan tippen, dann „Hier
   einstellen“. Rot heißt: hier geht es nicht, der Grund steht dabei.
-  Stand das Gefährt schon einmal in dieser Halle und ist der Platz noch da und frei,
-  steht er als „Bisheriger Platz“ oben, nach „Erneut einstellen“ als „Vorjahresplatz“.
+  Ist der letzte Platz des Gefährts noch leer im Plan dieser Halle, etwa nach einer
+  Abholung, und passt es dorthin, steht er als „Bisheriger Platz“ oben, nach „Erneut
+  einstellen“ als „Vorjahresplatz“. Nach „Aus dem Plan nehmen“ gibt es ihn nicht mehr.
 - **Umsetzen:** Gefährt antippen, „Umsetzen“. Gespeichert wird erst mit „Hier
-  abstellen“; danach gibt es einige Sekunden „Rückgängig“.
+  abstellen“; danach gibt es einige Sekunden „Rückgängig“, außer die alte Stelle war
+  ungültig.
 - **Darstellung:** oben im Plan „Symbol“, „Foto“ oder „Rechteck“ wählen. „Foto“ zeigt
   das erste Foto des Gefährts, ohne Foto bleibt das Symbol. Der Browser merkt sich die Wahl.
 - **Mehrere gemeinsam:** „Mehrere wählen“ über der Liste, dann Gefährte in der Liste
   oder im Plan antippen. Am PC geht auch Umschalt + Klick oder ein Rahmen mit
   Umschalt + Ziehen. „Gemeinsam verschieben“ hält die Abstände untereinander,
   „Aus dem Plan nehmen“ stellt alle unter „Nicht platziert“ (nach einer Rückfrage);
-  ein Platz, der für ein kurz abwesendes Gefährt gehalten wird, bleibt. Einzeln
-  lässt er sich nach einer Rückfrage freigeben. Wurde er schon bei „Kurz weg“
-  freigegeben, bleibt er als Platz für die Rückkehr im Plan, bis das Gefährt zurück ist.
-  Gespeichert wird alles oder nichts; der Knopf „… rückgängig“ über der Liste nimmt den
-  letzten Schritt zurück, danach den davor. Das geht, solange niemand die Gefährte
-  umgestellt oder neu vermessen oder den Grundriss verändert hat. Ist eines der
-  verschobenen Gefährte gerade kurz weg, geht es erst wieder, wenn es zurück ist. Haben
-  sich Gefährte vorher überschnitten, gibt es kein Rückgängig.
+  Plätze von Gefährten, die gerade „Kurz weg“ sind, lässt es dabei stehen.
+  Gespeichert wird alles oder nichts. Der Knopf „… rückgängig“ über der Liste nimmt den
+  letzten gemeinsamen Schritt zurück, danach den davor. Das geht, solange niemand die
+  Gefährte oder ihre Plätze geändert hat (umgestellt, neu vermessen, Status, „ohne
+  Abstand zu den Nachbarn“) und niemand den Grundriss oder den „Abstand“ der Halle. Ist
+  eines der verschobenen Gefährte kurz weg und sein Platz reserviert, geht es erst
+  wieder, wenn es zurück ist; wurde der Platz dabei freigegeben, geht es nicht mehr.
+  Haben sich Gefährte vorher überschnitten, gibt es kein Rückgängig.
+- **Plätze bei „Kurz weg“:** Bleibt der Platz reserviert, steht das Gefährt weiter im
+  Plan. Einzeln angetippt lässt es sich nach einer Rückfrage aus dem Plan nehmen; bei
+  der Rückkehr braucht es dann einen neuen Platz. Wurde der Platz bei „Kurz weg“
+  freigegeben, ist er im Plan ohne Gefährt zu sehen und lässt sich nicht entfernen, bis
+  das Gefährt zurück ist.
 - **Drehen und Einrasten:** das gewählte Gefährt direkt ziehen; es rastet bündig an
   Wänden, Flächen und Nachbarn ein (mit Mindestabstand, wenn er eingeschaltet ist).
   Der runde Griff dreht es in 15°-Schritten, mit Alt frei; „Drehen“ dreht um 90°.
 - **Weg zur Fahrstraße:** Vorschläge nennen nur Stellen, von denen ein Weg zur
-  Fahrstraße oder zum Tor führt und die niemanden zuparken. Von Hand geht jede freie
-  Stelle; fehlt der Weg oder wird jemand zugeparkt, steht das als Warnung dabei.
+  Fahrstraße, zu einem Tor, einer Tür oder einem Notausgang führt und die niemanden
+  zuparken. Hat die Halle nichts davon, wird der Weg nicht geprüft. Von Hand geht jede
+  freie Stelle; fehlt der Weg oder wird jemand zugeparkt, steht das als Warnung dabei.
   Ausnahme: „Bisheriger Platz“ und „Vorjahresplatz“ werden auch ohne Weg
   vorgeschlagen, dann mit dieser Warnung.
 - **Alle automatisch einstellen** (Reiter „Nicht platziert“, ab zwei Gefährten):
-  füllt zuerst freie nummerierte Plätze, ordnet den Rest so an, dass jedes Gefährt
-  einen Weg zur Fahrstraße behält. Bereits platzierte bleiben stehen. Mit „Rückgängig“.
-- **Zahlen:** unten rechts im Plan freie, belegte und ausgenommene Fläche,
-  Hallenmaße und Torhöhe.
-- **Einfärbung:** „Strom“ zeigt, wer Strom braucht und ohne steht; „Abholung“, wessen
-  Mietende in 14 Tagen liegt oder überfällig ist.
+  füllt zuerst freie nummerierte Plätze, ordnet den Rest so an, dass jedes eingestellte
+  Gefährt einen Weg hinaus behält. Wer keinen Platz findet, bleibt unter „Nicht
+  platziert“; bereits platzierte bleiben stehen. Danach gibt es einige Sekunden
+  „Rückgängig“.
+- **Zahlen:** unten rechts im Plan (nicht am Telefon) freie, belegte und ausgenommene
+  Fläche, Hallenmaße und Torhöhe.
+- **Einfärbung:** „Strom“ zeigt, wer Strom braucht und außerhalb des Strombereichs
+  steht (wenn die Halle einen hat); „Abholung“, wessen Mietende in den nächsten 14 Tagen
+  liegt oder überfällig ist.
 - **Nummerierte Plätze:** im Grundriss-Editor mit dem Werkzeug „Plätze“ (P) ein
-  Rechteck aufziehen und Anzahl und Nummern wählen. Danach zeigt die Halle, wie viele
-  Plätze frei sind, und schlägt freie Plätze zuerst vor. „Platzschild“ druckt ein
-  Schild mit QR-Code.
+  Rechteck aufziehen und Anzahl und Nummern wählen. Nach „Übernehmen“ zeigt die Halle,
+  wie viele Plätze frei sind, und schlägt passende freie Plätze zuerst vor (bei
+  Strombedarf zuerst Stellen mit Strom). „Platzschild“ druckt ein Schild mit QR-Code.
 - **Grundriss bearbeiten:** nur Administrator und Bearbeiter, ab 1024 Pixel Breite.
   Der Editor arbeitet an einem **Entwurf**; der gültige Grundriss ändert sich erst mit
   „Übernehmen“. Der Entwurf speichert sich selbst und bleibt nach dem Schließen
   erhalten.
-- **Scannen:** liest Etiketten und Platzschilder in Chrome und Edge. Wo der Browser
-  das nicht kann (iPhone), öffnet die Kamera-App dieselben Codes.
+- **Scannen:** liest Etiketten und Platzschilder in Chrome und Edge auf Android und am
+  Mac. Wo der Browser das nicht kann (Windows, iPhone), öffnet die Kamera-App des
+  Telefons dieselben Codes.
 - **Neu anordnen:** ordnet die Gefährte im Plan platzsparend neu. Stehen bleiben, was
-  richtig auf einem nummerierten Platz steht, Gefährte mit Strombedarf im Strombereich
-  und wer kurz weg ist. Die Rückfrage nennt vorher, wie viele umziehen und wer keinen
+  richtig auf einem nummerierten Platz steht, Gefährte mit Strombedarf im Strombereich,
+  archivierte Gefährte und wer kurz weg ist. Die Rückfrage nennt vorher, wie viele umziehen und wer keinen
   Platz findet. „Anordnung rückgängig“ stellt alles mit einem Tipp zurück, auch
-  herausgenommene Gefährte. Der Knopf bleibt, bis die Seite neu geladen wird; hat
-  inzwischen jemand ein betroffenes Gefährt oder den Grundriss verändert, ändert er
-  nichts und sagt das. Haben sich Gefährte vorher überschnitten, gibt es ihn nicht; die
+  herausgenommene Gefährte. Der Knopf bleibt, bis er benutzt oder die Seite neu geladen
+  wird. Hat inzwischen jemand ein betroffenes Gefährt, seinen Platz, den Grundriss oder
+  den „Abstand“ geändert, ändert er nichts, sagt das und verschwindet. Haben sich Gefährte vorher überschnitten, gibt es ihn nicht; die
   Rückfrage weist darauf hin.
 - **Exportieren:** Hallenplan als PNG, PDF, SVG oder DXF.
-- **Icons:** eigene Draufsicht-Bilder für Gefährte (nur Administrator und Bearbeiter).
+- **Icons:** eigene Draufsicht-Bilder für Gefährte (nur Administrator und Bearbeiter,
+  nicht am Telefon).
 - **Bauplan** (Grundriss-Editor, Taste U): Bild oder DXF hinter den Grundriss legen,
-  verschieben, auf Maß ziehen, Deckkraft wählen. Nur im Editor zu sehen.
+  verschieben, auf Maß ziehen, Deckkraft wählen. In der Hallenansicht ist er nicht zu
+  sehen, nur im Editor und im bisherigen Planer.
 - **Halle duplizieren:** auf der Seite der Garage „Duplizieren“. Die neue Halle bekommt
-  den ganzen Grundriss mit Flächen und Plätzen, aber keine Gefährte.
+  den ganzen gültigen Grundriss mit Flächen und Plätzen, aber keine Gefährte; ein
+  offener Entwurf wird nicht kopiert.
 
-Nur im bisherigen Planer: Vorlagen für Wände.
+Nur im bisherigen Planer: Vorlagen und Material für Wände, die Fläche je Raum und
+„Zuparken erlaubt“.
