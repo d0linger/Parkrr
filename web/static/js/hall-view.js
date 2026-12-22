@@ -511,7 +511,7 @@ export function mountHallView(page, ctx) {
                 const want = c.checked;
                 lendFocus(detail); c.disabled = true;
                 // The saved value goes into the plan at once: the reload after it may fail.
-                await act(async () => { const res = await api.put('/vehicles/' + s.vehId + '/planner', { needs_power: want, planner_symbol: s.symbol }); s.needsPower = want; return res; });
+                await act(async () => { const res = await api.put('/vehicles/' + s.vehId + '/planner', { needs_power: want }); s.needsPower = want; return res; });
                 if (alive) paint();
             }); return c; })(), ' braucht Strom'));
             const more = el('div', { class: 'hv-acts hv-acts-quiet' });
@@ -996,7 +996,7 @@ export function mountHallView(page, ctx) {
         arrangements.push(rec);
         const out = await writeBatch({ op: rec.op, hall_rev: rev, spots_seen: seen,
             spots: moved.map(({ s, g }) => ({ id: s.id, geometry: spotGeom(s, g), ...held(s) })),
-            remove: removed.map((s) => ({ id: s.id, ...held(s) })) });
+            remove: removed.map((s) => ({ id: s.id, ...held(s), ...placeable(s) })) });
         if (out.versions) settleArranged(rec, out.versions);
         else if (out.lost) { if (rec.state === 'sent') rec.state = 'lost'; settle(); }
         else if (rec.state !== 'done') dropArranged(rec);
@@ -1124,13 +1124,18 @@ export function mountHallView(page, ctx) {
     const awayOf = (s) => (s.vehId ? { expect_away: !!s.away } : {});
     // For a way back: away or not is as good if the vehicle was away before.
     const stillThere = (s) => (s.away ? {} : awayOf(s));
+    // A removal of a vehicle that could be placed again, as its question or its way back says.
+    // Archived or collected since, the server refuses, and the reloaded plan asks accordingly.
+    const placeable = (s) => (s.vehId && !s.closed ? { expect_placeable: true } : {});
     // The spot as this view shows it: what a move or a removal is decided on.
     const held = (s) => ({ expect_version: s.version || undefined, ...occupant(s), ...awayOf(s) });
     // A delete names the stand of the spot it means (its version, where known, and its occupant):
     // a spot someone else moved or assigned since is refused, not taken out of the plan.
     // away: whether its vehicle is "kurz weg" as the plan shows it, where that is known.
-    function delSpot(id, version, vehId, away) {
+    // closed: that it cannot be placed again.
+    function delSpot(id, version, vehId, away, closed = false) {
         const p = new URLSearchParams();
+        if (vehId && !closed) p.set('expect_placeable', '1');
         if (vehId && away != null) p.set('expect_away', away ? '1' : '0');
         if (version) p.set('expect_version', version);
         if (vehId) p.set('vehicle_id', String(vehId)); else p.set('expect_empty', '1');
@@ -1149,7 +1154,7 @@ export function mountHallView(page, ctx) {
             finally { asking = false; }
             if (!ok || !alive) return;
         }
-        const ok = await act(() => delSpot(s.id, s.version, s.vehId, !!s.away));
+        const ok = await act(() => delSpot(s.id, s.version, s.vehId, !!s.away, !!s.closed));
         if (!ok) return;
         if (s.closed) toast(s.label + ' aus dem Plan genommen', 'success');
         else if (s.vehId) app.toastAction(s.label + ' aus dem Plan genommen', 'Rückgängig', () => act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: s.vehId, geometry: geom, hall_rev: rev, ...undoOf(s) })), 7000);
@@ -1186,7 +1191,7 @@ export function mountHallView(page, ctx) {
                 // stays open; the vehicle is moved first.
                 const L = body.length_m && r2(body.length_m), W = body.width_m && r2(body.width_m);
                 const resized = L && W && ver && (L !== s.L || W !== s.W);
-                const req = { ...body, expect_spot_version: ver || undefined };
+                const req = { ...body, expect_spot_version: ver || undefined, expect_dims: { ...sizeOf({ length_m: s.L, width_m: s.W }), height_m: s.H, weight_t: s.t } };
                 if (resized) {
                     const c = centre(s), g = spotGeom(s, { x: r2(c.x - L / 2), y: r2(c.y - W / 2), w: L, h: W });
                     const fit = checkPlacement(lay, g, s.id);

@@ -133,7 +133,7 @@ test('Platz vorschlagen: der Vorjahresplatz kommt zuerst, ein Tipp legt das Gef√
   await first.click();
   await expect.poll(() => calls).toEqual([
     // Zuschnitt und Verkn√ºpfen in einem Request, auf dem Stand, auf dem er beruht.
-    ['vehicle', { vehicle_id: unassigned[0].id, geometry: { x: 7.5, y: 5, w: 6, h: 2.4, rot: 0, status: 'busy' }, label: 'Wohnmobil Huber #2', hall_rev: 0, expect_version: 'v3', expect_empty: true }]]);
+    ['vehicle', { vehicle_id: unassigned[0].id, geometry: { x: 7.5, y: 5, w: 6, h: 2.4, rot: 0, status: 'busy' }, label: 'Wohnmobil Huber #2', hall_rev: 0, expect_version: 'v3', expect_empty: true, expect_unplaced: true }]]);
   await expect(page.getByText('steht wieder auf dem Platz vom Vorjahr')).toBeVisible();
 });
 

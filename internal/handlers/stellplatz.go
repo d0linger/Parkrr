@@ -1069,7 +1069,8 @@ func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 // query of DELETE /api/spots/{id}: expect_version (the spot's version as the
 // plan or a move gave it) and vehicle_id or expect_empty=1 (who stands on it).
 // expect_away=0 or 1 says whether its vehicle is "kurz weg" as far as the client
-// knows, the spot kept for its return.
+// knows, the spot kept for its return. expect_placeable=1 says the vehicle could be
+// placed again, which an Undo offered for the removal rests on.
 // Undo of a placement sends them, so it does not take away a placement another
 // operator has moved or re-assigned since. hall_rev is the layout revision of the
 // spot's hall the client decided against: the previous planner's auto-arrange
@@ -1080,11 +1081,12 @@ type spotDeleteExpect struct {
 	VehicleID *int64
 	Empty     bool
 	Away      *bool
+	Placeable bool
 	HallRev   *int
 }
 
 func (e spotDeleteExpect) any() bool {
-	return e.Version != nil || e.VehicleID != nil || e.Empty || e.Away != nil || e.HallRev != nil
+	return e.Version != nil || e.VehicleID != nil || e.Empty || e.Away != nil || e.Placeable || e.HallRev != nil
 }
 
 // parseSpotDeleteExpect reads the preconditions; ok is false for a value that
@@ -1120,16 +1122,19 @@ func parseSpotDeleteExpect(q url.Values) (e spotDeleteExpect, ok bool) {
 		}
 		e.Away = &v
 	}
-	if q.Has("expect_empty") {
-		v, err := strconv.ParseBool(q.Get("expect_empty"))
+	for key, to := range map[string]*bool{"expect_empty": &e.Empty, "expect_placeable": &e.Placeable} {
+		if !q.Has(key) {
+			continue
+		}
+		v, err := strconv.ParseBool(q.Get(key))
 		if err != nil {
 			return e, false
 		}
-		e.Empty = v
-		// expect_empty=0 alone states nothing to check.
-		if !e.any() {
-			return e, false
-		}
+		*to = v
+	}
+	// expect_empty=0 or expect_placeable=0 alone states nothing to check.
+	if (q.Has("expect_empty") || q.Has("expect_placeable")) && !e.any() {
+		return e, false
 	}
 	return e, true
 }
@@ -1216,6 +1221,20 @@ func (h *Handler) removeSpotTx(ctx context.Context, tx pgx.Tx, r *http.Request, 
 		return err
 	} else if c != nil {
 		return c
+	}
+	// Archived or collected since, the vehicle would be in neither list afterwards.
+	if expect.Placeable {
+		var archived bool
+		var status string
+		err := tx.QueryRow(ctx, `SELECT archived, status FROM vehicles WHERE spot_id=$1`, id).Scan(&archived, &status)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if err == nil {
+			if c := placeableConflict(archived, status, nil); c != nil {
+				return c
+			}
+		}
 	}
 	// The hall row is locked, so its revision is the one this delete commits under.
 	if c := layoutConflict(expect.HallRev, locked.ToRev); c != nil {
@@ -1664,6 +1683,16 @@ type vehicleDimsRequest struct {
 	// a spot under the vehicle the request is refused (409 "changed").
 	SpotGeometry json.RawMessage `json:"spot_geometry"`
 	HallRev      *int            `json:"hall_rev"`
+	// ExpectDims, when present, are the four values (the vehicle's own, else the
+	// category's) the client's form started from: it sends all of them back, and one
+	// somebody else changed since is not overwritten with the old one (409 "resized").
+	ExpectDims *vehicleDims `json:"expect_dims"`
+}
+
+type vehicleDims struct {
+	vehicleSize
+	HeightM *float64 `json:"height_m"`
+	WeightT *float64 `json:"weight_t"`
 }
 
 // dimPos validates an optional length/width/height (meters): nil is ok (unknown,
@@ -1841,17 +1870,31 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 				spotVersion = &v
 			}
 		}
-		var pL, pW, pH, pT *float64
+		var pL, pW, pH, pT, sawL, sawW, sawH, sawT *float64
 		err := tx.QueryRow(ctx,
-			`WITH prev AS (SELECT id, spot_id, length_m, width_m, height_m, weight_t FROM vehicles WHERE id=$5 FOR UPDATE)
+			`WITH prev AS (
+			   SELECT v.id, v.spot_id, v.length_m, v.width_m, v.height_m, v.weight_t,
+			          COALESCE(v.length_m, cat.default_length_m) AS l, COALESCE(v.width_m, cat.default_width_m) AS w,
+			          COALESCE(v.height_m, cat.default_height_m) AS h, COALESCE(v.weight_t, cat.default_weight_t) AS t
+			     FROM vehicles v LEFT JOIN categories cat ON cat.id = v.category_id
+			    WHERE v.id=$5 FOR UPDATE OF v)
 			 UPDATE vehicles v SET length_m=$1, width_m=$2, height_m=$3, weight_t=$4, updated_at=now()
-			 FROM prev WHERE v.id=prev.id RETURNING prev.spot_id, prev.length_m, prev.width_m, prev.height_m, prev.weight_t`,
-			req.LengthM, req.WidthM, req.HeightM, req.WeightT, id).Scan(&pSpot, &pL, &pW, &pH, &pT)
+			 FROM prev WHERE v.id=prev.id
+			 RETURNING prev.spot_id, prev.length_m, prev.width_m, prev.height_m, prev.weight_t, prev.l, prev.w, prev.h, prev.t`,
+			req.LengthM, req.WidthM, req.HeightM, req.WeightT, id).Scan(&pSpot, &pL, &pW, &pH, &pT, &sawL, &sawW, &sawH, &sawT)
 		if err != nil {
 			return err
 		}
 		if (pSpot == nil) != (spotID == nil) || (pSpot != nil && *pSpot != *spotID) || !sameDim(pL, l0) || !sameDim(pW, w0) {
 			return errVehicleMovedOn
+		}
+		if e := req.ExpectDims; e != nil {
+			if c := e.conflict(sawL, sawW); c != nil {
+				return c
+			}
+			if !sameDim(e.HeightM, sawH) || !sameDim(e.WeightT, sawT) {
+				return errResized
+			}
 		}
 		return h.auditChangeTx(ctx, tx, r, "update", "vehicle", id, "updated dimensions", diffFields(
 			map[string]any{"length_m": pL, "width_m": pW, "height_m": pH, "weight_t": pT},
@@ -2025,6 +2068,8 @@ type spotBatchRemove struct {
 	ExpectEmpty   bool       `json:"expect_empty"`
 	ExpectAway    *bool      `json:"expect_away"`
 	ExpectVersion *time.Time `json:"expect_version"`
+	// ExpectPlaceable: the client saw a vehicle that could be placed again.
+	ExpectPlaceable bool `json:"expect_placeable"`
 }
 
 // spotBatchPlace is a "place" entry: a vehicle put on a new spot.
@@ -2197,7 +2242,7 @@ func (h *Handler) applySpotBatchTx(ctx context.Context, tx pgx.Tx, r *http.Reque
 			// Gone, or in another hall: not the spot the client decided to remove.
 			return res, changedConflict("the spot is gone").naming("id", rm.ID)
 		}
-		expect := spotDeleteExpect{Version: rm.ExpectVersion, VehicleID: rm.VehicleID, Empty: rm.ExpectEmpty, Away: rm.ExpectAway}
+		expect := spotDeleteExpect{Version: rm.ExpectVersion, VehicleID: rm.VehicleID, Empty: rm.ExpectEmpty, Away: rm.ExpectAway, Placeable: rm.ExpectPlaceable}
 		if err := h.removeSpotTx(ctx, tx, r, rm.ID, s, expect); err != nil {
 			var c *spotConflict
 			if errors.As(err, &c) {

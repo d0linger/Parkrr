@@ -563,7 +563,7 @@ async function openDims(page, w, { dims, spotPut }) {
 const V1 = '2026-12-10T12:00:02.25Z';
 test('power: the saved need stays when the reload after it fails, and can be changed again', async ({ page }) => {
   const w = world(), sent = [];
-  w.overrides['/vehicles/1/planner'] = (route) => { sent.push(route.request().postDataJSON().needs_power); w.failPlan = true; return w.json(route, 200, {}); };
+  w.overrides['/vehicles/1/planner'] = (route) => { const b = route.request().postDataJSON(); expect(Object.keys(b), 'nur was geändert wird, nicht das Symbol von früher').toEqual(['needs_power']); sent.push(b.needs_power); w.failPlan = true; return w.json(route, 200, {}); };
   await open(page, w);
   await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
   const box = page.locator('.hv-power input');
@@ -839,7 +839,7 @@ test('Maße: a refused value keeps the form open with the message, and nothing e
   await expect(dlg.locator('.form-error')).toHaveText('dimension out of range');
   await expect(dlg).toBeVisible();
   await expect(dlg.getByLabel('Länge (m)')).toHaveValue('0');
-  expect(w.dims).toEqual([{ length_m: 0, width_m: 2.2, height_m: 2.6, weight_t: null, expect_spot_version: V0 }]);
+  expect(w.dims).toEqual([{ length_m: 0, width_m: 2.2, height_m: 2.6, weight_t: null, expect_spot_version: V0, expect_dims: { length_m: 6, width_m: 2.2, height_m: 2.6 } }]);
   expect(w.puts).toEqual([]);
 });
 test('Maße: a new length goes with the spot\'s footprint in one request, on the stand the form opened with', async ({ page }) => {
@@ -849,7 +849,7 @@ test('Maße: a new length goes with the spot\'s footprint in one request, on the
   await dlg.getByLabel('Länge (m)').fill('7');
   await dlg.getByRole('button', { name: 'Speichern' }).click();
   await expect(dlg).toBeHidden();
-  expect(w.dims).toEqual([{ length_m: 7, width_m: 2.2, height_m: 2.6, weight_t: null, expect_spot_version: V0,
+  expect(w.dims).toEqual([{ length_m: 7, width_m: 2.2, height_m: 2.6, weight_t: null, expect_spot_version: V0, expect_dims: { length_m: 6, width_m: 2.2, height_m: 2.6 },
     spot_geometry: { x: 0.5, y: 1, w: 7, h: 2.2, rot: 0, status: 'busy' }, hall_rev: 3 }]);
   await page.waitForTimeout(300);
   expect(w.puts, 'no separate spot write').toEqual([]);
@@ -1357,7 +1357,7 @@ test('remove: the delete names the stand and the vehicle; a spot changed since s
   w.spots[0].updated_at = '2026-12-10T11:59:00.654321Z';
   await page.locator('.hv-act-remove').click();
   await expect(page.locator('.toast')).toContainText('Der Stellplatz wurde inzwischen geändert – Plan neu geladen');
-  expect(w.writes).toEqual([['DELETE', 11, { expect_away: '0', expect_version: V0, vehicle_id: '1' }]]);
+  expect(w.writes).toEqual([['DELETE', 11, { expect_placeable: '1', expect_away: '0', expect_version: V0, vehicle_id: '1' }]]);
   await expect(page.locator('.pl-veh[data-spot="11"]')).toHaveAttribute('transform', 'translate(15 2.1) rotate(0)');
   await expect(page.locator('.toast button', { hasText: 'Rückgängig' })).toHaveCount(0);
 });
@@ -1388,7 +1388,7 @@ test('place all: undo leaves a vehicle that someone moved since, takes the other
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
   await expect(page.locator('.toast')).toContainText('1 Gefährt konnte nicht zurückgenommen werden');
   // Der Stand ist der aus der Antwort auf das Einstellen.
-  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 20, { expect_away: '0', expect_version: V0, vehicle_id: '3' }], ['DELETE', 21, { expect_away: '0', expect_version: V0, vehicle_id: '4' }]]);
+  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 20, { expect_placeable: '1', expect_away: '0', expect_version: V0, vehicle_id: '3' }], ['DELETE', 21, { expect_placeable: '1', expect_away: '0', expect_version: V0, vehicle_id: '4' }]]);
   await expect(page.locator('.pl-veh')).toHaveCount(3);
   await expect(page.locator('.pl-veh[data-spot="21"]')).toHaveCount(1);
 });
@@ -1416,7 +1416,7 @@ test('place all: undo sends the version of the placement answer, also when the p
   w.failPlan = false;
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
   await expect(page.locator('.toast')).toContainText('1 Gefährt konnte nicht zurückgenommen werden');
-  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 20, { expect_version: V0, vehicle_id: '3' }], ['DELETE', 21, { expect_version: V0, vehicle_id: '4' }]]);
+  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 20, { expect_placeable: '1', expect_version: V0, vehicle_id: '3' }], ['DELETE', 21, { expect_placeable: '1', expect_version: V0, vehicle_id: '4' }]]);
   expect(w.spots.map((x) => x.id)).toEqual([11, 12, 21]);
 });
 
@@ -1457,7 +1457,7 @@ test('place all: with only some versions known, undo takes those back and counts
   await expect(page.locator('.toast')).toContainText('2 Gefährte eingestellt. 1 davon lässt sich nicht zurücknehmen');
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
   await expect(page.locator('.toast')).toContainText('1 Gefährt konnte nicht zurückgenommen werden');
-  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 20, { expect_away: '0', expect_version: V0, vehicle_id: '3' }]]);
+  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 20, { expect_placeable: '1', expect_away: '0', expect_version: V0, vehicle_id: '3' }]]);
   await expect(page.locator('.pl-veh[data-spot="21"]')).toHaveCount(1);
 });
 
@@ -1514,7 +1514,7 @@ test('place all: a vehicle moved while the run was still going is refused on und
   await expect(page.locator('.toast')).toContainText('1 Gefährt konnte nicht zurückgenommen werden');
   // Der neue Stand aus dem Plan würde die Bedingung erfüllen; genannt wird der aus der Antwort,
   // und den lehnt der Server ab.
-  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 20, { expect_away: '0', expect_version: V0, vehicle_id: '3' }], ['DELETE', 21, { expect_away: '0', expect_version: V0, vehicle_id: '4' }]]);
+  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 20, { expect_placeable: '1', expect_away: '0', expect_version: V0, vehicle_id: '3' }], ['DELETE', 21, { expect_placeable: '1', expect_away: '0', expect_version: V0, vehicle_id: '4' }]]);
   await expect(page.locator('.pl-veh')).toHaveCount(3);
   await expect(page.locator('.pl-veh[data-spot="20"]')).toHaveCount(1);
 });

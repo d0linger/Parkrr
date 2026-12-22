@@ -539,3 +539,92 @@ func TestWriteRefusedOnceTheHallChanged(t *testing.T) {
 		})
 	}
 }
+
+// The question before a removal, and the Undo after it, rest on a vehicle that can be placed
+// again. Archived or collected since, it would be in neither list afterwards.
+func TestRemoveRefusedOnceClosed(t *testing.T) {
+	h := testHandler(t)
+	garage, _ := testGarage(t, h)
+	hallID := testHall(t, h, garage, "Geschlossen", `{}`)
+	y := 0
+	for name, remove := range map[string]func(spot, vid int64, placeable bool) *httptest.ResponseRecorder{
+		"delete": func(spot, vid int64, placeable bool) *httptest.ResponseRecorder {
+			return callJSONRaw(h, h.DeleteSpot, http.MethodDelete, "/api/spots/x?vehicle_id="+idStr(vid)+"&expect_placeable="+strconv.FormatBool(placeable), idStr(spot), "")
+		},
+		"batch": func(spot, vid int64, placeable bool) *httptest.ResponseRecorder {
+			return batchPut(t, h, hallID, map[string]any{"remove": []map[string]any{{"id": spot, "vehicle_id": vid, "expect_placeable": placeable}}})
+		},
+	} {
+		for closed, sql := range map[string]string{
+			"":          `UPDATE vehicles SET updated_at=now() WHERE id=$1`,
+			"archived":  `UPDATE vehicles SET archived=true WHERE id=$1`,
+			"collected": `UPDATE vehicles SET status='collected' WHERE id=$1`,
+		} {
+			t.Run(name+" "+closed, func(t *testing.T) {
+				_, vid, _ := seasonFixture(t, h, "")
+				y += 5
+				if rec := callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/", idStr(hallID),
+					fmt.Sprintf(`{"vehicle_id":%d,"geometry":{"x":1,"y":%d,"w":5,"h":2}}`, vid, y)); rec.Code != http.StatusCreated {
+					t.Fatalf("place: %d %s", rec.Code, rec.Body.String())
+				}
+				var spot int64
+				if err := h.Pool.QueryRow(t.Context(), `SELECT spot_id FROM vehicles WHERE id=$1`, vid).Scan(&spot); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := h.Pool.Exec(t.Context(), sql, vid); err != nil {
+					t.Fatal(err)
+				}
+				if closed != "" {
+					wantConflict(t, closed, remove(spot, vid, true), "not_eligible")
+				}
+				if rec := remove(spot, vid, closed == ""); rec.Code != http.StatusOK {
+					t.Errorf("known: %d %s", rec.Code, rec.Body.String())
+				}
+			})
+		}
+	}
+}
+
+// The plan's checkbox and the form of the dimensions change what they show, not what someone
+// else changed meanwhile beside it.
+func TestVehicleEditsFromThePlanKeepOtherChanges(t *testing.T) {
+	h := testHandler(t)
+	_, vid, cat := seasonFixture(t, h, "")
+	put := func(fn http.HandlerFunc, body string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := callJSONRaw(h, fn, http.MethodPut, "/", idStr(vid), body)
+		if rec.Code != want {
+			t.Fatalf("%s: %d %s", body, rec.Code, rec.Body.String())
+		}
+		return rec
+	}
+	planner := func(power bool, symbol string) {
+		t.Helper()
+		var p bool
+		var s *string
+		if err := h.Pool.QueryRow(t.Context(), `SELECT needs_power, planner_symbol FROM vehicles WHERE id=$1`, vid).Scan(&p, &s); err != nil || p != power || (s == nil) != (symbol == "") || (s != nil && *s != symbol) {
+			t.Errorf("power %v, symbol %v (%v), want %v %q", p, s, err, power, symbol)
+		}
+	}
+	put(h.UpdateVehiclePlanner, `{"planner_symbol":"PKW"}`, http.StatusNoContent)
+	planner(false, "PKW")
+	put(h.UpdateVehiclePlanner, `{"needs_power":true}`, http.StatusNoContent)
+	planner(true, "PKW")
+	put(h.UpdateVehiclePlanner, `{"planner_symbol":null}`, http.StatusNoContent)
+	planner(true, "")
+	put(h.UpdateVehiclePlanner, `{}`, http.StatusBadRequest)
+	put(h.UpdateVehiclePlanner, `{"planner_symbol":7}`, http.StatusBadRequest)
+
+	if _, err := h.Pool.Exec(t.Context(), `UPDATE categories SET default_height_m=2.5 WHERE id=$1`, cat); err != nil {
+		t.Fatal(err)
+	}
+	put(h.SetVehicleDimensions, `{"length_m":5,"width_m":2,"height_m":2.5,"weight_t":1,"expect_dims":{"height_m":2.5}}`, http.StatusOK)
+	put(h.SetVehicleDimensions, `{"length_m":5,"width_m":2,"height_m":3,"weight_t":1}`, http.StatusOK)
+	wantConflict(t, "height changed since", put(h.SetVehicleDimensions,
+		`{"length_m":5,"width_m":2,"height_m":2.5,"weight_t":2,"expect_dims":{"length_m":5,"width_m":2,"height_m":2.5,"weight_t":1}}`, http.StatusConflict), "resized")
+	var height, weight float64
+	if err := h.Pool.QueryRow(t.Context(), `SELECT height_m, weight_t FROM vehicles WHERE id=$1`, vid).Scan(&height, &weight); err != nil || height != 3 || weight != 1 {
+		t.Errorf("height %v, weight %v (%v), want 3 and 1", height, weight, err)
+	}
+	put(h.SetVehicleDimensions, `{"length_m":5,"width_m":2,"height_m":3,"weight_t":2,"expect_dims":{"length_m":5,"width_m":2,"height_m":3,"weight_t":1}}`, http.StatusOK)
+}

@@ -47,8 +47,10 @@ func (s *vehicleSize) conflict(length, width *float64) *spotConflict {
 	if s == nil || (sameDim(s.LengthM, length) && sameDim(s.WidthM, width)) {
 		return nil
 	}
-	return &spotConflict{status: http.StatusConflict, code: "resized", msg: "the vehicle has another size by now"}
+	return errResized
 }
+
+var errResized = &spotConflict{status: http.StatusConflict, code: "resized", msg: "the vehicle has another size by now"}
 
 // placeableConflict is why a vehicle cannot be put on the plan, or nil. The list of unplaced
 // vehicles leaves these out, but the plan in the browser may be older.
