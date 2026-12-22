@@ -1605,9 +1605,10 @@ func (h *Handler) archiveInvoiceSettledCollected(ctx context.Context, personID i
 		if err := lockInvoicePersonTx(ctx, tx, personID); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE vehicles v SET archived=true, updated_at=now()
+		_, err := tx.Exec(ctx, `WITH due AS (SELECT v.id FROM vehicles v
 		  WHERE v.person_id=$1 AND v.archived=false AND v.status='collected'
-		    AND (`+vehicleArchivePredicate+`)`, personID, businessDay(h.now()))
+		    AND (`+vehicleArchivePredicate+`) ORDER BY v.id FOR UPDATE OF v)
+		  UPDATE vehicles v SET archived=true, updated_at=now() FROM due WHERE v.id=due.id`, personID, businessDay(h.now()))
 		return err
 	})
 	if err != nil {

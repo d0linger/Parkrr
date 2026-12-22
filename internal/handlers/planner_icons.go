@@ -301,7 +301,8 @@ func (h *Handler) DeletePlannerIcon(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
 	if _, err := tx.Exec(r.Context(),
-		`UPDATE vehicles SET planner_symbol=NULL, updated_at=now() WHERE planner_symbol=$1`,
+		`WITH due AS (SELECT id FROM vehicles WHERE planner_symbol=$1 ORDER BY id FOR UPDATE)
+		 UPDATE vehicles v SET planner_symbol=NULL, updated_at=now() FROM due WHERE v.id=due.id`,
 		"custom:"+strconv.FormatInt(id, 10)); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not delete icon")
 		return

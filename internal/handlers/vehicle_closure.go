@@ -11,9 +11,10 @@ import (
 // Releasing financial coverage must also restore visibility. Only sources of
 // the corrected payment/invoice are considered, never unrelated manual archives.
 func (h *Handler) reopenUncoveredVehiclesTx(r *http.Request, tx pgx.Tx, ids []int64) error {
-	rows, err := tx.Query(r.Context(), `UPDATE vehicles v SET archived=false,updated_at=now()
+	rows, err := tx.Query(r.Context(), `WITH due AS (SELECT v.id FROM vehicles v
 		WHERE v.id=ANY($1) AND v.archived AND v.status='collected'
-		AND NOT (`+vehicleArchivePredicate+`) RETURNING v.id`, ids, businessDay(h.now()))
+		AND NOT (`+vehicleArchivePredicate+`) ORDER BY v.id FOR UPDATE OF v)
+		UPDATE vehicles v SET archived=false,updated_at=now() FROM due WHERE v.id=due.id RETURNING v.id`, ids, businessDay(h.now()))
 	if err != nil {
 		return err
 	}

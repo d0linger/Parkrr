@@ -28,12 +28,24 @@ type placementRequest struct {
 	// HallRev, when present, is the revision of the hall's layout the position was
 	// computed against; the placement is refused when the layout is another by now.
 	HallRev *int `json:"hall_rev"`
-	// UndoOfSpot, when present, makes the placement the Undo of one removal: the
-	// spot the vehicle was taken from. It is refused (409 "changed") unless that
-	// spot is still the last one the vehicle stood on. Every placement creates a
-	// new spot, so a later placement and removal of the same vehicle by someone
-	// else names another spot, and the Undo does not restore the superseded position.
+	removalUndo
+}
+
+// removalUndo makes a placement the Undo of one removal. It is refused (409 "changed")
+// once the vehicle is no longer as that removal left it.
+type removalUndo struct {
+	// UndoOfSpot, when present, is the spot the vehicle was taken from. It has to be the
+	// last one the vehicle stood on still. Every placement creates a new spot, so a later
+	// placement and removal of the same vehicle by someone else names another spot, and
+	// the Undo does not restore the superseded position.
 	UndoOfSpot *int64 `json:"undo_of_spot"`
+	// UndoSize, when present, is the vehicle's size (its own, else the category's) as the
+	// plan showed it before the removal. A vehicle measured anew since would come back on
+	// a spot of its former size.
+	UndoSize *struct {
+		LengthM *float64 `json:"length_m"`
+		WidthM  *float64 `json:"width_m"`
+	} `json:"undo_size"`
 }
 
 // lastLeftSpot reports whether spotID is the spot the vehicle stood on last and
@@ -120,28 +132,7 @@ func (h *Handler) PlaceVehicle(w http.ResponseWriter, r *http.Request) {
 	if layoutMoved(w, req.HallRev, rev) {
 		return
 	}
-	if req.UndoOfSpot != nil {
-		// Hall, then the vehicle, as placeVehicleTx locks them.
-		var one int
-		err := tx.QueryRow(ctx, `SELECT 1 FROM vehicles WHERE id=$1 FOR UPDATE`, req.VehicleID).Scan(&one)
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "vehicle not found")
-			return
-		}
-		var same bool
-		if err == nil {
-			same, err = lastLeftSpot(ctx, tx, req.VehicleID, *req.UndoOfSpot)
-		}
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "could not place vehicle")
-			return
-		}
-		if !same {
-			writeConflict(w, "changed", "the vehicle was placed or removed again since")
-			return
-		}
-	}
-	placed, err := h.placeVehicleTx(ctx, tx, r, hallID, req.VehicleID, geom, "")
+	placed, err := h.placeVehicleTx(ctx, tx, r, hallID, req.VehicleID, geom, "", req.removalUndo)
 	var refused *spotConflict
 	if errors.As(err, &refused) {
 		refused.write(w)
@@ -172,11 +163,12 @@ type placedVehicle struct {
 // it, with every check of a placement: the vehicle may stand in the plan, stands
 // nowhere yet, and the footprint overlaps no spot of the hall as this
 // transaction sees them. base is the spot's label before freeSpotLabel makes it
-// unique; empty means the vehicle's own (spotLabelFor). The caller holds the hall
+// unique; empty means the vehicle's own (spotLabelFor). undo binds the placement to
+// the removal it takes back. The caller holds the hall
 // lock (lockHallPlacements) and has checked the layout revision. A refusal is a
 // *spotConflict; nothing of it is written, but a database error may have aborted
 // the transaction.
-func (h *Handler) placeVehicleTx(ctx context.Context, tx pgx.Tx, r *http.Request, hallID, vehicleID int64, geom json.RawMessage, base string) (placedVehicle, error) {
+func (h *Handler) placeVehicleTx(ctx context.Context, tx pgx.Tx, r *http.Request, hallID, vehicleID int64, geom json.RawMessage, base string, undo removalUndo) (placedVehicle, error) {
 	p := placedVehicle{VehicleID: vehicleID}
 	var label, status, typ string
 	var archived bool
@@ -192,6 +184,16 @@ func (h *Handler) placeVehicleTx(ctx context.Context, tx pgx.Tx, r *http.Request
 	}
 	if err != nil {
 		return p, err
+	}
+	if undo.UndoOfSpot != nil {
+		if same, err := lastLeftSpot(ctx, tx, vehicleID, *undo.UndoOfSpot); err != nil {
+			return p, err
+		} else if !same {
+			return p, changedConflict("the vehicle was placed or removed again since")
+		}
+	}
+	if s := undo.UndoSize; s != nil && (!sameDim(s.LengthM, length) || !sameDim(s.WidthM, width)) {
+		return p, changedConflict("the vehicle has another size by now")
 	}
 	if archived {
 		return p, &spotConflict{status: http.StatusConflict, code: "not_eligible", msg: "an archived vehicle cannot be placed"}

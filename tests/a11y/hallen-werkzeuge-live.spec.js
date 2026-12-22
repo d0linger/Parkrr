@@ -23,7 +23,8 @@ async function withHall(page, context, places, fn) {
     const text = await res.text();
     return text ? JSON.parse(text) : null;
   };
-  const tag = Date.now() + '-' + Math.random().toString(36).slice(2, 6), made = [];
+  // Nur Ziffern: „w2ki“ hinten träfe auch die Suche nach dem Gefährt „W2 “.
+  const tag = Date.now() + '-' + String(Math.random()).slice(2, 7), made = [];
   try {
     const person = await call('POST', '/persons', { first_name: 'Werkzeug', last_name: 'Live-' + tag }); made.push('/persons/' + person.id);
     const category = await call('POST', '/categories', { name: 'Werkzeug-' + tag, default_monthly_cost: 20, default_yearly_cost: 200 }); made.unshift('/categories/' + category.id);
@@ -114,13 +115,15 @@ test('leaving the hall while the arrangement is being saved keeps the way back',
 });
 
 // Die Antwort auf das Anordnen geht verloren, gespeichert ist es trotzdem.
-const loseAnswers = (page, on = () => true) => page.route('**/spots/geometry', async (route) => { if (!on()) return route.fallback(); await route.fetch(); await route.abort(); });
+const serverError = (route) => route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"could not update spots"}' });
+const loseAnswers = (page, on = () => true, answer = (route) => route.abort()) => page.route('**/spots/geometry', async (route) => { if (!on()) return route.fallback(); await route.fetch(); await answer(route); });
 
-test('an arrangement whose answer got lost can still be taken back', async ({ page, context }) => {
+// Auch ein Fehler des Servers sagt nicht, dass nichts gespeichert ist: er kann nach dem Speichern kommen.
+for (const [how, answer] of [['whose answer got lost', undefined], ['answered with an error after it was stored', serverError]]) test('an arrangement ' + how + ' can still be taken back', async ({ page, context }) => {
   await withHall(page, context, SPREAD, async ({ hall, where }) => {
     const before = await where();
     let lose = true;
-    await loseAnswers(page, () => lose);
+    await loseAnswers(page, () => lose, answer);
     await openHall(page, hall.id);
     await page.locator('.hv-arrange').click();
     await page.locator('#confirm-ok').click();
@@ -203,14 +206,14 @@ test('the way back belongs to whoever arranged: the next user on the same page i
   });
 });
 
-test('an arrangement the server never got leaves no way back and says so', async ({ page, context }) => {
+for (const [how, answer, says] of [['never got', (route) => route.abort(), 'Keine Antwort vom Server'], ['failed at', serverError, 'Der Server meldet einen Fehler']]) test('an arrangement the server ' + how + ' leaves no way back and says so', async ({ page, context }) => {
   await withHall(page, context, SPREAD, async ({ hall, where }) => {
     const before = await where();
-    await page.route('**/spots/geometry', (route) => route.abort());
+    await page.route('**/spots/geometry', answer);
     await openHall(page, hall.id);
     await page.locator('.hv-arrange').click();
     await page.locator('#confirm-ok').click();
-    await expect(page.locator('#toast')).toContainText('Keine Antwort vom Server. Es wurde nichts geändert');
+    await expect(page.locator('#toast')).toContainText(says + '. Es wurde nichts geändert');
     await expect(page.locator('.hv-unarrange')).toHaveCount(0);
     expect(await where()).toEqual(before);
   });
@@ -451,6 +454,37 @@ test('a single move in between ends the way back for the steps on that vehicle o
     await page.locator('.hv-unarrange').click();
     await expect.poll(where).toEqual({ [a]: between[a], [b]: between[b], [c]: start[c], [d]: start[d] });
     await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+  });
+});
+
+// Der Plan ist noch von vorher: der Server hält den Platz, den die Rückkehr braucht.
+test('a vehicle that went away after the plan was loaded keeps its place, alone and in a group', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1]], async ({ call, hall, vehicles, where }) => {
+    const before = await where(), toast = page.locator('#toast');
+    await openHall(page, hall.id);
+    const pause = await call('POST', '/vehicles/' + vehicles[0].id + '/pause', { hold_spot: true });
+    await chooseBoth(page);
+    await page.locator('.hv-group-remove').click();
+    await page.locator('#confirm-ok').click();
+    await expect(toast).toContainText('Ein Gefährt ist inzwischen kurz weg, sein Platz ist gehalten. Es wurde nichts geändert');
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    expect(await where()).toEqual(before);
+    // Der neu geladene Plan weiß es; das andere geht allein aus dem Plan.
+    await page.locator('.hv-group-remove').click();
+    await expect(page.locator('#confirm')).toContainText('bleibt stehen: der Platz ist gehalten.');
+    await page.locator('#confirm-ok').click();
+    await expect.poll(async () => Object.keys(await where())).toEqual([String(vehicles[0].id)]);
+    await page.locator('.hv-unarrange').click();
+    await expect.poll(where).toEqual(before);
+    // Einzeln: zurück, dann wieder weg, ohne dass der Plan es weiß.
+    await call('POST', '/vehicle-pauses/' + pause.id + '/return', {});
+    await openHall(page, hall.id); await page.reload();
+    await page.locator('.hv-row', { hasText: 'W1 ' }).click();
+    await expect(page.locator('.hv-detail')).not.toContainText('kurz weg');
+    await call('POST', '/vehicles/' + vehicles[0].id + '/pause', { hold_spot: true });
+    await page.locator('.hv-act-remove').click();
+    await expect(toast).toContainText('Ein Gefährt ist inzwischen kurz weg, sein Platz ist gehalten');
+    expect(await where()).toEqual(before);
   });
 });
 

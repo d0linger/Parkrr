@@ -33,6 +33,7 @@ const CONFLICT = {
     changed: 'Der Stellplatz wurde inzwischen geändert',
     layout_changed: 'Der Grundriss wurde inzwischen geändert',
     already_placed: 'Dieses Gefährt steht inzwischen schon im Plan',
+    away: 'Ein Gefährt ist inzwischen kurz weg, sein Platz ist gehalten',
 };
 const conflictText = (err) => (err && err.status === 409 && err.data && CONFLICT[err.data.code]) || null;
 
@@ -938,18 +939,20 @@ export function mountHallView(page, ctx) {
     }
     const MAX_BATCH = 500; // the server takes no more entries in one request
     // One request that changes many spots, then the truth from the server. Without an answer
-    // (a gateway's 502 to 504 is none either) the server is asked whether it was carried out.
+    // (a gateway's 502 to 504 is none either) the server is asked whether it was carried out,
+    // and after an error of its own too: that one can come after everything was stored.
     // Returns { versions, placed }, { refused: code } or { lost: true }.
     async function writeBatch(body) {
         let err;
         try { const res = await api.put('/halls/' + hallId + '/spots/geometry', body); return { versions: (res && res.versions) || {}, placed: (res && res.placed) || [] }; }
         catch (e) { err = e || {}; }
-        const lost = !err.status || [502, 503, 504].includes(err.status), was = lost ? await askBatch(body.op) : null;
+        const silent = !err.status || [502, 503, 504].includes(err.status), lost = silent || err.status >= 500, was = lost ? await askBatch(body.op) : null;
         if (was && was.done) return { versions: was.versions || {}, placed: was.placed || [] };
         const fresh = await refresh({ quiet: true });
         if (alive) {
-            const why = was ? 'Keine Antwort vom Server. Es wurde nichts geändert' : !lost ? (conflictText(err) || (err.status === 409 ? 'Der Plan wurde inzwischen geändert' : err.message) || 'Das hat nicht geklappt') + '. Es wurde nichts geändert'
-                : 'Keine Antwort vom Server. Ob die Änderung gespeichert ist, zeigt der Plan';
+            const none = silent ? 'Keine Antwort vom Server. ' : 'Der Server meldet einen Fehler. ';
+            const why = was ? none + 'Es wurde nichts geändert' : !lost ? (conflictText(err) || (err.status === 409 ? 'Der Plan wurde inzwischen geändert' : err.message) || 'Das hat nicht geklappt') + '. Es wurde nichts geändert'
+                : none + 'Ob die Änderung gespeichert ist, zeigt der Plan';
             toast(why + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
         }
         return was ? { refused: 'cancelled' } : lost ? { lost: true } : { refused: err.status === 409 ? (err.data && err.data.code) || 'conflict' : [400, 404].includes(err.status) ? 'gone' : 'error' };
@@ -961,11 +964,11 @@ export function mountHallView(page, ctx) {
         const rec = { what, op: newOp(), undoOp: newOp(), state: 'sent', rev, undoable,
             was: new Map(moved.map((x) => x.s).concat(removed).map((s) => [s.id, s.version])),
             moved: moved.map(({ s }) => ({ id: s.id, geometry: spotGeom(s), ...occupant(s) })),
-            place: removed.map((s) => ({ vehicle_id: s.vehId, geometry: spotGeom(s), label: s.spotLabel || undefined, undo_of_spot: s.id })) };
+            place: removed.map((s) => ({ vehicle_id: s.vehId, geometry: spotGeom(s), label: s.spotLabel || undefined, ...undoOf(s) })) };
         arrangements.push(rec);
         const out = await writeBatch({ op: rec.op, hall_rev: rev,
             spots: moved.map(({ s, g }) => ({ id: s.id, geometry: spotGeom(s, g), ...held(s) })),
-            remove: removed.map((s) => ({ id: s.id, ...held(s) })) });
+            remove: removed.map((s) => ({ id: s.id, ...held(s), expect_present: true })) });
         if (out.versions) settleArranged(rec, out.versions);
         else if (out.lost) { if (rec.state === 'sent') rec.state = 'lost'; settle(); }
         else if (rec.state !== 'done') dropArranged(rec);
@@ -994,8 +997,9 @@ export function mountHallView(page, ctx) {
         } finally { setBusy(false); }
     }
     async function removeGroup() {
-        // A spot a pause holds for its vehicle is not taken away (server rule).
-        const items = group.map(vehOf), removed = items.filter((s) => !s.held), kept = items.filter((s) => s.held);
+        // A spot held for a vehicle that is "kurz weg" stays, whether the vehicle still counts as
+        // standing on it (away) or gave it up and returns to it (held, a server rule too).
+        const waited = (s) => s.held || s.away, items = group.map(vehOf), removed = items.filter((s) => !waited(s)), kept = items.filter(waited);
         if (busyAll || mode || !items.length) return;
         if (!removed.length) { toast('Diese Plätze sind für Gefährte gehalten, die nur kurz weg sind.', 'error'); return; }
         if (removed.length > MAX_BATCH) { toast('Das sind zu viele Gefährte auf einmal (höchstens ' + MAX_BATCH + ').', 'error'); return; }
@@ -1089,24 +1093,30 @@ export function mountHallView(page, ctx) {
     const occupant = (s) => (s.vehId ? { vehicle_id: s.vehId } : { expect_empty: true });
     // A delete names the stand of the spot it means (its version, where known, and its occupant):
     // a spot someone else moved or assigned since is refused, not taken out of the plan.
-    function delSpot(id, version, vehId) {
+    // present: its vehicle is not "kurz weg" here; gone since, its spot is held and stays.
+    function delSpot(id, version, vehId, present = false) {
         const p = new URLSearchParams();
+        if (present) p.set('expect_present', '1');
         if (version) p.set('expect_version', version);
         if (vehId) p.set('vehicle_id', String(vehId)); else p.set('expect_empty', '1');
         return api.del('/spots/' + id + '?' + p);
     }
+    // Binds putting a vehicle back to its removal: the spot it was taken from and the size it
+    // had. Placed elsewhere or measured anew since, the server refuses.
+    const undoOf = (s) => ({ undo_of_spot: s.id, undo_size: { length_m: s.L, width_m: s.W } });
     async function removeSpot(s) {
         const geom = spotGeom(s), rev = m.rev;
-        if (s.closed) {
+        if (s.closed || s.away) {
+            const why = s.closed ? ' ist archiviert und kann danach nicht wieder eingestellt werden.' : ' ist nur kurz weg, der Platz ist dafür gehalten. Danach ist er frei, und bei der Rückkehr braucht das Gefährt einen neuen.';
             let ok = false;
-            try { ok = await app.confirmDialog('Aus dem Plan nehmen', s.label + ' ist archiviert und kann danach nicht wieder eingestellt werden.', 'Aus dem Plan nehmen', { valid: () => (asking = alive), tone: 'danger' }); }
+            try { ok = await app.confirmDialog('Aus dem Plan nehmen', s.label + why, 'Aus dem Plan nehmen', { valid: () => (asking = alive), tone: s.closed ? 'danger' : 'neutral' }); }
             finally { asking = false; }
             if (!ok || !alive) return;
         }
-        const ok = await act(() => delSpot(s.id, s.version, s.vehId));
+        const ok = await act(() => delSpot(s.id, s.version, s.vehId, !!s.vehId && !s.away));
         if (!ok) return;
         if (s.closed) toast(s.label + ' aus dem Plan genommen', 'success');
-        else if (s.vehId) app.toastAction(s.label + ' aus dem Plan genommen', 'Rückgängig', () => act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: s.vehId, geometry: geom, hall_rev: rev, undo_of_spot: s.id })), 7000);
+        else if (s.vehId) app.toastAction(s.label + ' aus dem Plan genommen', 'Rückgängig', () => act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: s.vehId, geometry: geom, hall_rev: rev, ...undoOf(s) })), 7000);
         else toast('Stellplatz entfernt', 'success');
     }
     async function handover(s) { await app.handoverForm(s.vehId, { person_id: s.personId }, { rerender: false }); refresh({ quiet: true }); }

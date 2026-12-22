@@ -1,0 +1,301 @@
+package handlers
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// waitBlockedBy waits until some session waits for a lock the backend holds.
+func waitBlockedBy(t *testing.T, h *Handler, backend int) {
+	t.Helper()
+	for range 200 {
+		var blocked bool
+		if err := h.Pool.QueryRow(t.Context(), `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))`, backend).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("nobody waits for the lock")
+}
+
+// A statement that writes several vehicles locks them in id order, as the batches of the
+// plan do: while it waits for the first one it holds none of the later ones.
+func TestBulkVehicleWritesLockInIDOrder(t *testing.T) {
+	h := testHandler(t)
+	ctx := t.Context()
+	inTx := func(fn func(tx pgx.Tx) error) error { return pgx.BeginFunc(ctx, h.Pool, fn) }
+	agreement := func(t *testing.T, pid int64, end any, paid bool) {
+		t.Helper()
+		if _, err := h.Pool.Exec(ctx, `INSERT INTO flat_rate_periods (person_id,amount,period,start_date,end_date,paid) VALUES ($1,60,'monthly','2025-10-01',$2,$3)`, pid, end, paid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		name, before, after string
+		prepare             func(t *testing.T, pid int64)
+		run                 func(pid int64, ids []int64) error
+	}{
+		{name: "icon deleted", before: `planner_symbol='custom:' || (SELECT max(id) FROM planner_icons)`, after: `planner_symbol IS NULL`,
+			prepare: func(t *testing.T, _ int64) {
+				if _, err := h.Pool.Exec(ctx, `INSERT INTO planner_icons (name, content_type, data) VALUES ('Reihenfolge', 'image/png', 'x')`); err != nil {
+					t.Fatal(err)
+				}
+			},
+			run: func(int64, []int64) error {
+				var id int64
+				if err := h.Pool.QueryRow(ctx, `SELECT max(id) FROM planner_icons`).Scan(&id); err != nil {
+					return err
+				}
+				callJSONRaw(h, h.DeletePlannerIcon, http.MethodDelete, "/", strconv.FormatInt(id, 10), "")
+				return nil
+			}},
+		{name: "person anonymized", before: `archived=true`, after: `label='Anonymisiert'`,
+			run: func(pid int64, _ []int64) error {
+				return inTx(func(tx pgx.Tx) error { return anonymizeArchivedVehicles(ctx, tx, pid) })
+			}},
+		{name: "agreement open again", before: `archived=true`, after: `NOT archived`,
+			prepare: func(t *testing.T, pid int64) { agreement(t, pid, nil, false) },
+			run:     func(pid int64, _ []int64) error { _, err := h.ArchiveSettledExpiredVehicles(ctx, pid); return err }},
+		{name: "agreement ended and settled", before: `archived=false`, after: `archived`,
+			prepare: func(t *testing.T, pid int64) { agreement(t, pid, "2025-12-31", true) },
+			run:     func(pid int64, _ []int64) error { _, err := h.ArchiveSettledExpiredVehicles(ctx, pid); return err }},
+		{name: "collected and paid", before: `status='collected', paid=true, end_date='2026-01-31', paid_through='2026-01-31'`, after: `archived`,
+			run: func(pid int64, _ []int64) error { h.archiveInvoiceSettledCollected(ctx, pid); return nil }},
+		{name: "payment taken back", before: `status='collected', archived=true, paid=false, end_date='2026-01-31'`, after: `NOT archived`,
+			run: func(_ int64, ids []int64) error {
+				return inTx(func(tx pgx.Tx) error {
+					return h.reopenUncoveredVehiclesTx(httptest.NewRequest(http.MethodDelete, "/", nil).WithContext(ctx), tx, ids)
+				})
+			}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pid, first, cat := seasonFixture(t, h, "")
+			ids := []int64{first, 0}
+			if err := h.Pool.QueryRow(ctx, `INSERT INTO vehicles (person_id, category_id, label, billing_period, start_date, status) VALUES ($1,$2,'Zweites','monthly','2025-11-01','stored') RETURNING id`, pid, cat).Scan(&ids[1]); err != nil {
+				t.Fatal(err)
+			}
+			if c.prepare != nil {
+				c.prepare(t, pid)
+			}
+			// The later one first: on disk it then lies before the other, which is the order an
+			// UPDATE without one of its own takes.
+			for _, id := range []int64{ids[1], ids[0]} {
+				if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET `+c.before+` WHERE id=$1`, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tx, err := h.Pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(context.Background()) }()
+			var backend int
+			if err := tx.QueryRow(ctx, `SELECT pg_backend_pid() FROM vehicles WHERE id=$1 FOR UPDATE`, ids[0]).Scan(&backend); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- c.run(pid, ids) }()
+			waitBlockedBy(t, h, backend)
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM vehicles WHERE id=$1 FOR UPDATE NOWAIT`, ids[1]); err != nil {
+				t.Errorf("waiting for the first vehicle it holds the second: %v", err)
+			}
+			_ = tx.Rollback(ctx)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			var n int
+			if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM vehicles WHERE id=ANY($1) AND `+c.after, ids).Scan(&n); err != nil || n != 2 {
+				t.Errorf("written: %d of 2 (%v)", n, err)
+			}
+		})
+	}
+}
+
+// The other side of a deadlock may still take vehicles in another order. PostgreSQL rolls the
+// batch back then, and it is carried out again.
+func TestBatchRepeatedAfterDeadlock(t *testing.T) {
+	h := testHandler(t)
+	ctx := t.Context()
+	garage, _ := testGarage(t, h)
+	hallID := testHall(t, h, garage, "Deadlock", `{}`)
+	var vehicles, spots [2]int64
+	for i := range vehicles {
+		_, vehicles[i], _ = seasonFixture(t, h, "")
+		w := callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/", strconv.FormatInt(hallID, 10),
+			`{"vehicle_id":`+idStr(vehicles[i])+`,"geometry":{"x":`+strconv.Itoa(1+10*i)+`,"y":1,"w":5,"h":2}}`)
+		var got struct {
+			ID int64 `json:"id"`
+		}
+		if w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &got) != nil {
+			t.Fatalf("place: %d %s", w.Code, w.Body.String())
+		}
+		spots[i] = got.ID
+	}
+	tx, err := h.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	var backend int
+	if err := tx.QueryRow(ctx, `SELECT pg_backend_pid() FROM vehicles WHERE id=$1 FOR UPDATE`, vehicles[1]).Scan(&backend); err != nil {
+		t.Fatal(err)
+	}
+	// Whoever waits first looks for a deadlock first: let that be the batch.
+	if _, err := tx.Exec(ctx, `SET LOCAL deadlock_timeout='20s'`); err != nil {
+		t.Skipf("deadlock_timeout cannot be set: %v", err)
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- batchPut(t, h, hallID, map[string]any{"spots": []map[string]any{
+			{"id": spots[0], "geometry": map[string]any{"x": 2, "y": 5, "w": 5, "h": 2}},
+			{"id": spots[1], "geometry": map[string]any{"x": 12, "y": 5, "w": 5, "h": 2}}}})
+	}()
+	waitBlockedBy(t, h, backend)
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM vehicles WHERE id=$1 FOR UPDATE`, vehicles[0]); err != nil {
+		t.Fatalf("the batch was to give way: %v", err)
+	}
+	_ = tx.Rollback(ctx)
+	if rec := <-done; rec.Code != http.StatusOK {
+		t.Fatalf("batch: %d %s", rec.Code, rec.Body.String())
+	}
+	var moved int
+	if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM spots WHERE id=ANY($1) AND (geometry->>'y')::float8=5`, spots[:]).Scan(&moved); err != nil || moved != 2 {
+		t.Errorf("moved: %d of 2 (%v)", moved, err)
+	}
+}
+
+// Undo puts a vehicle back where it stood, at the size it had. Measured anew since, or with
+// another size from its category, it would stand on a spot that does not fit it.
+func TestUndoRefusedAfterNewSize(t *testing.T) {
+	h := testHandler(t)
+	garage, _ := testGarage(t, h)
+	hallID := testHall(t, h, garage, "Undo-Maße", `{}`)
+	hall := strconv.FormatInt(hallID, 10)
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := h.Pool.Exec(t.Context(), sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, way := range []struct {
+		name string
+		put  func(body map[string]any) *httptest.ResponseRecorder
+		ok   int
+	}{
+		{"placement", func(body map[string]any) *httptest.ResponseRecorder {
+			b, _ := json.Marshal(body)
+			return callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/", hall, string(b))
+		}, http.StatusCreated},
+		{"batch", func(body map[string]any) *httptest.ResponseRecorder {
+			return batchPut(t, h, hallID, map[string]any{"place": []map[string]any{body}})
+		}, http.StatusOK},
+	} {
+		t.Run(way.name, func(t *testing.T) {
+			_, vid, cat := seasonFixture(t, h, "")
+			var spot int64
+			entry := func(more map[string]any) map[string]any {
+				body := map[string]any{"vehicle_id": vid, "geometry": map[string]any{"x": 1, "y": 1 + 10*i, "w": 5, "h": 2}}
+				for k, v := range more {
+					body[k] = v
+				}
+				return body
+			}
+			undo := func(size map[string]any) *httptest.ResponseRecorder {
+				return way.put(entry(map[string]any{"undo_of_spot": spot, "undo_size": size}))
+			}
+			remove := func() {
+				t.Helper()
+				if err := h.Pool.QueryRow(t.Context(), `SELECT spot_id FROM vehicles WHERE id=$1`, vid).Scan(&spot); err != nil {
+					t.Fatal(err)
+				}
+				if rec := batchPut(t, h, hallID, map[string]any{"remove": []map[string]any{{"id": spot, "vehicle_id": vid}}}); rec.Code != http.StatusOK {
+					t.Fatalf("remove: %d %s", rec.Code, rec.Body.String())
+				}
+			}
+			allowed := func(what string, rec *httptest.ResponseRecorder) {
+				t.Helper()
+				if rec.Code != way.ok {
+					t.Fatalf("%s: %d %s", what, rec.Code, rec.Body.String())
+				}
+				remove()
+			}
+			allowed("placement", way.put(entry(nil)))
+			none, own, category := map[string]any{"length_m": nil, "width_m": nil}, map[string]any{"length_m": 5.35, "width_m": 2.1}, map[string]any{"length_m": 7, "width_m": 2.3}
+			allowed("no size known", undo(none))
+			exec(`UPDATE categories SET default_length_m=7, default_width_m=2.3 WHERE id=$1`, cat)
+			wantConflict(t, "size from the category since", undo(none), "changed")
+			allowed("size of the category", undo(category))
+			if rec := callJSONRaw(h, h.SetVehicleDimensions, http.MethodPut, "/", idStr(vid), `{"length_m":5.35,"width_m":2.1}`); rec.Code != http.StatusOK {
+				t.Fatalf("dimensions: %d %s", rec.Code, rec.Body.String())
+			}
+			wantConflict(t, "measured since", undo(category), "changed")
+			allowed("its own size", undo(own))
+		})
+	}
+}
+
+// Going "kurz weg" keeps the spot and changes neither its version nor its occupant. A client
+// that saw the vehicle there says so, and the spot kept for its return is not taken away.
+func TestRemoveRefusedOnceAway(t *testing.T) {
+	h := testHandler(t)
+	garage, _ := testGarage(t, h)
+	hallID := testHall(t, h, garage, "Kurz weg", `{}`)
+	for i, c := range []struct {
+		name   string
+		remove func(spot, vid int64, present bool) *httptest.ResponseRecorder
+	}{
+		{"delete", func(spot, vid int64, present bool) *httptest.ResponseRecorder {
+			return callJSONRaw(h, h.DeleteSpot, http.MethodDelete, "/api/spots/x?vehicle_id="+idStr(vid)+"&expect_present="+strconv.FormatBool(present), idStr(spot), "")
+		}},
+		{"batch", func(spot, vid int64, present bool) *httptest.ResponseRecorder {
+			return batchPut(t, h, hallID, map[string]any{"remove": []map[string]any{{"id": spot, "vehicle_id": vid, "expect_present": present}}})
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, vid, _ := seasonFixture(t, h, "")
+			place := func() (spot int64) {
+				t.Helper()
+				if rec := callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/", idStr(hallID),
+					`{"vehicle_id":`+idStr(vid)+`,"geometry":{"x":1,"y":`+strconv.Itoa(1+10*i)+`,"w":5,"h":2}}`); rec.Code != http.StatusCreated {
+					t.Fatalf("place: %d %s", rec.Code, rec.Body.String())
+				}
+				if err := h.Pool.QueryRow(t.Context(), `SELECT spot_id FROM vehicles WHERE id=$1`, vid).Scan(&spot); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			pause := func(sql string) {
+				t.Helper()
+				if ct, err := h.Pool.Exec(t.Context(), sql, vid); err != nil || ct.RowsAffected() != 1 {
+					t.Fatalf("%s: %v %v", sql, ct, err)
+				}
+			}
+			if rec := c.remove(place(), vid, true); rec.Code != http.StatusOK {
+				t.Fatalf("present: %d %s", rec.Code, rec.Body.String())
+			}
+			spot := place()
+			pause(`INSERT INTO vehicle_pauses (vehicle_id, start_date) VALUES ($1, CURRENT_DATE)`)
+			wantConflict(t, "away since", c.remove(spot, vid, true), "away")
+			pause(`UPDATE vehicle_pauses SET ended=true, until=CURRENT_DATE WHERE vehicle_id=$1`)
+			if rec := c.remove(spot, vid, true); rec.Code != http.StatusOK {
+				t.Fatalf("back again: %d %s", rec.Code, rec.Body.String())
+			}
+			// Whoever knows it is away may free the spot.
+			spot = place()
+			pause(`INSERT INTO vehicle_pauses (vehicle_id, start_date) VALUES ($1, CURRENT_DATE)`)
+			if rec := c.remove(spot, vid, false); rec.Code != http.StatusOK {
+				t.Fatalf("known to be away: %d %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
