@@ -138,9 +138,11 @@ for (const [how, answer] of [['whose answer got lost', undefined], ['answered wi
   });
 });
 
-// Ein 404, das nicht von der Anwendung kommt (ein Proxy beim Neustart), ist auch keine Antwort.
+// Was nicht von der Anwendung kommt, ist auch keine Antwort: das 404 eines Proxys beim Neustart,
+// eine Wartungsseite (auf POST ein 405).
 const proxy404 = (route) => route.fulfill({ status: 404, contentType: 'text/plain', body: '404 page not found' });
-for (const [how, none] of [['without any connection', (route) => route.abort()], ['while a proxy answers for the server', proxy404]]) test(how + ' the way back appears with the next plan that loads', async ({ page, context }) => {
+const maintenance = (route) => route.fulfill({ status: route.request().method() === 'GET' ? 200 : 405, contentType: 'text/html', body: '<h1>Wartung</h1>' });
+for (const [how, none] of [['without any connection', (route) => route.abort()], ['while a proxy answers for the server', proxy404], ['while a maintenance page is shown', maintenance]]) test(how + ' the way back appears with the next plan that loads', async ({ page, context }) => {
   await withHall(page, context, SPREAD, async ({ hall, where }) => {
     const before = await where();
     let offline = true;
@@ -161,8 +163,9 @@ for (const [how, none] of [['without any connection', (route) => route.abort()],
 
 // Zurück auf die vorige Version, während die Halle offen ist: der Server von da kennt weder den
 // Namen einer Anfrage noch die Frage, was aus ihr wurde. Dann ist das nicht mehr zu erfahren.
+// Die Antworten sind die, die der Stand vor den benannten Anfragen gibt (e475fe6).
 async function olderServer(page, on) {
-  await page.route('**/spots/batches/**', (route) => (on() ? route.fulfill({ status: 404, contentType: 'application/json', body: '{"error":"not found"}' }) : route.fallback()));
+  await page.route('**/spots/batches/**', (route) => (on() ? route.fulfill({ status: 405, headers: { Allow: 'GET, HEAD' }, contentType: 'text/plain; charset=utf-8', body: 'Method Not Allowed\n' }) : route.fallback()));
   await page.route('**/spots/geometry', (route) => (on() ? route.fulfill({ status: 400, contentType: 'application/json', body: '{"error":"invalid request body"}' }) : route.fallback()));
   await page.route('**/halls/*/plan', async (route) => {
     if (!on()) return route.fallback();
@@ -175,6 +178,8 @@ async function loseToOlder(page, state) {
   await olderServer(page, () => state.older);
   await page.route('**/spots/geometry', async (route) => { if (!state.lose) return route.fallback(); state.lose = false; await route.fetch(); state.older = true; await route.abort(); });
 }
+// Verlassen und wieder geöffnet, ohne die Seite neu zu laden: der Plan ist dann sicher neu.
+const reopen = async (page, id) => { await page.evaluate(() => { location.hash = '#/dashboard'; }); await expect(page.locator('.hv')).toHaveCount(0); await openHall(page, id); };
 const says = (page, text) => expect(page.locator('#toast')).toContainText(text, { timeout: 15000 }); // eine Meldung mit „Rückgängig“ davor steht 7 s
 
 test('the server goes back a version before it says what became of a step: the page says so and goes on', async ({ page, context }) => {
@@ -200,7 +205,7 @@ test('the server goes back a version before it says what became of a step: the p
     expect(await where()).toEqual(now);
     // Wieder die neue Version: alles geht wie zuvor.
     state.older = false;
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await reopen(page, hall.id);
     await nudgeBoth(page, where);
     await takeBack(page, where, now);
   });
@@ -223,10 +228,24 @@ test('the server goes back a version before it says what became of an undo: the 
     await says(page, 'andere Version');
     expect(await where()).toEqual(before);
     state.older = false;
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await reopen(page, hall.id);
     await arrange();
     await expect(page.locator('.hv-unarrange')).toBeEnabled();
     await takeBack(page, where, before);
+  });
+});
+
+test('the hall is deleted before the server says what became of an arrangement: the page says so', async ({ page, context }) => {
+  await withHall(page, context, SPREAD, async ({ hall }) => {
+    const gone = (route) => route.fulfill({ status: 404, contentType: 'application/json', body: '{"error":"hall not found"}' });
+    let deleted = false;
+    await openHall(page, hall.id);
+    for (const url of ['**/spots/batches/**', '**/halls/*/plan']) await page.route(url, (route) => (deleted ? gone(route) : route.fallback()));
+    await page.route('**/spots/geometry', async (route) => { await route.fetch(); deleted = true; await route.abort(); });
+    await page.locator('.hv-arrange').click();
+    await page.locator('#confirm-ok').click();
+    await says(page, 'Diese Halle gibt es nicht mehr');
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
   });
 });
 

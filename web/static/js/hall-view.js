@@ -945,11 +945,15 @@ export function mountHallView(page, ctx) {
     mem.told = () => { if (alive) refresh({ quiet: true }); };
     // What became of a request, for good: { done, versions, placed }, or null without an answer
     // to that either. Not done means never: the server refuses it should it still arrive.
-    // unknown: the server itself (not a proxy, whose 404 is no JSON) cannot say and never will.
-    // It went back to a version without this question, or the hall is gone.
+    // unknown: nobody can say any more. The server went back to a version without this question,
+    // or the hall is gone (gone).
     async function askBatch(op) {
         try { return heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', {})); }
-        catch (err) { return err && err.status === 404 && err.data && err.data.error ? { unknown: true } : null; }
+        catch (err) { if (!err || ![404, 405].includes(err.status)) return null; }
+        // That says an older version, but also a proxy or a maintenance page in its place. The
+        // plan tells them apart: only the server has one, and an older one's has no batch_epoch.
+        try { const plan = await api.get('/halls/' + hallId + '/plan'); return plan && plan.hall && plan.batch_epoch == null ? { unknown: true } : null; }
+        catch (err) { return err && err.status === 404 && err.data && err.data.error ? { unknown: true, gone: true } : null; }
     }
     // Enters the answer. A cancelled undo can be tried again, under a new name (undoArrange).
     // Unknown, neither it nor the older ones on its spots can be taken back: what stands there
@@ -959,7 +963,7 @@ export function mountHallView(page, ctx) {
             const i = arrangements.indexOf(rec);
             if (i < 0 || (rec.state === 'done' ? rec.undoOp : rec.op) !== op) return;
             dropWithOlder(i);
-            if (alive) toast('Ob ' + (rec.state === 'done' ? 'das Zurücknehmen' : 'die letzte Änderung') + ' gespeichert ist, lässt sich nicht mehr feststellen. Der Plan zeigt den jetzigen Stand; zurücknehmen geht dafür nicht mehr.', 'error');
+            if (alive) toast(res.gone ? 'Diese Halle gibt es nicht mehr.' : 'Ob ' + (rec.state === 'done' ? 'das Zurücknehmen' : 'die letzte Änderung') + ' gespeichert ist, lässt sich nicht mehr feststellen, bitte im Plan nachsehen. Zurücknehmen geht dafür nicht mehr.', 'error');
         } else if (rec.op === op && rec.state !== 'done') { if (res.done) settleArranged(rec, res.versions || {}); else dropArranged(rec); }
         else if (rec.undoOp === op) { if (res.done) undone(rec, res); else Object.assign(rec, { undo: null, undoOp: null }); }
     }
