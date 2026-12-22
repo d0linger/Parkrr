@@ -765,6 +765,45 @@ test('building plan: load a picture, place it, reload the draft, apply, replace 
   });
 });
 
+test('a building plan still being read: applying waits for it, leaving says it is lost', async ({ page, context }) => {
+  await withHall(page, context, [], async ({ hall }) => {
+    await page.addInitScript(() => { const read = FileReader.prototype.readAsDataURL; FileReader.prototype.readAsDataURL = function (file) { window.readOn = () => read.call(this, file); }; });
+    await page.goto('/#/hall/' + hall.id + '?grundriss=1'); await page.reload();
+    await expect(page.locator('.he')).toHaveAttribute('aria-busy', 'false');
+    // Eine Änderung, die sich übernehmen lässt.
+    await page.keyboard.press('u');
+    const picture = await page.evaluate(() => { const c = document.createElement('canvas'); c.width = 40; c.height = 20; return c.toDataURL('image/png').split(',')[1]; });
+    const choose = async () => {
+      await page.evaluate(() => { window.readOn = null; });
+      await page.locator('.he-planfile').setInputFiles({ name: 'plan.png', mimeType: 'image/png', buffer: Buffer.from(picture, 'base64') });
+      await expect.poll(() => page.evaluate(() => !!window.readOn)).toBe(true);
+    };
+    const apply = page.locator('.he-apply'), image = page.locator('.pl-under image');
+    await choose(); await page.evaluate(() => window.readOn());
+    await expect(image).toHaveCount(1); await expect(apply).toBeEnabled();
+    const first = await image.getAttribute('href');
+    await choose();
+    await expect(page.locator('.he-status')).toHaveText('Bauplan wird gelesen …');
+    await expect(apply).toBeDisabled();
+    await page.evaluate(() => window.readOn());
+    await expect(apply).toBeEnabled();
+    expect(first).toBeTruthy();
+    // Offene Prüfung: dahinter kommt kein Bauplan mehr dazu.
+    await apply.click();
+    await expect(page.locator('.he-apply-ok')).toBeVisible();
+    await page.evaluate(() => { window.readOn = null; });
+    await page.locator('.he-planfile').setInputFiles({ name: 'plan.png', mimeType: 'image/png', buffer: Buffer.from(picture, 'base64') });
+    await expect(page.locator('#toast')).toContainText('Der Bauplan wurde nicht hinterlegt');
+    expect(await page.evaluate(() => window.readOn)).toBe(null);
+    await page.locator('.he-dialog .btn-ghost').click();
+    await choose();
+    await page.evaluate(() => { window.goOn = window.readOn; location.hash = '#/garages'; });
+    await expect(page.locator('.he')).toHaveCount(0);
+    await page.evaluate(() => window.goOn());
+    await expect(page.locator('#toast')).toContainText('weil du den Editor vorher verlassen hast');
+  });
+});
+
 test('export: PNG, SVG and DXF are files named after the hall; print opens a window without blocked styles', async ({ page, context }) => {
   await withHall(page, context, [[1, 1], [8, 9]], async ({ hall, tag }) => {
     const violations = [];

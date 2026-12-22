@@ -628,3 +628,80 @@ func TestVehicleEditsFromThePlanKeepOtherChanges(t *testing.T) {
 	}
 	put(h.SetVehicleDimensions, `{"length_m":5,"width_m":2,"height_m":3,"weight_t":2,"expect_dims":{"length_m":5,"width_m":2,"height_m":3,"weight_t":1}}`, http.StatusOK)
 }
+
+// A spot written without the hall's lock while the spots seen are compared: the write waits for
+// it and is refused, also where its entry names no version of its own.
+func TestSpotsSeenHoldUntilTheWrite(t *testing.T) {
+	h := testHandler(t)
+	for _, way := range []string{"batch", "placement"} {
+		t.Run(way, func(t *testing.T) {
+			hallID, spots := mkHallWithSpots(t, h, 2)
+			var seen []map[string]any
+			for _, id := range spots {
+				var version time.Time
+				if err := h.Pool.QueryRow(t.Context(), `SELECT updated_at FROM spots WHERE id=$1`, id).Scan(&version); err != nil {
+					t.Fatal(err)
+				}
+				seen = append(seen, map[string]any{"id": id, "version": version})
+			}
+			tx, err := h.Pool.Begin(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(context.WithoutCancel(t.Context())) }()
+			var backend int
+			if err := tx.QueryRow(t.Context(), `UPDATE spots SET geometry='{"x":70,"y":1,"w":2,"h":2}', updated_at=clock_timestamp() WHERE id=$1 RETURNING pg_backend_pid()`, spots[0]).Scan(&backend); err != nil {
+				t.Fatal(err)
+			}
+			_, vid, _ := seasonFixture(t, h, "")
+			answer := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				if way == "batch" {
+					answer <- batchPut(t, h, hallID, map[string]any{"spots_seen": seen,
+						"spots": []map[string]any{{"id": spots[0], "geometry": map[string]any{"x": 60, "y": 5, "w": 2, "h": 2}}}})
+					return
+				}
+				body, _ := json.Marshal(map[string]any{"vehicle_id": vid, "spots_seen": seen, "geometry": map[string]any{"x": 80, "y": 5, "w": 5, "h": 2}})
+				answer <- callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/", idStr(hallID), string(body))
+			}()
+			waitBlockedBy(t, h, backend)
+			if err := tx.Commit(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			wantConflict(t, "written meanwhile", <-answer, "spots_changed")
+			var x float64
+			if err := h.Pool.QueryRow(t.Context(), `SELECT (geometry->>'x')::float8 FROM spots WHERE id=$1`, spots[0]).Scan(&x); err != nil || x != 70 {
+				t.Errorf("the spot stands at %v (%v), want 70", x, err)
+			}
+		})
+	}
+}
+
+// A vehicle measured anew is not moved back, also where its footprint in the plan stayed as it
+// was: the new length or width counts as a write of its spot.
+func TestMoveBackRefusedOnceMeasuredAnew(t *testing.T) {
+	h := testHandler(t)
+	hallID, spots := mkHallWithSpots(t, h, 1)
+	_, vid, _ := seasonFixture(t, h, "")
+	if _, err := h.Pool.Exec(t.Context(), `UPDATE vehicles SET spot_id=$2, length_m=2, width_m=2 WHERE id=$1`, vid, spots[0]); err != nil {
+		t.Fatal(err)
+	}
+	move := func(x int, version any) *httptest.ResponseRecorder {
+		return batchPut(t, h, hallID, map[string]any{"spots": []map[string]any{{"id": spots[0], "vehicle_id": vid, "expect_version": version, "geometry": map[string]any{"x": x, "y": 5, "w": 2, "h": 2}}}})
+	}
+	rec := move(60, nil)
+	var moved struct {
+		Versions map[string]string `json:"versions"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &moved); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("move: %d %s (%v)", rec.Code, rec.Body.String(), err)
+	}
+	version := moved.Versions[idStr(spots[0])]
+	if rec := callJSONRaw(h, h.SetVehicleDimensions, http.MethodPut, "/", idStr(vid), `{"length_m":3,"width_m":2}`); rec.Code != http.StatusOK {
+		t.Fatalf("dimensions: %d %s", rec.Code, rec.Body.String())
+	}
+	if w, l := storedSpotSize(t, h, spots[0]); w != 2 || l != 2 {
+		t.Fatalf("footprint %v × %v, want it unchanged", w, l)
+	}
+	wantConflict(t, "measured anew", move(1, version), "changed")
+}

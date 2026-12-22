@@ -65,7 +65,7 @@ export function mountHallEditor(page, ctx) {
     // state (an old layout may bring some along).
     let writing = null, busy = false, take = false, seenAt = null, lockErr = null, opClash = 0;
     // checking: the read of the vehicle positions before the Apply review is under way.
-    let op = null, opEnd = null, discarding = false, stale = false, loadErr = '', loading = false, checking = false;
+    let op = null, opEnd = null, discarding = false, stale = false, loadErr = '', loading = false, checking = false, reading = false;
     let chain = null, hoverPt = null, preview = null, measure = null, guides = [];
     // How often this editor was already started over because the hall's revision
     // moved between the plan read and the draft read (see load).
@@ -256,6 +256,7 @@ export function mountHallEditor(page, ctx) {
         status.textContent = loadErr ? loadErr
             : stale ? 'Entwurf gesperrt: an anderer Stelle geändert'
                 : locked ? 'Entwurf gesperrt: von jemand anderem übernommen'
+                    : reading ? 'Bauplan wird gelesen …'
                     : writing ? 'Entwurf wird gespeichert …'
                         : dirty ? 'Entwurf nicht gespeichert'
                             : savedAt ? 'Entwurf gespeichert ' + savedAt.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) + ' Uhr'
@@ -265,7 +266,8 @@ export function mountHallEditor(page, ctx) {
         reloadBtn.textContent = stale && !loadErr ? 'Entwurf neu laden' : 'Erneut versuchen';
         const frozen = busy || stale;
         undoBtn.disabled = frozen || hpos <= 0; redoBtn.disabled = frozen || hpos >= hist.length - 1;
-        applyBtn.disabled = !ready || busy || locked || !changed();
+        // Not while a building plan is read: it would be missing in what is applied.
+        applyBtn.disabled = !ready || busy || locked || reading || !changed();
         // A stale draft is not written to at all, so it is not discarded from here either.
         discardBtn.disabled = !ready || frozen || (!hasDraft && !changed());
     }
@@ -301,7 +303,7 @@ export function mountHallEditor(page, ctx) {
             g.append(hg);
         }
         if (tool === 'plan' && planShown()) {
-            const u = planBox();
+            const u = m.underlay;
             g.append(svgEl('rect', { x: u.x, y: u.y, width: u.w, height: u.h, class: 'pl-prev pl-ubox' }));
             [['nw', 0, 0], ['ne', 1, 0], ['se', 1, 1], ['sw', 0, 1]].forEach(([k, fx, fy]) => g.append(svgEl('rect', { x: u.x + fx * u.w - hs, y: u.y + fy * u.h - hs, width: 2 * hs, height: 2 * hs, class: 'pl-handle', 'data-uh': k })));
         }
@@ -480,36 +482,31 @@ export function mountHallEditor(page, ctx) {
 
     // ---------- building plan ----------
     const planShown = () => hasUnderlay(m) && !m.underlay.hidden;
-    // A stored plan may name no size: then it lies over the whole hall, as it is drawn.
-    function planBox() {
-        const u = m.underlay;
-        for (const [k, d] of [['x', 0], ['y', 0]]) if (!Number.isFinite(u[k])) u[k] = d;
-        for (const [k, d] of [['w', m.Wm], ['h', m.Hm]]) if (!(Number.isFinite(u[k]) && u[k] > 0)) u[k] = d;
-        return u;
-    }
     const planInput = el('input', { type: 'file', class: 'he-planfile', accept: 'image/png,image/jpeg,image/webp,.dxf', 'aria-label': 'Bauplan-Datei' });
     planInput.hidden = true;
     root.append(planInput);
-    let reading = false;
     planInput.addEventListener('change', async () => {
         const file = planInput.files && planInput.files[0];
         if (!file || reading) return;
-        reading = true; paintInsp();
+        const refused = () => toast('Der Bauplan wurde nicht hinterlegt. Bitte versuche es noch einmal.', 'error');
+        // The review shows what is about to be published: nothing is added behind it.
+        if (checking || busy || document.querySelector('dialog[open]')) { planInput.value = ''; refused(); return; }
+        reading = true; paintInsp(); paintStatus();
         try {
             const b = layoutBounds({ ...m, spots: [], zones: [], walls: { nodes: [], edges: [] } });
             const u = await readUnderlay(file, { x: b.x0, y: b.y0, w: b.w, h: b.h });
-            if (!alive) return;
-            if (!ready || busy || stale) { toast('Der Bauplan wurde nicht hinterlegt. Bitte versuche es noch einmal.', 'error'); return; }
+            if (!alive) { toast('Der Bauplan wurde nicht hinterlegt, weil du den Editor vorher verlassen hast.', 'error'); return; }
+            if (!ready || busy || stale) { refused(); return; }
             if (new TextEncoder().encode(JSON.stringify(layoutOut({ ...m, underlay: u }))).length > MAX_LAYOUT) throw new Error('Der Grundriss wird mit diesem Bauplan zu groß zum Speichern. Bitte einen kleineren verwenden.');
             m.underlay = u;
             commit();
             toast('Bauplan hinterlegt. Jetzt so ziehen, dass er zu den Wänden passt.', 'success');
         } catch (err) { if (alive) toast((err && err.message) || 'Der Bauplan konnte nicht gelesen werden.', 'error'); }
         // Emptied only now (some browsers drop the file with it), so that the same file can be chosen again.
-        finally { reading = false; planInput.value = ''; if (alive) paintInsp(); }
+        finally { reading = false; planInput.value = ''; if (alive) { paintInsp(); paintStatus(); } }
     });
     function dragPlan(w, corner) {
-        const before = snapshot(), u = planBox(), o = { x: u.x, y: u.y, w: u.w, h: u.h };
+        const before = snapshot(), u = m.underlay, o = { x: u.x, y: u.y, w: u.w, h: u.h };
         const place = !corner ? (e2, w2) => { u.x = r2(o.x + w2.x - w.x); u.y = r2(o.y + w2.y - w.y); }
             : (e2, w2) => {
                 const sx = corner.includes('e') ? 1 : -1, sy = corner.includes('s') ? 1 : -1;
@@ -688,14 +685,14 @@ export function mountHallEditor(page, ctx) {
         const add = (...k) => insp.append(...k.filter(Boolean));
         const zs = selZones();
         if (tool === 'plan') {
-            const has = hasUnderlay(m), u = has ? planBox() : null;
+            const has = hasUnderlay(m), u = has ? m.underlay : null;
             const load = ibtn(reading ? 'Wird gelesen …' : has ? 'Anderen Bauplan laden …' : 'Bild oder DXF laden …', () => planInput.click(), 'he-planload' + (has ? '' : ' btn-primary'));
             load.disabled = reading;
             add(head('Bauplan', has ? (u.href ? 'Bild' : 'DXF-Zeichnung') + ' unter dem Grundriss' : 'Noch keiner hinterlegt'));
             if (has) {
                 const show = el('input', { type: 'checkbox' }); show.checked = !u.hidden;
                 show.addEventListener('change', () => { if (show.checked) delete u.hidden; else u.hidden = true; commit(); });
-                const op = el('input', { type: 'range', class: 'he-range', min: '10', max: '100', step: '5' }); op.value = String(Math.round((Number.isFinite(u.opacity) ? u.opacity : 0.55) * 100));
+                const op = el('input', { type: 'range', class: 'he-range', min: '10', max: '100', step: '5' }); op.value = String(Math.round(u.opacity * 100));
                 op.addEventListener('input', () => { u.opacity = Number(op.value) / 100; redraw(); });
                 op.addEventListener('change', () => commit());
                 const size = (key, other) => (v) => { const k = v / u[key]; u[key] = r2(v); u[other] = Math.max(0.1, r2(u[other] * k)); commit(); };
@@ -823,7 +820,7 @@ export function mountHallEditor(page, ctx) {
         return parseHall(now, { catFoot: app.catFoot }).spots;
     }
     async function applyDraft() {
-        if (checking || busy || !alive) return;
+        if (checking || busy || reading || !alive) return;
         checking = true;
         let spots = null;
         try { spots = await readSpots(); } catch (err) { /* said below */ }
@@ -1088,7 +1085,7 @@ export function mountHallEditor(page, ctx) {
         }
     };
     document.addEventListener('keydown', onKey);
-    const onUnload = (e) => { if (dirty && !locked) { e.preventDefault(); e.returnValue = ''; } };
+    const onUnload = (e) => { if ((dirty && !locked) || reading) { e.preventDefault(); e.returnValue = ''; } };
     window.addEventListener('beforeunload', onUnload);
     function teardown() {
         if (!alive) return;

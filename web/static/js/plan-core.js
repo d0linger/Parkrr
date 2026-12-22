@@ -126,6 +126,13 @@ export function polyArea(pts) { let a = 0; for (let i = 0, j = pts.length - 1; i
 let uidSeq = 0;
 export const newId = (prefix = 'z') => prefix + Date.now().toString(36) + (uidSeq++).toString(36) + Math.random().toString(36).slice(2, 5);
 
+// The building plan under the layout, its place in numbers: what is drawn, dragged and saved
+// is the same. One that names no size lies over the whole hall.
+function parseUnderlay(p, Wm, Hm) {
+    if (!p || typeof p !== 'object') return null;
+    const size = (v, d) => { const n = num(v, d); return n > 0 ? n : d; };
+    return { ...p, x: num(p.x, 0), y: num(p.y, 0), w: size(p.w, Wm), h: size(p.h, Hm), opacity: num(p.opacity, 0.55) };
+}
 function parseWalls(w) {
     // To the centimetre, as layoutOut saves them: what is checked is what gets published.
     const nodes = Array.isArray(w && w.nodes) ? w.nodes.map((n) => ({ x: r2(num(n.x, 0)), y: r2(num(n.y, 0)) })) : [];
@@ -174,7 +181,7 @@ export function parseLayout(geometry) {
             if (!ZONES[e.kind] && WALLS[e.kind]) z.src = { kind: e.kind, label: typeof e.label === 'string' && e.label ? e.label : WALLS[e.kind].label };
             return z;
         }),
-        underlay: geo.plan && typeof geo.plan === 'object' ? geo.plan : null,
+        underlay: parseUnderlay(geo.plan, Wm, Hm),
         settings: {
             buffer: !!set.buffer, bufferM: Math.max(0, Math.min(5, num(set.bufferM, 1))),
             allowBlocking: !!set.allowBlocking,
@@ -1315,9 +1322,9 @@ export function createRenderer(svg, cam, opts = {}) {
             underSrc = src;
             gUnder.replaceChildren(underNode);
         }
-        const x = num(u.x, 0), y = num(u.y, 0), w = num(u.w, model.Wm), h = num(u.h, model.Hm);
+        const { x, y, w, h } = u;
         const at = u.href ? { x, y, width: w, height: h } : { transform: 'translate(' + x + ' ' + (y + h) + ') scale(' + w / (num(u.dxf.dw, 1) || 1) + ' ' + -h / (num(u.dxf.dh, 1) || 1) + ')' };
-        Object.entries({ ...at, opacity: num(u.opacity, 0.55) }).forEach(([k, v]) => underNode.setAttribute(k, v));
+        Object.entries({ ...at, opacity: u.opacity }).forEach(([k, v]) => underNode.setAttribute(k, v));
     }
     function zoneNode(z) {
         const c = centre(z), def = zoneDef(z.kind);

@@ -178,3 +178,11 @@ test('several at once: each is checked where it ends up, the ones moved along in
   assert.deepEqual(spotsInFrame(m, { x: 9, y: 4 }, { x: 4.5, y: 0 }).map((s) => s.id), [1, 2]);
   assert.deepEqual(spotsInFrame(m, { x: 0, y: 5 }, { x: 20, y: 9 }), []);
 });
+
+test('the place of a building plan is numbers once the layout is read, as it is drawn', async () => {
+  const { parseLayout, layoutOut } = await load('plan-core.js');
+  const read = (plan) => { const { href, ...at } = layoutOut(parseLayout({ ...geometry(), Wm: 20, Hm: 12, plan: { href: 'x', ...plan } })).plan; return at; };
+  assert.deepEqual(read({ x: '5', y: ' 1.5 ', w: '10', h: '4', opacity: '0.3' }), { x: 5, y: 1.5, w: 10, h: 4, opacity: 0.3 });
+  assert.deepEqual(read({ x: 'links', w: 0, h: -3 }), { x: 0, y: 0, w: 20, h: 12, opacity: 0.55 });
+  assert.equal(parseLayout({ ...geometry(), plan: 'x' }).underlay, null);
+});

@@ -902,7 +902,7 @@ func validSpotsSeen(seen *[]seenSpot) bool {
 // would change a footprint drawn with the vehicle's size. The caller holds the hall row FOR
 // UPDATE. Hall, spots, then vehicles, as every writer locks.
 func lockHallPlanShared(ctx context.Context, tx pgx.Tx, hallID int64) error {
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM spots WHERE hall_id=$1 ORDER BY id FOR SHARE`, hallID); err != nil {
+	if err := lockHallSpotsShared(ctx, tx, hallID); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx,
@@ -910,12 +910,23 @@ func lockHallPlanShared(ctx context.Context, tx pgx.Tx, hallID int64) error {
 	return err
 }
 
+func lockHallSpotsShared(ctx context.Context, tx pgx.Tx, hallID int64) error {
+	_, err := tx.Exec(ctx, `SELECT 1 FROM spots WHERE hall_id=$1 ORDER BY id FOR SHARE`, hallID)
+	return err
+}
+
 // spotsSeenConflict refuses unless the hall holds exactly the spots the client saw, each with
 // the same last write and, where the client sent it, the same footprint. nil when it does or
-// the client named none. The caller holds the hall lock, which keeps out placing and moving.
+// the client named none. The caller holds the hall lock, which keeps out placing and moving;
+// the spots are locked here as well, against the writes that do not take the hall. So what was
+// compared still stands when the caller commits. A write of a vehicle alone is not kept out: it
+// does not look at the plan, so it may as well come right after.
 func spotsSeenConflict(ctx context.Context, tx pgx.Tx, hallID int64, seen *[]seenSpot) (*spotConflict, error) {
 	if seen == nil {
 		return nil, nil
+	}
+	if err := lockHallSpotsShared(ctx, tx, hallID); err != nil {
+		return nil, err
 	}
 	want := make(map[int64]seenSpot, len(*seen))
 	for _, s := range *seen {
