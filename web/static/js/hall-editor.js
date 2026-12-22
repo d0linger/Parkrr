@@ -1073,8 +1073,10 @@ export function mountHallEditor(page, ctx) {
         }
         // A drag knows the layout and the selection as they were when it began. So any other key
         // calls it off before it does its part (a second finger beside the plan as well: onPress);
-        // the keys that steer a drag do not. Escape does no more than that.
-        if (/^(Shift|Alt|AltGraph|Control|Meta|CapsLock)$/.test(e.key)) return;
+        // the keys that steer a drag do not. Escape does no more than that. Nor does a key kept
+        // down, be it from before (Space or H, as in drawing programs): it did its part already,
+        // only the arrows, undo and redo go on.
+        if (/^(Shift|Alt|AltGraph|Control|Meta|CapsLock)$/.test(e.key) || (e.repeat && !mod && !e.key.startsWith('Arrow'))) return;
         if (pointer.cancelDrag() && e.key === 'Escape') return;
         if (mod && !typing && (e.key === 'z' || e.key === 'Z')) { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
         if (mod && !typing && (e.key === 'y' || e.key === 'Y')) { e.preventDefault(); redo(); return; }

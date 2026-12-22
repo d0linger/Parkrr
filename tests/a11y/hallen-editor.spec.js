@@ -1429,7 +1429,7 @@ test('building plan: read while someone else took the draft over, it is not repo
 test.describe('a drag held while something else happens', () => {
   const hold = async (page, a, b) => { const p = await at(page, ...a), q = await at(page, ...b); await page.mouse.move(p[0], p[1]); await page.mouse.down(); await page.mouse.move(q[0], q[1], { steps: 4 }); };
   const goOn = async (page, b) => { const q = await at(page, ...b); await page.mouse.move(q[0], q[1], { steps: 4 }); await page.mouse.up(); };
-  const wait = (page) => page.evaluate(() => new Promise((r) => setTimeout(r, 1500)));
+  const corners = (page) => page.locator('.pl-node').evaluateAll((l) => l.map((n) => [n.getAttribute('cx'), n.getAttribute('cy')]));
   const errorsOf = (page) => { const errors = []; page.on('pageerror', (e) => errors.push(e.message)); return errors; };
 
   test('Delete on a wall corner moves no other corner', async ({ page }) => {
@@ -1437,29 +1437,36 @@ test.describe('a drag held while something else happens', () => {
     await open(page, w); await ready(page);
     await rectHall(page); await saved(page);
     await page.keyboard.press('v');
-    const before = w.drafts.at(-1).geometry.walls, n = w.drafts.length;
-    const [x, y] = before.nodes[0].x == null ? before.nodes[0] : [before.nodes[0].x, before.nodes[0].y];
+    const before = await corners(page), n = w.drafts.length, [x, y] = before[0].map(Number);
+    expect(before).toHaveLength(4);
     await hold(page, [x, y], [x + 2, y + 2]);
+    expect(await corners(page)).not.toEqual(before);
     await page.keyboard.press('Delete');
     await goOn(page, [x + 5, y + 4]);
-    await wait(page);
-    expect(w.drafts.slice(n).map((d) => d.geometry.walls)).toEqual([]);
+    expect(await corners(page)).toEqual(before);
+    await saved(page);
+    expect(w.drafts).toHaveLength(n);
     expect(errors).toEqual([]);
   });
 
   test('Escape puts an area back, Delete removes it for good, a finger beside the plan ends the drag', async ({ page }) => {
     const w = world(), errors = errorsOf(page), places = page.locator('.pl-lab-place');
+    const where = () => page.locator('[data-zone="za1"]').first().getAttribute('transform');
     await open(page, w); await ready(page);
+    const before = await where();
     await hold(page, [2.5, 9.5], [8, 6]);
-    await page.keyboard.press('Escape');
+    expect(await where()).not.toBe(before);
+    // Die Taste bleibt etwas länger gedrückt: auch dann nur das Ziehen abbrechen.
+    await page.keyboard.down('Escape'); await page.keyboard.down('Escape'); await page.keyboard.up('Escape');
     await goOn(page, [12, 5]);
-    await wait(page);
-    expect(w.drafts).toEqual([]);
+    expect(await where()).toBe(before);
+    await ready(page);
     await expect(page.locator('.he-insp .he-ihead h3')).toHaveText('Stellplatz');
     await hold(page, [2.5, 9.5], [8, 6]);
     await page.locator('.he-insp').dispatchEvent('pointerdown', { pointerId: 7, pointerType: 'touch' });
     await goOn(page, [12, 5]);
-    await wait(page);
+    expect(await where()).toBe(before);
+    await ready(page);
     expect(w.drafts).toEqual([]);
     await hold(page, [2.5, 9.5], [8, 6]);
     await page.keyboard.press('Delete');
@@ -1484,5 +1491,22 @@ test.describe('a drag held while something else happens', () => {
     await page.keyboard.press('Control+z');
     await page.mouse.up();
     await expect(page.locator('.he-svg')).not.toHaveClass(/is-panning/);
+  });
+
+  // Aus Zeichenprogrammen gewohnt: Leertaste oder H (Ansicht) halten und mit der Maus schieben.
+  test('a key kept down from before does not stop the drag', async ({ page }) => {
+    const w = world();
+    await open(page, w); await ready(page);
+    const view = () => page.locator('.he-svg .pl-world').getAttribute('transform');
+    for (const key of [' ', 'h']) {
+      const before = await view(), a = await at(page, 15, 9);
+      await page.keyboard.down(key); await page.keyboard.down(key);
+      await page.mouse.move(a[0], a[1]); await page.mouse.down(); await page.mouse.move(a[0] + 30, a[1], { steps: 3 });
+      await page.keyboard.down(key);
+      const half = await view();
+      expect(half).not.toBe(before);
+      await page.mouse.move(a[0] + 60, a[1], { steps: 3 }); await page.mouse.up(); await page.keyboard.up(key);
+      expect(await view()).not.toBe(half);
+    }
   });
 });
