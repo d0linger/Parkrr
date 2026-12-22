@@ -161,6 +161,25 @@ for (const [how, none] of [['without any connection', (route) => route.abort()],
   });
 });
 
+test('an undo pressed while a proxy answers for the server is not lost: it works once the server is back', async ({ page, context }) => {
+  await withHall(page, context, SPREAD, async ({ hall, where }) => {
+    const before = await where();
+    let away = false;
+    await openHall(page, hall.id);
+    await page.route('**/api/halls/**', (route) => (away ? proxy404(route) : route.fallback()));
+    await page.locator('.hv-arrange').click();
+    await page.locator('#confirm-ok').click();
+    await expect(page.locator('.hv-unarrange')).toBeEnabled();
+    away = true;
+    await page.locator('.hv-unarrange').click();
+    await expect(page.locator('#toast')).toContainText('Keine Antwort vom Server');
+    away = false;
+    expect(await where()).not.toEqual(before);
+    await page.getByRole('button', { name: 'Erneut laden' }).click();
+    await takeBack(page, where, before);
+  });
+});
+
 // Zurück auf die vorige Version, während die Halle offen ist: der Server von da kennt weder den
 // Namen einer Anfrage noch die Frage, was aus ihr wurde. Dann ist das nicht mehr zu erfahren.
 // Die Antworten sind die, die der Stand vor den benannten Anfragen gibt (e475fe6).

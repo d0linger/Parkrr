@@ -41,10 +41,10 @@ const CONFLICT = {
 };
 const conflictText = (err) => (err && err.status === 409 && err.data && CONFLICT[err.data.code]) || null;
 
-// What an error says about the write: no answer at all (a gateway's 502 to 504 is none either),
-// or one of the server itself, which can come after everything was stored. Either way only the
+// What an error says about the write: no answer at all (a gateway's 502 to 504 is none either,
+// nor a 404 or 405 without the JSON the server gives its own), or one of the server itself, which can come after everything was stored. Either way only the
 // server knows what became of it.
-const noAnswer = (err) => !err || !err.status || [502, 503, 504].includes(err.status);
+const noAnswer = (err) => !err || !err.status || [502, 503, 504].includes(err.status) || ([404, 405].includes(err.status) && !(err.data && err.data.error));
 const unclear = (err) => noAnswer(err) || err.status >= 500;
 
 export function mountHallView(page, ctx) {
