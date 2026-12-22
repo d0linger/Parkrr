@@ -797,6 +797,7 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 	var draftBy *int64
 	var draftAt *time.Time
 	var draftBase *int
+	var batchEpoch int64
 	// The hall and its spots from one snapshot: read one after the other, a layout
 	// save with an origin shift committing in between would hand out the floor in
 	// one coordinate frame and the spots in the other, with their versions.
@@ -809,11 +810,11 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = tx.Rollback(ctx) }()
 	err = tx.QueryRow(ctx,
 		`SELECT h.id, h.garage_id, h.name, `+layoutForReader+`, h.sort_order, h.created_at, h.updated_at, g.name,
-		        h.rev, h.draft_geometry IS NOT NULL, h.draft_by, h.draft_by_name, h.draft_at, h.draft_base_rev
+		        h.rev, h.draft_geometry IS NOT NULL, h.draft_by, h.draft_by_name, h.draft_at, h.draft_base_rev, h.batch_epoch
 		   FROM halls h JOIN garages g ON g.id = h.garage_id
 		  WHERE h.id=$1`, id, mayEditLayout(r),
 	).Scan(&hl.ID, &hl.GarageID, &hl.Name, &hl.Geometry, &hl.SortOrder, &hl.CreatedAt, &hl.UpdatedAt, &garageName,
-		&hl.Rev, &hasDraft, &draftBy, &draftName, &draftAt, &draftBase)
+		&hl.Rev, &hasDraft, &draftBy, &draftName, &draftAt, &draftBase, &batchEpoch)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "hall not found")
@@ -846,6 +847,7 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 		"hall":        hl,
 		"garage_name": garageName,
 		"spots":       spots,
+		"batch_epoch": batchEpoch,
 	})
 }
 
@@ -1855,8 +1857,10 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 		HallRev *int `json:"hall_rev"`
 		// Op, when present, names this request (newOp in hall-view.js): its result is
 		// kept, a repeat is answered with it instead of being carried out again, and
-		// SettleSpotBatch tells a client that got no answer.
-		Op string `json:"op"`
+		// SettleSpotBatch tells a client that got no answer. BatchEpoch belongs to it: the
+		// hall's as the client last saw it (checkBatchEpoch).
+		Op         string `json:"op"`
+		BatchEpoch *int64 `json:"batch_epoch"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -1864,6 +1868,10 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 	}
 	if req.Op != "" && !batchOpRe.MatchString(req.Op) {
 		writeError(w, http.StatusBadRequest, "op is invalid")
+		return
+	}
+	if req.Op != "" && req.BatchEpoch == nil {
+		writeError(w, http.StatusBadRequest, "op needs batch_epoch")
 		return
 	}
 	if len(req.Spots)+len(req.Remove)+len(req.Place) == 0 {
@@ -1894,6 +1902,9 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 		if req.Op != "" {
 			var done bool
 			if res, done, err = storedSpotBatch(ctx, tx, hallID, req.Op); err != nil || done {
+				return err
+			}
+			if err := checkBatchEpoch(ctx, tx, hallID, *req.BatchEpoch); err != nil {
 				return err
 			}
 		}

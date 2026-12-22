@@ -457,6 +457,34 @@ test('a single move in between ends the way back for the steps on that vehicle o
   });
 });
 
+// Jemand anderes hat in derselben Halle eine Anfrage ohne Antwort abgebrochen: was vorher
+// geladen war, gilt nicht mehr. Der neu geladene Plan geht, das Zurücknehmen auch.
+test('a request someone else cancelled in this hall holds up the next step once, not for good', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1]], async ({ call, hall, where }) => {
+    const before = await where(), toast = page.locator('#toast');
+    const cancel = (n) => call('POST', '/halls/' + hall.id + '/spots/batches/' + String(n).repeat(32) + '/settle', {});
+    await openHall(page, hall.id);
+    await cancel(1);
+    await page.locator('.hv-arrange').click();
+    await page.locator('#confirm-ok').click();
+    await expect(toast).toContainText('Der Plan war nicht mehr aktuell. Es wurde nichts geändert – Plan neu geladen');
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    expect(await where()).toEqual(before);
+    await page.locator('.hv-arrange').click();
+    await page.locator('#confirm-ok').click();
+    await expect(page.locator('.hv-unarrange')).toBeEnabled();
+    const arranged = await where();
+    expect(arranged).not.toEqual(before);
+    await cancel(2);
+    await page.locator('.hv-unarrange').click();
+    await expect(toast).toContainText('Der Plan war nicht mehr aktuell. Es wurde nichts geändert');
+    expect(await where()).toEqual(arranged);
+    await page.locator('.hv-unarrange').click();
+    await expect.poll(where).toEqual(before);
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+  });
+});
+
 // Der Plan ist noch von vorher: der Server hält den Platz, den die Rückkehr braucht.
 test('a vehicle that went away after the plan was loaded keeps its place, alone and in a group', async ({ page, context }) => {
   await withHall(page, context, [[1, 1], [7, 1]], async ({ call, hall, vehicles, where }) => {

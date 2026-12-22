@@ -34,6 +34,7 @@ const CONFLICT = {
     layout_changed: 'Der Grundriss wurde inzwischen geändert',
     already_placed: 'Dieses Gefährt steht inzwischen schon im Plan',
     away: 'Ein Gefährt ist inzwischen kurz weg, sein Platz ist gehalten',
+    cancelled: 'Der Plan war nicht mehr aktuell',
 };
 const conflictText = (err) => (err && err.status === 409 && err.data && CONFLICT[err.data.code]) || null;
 
@@ -52,6 +53,10 @@ export function mountHallView(page, ctx) {
     let sel = mem.sel || null, mode = null, q = '', tab = mem.tab || 'plan', overlay = mem.overlay || 'belegung';
     let conflicts = new Map(), placeHi = null, stale = null, alive = true, firstFit = true, wallsC = null, busyAll = false;
     let loadSeq = 0, latest = null;
+    // The hall's batch_epoch as last heard: a request of an older one is refused, because one
+    // was cancelled since (settle). It only grows, whichever answer comes in last.
+    let epoch = 0;
+    const heard = (res) => { if (res && res.batch_epoch > epoch) epoch = res.batch_epoch; return res; };
     // Several vehicles selected together (spot ids). While it is filled, sel is empty.
     // picking: a plain press adds and takes out, as with Shift.
     let group = [], picking = false, show = storedShow();
@@ -184,6 +189,7 @@ export function mountHallView(page, ctx) {
 
     function apply(data, free) {
         m = parseHall(data, { catFoot: app.catFoot });
+        heard(data);
         unplaced = free || [];
         const walls = wallBodies(m);
         wallsC = walls;
@@ -923,7 +929,7 @@ export function mountHallView(page, ctx) {
     mem.told = () => { if (alive) refresh({ quiet: true }); };
     // What became of a request, for good: { done, versions, placed }, or null without an answer
     // to that either. Not done means never: the server refuses it should it still arrive.
-    const askBatch = async (op) => { try { return await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', {}); } catch (err) { return null; } };
+    const askBatch = async (op) => { try { return heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', {})); } catch (err) { return null; } };
     // Enters the answer. A cancelled undo gets a new name, the old one is refused from now on.
     function conclude(rec, op, res) {
         if (rec.op === op && rec.state !== 'done') { if (res.done) settleArranged(rec, res.versions || {}); else dropArranged(rec); }
@@ -952,7 +958,7 @@ export function mountHallView(page, ctx) {
     // Returns { versions, placed }, { refused: code } or { lost: true }.
     async function writeBatch(body) {
         let err;
-        try { const res = await api.put('/halls/' + hallId + '/spots/geometry', body); return { versions: (res && res.versions) || {}, placed: (res && res.placed) || [] }; }
+        try { const res = await api.put('/halls/' + hallId + '/spots/geometry', { ...body, batch_epoch: epoch }); return { versions: (res && res.versions) || {}, placed: (res && res.placed) || [] }; }
         catch (e) { err = e || {}; }
         const lost = unclear(err), was = lost ? await askBatch(body.op) : null;
         if (was && was.done) return { versions: was.versions || {}, placed: was.placed || [] };

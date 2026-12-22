@@ -608,11 +608,12 @@ zurückwechselt:
   Umschalt + Ziehen. „Gemeinsam verschieben“ hält die Abstände untereinander,
   „Aus dem Plan nehmen“ stellt alle unter „Nicht platziert“ (nach einer Rückfrage);
   ein Platz, der für ein kurz abwesendes Gefährt gehalten wird, bleibt. Einzeln
-  lässt er sich nach einer Rückfrage freigeben.
+  lässt er sich nach einer Rückfrage freigeben. Wurde er schon bei „Kurz weg“
+  freigegeben, bleibt er als Platz für die Rückkehr im Plan, bis das Gefährt zurück ist.
   Gespeichert wird alles oder nichts; der Knopf „… rückgängig“ über der Liste nimmt den
-  letzten Schritt zurück, danach den davor. Das geht, solange niemand die Gefährte oder
-  den Grundriss verändert hat. Haben sich Gefährte vorher überschnitten, gibt es kein
-  Rückgängig.
+  letzten Schritt zurück, danach den davor. Das geht, solange niemand die Gefährte
+  umgestellt oder neu vermessen oder den Grundriss verändert hat. Haben sich Gefährte
+  vorher überschnitten, gibt es kein Rückgängig.
 - **Drehen und Einrasten:** das gewählte Gefährt direkt ziehen; es rastet bündig an
   Wänden, Flächen und Nachbarn ein (mit Mindestabstand, wenn er eingeschaltet ist).
   Der runde Griff dreht es in 15°-Schritten, mit Alt frei; „Drehen“ dreht um 90°.
