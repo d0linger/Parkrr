@@ -1432,7 +1432,7 @@ test.describe('a drag held while something else happens', () => {
   const corners = (page) => page.locator('.pl-node').evaluateAll((l) => l.map((n) => [n.getAttribute('cx'), n.getAttribute('cy')]));
   const errorsOf = (page) => { const errors = []; page.on('pageerror', (e) => errors.push(e.message)); return errors; };
 
-  test('Delete on a wall corner moves no other corner', async ({ page }) => {
+  test('Delete on a wall corner takes that corner away and moves no other', async ({ page }) => {
     const w = world(), errors = errorsOf(page);
     await open(page, w); await ready(page);
     await rectHall(page); await saved(page);
@@ -1443,9 +1443,9 @@ test.describe('a drag held while something else happens', () => {
     expect(await corners(page)).not.toEqual(before);
     await page.keyboard.press('Delete');
     await goOn(page, [x + 5, y + 4]);
-    expect(await corners(page)).toEqual(before);
-    await saved(page);
-    expect(w.drafts).toHaveLength(n);
+    expect(await corners(page)).toEqual(before.slice(1));
+    await expect.poll(() => w.drafts.length).toBe(n + 1);
+    expect(w.drafts[n].geometry.walls.nodes).toHaveLength(3);
     expect(errors).toEqual([]);
   });
 
@@ -1463,7 +1463,7 @@ test.describe('a drag held while something else happens', () => {
     await ready(page);
     await expect(page.locator('.he-insp .he-ihead h3')).toHaveText('Stellplatz');
     await hold(page, [2.5, 9.5], [8, 6]);
-    await page.locator('.he-insp').dispatchEvent('pointerdown', { pointerId: 7, pointerType: 'touch' });
+    for (const type of ['pointerdown', 'pointerup']) await page.locator('.he-tools, .he-rail').first().dispatchEvent(type, { pointerId: 7, pointerType: 'touch' });
     await goOn(page, [12, 5]);
     expect(await where()).toBe(before);
     await ready(page);
@@ -1491,6 +1491,35 @@ test.describe('a drag held while something else happens', () => {
     await page.keyboard.press('Control+z');
     await page.mouse.up();
     await expect(page.locator('.he-svg')).not.toHaveClass(/is-panning/);
+  });
+
+  // Ein Finger hält die Fläche, die Maus bedient den Bereich daneben: das Ziehen ist abgebrochen,
+  // und die Bedienung gilt für die Fläche, wie sie davor war.
+  test('a control beside the plan works at the first press and on the area as it was', async ({ page }) => {
+    const w = world(), errors = errorsOf(page), cdp = await page.context().newCDPSession(page);
+    const finger = (type, p) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: p ? [{ x: p[0], y: p[1], id: 1 }] : [] });
+    const where = () => page.locator('[data-zone="za1"]').first().getAttribute('transform');
+    const holdByFinger = async () => {
+      const a = await at(page, 2.5, 9.5), b = await at(page, 8, 6), before = await where();
+      await finger('touchStart', a);
+      for (const k of [0.3, 0.7, 1]) await finger('touchMove', [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]);
+      await expect.poll(where).not.toBe(before);
+    };
+    const field = (name) => page.locator('.he-insp .he-field', { hasText: name }).locator('input');
+    const areas = () => (w.drafts.length ? w.drafts.at(-1).geometry.excl.map((e) => [e.x, e.y, e.w, e.h]) : null);
+    await open(page, w); await ready(page);
+    await page.locator('[data-zone="za1"]').first().click();
+    await holdByFinger();
+    await field('Breite').click();
+    await finger('touchEnd');
+    await expect(field('Breite')).toBeFocused();
+    await page.keyboard.press('Control+a'); await page.keyboard.type('5'); await page.keyboard.press('Tab');
+    await expect.poll(areas).toEqual([[1, 8, 5, 3.5]]);
+    await holdByFinger();
+    await page.getByRole('button', { name: 'Duplizieren' }).click();
+    await finger('touchEnd');
+    await expect.poll(areas).toEqual([[1, 8, 5, 3.5], [1.5, 8.5, 5, 3.5]]);
+    expect(errors).toEqual([]);
   });
 
   // Aus Zeichenprogrammen gewohnt: Leertaste oder H (Ansicht) halten und mit der Maus schieben.

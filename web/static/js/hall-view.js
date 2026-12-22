@@ -1088,7 +1088,7 @@ export function mountHallView(page, ctx) {
             }
             const op = u.undoOp = newOp();
             u.undo = 'sent';
-            const out = await writeBatch({ op, hall_rev: u.rev, spots: u.spots, place: u.place });
+            const out = await writeBatch({ op, undo_of: u.op, hall_rev: u.rev, spots: u.spots, place: u.place });
             // A view opened meanwhile may have settled it already.
             if (out.versions) undone(u, out);
             else if (u.undoOp !== op) { /* settled */ }

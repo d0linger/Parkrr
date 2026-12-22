@@ -306,29 +306,78 @@ func TestBatchUndoBoundToItsRemoval(t *testing.T) {
 		}
 		return got.ID
 	}
-	remove := func(spot int64) {
+	remove := func(spot int64) string {
 		t.Helper()
-		if rec := batchPut(t, h, hallID, map[string]any{"remove": []map[string]any{{"id": spot, "vehicle_id": vid}}}); rec.Code != http.StatusOK {
+		op := spotOp(planEpoch(t, h, hallID), int(spot))
+		if rec := batchPut(t, h, hallID, map[string]any{"op": op, "remove": []map[string]any{{"id": spot, "vehicle_id": vid}}}); rec.Code != http.StatusOK {
 			t.Fatalf("remove: %d %s", rec.Code, rec.Body.String())
 		}
+		return op
 	}
-	undo := func(spot int64) *httptest.ResponseRecorder {
+	undo := func(spot int64, op string) *httptest.ResponseRecorder {
 		return batchPut(t, h, hallID, map[string]any{
-			"spots": []map[string]any{{"id": other, "geometry": map[string]any{"x": 30, "y": 1, "w": 5, "h": 2}}},
-			"place": []map[string]any{{"vehicle_id": vid, "undo_of_spot": spot, "geometry": map[string]any{"x": 1, "y": 1, "w": 5, "h": 2}}}})
+			"undo_of": op,
+			"spots":   []map[string]any{{"id": other, "geometry": map[string]any{"x": 30, "y": 1, "w": 5, "h": 2}}},
+			"place":   []map[string]any{{"vehicle_id": vid, "undo_of_spot": spot, "geometry": map[string]any{"x": 1, "y": 1, "w": 5, "h": 2}}}})
 	}
 	first := place(1)
-	remove(first)
+	firstOp := remove(first)
 	second := place(10)
-	remove(second)
-	wantConflict(t, "superseded undo", undo(first), "changed")
+	secondOp := remove(second)
+	wantConflict(t, "superseded undo", undo(first, firstOp), "changed")
 	var x float64
 	if err := h.Pool.QueryRow(t.Context(), `SELECT (geometry->>'x')::float8 FROM spots WHERE id=$1`, other).Scan(&x); err != nil || x != 20 {
 		t.Errorf("the refused undo moved the neighbor: x=%v err=%v", x, err)
 	}
-	if rec := undo(second); rec.Code != http.StatusOK {
+	if rec := undo(second, secondOp); rec.Code != http.StatusOK {
 		t.Errorf("undo of the last removal: %d %s", rec.Code, rec.Body.String())
 	}
+}
+
+// A page left open while an older backup was restored still offers to take back a removal the
+// backup does not know. The vehicle may have left the same spot there as well, on another
+// occasion: nothing is put back.
+func TestBatchUndoRefusedAfterRestore(t *testing.T) {
+	h := testHandler(t)
+	garage, _ := testGarage(t, h)
+	hallID := testHall(t, h, garage, "Rücksicherung", `{}`)
+	_, vid, _ := seasonFixture(t, h, "")
+	spot := testSpot(t, h, hallID, "Platz", `{"x":1,"y":1,"w":5,"h":2}`)
+	occupy := func(on any) {
+		t.Helper()
+		if _, err := h.Pool.Exec(t.Context(), `UPDATE vehicles SET spot_id=$2 WHERE id=$1`, vid, on); err != nil {
+			t.Fatal(err)
+		}
+	}
+	undo := func(n int, op any) *httptest.ResponseRecorder {
+		body := map[string]any{"op": spotOp(planEpoch(t, h, hallID), n), "undo_of": op,
+			"place": []map[string]any{{"vehicle_id": vid, "undo_of_spot": spot, "geometry": map[string]any{"x": 30, "y": 1, "w": 5, "h": 2}}}}
+		if op == nil {
+			delete(body, "undo_of")
+		}
+		return batchPut(t, h, hallID, body)
+	}
+	// The backup: the vehicle has left the spot once. Where it stood later is free.
+	occupy(spot)
+	occupy(nil)
+	gone := spotOp(planEpoch(t, h, hallID), 1)
+	wantConflict(t, "a removal the backup does not know", undo(2, gone), "changed")
+	for name, op := range map[string]any{"none named": nil, "empty": "", "no name": "x"} {
+		if rec := undo(3, op); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d %s", name, rec.Code, rec.Body.String())
+		}
+	}
+	var on *int64
+	if err := h.Pool.QueryRow(t.Context(), `SELECT spot_id FROM vehicles WHERE id=$1`, vid).Scan(&on); err != nil || on != nil {
+		t.Errorf("the vehicle stands on %v (%v), want nowhere", on, err)
+	}
+	// Another hall's removal is none of this one.
+	other := testHall(t, h, garage, "Andere", `{}`)
+	otherSpot, otherOp := testSpot(t, h, other, "Leer", `{"x":1,"y":1,"w":5,"h":2}`), spotOp(planEpoch(t, h, other), 4)
+	if rec := batchPut(t, h, other, map[string]any{"op": otherOp, "remove": []map[string]any{{"id": otherSpot}}}); rec.Code != http.StatusOK {
+		t.Fatalf("remove elsewhere: %d %s", rec.Code, rec.Body.String())
+	}
+	wantConflict(t, "another hall's removal", undo(5, otherOp), "changed")
 }
 
 // The plan names the vehicles that could not be placed again once they are taken off it: the

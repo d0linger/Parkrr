@@ -111,6 +111,17 @@ func storedSpotBatch(ctx context.Context, tx pgx.Tx, hallID int64, op string) (s
 	return res, true, json.Unmarshal(placed, &res.placed)
 }
 
+// undoneBatchConflict refuses to take back a batch this hall did not carry out. A page left open
+// while an older backup was restored still offers that: the vehicle may have left the same spot
+// in the backup as well, but on another occasion. The caller holds the hall lock.
+func undoneBatchConflict(ctx context.Context, tx pgx.Tx, hallID int64, op string) error {
+	_, known, err := storedSpotBatch(ctx, tx, hallID, op)
+	if err == nil && !known {
+		return changedConflict("the change to take back is not known here")
+	}
+	return err
+}
+
 // SettleSpotBatch answers POST /api/halls/{id}/spots/batches/{op}/settle, for a client whose
 // batch got no answer: what the batch wrote, or done=false, and then for good. A batch not
 // carried out so far is cancelled, so that it is refused should it still arrive

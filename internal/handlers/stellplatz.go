@@ -1971,6 +1971,9 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 		// kept, a repeat is answered with it instead of being carried out again, and
 		// SettleSpotBatch tells a client that got no answer.
 		Op string `json:"op"`
+		// UndoOf is the name of the batch this one takes back (undoneBatchConflict). Needed
+		// for undo_of_spot.
+		UndoOf string `json:"undo_of"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -1979,6 +1982,10 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 	epoch, named := batchOpEpoch(req.Op)
 	if req.Op != "" && !named {
 		writeError(w, http.StatusBadRequest, "op is invalid")
+		return
+	}
+	if _, ok := batchOpEpoch(req.UndoOf); !ok && (req.UndoOf != "" || slices.ContainsFunc(req.Place, func(p spotBatchPlace) bool { return p.UndoOfSpot != nil })) {
+		writeError(w, http.StatusBadRequest, "undo_of is missing or invalid")
 		return
 	}
 	if len(req.Spots)+len(req.Remove)+len(req.Place) == 0 {
@@ -2021,6 +2028,11 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 		}
 		if c := layoutConflict(req.HallRev, rev); c != nil {
 			return c
+		}
+		if req.UndoOf != "" {
+			if err := undoneBatchConflict(ctx, tx, hallID, req.UndoOf); err != nil {
+				return err
+			}
 		}
 		if c, err := spotsSeenConflict(ctx, tx, hallID, req.SpotsSeen); err != nil {
 			return err

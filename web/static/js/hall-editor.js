@@ -174,6 +174,13 @@ export function mountHallEditor(page, ctx) {
     // ---------- history and draft ----------
     const snapshot = () => JSON.stringify(layoutOut(m));
     function restore(s) { const lay = parseLayout(JSON.parse(s)); Object.assign(m, lay); chain = null; preview = null; if (sel && sel.type === 'zones') { sel.ids = new Set([...sel.ids].filter(zoneById)); if (!sel.ids.size) sel = null; } else sel = null; }
+    // What a drag may move, as it is now: returns what puts it back. Into the same objects, unlike
+    // restore: the selection and the controls of the panel go on with them, and one of those may
+    // be what calls the drag off.
+    function keep() {
+        const all = [...m.zones, ...N(), ...E().flatMap((e) => e.ops), ...m.floor, ...(m.underlay ? [m.underlay] : [])].map((own) => [own, Array.isArray(own) ? [...own] : { ...own }]);
+        return () => { for (const [own, was] of all) Object.assign(own, was); };
+    }
     function commit() {
         // Inert covers pointer and focus; a change that still arrives (a field that
         // loses focus as the editor freezes) is taken back.
@@ -509,7 +516,7 @@ export function mountHallEditor(page, ctx) {
         finally { reading = false; planInput.value = ''; if (alive) { paintInsp(); paintStatus(); } }
     });
     function dragPlan(w, corner) {
-        const before = snapshot(), u = m.underlay, o = { x: u.x, y: u.y, w: u.w, h: u.h };
+        const back = keep(), u = m.underlay, o = { x: u.x, y: u.y, w: u.w, h: u.h };
         const place = !corner ? (e2, w2) => { u.x = r2(o.x + w2.x - w.x); u.y = r2(o.y + w2.y - w.y); }
             : (e2, w2) => {
                 const sx = corner.includes('e') ? 1 : -1, sy = corner.includes('s') ? 1 : -1;
@@ -522,7 +529,7 @@ export function mountHallEditor(page, ctx) {
                 // The corner across stays where it is.
                 u.x = r2(sx > 0 ? o.x : o.x + o.w - u.w); u.y = r2(sy > 0 ? o.y : o.y + o.h - u.h);
             };
-        return { move(e2, w2) { place(e2, w2); redraw(); paintInsp(); }, end() { commit(); }, cancel() { restore(before); redraw(); paintInsp(); } };
+        return { move(e2, w2) { place(e2, w2); redraw(); paintInsp(); }, end() { commit(); }, cancel() { back(); redraw(); paintInsp(); } };
     }
 
     const pointer = bindPointer(svg, cam, {
@@ -554,7 +561,7 @@ export function mountHallEditor(page, ctx) {
             if (!ready) return null;
             const t = ev.target, ds = (t && t.dataset) || {};
             const done = () => { guides = []; preview = null; commit(); };
-            const undoDrag = (s) => () => { restore(s); guides = []; preview = null; redraw(); paintInsp(); };
+            const undoDrag = () => { const back = keep(); return () => { back(); guides = []; preview = null; redraw(); paintInsp(); }; };
             if (tool === 'zone' || tool === 'places') {
                 const a = snapP(w, ev);
                 return {
@@ -571,17 +578,17 @@ export function mountHallEditor(page, ctx) {
             }
             if (tool === 'floor') {
                 if (ds.fv == null) return null;
-                const i = Number(ds.fv), before = snapshot(); sel = { type: 'fv', i };
-                return { move(e2, w2) { const p = snapP(w2, e2), s = e2.altKey ? { dx: 0, dy: 0 } : smart({ x0: p.x, x1: p.x, cx: p.x, y0: p.y, y1: p.y, cy: p.y }, null); m.floor[i] = [r2(p.x + s.dx), r2(p.y + s.dy)]; redraw(); }, end: done, cancel: undoDrag(before) };
+                const i = Number(ds.fv), own = m.floor[i], cancel = undoDrag(); sel = { type: 'fv', i };
+                return { move(e2, w2) { const p = snapP(w2, e2), s = e2.altKey ? { dx: 0, dy: 0 } : smart({ x0: p.x, x1: p.x, cx: p.x, y0: p.y, y1: p.y, cy: p.y }, null); own[0] = r2(p.x + s.dx); own[1] = r2(p.y + s.dy); redraw(); }, end: done, cancel };
             }
             if (tool === 'plan') return planShown() ? dragPlan(w, ds.uh) : null;
             if (tool !== 'select') return null;
-            const before = snapshot();
+            const cancel = undoDrag();
             if (ds.h) {
                 const z = selZones()[0];
                 if (!z) return null;
                 if (ds.h === 'rot') {
-                    return { move(e2, w2) { const c = centre(z); let a = Math.atan2(w2.y - c.y, w2.x - c.x) * 180 / Math.PI + 90; const st = e2.shiftKey ? 45 : (e2.altKey ? 1 : 5); a = Math.round(a / st) * st; z.rot = ((a % 360) + 360) % 360; redraw(); paintInsp(); }, end: done, cancel: undoDrag(before) };
+                    return { move(e2, w2) { const c = centre(z); let a = Math.atan2(w2.y - c.y, w2.x - c.x) * 180 / Math.PI + 90; const st = e2.shiftKey ? 45 : (e2.altKey ? 1 : 5); a = Math.round(a / st) * st; z.rot = ((a % 360) + 360) % 360; redraw(); paintInsp(); }, end: done, cancel };
                 }
                 const sx = ds.h.includes('e') ? 1 : -1, sy = ds.h.includes('s') ? 1 : -1, c0 = centre(z), rot = (z.rot || 0) * Math.PI / 180;
                 const fixed = { x: -sx * z.w / 2, y: -sy * z.h / 2 };
@@ -595,7 +602,7 @@ export function mountHallEditor(page, ctx) {
                         z.w = r2(nw); z.h = r2(nh); z.x = r2(cx - nw / 2); z.y = r2(cy - nh / 2);
                         redraw(); paintInsp();
                     },
-                    end: done, cancel: undoDrag(before),
+                    end: done, cancel,
                 };
             }
             const h = ds.node != null ? { node: Number(ds.node) } : R.hit(t);
@@ -610,22 +617,22 @@ export function mountHallEditor(page, ctx) {
                         start.forEach((s) => { s.z.x = r2(s.x + dx); s.z.y = r2(s.y + dy); });
                         redraw();
                     },
-                    end: done, cancel: undoDrag(before),
+                    end: done, cancel,
                 };
             }
             if (h.node != null) {
                 sel = { type: 'node', i: h.node };
-                return { move(e2, w2) { const p = snapP(w2, e2), s = e2.altKey ? { dx: 0, dy: 0 } : smart({ x0: p.x, x1: p.x, cx: p.x, y0: p.y, y1: p.y, cy: p.y }, null, h.node); moveNode(h.node, r2(p.x + s.dx), r2(p.y + s.dy)); redraw(); }, end() { mergeNode(h.node); done(); }, cancel: undoDrag(before) };
+                return { move(e2, w2) { const p = snapP(w2, e2), s = e2.altKey ? { dx: 0, dy: 0 } : smart({ x0: p.x, x1: p.x, cx: p.x, y0: p.y, y1: p.y, cy: p.y }, null, h.node); moveNode(h.node, r2(p.x + s.dx), r2(p.y + s.dy)); redraw(); }, end() { mergeNode(h.node); done(); }, cancel };
             }
             if (h.op != null) {
                 sel = { type: 'op', edge: h.edge, op: h.op };
                 const e = E()[h.edge], o = e.ops[h.op];
-                return { move(e2, w2) { const a = N()[e.a], b = N()[e.b], len = edgeLen(e), hp = o.w / len / 2; const tt = ((w2.x - a.x) * (b.x - a.x) + (w2.y - a.y) * (b.y - a.y)) / (len * len); const c = Math.max(hp, Math.min(1 - hp, Math.round(tt * len * 20) / 20 / len)); if (opFree(e, o, c)) o.c = c; redraw(); }, end: done, cancel: undoDrag(before) };
+                return { move(e2, w2) { const a = N()[e.a], b = N()[e.b], len = edgeLen(e), hp = o.w / len / 2; const tt = ((w2.x - a.x) * (b.x - a.x) + (w2.y - a.y) * (b.y - a.y)) / (len * len); const c = Math.max(hp, Math.min(1 - hp, Math.round(tt * len * 20) / 20 / len)); if (opFree(e, o, c)) o.c = c; redraw(); }, end: done, cancel };
             }
             if (h.edge != null) {
                 sel = { type: 'edge', i: h.edge };
                 const e = E()[h.edge], a0 = { ...N()[e.a] }, b0 = { ...N()[e.b] };
-                return { move(e2, w2) { const dx = snapV(w2.x - w.x, e2), dy = snapV(w2.y - w.y, e2); moveNode(e.a, r2(a0.x + dx), r2(a0.y + dy)); moveNode(e.b, r2(b0.x + dx), r2(b0.y + dy)); redraw(); }, end: done, cancel: undoDrag(before) };
+                return { move(e2, w2) { const dx = snapV(w2.x - w.x, e2), dy = snapV(w2.y - w.y, e2); moveNode(e.a, r2(a0.x + dx), r2(a0.y + dy)); moveNode(e.b, r2(b0.x + dx), r2(b0.y + dy)); redraw(); }, end: done, cancel };
             }
             if (ev.shiftKey) {
                 return {
@@ -672,16 +679,21 @@ export function mountHallEditor(page, ctx) {
     // With the pointer on its way to a control of the panel, the draw waits for the release too:
     // a button replaced between press and release gets no click. A select has its list open
     // then, so there it waits until the select is left; a choice made in it draws at once.
+    // It is the release of that pointer: another one may be on the plan.
     let pressed = null;
-    const onPress = (e) => { if (!svg.contains(e.target)) pointer.cancelDrag(); pressed = insp.contains(e.target) ? e.target : null; }, onRelease = () => { pressed = null; };
+    const onPress = (e) => {
+        pressed = insp.contains(e.target) ? { on: e.target, id: e.pointerId } : null;
+        if (!svg.contains(e.target)) inField(() => pointer.cancelDrag());
+    };
+    const onRelease = (e) => { if (pressed && pressed.id === e.pointerId) pressed = null; };
     document.addEventListener('pointerdown', onPress, true);
     for (const t of ['pointerup', 'pointercancel']) document.addEventListener(t, onRelease, true);
     function paintInsp(now = false) {
         if (now || !onTheWay) { keepFocus(insp, drawInsp); return; }
         const draw = () => setTimeout(() => { if (alive) paintInsp(); });
         if (!pressed) { draw(); return; }
-        const box = pressed.closest('select'), wait = new AbortController();
-        for (const t of box ? ['blur'] : ['pointerup', 'pointercancel']) (box || document).addEventListener(t, () => { wait.abort(); draw(); }, { signal: wait.signal });
+        const { on, id } = pressed, box = on.closest('select'), wait = new AbortController();
+        for (const t of box ? ['blur'] : ['pointerup', 'pointercancel']) (box || document).addEventListener(t, (e) => { if (box || e.pointerId === id) { wait.abort(); draw(); } }, { signal: wait.signal });
     }
     function drawInsp() {
         insp.replaceChildren();
@@ -1071,8 +1083,8 @@ export function mountHallEditor(page, ctx) {
             if (e.key === '+' || e.key === '=') { cam.zoomAt(cam.vw / 2, cam.vh / 2, 1.3); return; }
             if (e.key === '-') { cam.zoomAt(cam.vw / 2, cam.vh / 2, 1 / 1.3); return; }
         }
-        // A drag knows the layout and the selection as they were when it began. So any other key
-        // calls it off before it does its part (a second finger beside the plan as well: onPress);
+        // A drag knows the layout as it was when it began. So any other key calls it off before it
+        // does its part (a second finger beside the plan as well: onPress);
         // the keys that steer a drag do not. Escape does no more than that. Nor does a key kept
         // down, be it from before (Space or H, as in drawing programs): it did its part already,
         // only the arrows, undo and redo go on.

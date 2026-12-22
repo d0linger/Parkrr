@@ -254,6 +254,7 @@ func TestUndoRefusedAfterNewSize(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	var removal string // the batch that took the vehicle off its spot
 	for i, way := range []struct {
 		name string
 		put  func(body map[string]any) *httptest.ResponseRecorder
@@ -264,7 +265,11 @@ func TestUndoRefusedAfterNewSize(t *testing.T) {
 			return callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/", hall, string(b))
 		}, http.StatusCreated},
 		{"batch", func(body map[string]any) *httptest.ResponseRecorder {
-			return batchPut(t, h, hallID, map[string]any{"place": []map[string]any{body}})
+			req := map[string]any{"place": []map[string]any{body}}
+			if body["undo_of_spot"] != nil {
+				req["undo_of"] = removal
+			}
+			return batchPut(t, h, hallID, req)
 		}, http.StatusOK},
 	} {
 		t.Run(way.name, func(t *testing.T) {
@@ -285,7 +290,8 @@ func TestUndoRefusedAfterNewSize(t *testing.T) {
 				if err := h.Pool.QueryRow(t.Context(), `SELECT spot_id FROM vehicles WHERE id=$1`, vid).Scan(&spot); err != nil {
 					t.Fatal(err)
 				}
-				if rec := batchPut(t, h, hallID, map[string]any{"remove": []map[string]any{{"id": spot, "vehicle_id": vid}}}); rec.Code != http.StatusOK {
+				removal = spotOp(planEpoch(t, h, hallID), int(spot))
+				if rec := batchPut(t, h, hallID, map[string]any{"op": removal, "remove": []map[string]any{{"id": spot, "vehicle_id": vid}}}); rec.Code != http.StatusOK {
 					t.Fatalf("remove: %d %s", rec.Code, rec.Body.String())
 				}
 			}
