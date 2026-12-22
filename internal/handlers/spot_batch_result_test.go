@@ -531,6 +531,9 @@ func TestSpotBatchResultsRetire(t *testing.T) {
 		return n
 	}
 	quiet, busy, held := setup("100 days", "80 days", "13 hours"), setup("100 days", "1 hour"), setup("100 days", "2 days")
+	// A result that could go at once, in a hall that is being deleted: left to that.
+	leaving := setup("100 days")
+	exec(`UPDATE halls SET batch_epoch = `+batchEpochRaised+` WHERE id=$1`, leaving.id)
 	raised, young, overdue := setup("100 days"), setup("80 days"), setup("121 days", "1 hour")
 	exec(`UPDATE halls SET batch_epoch = `+old+` + 1 WHERE id=$1`, young.id)
 	exec(`UPDATE halls SET batch_epoch = `+batchEpochRaised+` WHERE id=$1`, raised.id)
@@ -548,6 +551,9 @@ func TestSpotBatchResultsRetire(t *testing.T) {
 	if _, _, err := lockHallPlacements(t.Context(), tx, held.id); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := tx.Exec(t.Context(), `SELECT 1 FROM halls WHERE id=$1 FOR UPDATE`, leaving.id); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := RetireSpotBatches(t.Context(), h.Pool); err != nil {
 		t.Fatal(err)
 	}
@@ -555,7 +561,7 @@ func TestSpotBatchResultsRetire(t *testing.T) {
 		name string
 		l    hall
 		want int
-	}{{"quiet", quiet, 2}, {"busy", busy, 2}, {"held", held, 2}, {"raised", raised, 0}, {"young", young, 1}, {"overdue", overdue, 1}} {
+	}{{"quiet", quiet, 2}, {"busy", busy, 2}, {"held", held, 2}, {"leaving", leaving, 1}, {"raised", raised, 0}, {"young", young, 1}, {"overdue", overdue, 1}} {
 		if n := kept(c.l); n != c.want {
 			t.Errorf("%s: %d results kept, want %d", c.name, n, c.want)
 		}

@@ -90,23 +90,31 @@ const spotBatchRetention = `interval '90 days'`
 // (checkBatchEpoch) instead of being carried out again. Without a cancellation the epoch stays
 // where it is, so it is raised here, at most once per retention time. That refuses what
 // open pages have prepared, once, so it waits until nobody has written such a batch for half a
-// day, at most another 30 days. A hall in use this moment is left for the next run.
+// day, at most another 30 days. Everything happens in halls locked here, before their rows as
+// everywhere else: one in use this moment is left for the next run.
 func RetireSpotBatches(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 	var removed int64
 	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE halls SET batch_epoch = `+batchEpochRaised+` WHERE id IN (
-			SELECT h.id FROM halls h
-			 WHERE h.batch_epoch < (extract(epoch FROM now() - `+spotBatchRetention+`) * 1000000)::bigint
-			   AND EXISTS (SELECT 1 FROM hall_spot_batches b WHERE b.hall_id = h.id AND b.created_at < now() - `+spotBatchRetention+`)
+		rows, err := tx.Query(ctx, `SELECT id FROM halls h
+			 WHERE EXISTS (SELECT 1 FROM hall_spot_batches b WHERE b.hall_id = h.id AND b.created_at < now() - `+spotBatchRetention+`)
+			 ORDER BY id FOR UPDATE SKIP LOCKED`)
+		if err != nil {
+			return err
+		}
+		halls, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+		if err != nil || len(halls) == 0 {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE halls h SET batch_epoch = `+batchEpochRaised+`
+			 WHERE h.id = ANY($1) AND h.batch_epoch < (extract(epoch FROM now() - `+spotBatchRetention+`) * 1000000)::bigint
 			   AND (NOT EXISTS (SELECT 1 FROM hall_spot_batches b WHERE b.hall_id = h.id AND b.created_at > now() - interval '12 hours')
-			        OR EXISTS (SELECT 1 FROM hall_spot_batches b WHERE b.hall_id = h.id AND b.created_at < now() - `+spotBatchRetention+` - interval '30 days'))
-			 ORDER BY h.id FOR UPDATE OF h SKIP LOCKED)`); err != nil {
+			        OR EXISTS (SELECT 1 FROM hall_spot_batches b WHERE b.hall_id = h.id AND b.created_at < now() - `+spotBatchRetention+` - interval '30 days'))`, halls); err != nil {
 			return err
 		}
 		// A name without an epoch (from before there was one) is not accepted any more at all.
 		tag, err := tx.Exec(ctx, `DELETE FROM hall_spot_batches b USING halls h
-			 WHERE h.id = b.hall_id AND b.created_at < now() - `+spotBatchRetention+`
-			   AND CASE WHEN b.op ~ '^[0-9]{1,18}-' THEN split_part(b.op, '-', 1)::bigint < h.batch_epoch ELSE true END`)
+			 WHERE h.id = ANY($1) AND h.id = b.hall_id AND b.created_at < now() - `+spotBatchRetention+`
+			   AND CASE WHEN b.op ~ '^[0-9]{1,18}-' THEN split_part(b.op, '-', 1)::bigint < h.batch_epoch ELSE true END`, halls)
 		removed = tag.RowsAffected()
 		return err
 	})
@@ -158,8 +166,9 @@ func undoneBatchConflict(ctx context.Context, tx pgx.Tx, hallID int64, op string
 // batch got no answer: what the batch wrote, or done=false, and then for good. A batch not
 // carried out so far is cancelled, so that it is refused should it still arrive
 // (checkBatchEpoch); batch_epoch is what the client puts into names from then on. One that is
-// running holds the hall lock and is waited for. Asked again, the answer is the same, and the
-// epoch is not raised again: a name with an older one is refused already.
+// running holds the hall lock and is waited for. Asked again, the answer is the same as long as
+// the result is kept (RetireSpotBatches), and the epoch is not raised again: a name with an
+// older one is refused already.
 func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 	hallID, ok := pathID(r)
 	op := r.PathValue("op")
