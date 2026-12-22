@@ -570,7 +570,7 @@ Alles ist freiwillig; was du nicht nutzt, bleibt einfach aus.
 4. Einen Kontoauszug einlesen und die Vorschläge prüfen.
 5. Wertsicherung: VPI-Werte eintragen und die Vorschau ansehen, noch nichts
    anpassen.
-7. Ab und zu Audit-Log → „E-Mail-Versand“ ansehen: Nichts darf hängen bleiben.
+6. Ab und zu Audit-Log → „E-Mail-Versand“ ansehen: Nichts darf hängen bleiben.
 
 **Schritt 2, nach etwa zwei Wochen** (SMTP eingerichtet, Verkäufer-Pflichtangaben
 vollständig; für den Rechnungsversand außerdem der automatische Rechnungslauf,

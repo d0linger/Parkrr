@@ -245,7 +245,9 @@ export function parseHall(data, { catFoot } = {}) {
             L: s.length_m, W: s.width_m, H: s.height_m, t: s.weight_t,
             needsPower: !!s.needs_power, away: !!s.away,
             // A running pause brings its vehicle back to this spot: the server neither removes nor frees it.
-            held: !!s.held, pauseId: s.pause_id || null, symbol: s.planner_symbol || null, photoId: s.photo_id || null,
+            held: !!s.held,
+            // Archived, collected or cancelled: taken off the plan it could not be placed again.
+            closed: !!s.vehicle_closed, pauseId: s.pause_id || null, symbol: s.planner_symbol || null, photoId: s.photo_id || null,
         };
     });
     return m;
@@ -714,10 +716,11 @@ export function boxAround(items) {
     const q = items.flatMap((s) => quad(s)), xs = q.map((p) => p[0]), ys = q.map((p) => p[1]), x = Math.min(...xs), y = Math.min(...ys);
     return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y, rot: 0 };
 }
-// The vehicles a selection frame touches; the frame runs between two corners.
+// The vehicles a selection frame touches; the frame runs between two corners. A spot nobody
+// stands on is no vehicle.
 export function spotsInFrame(m, a, b) {
     const f = quad({ x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y), rot: 0 });
-    return m.spots.filter((s) => quadsOverlap(quad(s), f));
+    return m.spots.filter((s) => s.vehId && quadsOverlap(quad(s), f));
 }
 
 // ---------- places ----------
@@ -918,14 +921,13 @@ export function packVehicles(PG, m, walls, items, pad) {
 
 // A new arrangement of the vehicles already in the hall. What stays where it is: a vehicle
 // that stands properly on its numbered place or, needing power, in a power area, one that is away or whose spot a pause holds,
-// a spot without a vehicle, and one whose vehicle could not be placed again (collected).
+// a spot without a vehicle, and one whose vehicle could not be placed again (closed).
 // Returns
 //   moved [{ s, g }], removed [s] (no place found), kept (vehicles that stay), exits, undoable:
 //   whether the old positions could be put back (not when two of them overlap).
 export function rearrange(PG, m, walls) {
-    const placeable = (s) => !s.vehStatus || s.vehStatus === 'stored' || s.vehStatus === 'reserved';
     const onPlace = (s) => (placeOf(m, s) || (s.needsPower && inPower(m, s))) && checkPlacement(m, s, s.id, walls).ok;
-    const loose = m.spots.filter((s) => s.vehId && !s.held && !s.away && placeable(s) && !onPlace(s));
+    const loose = m.spots.filter((s) => s.vehId && !s.held && !s.away && !s.closed && !onPlace(s));
     const base = { ...m, spots: m.spots.filter((s) => !loose.includes(s)) };
     const items = loose.map((s) => ({ key: s.id, w: s.w, h: s.h, noBuf: s.noBuf, label: s.label, s }));
     let best = null;
@@ -1016,6 +1018,9 @@ export function coveredArea(floor, blocks) {
     return sum;
 }
 
+// Below this a hall counts as one without usable floor, and past this no share is given (the
+// server draws the same lines: minParkArea, maxAreaPct).
+const MIN_NET = 0.3, MAX_PCT = 1e6;
 // Occupied share of the usable floor: the floor without the areas nothing may stand in.
 // The dashboard shows the same figure. net and pct are null where no figure can be given.
 export function occupancy(m) {
@@ -1023,7 +1028,47 @@ export function occupancy(m) {
     const blocked = coveredArea(m.floor, m.zones.filter((z) => zoneDef(z.kind).blocking));
     const used = m.spots.reduce((a, s) => a + s.w * s.h, 0), free = Math.max(0, floorArea - blocked);
     const net = blocked === null || !Number.isFinite(free) ? null : free;
-    return { floorArea, net, used, pct: net > 0 && Number.isFinite(used) ? Math.round(used / net * 100) : null };
+    const pct = net >= MIN_NET ? Math.round(used / net * 100) : NaN;
+    return { floorArea, net, used, pct: pct <= MAX_PCT ? pct : null };
+}
+
+// ---------- keyboard focus over a redraw ----------
+// Redrawing a box takes away the control that has the focus. Who works with the keyboard gets
+// it back: on the control that stands for the old one (the same vehicle, else the same name),
+// or, where that one is gone, on the nearest of its kind (data-focus). One that is disabled
+// just now gets it when it is drawn enabled again. A control used with the pointer does
+// not: there the shortcuts of the page are to work again after a change, as they always did.
+// Except a text field nothing was typed into yet: whoever just clicked into it wants to type.
+let byPointer = false, viaKeys = false, edited = false, owed = null;
+if (typeof document !== 'undefined') {
+    document.addEventListener('pointerdown', () => { byPointer = true; viaKeys = false; owed = null; }, true);
+    document.addEventListener('keydown', () => { byPointer = false; }, true);
+    document.addEventListener('focusin', () => { viaKeys = !byPointer; edited = false; }, true);
+    document.addEventListener('input', () => { edited = true; }, true);
+}
+const isText = (n) => n.matches('input[type="number"], input[type="text"]');
+const controls = (box) => [...box.querySelectorAll('button, input, select, a[href]')];
+const controlKey = (n) => (n.dataset.spot ? 'spot ' + n.dataset.spot : n.dataset.veh ? 'veh ' + n.dataset.veh : n.dataset.key ? 'key ' + n.dataset.key
+    : n.type + ' ' + (n.getAttribute('aria-label') || (n.closest('label') || n).textContent));
+function focusIn(box) {
+    const had = document.activeElement, all = controls(box);
+    if (!all.includes(had) || !(viaKeys || (isText(had) && !edited))) return null;
+    return { box, key: controlKey(had), kind: had.dataset.focus, nth: all.filter((n) => n.dataset.focus === had.dataset.focus).indexOf(had), tabbed: viaKeys && !edited };
+}
+// Before the focused control of the box is disabled: the next redraw gives the focus back.
+export function lendFocus(box) { owed = focusIn(box) || owed; }
+export function keepFocus(box, draw) {
+    const idle = !document.activeElement || document.activeElement === document.body;
+    const old = focusIn(box) || (idle && owed && owed.box === box ? owed : null);
+    draw();
+    if (!old || box.contains(document.activeElement)) return;
+    const now = controls(box), kin = old.kind ? now.filter((n) => n.dataset.focus === old.kind) : [];
+    const next = now.find((n) => controlKey(n) === old.key) || kin[Math.min(old.nth, kin.length - 1)];
+    owed = next && next.disabled ? old : null;
+    if (!next || next.disabled) return;
+    next.focus({ preventScroll: true });
+    // A number or name just reached with Tab is selected, as the browser does it.
+    if (old.tabbed && isText(next)) next.select();
 }
 
 // ---------- camera ----------

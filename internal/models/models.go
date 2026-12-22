@@ -901,6 +901,9 @@ type Spot struct {
 	PauseID       *int64  `json:"pause_id,omitempty"`
 	// Held: an unended pause names this spot as the place its vehicle returns to.
 	Held bool `json:"held,omitempty"`
+	// VehicleClosed: archived, collected or cancelled. Taken off the plan, the vehicle could not
+	// be placed again (placeVehicleTx refuses it), so a client neither plans nor promises that.
+	VehicleClosed bool `json:"vehicle_closed,omitempty"`
 }
 
 func maxTime(a, b time.Time) time.Time {

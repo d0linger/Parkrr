@@ -404,7 +404,7 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	// Batch: die Geometrie vieler Plätze EINER Halle in einer Transaktion — der
 	// Weg fürs Auto-Anordnen, damit ein Abbruch keine halbe Anordnung hinterlässt.
 	route("PUT /api/halls/{id}/spots/geometry", hall(hf(h.BatchUpdateSpotGeometry)))
-	route("GET /api/halls/{id}/spots/batches/{op}", hall(hf(h.SpotBatchResult)))
+	route("POST /api/halls/{id}/spots/batches/{op}/settle", hall(hf(h.SettleSpotBatch)))
 	route("DELETE /api/spots/{id}", hall(hf(h.DeleteSpot)))
 	route("PUT /api/spots/{id}/vehicle", hall(hf(h.AssignSpotVehicle)))
 	route("DELETE /api/spots/{id}/vehicle", hall(hf(h.UnassignSpotVehicle)))

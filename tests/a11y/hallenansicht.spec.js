@@ -671,6 +671,111 @@ test('numbers: a layout no usable area can be given for shows none, neither free
   await expect(page.locator('.hv-stat', { hasText: 'ausgenommen' })).toHaveText('– ausgenommen');
 });
 
+test('several at once by keyboard: the focus stays on the row, and in the panel on the next one', async ({ page }) => {
+  await open(page, world());
+  await page.locator('.hv-many').focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.hv-many')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.hv-many')).toBeFocused();
+  const row = (label) => page.locator('.hv-row', { hasText: label });
+  await row('Demo Hobby').focus();
+  await page.keyboard.press('Enter');
+  await expect(row('Demo Hobby')).toHaveAttribute('aria-pressed', 'true');
+  await expect(row('Demo Hobby')).toBeFocused();
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Space');
+  await expect(page.locator('.hv-detail h3')).toHaveText('2 Gefährte ausgewählt');
+  await expect(row('Demo Knaus')).toBeFocused();
+  await page.getByRole('button', { name: 'Demo Hobby aus der Auswahl nehmen' }).focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.hv-detail h3')).toHaveText('1 Gefährt ausgewählt');
+  await expect(page.getByRole('button', { name: 'Demo Knaus aus der Auswahl nehmen' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('button', { name: 'Auswahl aufheben' })).toBeFocused();
+});
+
+test('several at once: a spot nobody stands on is no vehicle and does not join', async ({ page }) => {
+  const w = world();
+  w.spots.push({ id: 13, hall_id: 1, label: 'Reserveplatz', geometry: { x: 10, y: 1, w: 4, h: 2, rot: 0, status: 'busy' }, updated_at: V0 });
+  await open(page, w);
+  const one = await middle(page, 11), empty = await middle(page, 13);
+  await page.keyboard.down('Shift');
+  await page.mouse.move(one.b.x - 8, one.b.y - 8); await page.mouse.down(); await page.mouse.move(empty.b.x + empty.b.width + 6, empty.b.y + empty.b.height + 6, { steps: 5 }); await page.mouse.up();
+  await page.keyboard.up('Shift');
+  await expect(page.locator('.hv-detail h3')).toHaveText('Demo Hobby');
+  await page.locator('.hv-row', { hasText: 'Reserveplatz' }).click({ modifiers: ['Shift'] });
+  await expect(page.locator('#toast')).toContainText('steht kein Gefährt');
+  await page.locator('.hv-row', { hasText: 'Demo Knaus' }).click({ modifiers: ['Shift'] });
+  await expect(page.locator('.hv-detail h3')).toHaveText('2 Gefährte ausgewählt');
+  // Auch nicht als das zuvor einzeln gewählte.
+  await page.keyboard.press('Escape');
+  await page.locator('.hv-row', { hasText: 'Reserveplatz' }).click();
+  await page.locator('.hv-many').click();
+  await expect(page.locator('.hv-detail h3')).toHaveText('Mehrere auswählen');
+  await expect(page.locator('.hv-counts')).toContainText('2 Gefährte');
+});
+
+test('move by keyboard: "Drehen" keeps the focus, so a second Enter turns again and stores nothing', async ({ page }) => {
+  const requests = await open(page, world());
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).focus();
+  await page.keyboard.press('Enter');
+  await page.locator('.hv-act-move').focus();
+  await page.keyboard.press('Enter');
+  await page.locator('.hv-mode-rot').focus();
+  await page.keyboard.press('Enter'); await page.keyboard.press('Enter');
+  await expect(page.locator('.hv-mode-rot')).toBeFocused();
+  await expect(page.locator('.hv-banner')).toBeVisible();
+  // Mit der Maus gedreht gilt Enter wieder dem Plan.
+  await page.locator('.hv-mode-rot').click();
+  await expect(page.locator('.hv-mode-rot')).not.toBeFocused();
+  await page.locator('.hv-mode-rot').click();
+  expect(writesOf(requests)).toEqual([]);
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('Enter');
+  await expect.poll(() => writesOf(requests)).toEqual(['POST /spots/11/move']);
+});
+
+test('by keyboard: a button that is busy meanwhile gets the focus back, a tab keeps it', async ({ page }) => {
+  const w = world();
+  w.overrides['/vehicles/1/planner'] = (route) => { w.spots[0].needs_power = route.request().postDataJSON().needs_power; return w.json(route, 200, { status: 'ok' }); };
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).focus();
+  await page.keyboard.press('Enter');
+  await page.locator('.hv-arrange').focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#confirm')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.hv-arrange')).toBeFocused();
+  const power = page.locator('.hv-power input');
+  await power.focus();
+  await page.keyboard.press('Space');
+  await expect(power).toBeChecked();
+  await expect(power).toBeFocused();
+  await page.getByRole('tab', { name: /^Nicht platziert/ }).focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('tab', { name: /^Nicht platziert/ })).toBeFocused();
+});
+
+test('an archived vehicle still on the plan: taking it off promises no way back', async ({ page }) => {
+  const w = world(), sent = [];
+  w.spots[0].vehicle_closed = true;
+  w.overrides['/halls/1/spots/geometry'] = (route) => { const b = route.request().postDataJSON(); sent.push(b); w.spots = []; return w.json(route, 200, { updated: 0, removed: b.remove.length, placed: [], versions: {} }); };
+  const requests = await open(page, w), dialog = page.locator('#confirm');
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-act-remove').click();
+  await expect(dialog).toContainText('Demo Hobby ist archiviert und kann danach nicht wieder eingestellt werden.');
+  await page.keyboard.press('Escape');
+  expect(writesOf(requests)).toEqual([]);
+  await page.locator('.hv-row', { hasText: 'Demo Knaus' }).click({ modifiers: ['Shift'] });
+  await page.locator('.hv-group-remove').click();
+  await expect(dialog).toContainText('Demo Knaus kommt unter „Nicht platziert“. Demo Hobby ist archiviert und kann danach nicht wieder eingestellt werden. Achtung: Das lässt sich nicht zurücknehmen.');
+  await page.locator('#confirm-ok').click();
+  await expect.poll(() => sent.length).toBe(1);
+  await expect(page.locator('#toast')).toContainText('2 Gefährte aus dem Plan genommen');
+  await expect(page.locator('#toast').getByRole('button', { name: 'Rückgängig' })).toHaveCount(0);
+  await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+});
+
 test('several at once: a reader selects one, never a group', async ({ page }) => {
   await open(page, world(), { role: 'reader' });
   await page.locator('.hv-list .hv-row').nth(0).click(); await page.locator('.hv-list .hv-row').nth(1).click({ modifiers: ['Shift'] });

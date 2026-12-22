@@ -7,7 +7,7 @@
 
 import {
     parseHall, parseLayout, layoutOut, toSaved, layoutBounds, checkPlacement, wallBodies, wallOutline, places, centre, quad, pointInBlock, polyArea,
-    Camera, bindPointer, createRenderer, svgEl, r2, fmtM, newId, hasUnderlay, ZONES, WALLS, OPENINGS,
+    Camera, bindPointer, createRenderer, svgEl, r2, fmtM, newId, hasUnderlay, keepFocus, ZONES, WALLS, OPENINGS,
 } from './plan-core.js';
 import { readUnderlay, MAX_LAYOUT } from './plan-underlay.js';
 
@@ -50,6 +50,7 @@ export function mountHallEditor(page, ctx) {
     const liveGeom = JSON.stringify(layoutOut(m));
     const liveRev = m.rev;
     let tool = 'select', sel = null, alive = true, ready = false;
+    let onTheWay = false; // a text field is reporting its change
     const opt = { wall: 'wall_ext', open: 'gate', zone: 'stell' };
     let hist = [], hpos = -1, dirty = false, saveTimer = null, savedAt = null, hasDraft = false, locked = false;
     // writing: the draft write in flight. busy: Apply or Discard is running, nothing
@@ -176,7 +177,7 @@ export function mountHallEditor(page, ctx) {
     function commit() {
         // Inert covers pointer and focus; a change that still arrives (a field that
         // loses focus as the editor freezes) is taken back.
-        if (!ready || busy || stale) { if (hist.length) restore(hist[hpos]); redraw(); paintInsp(); return; }
+        if (!ready || busy || stale) { if (hist.length) restore(hist[hpos]); redraw(); paintInsp(true); return; }
         toSaved(m);
         const s = snapshot();
         if (s === hist[hpos]) { redraw(); return; }
@@ -184,7 +185,7 @@ export function mountHallEditor(page, ctx) {
         // shortened under them) is taken back as a whole.
         const clash = opClashes();
         if (clash > opClash) {
-            restore(hist[hpos]); redraw(); paintInsp();
+            restore(hist[hpos]); redraw(); paintInsp(true);
             toast('Öffnungen in einer Wand dürfen sich nicht überschneiden. Die Änderung wurde nicht übernommen.', 'error');
             return;
         }
@@ -647,6 +648,9 @@ export function mountHallEditor(page, ctx) {
 
     // ---------- inspector ----------
     const field = (label, control, unit) => el('label', { class: 'he-field' }, el('span', { class: 'he-flab' }, label), control, unit ? el('span', { class: 'he-unit' }, unit) : null);
+    // A text field reports its change while the focus is on its way to the next field. Drawn
+    // anew right then, the panel would lose that field; so it is drawn once the focus is there.
+    const inField = (fn) => { onTheWay = true; try { fn(); } finally { onTheWay = false; } };
     function numIn(value, onChange, { step = 0.1, min = null, max = null, digits = 2 } = {}) {
         const i = el('input', { type: 'number', class: 'he-num', step: String(step), inputmode: 'decimal' });
         const show = () => { i.value = String(Math.round(value * 10 ** digits) / 10 ** digits); };
@@ -654,7 +658,7 @@ export function mountHallEditor(page, ctx) {
         i.addEventListener('change', () => {
             const v = Number(String(i.value).replace(',', '.'));
             if (i.value === '' || !Number.isFinite(v) || (min != null && v < min) || (max != null && v > max)) { show(); return; }
-            onChange(v);
+            inField(() => onChange(v));
         });
         return i;
     }
@@ -665,7 +669,21 @@ export function mountHallEditor(page, ctx) {
     }
     const ibtn = (label, fn, cls = '') => el('button', { type: 'button', class: 'btn btn-sm ' + cls, onclick: fn }, label);
     const head = (title, sub) => el('div', { class: 'he-ihead' }, el('h3', {}, title), sub ? el('p', {}, sub) : null);
-    function paintInsp() {
+    // With the pointer on its way to a control of the panel, the draw waits for the release too:
+    // a button replaced between press and release gets no click. A select has its list open
+    // then, so there it waits until the select is left; a choice made in it draws at once.
+    let pressed = null;
+    const onPress = (e) => { pressed = insp.contains(e.target) ? e.target : null; }, onRelease = () => { pressed = null; };
+    document.addEventListener('pointerdown', onPress, true);
+    for (const t of ['pointerup', 'pointercancel']) document.addEventListener(t, onRelease, true);
+    function paintInsp(now = false) {
+        if (now || !onTheWay) { keepFocus(insp, drawInsp); return; }
+        const draw = () => setTimeout(() => { if (alive) paintInsp(); });
+        if (!pressed) { draw(); return; }
+        const box = pressed.closest('select'), wait = new AbortController();
+        for (const t of box ? ['blur'] : ['pointerup', 'pointercancel']) (box || document).addEventListener(t, () => { wait.abort(); draw(); }, { signal: wait.signal });
+    }
+    function drawInsp() {
         insp.replaceChildren();
         const add = (...k) => insp.append(...k.filter(Boolean));
         const zs = selZones();
@@ -694,11 +712,11 @@ export function mountHallEditor(page, ctx) {
             const name = el('input', { type: 'text', class: 'he-text', maxlength: '40', value: z.name || '', placeholder: isStell ? 'z. B. A12' : 'optional' });
             const warn = el('p', { class: 'he-warn' });
             warn.hidden = true;
-            name.addEventListener('change', () => {
+            name.addEventListener('change', () => inField(() => {
                 const v = name.value.trim();
                 if (isStell && v && m.zones.some((o) => o !== z && o.kind === 'stell' && o.name === v)) { warn.textContent = 'Platz ' + v + ' gibt es schon.'; warn.hidden = false; name.value = z.name || ''; return; }
                 z.name = v; commit();
-            });
+            }));
             add(head(ZONES[z.kind].label, isStell ? (z.name ? 'Nummerierter Platz' : 'Stellfläche ohne Nummer') : (ZONES[z.kind].blocking ? 'Hier darf kein Gefährt stehen' : 'Markierung')),
                 field('Art', selIn(kinds, z.kind, (k) => { z.kind = k; commit(); })),
                 field(isStell ? 'Platznummer' : 'Name', name), warn,
@@ -724,7 +742,7 @@ export function mountHallEditor(page, ctx) {
             const e = E()[sel.i], len = edgeLen(e);
             add(head(WALLS[e.kind].label, fmtM(len, 2) + ' m lang'),
                 field('Art', selIn(Object.entries(WALLS).map(([k, d]) => [k, d.label]), e.kind, (k) => { e.kind = k; e.thick = WALLS[k].thick; commit(); })),
-                field('Länge', numIn(len, (v) => { const a = N()[e.a], b = N()[e.b], f = v / len; moveNode(e.b, r2(a.x + (b.x - a.x) * f), r2(a.y + (b.y - a.y) * f)); commit(); }, { min: 0.1 }), 'm'),
+                field('Länge', numIn(len, (v) => { const a = N()[e.a], b = N()[e.b], f = v / edgeLen(e); moveNode(e.b, r2(a.x + (b.x - a.x) * f), r2(a.y + (b.y - a.y) * f)); commit(); }, { min: 0.1 }), 'm'),
                 field('Stärke', numIn(e.thick, (v) => { e.thick = v; commit(); }, { step: 0.01, min: 0.03, max: 1.5, digits: 3 }), 'm'),
                 el('p', { class: 'he-note' }, e.ops.length ? e.ops.length + (e.ops.length === 1 ? ' Öffnung' : ' Öffnungen') + ' in dieser Wand.' : 'Mit dem Werkzeug Öffnung (T) Tor, Tür oder Fenster einsetzen.'),
                 el('div', { class: 'he-acts' }, ibtn('Löschen', removeSel, 'he-del')));
@@ -1080,6 +1098,8 @@ export function mountHallEditor(page, ctx) {
         if (!alive) return;
         alive = false; ro.disconnect(); pointer.cancelDrag();
         document.removeEventListener('keydown', onKey); window.removeEventListener('beforeunload', onUnload);
+        document.removeEventListener('pointerdown', onPress, true);
+        for (const t of ['pointerup', 'pointercancel']) document.removeEventListener(t, onRelease, true);
         clearTimeout(saveTimer); saveTimer = null;
         // Leaving with an unsaved change: one last save, so the draft is whole. It
         // queues behind a write in flight. Not during Apply or Discard, which end the

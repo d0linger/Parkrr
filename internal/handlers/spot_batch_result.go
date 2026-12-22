@@ -30,20 +30,34 @@ func storeSpotBatch(ctx context.Context, tx pgx.Tx, hallID int64, op string, res
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM hall_spot_batches WHERE hall_id=$1 AND created_at < now() - interval '7 days'`, hallID); err != nil {
+	if err := dropOldSpotBatches(ctx, tx, hallID); err != nil {
 		return err
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO hall_spot_batches (hall_id, op, versions, placed) VALUES ($1,$2,$3,$4)`, hallID, op, versions, places)
 	return err
 }
 
-// storedSpotBatch reads what the named batch wrote; false when it was not carried out.
+// dropOldSpotBatches deletes the hall's rows past a week.
+func dropOldSpotBatches(ctx context.Context, tx pgx.Tx, hallID int64) error {
+	_, err := tx.Exec(ctx, `DELETE FROM hall_spot_batches WHERE hall_id=$1 AND created_at < now() - interval '7 days'`, hallID)
+	return err
+}
+
+// errSpotBatchCancelled: the batch of that name was settled as not carried out.
+var errSpotBatchCancelled = &spotConflict{status: http.StatusConflict, code: "cancelled", msg: "the request was cancelled before it arrived"}
+
+// storedSpotBatch reads what the named batch wrote; false when it was not carried out,
+// errSpotBatchCancelled when it never may be. The caller holds the hall lock.
 func storedSpotBatch(ctx context.Context, tx pgx.Tx, hallID int64, op string) (spotBatchResult, bool, error) {
 	res := spotBatchResult{placed: []placedVehicle{}, versions: map[string]time.Time{}}
 	var versions, placed []byte
-	err := tx.QueryRow(ctx, `SELECT versions, placed FROM hall_spot_batches WHERE hall_id=$1 AND op=$2`, hallID, op).Scan(&versions, &placed)
+	var cancelled bool
+	err := tx.QueryRow(ctx, `SELECT versions, placed, cancelled FROM hall_spot_batches WHERE hall_id=$1 AND op=$2`, hallID, op).Scan(&versions, &placed, &cancelled)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return res, false, nil
+	}
+	if err == nil && cancelled {
+		return res, false, errSpotBatchCancelled
 	}
 	if err != nil {
 		return res, false, err
@@ -54,10 +68,11 @@ func storedSpotBatch(ctx context.Context, tx pgx.Tx, hallID int64, op string) (s
 	return res, true, json.Unmarshal(placed, &res.placed)
 }
 
-// SpotBatchResult answers GET /api/halls/{id}/spots/batches/{op}: whether the batch of
-// that name was carried out, and what it wrote. For a client whose request got no
-// answer; a batch still running is waited for (it holds the hall lock).
-func (h *Handler) SpotBatchResult(w http.ResponseWriter, r *http.Request) {
+// SettleSpotBatch answers POST /api/halls/{id}/spots/batches/{op}/settle, for a client whose
+// batch got no answer: what the batch wrote, or done=false, and then for good. A batch not
+// carried out so far is cancelled, so that it is refused should it still arrive. One that is
+// running holds the hall lock and is waited for. Asked again, the answer is the same.
+func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 	hallID, ok := pathID(r)
 	op := r.PathValue("op")
 	if !ok || !batchOpRe.MatchString(op) {
@@ -72,11 +87,20 @@ func (h *Handler) SpotBatchResult(w http.ResponseWriter, r *http.Request) {
 		if _, found, err = lockHallPlacements(ctx, tx, hallID); err != nil || !found {
 			return err
 		}
-		res, done, err = storedSpotBatch(ctx, tx, hallID, op)
+		if res, done, err = storedSpotBatch(ctx, tx, hallID, op); errors.Is(err, errSpotBatchCancelled) {
+			return nil
+		}
+		if err != nil || done {
+			return err
+		}
+		if err := dropOldSpotBatches(ctx, tx, hallID); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO hall_spot_batches (hall_id, op, versions, placed, cancelled) VALUES ($1,$2,'{}','[]',true)`, hallID, op)
 		return err
 	})
 	if err != nil {
-		serverError(w, r, "query failed", err)
+		serverError(w, r, "could not settle the request", err)
 		return
 	}
 	if !found {

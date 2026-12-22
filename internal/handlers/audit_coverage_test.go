@@ -554,6 +554,7 @@ var auditExemptHandlers = map[string]string{
 	"TaxImportPreview":     "stateless validation of external entries; nil-receiver and replay tests prove no database access or persisted import state",
 	"ClientError":          "forwards a browser error to slog, touches no domain data",
 	"VehicleDeleteCheck":   "preview of a deletion: runs the guards and the DELETE in a transaction that is always rolled back; delete_check_test.go proves the row stays and no audit entry appears. POST only so that the lock-taking work sits behind the CSRF check",
+	"SettleSpotBatch":      "touches no spot and no vehicle: tells what an earlier batch wrote (audited by that batch), or notes that a request which never arrived is refused; spot_batch_result_test.go proves nothing else is written",
 	"ReorderPhotos":        "reine Darstellungsreihenfolge derselben Fotos — kein Inhalt entsteht, ändert sich oder verschwindet; Upload und Löschen der Fotos selbst sind auditiert",
 }
 

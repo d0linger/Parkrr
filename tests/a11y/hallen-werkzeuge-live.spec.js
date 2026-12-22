@@ -210,7 +210,7 @@ test('an arrangement the server never got leaves no way back and says so', async
     await openHall(page, hall.id);
     await page.locator('.hv-arrange').click();
     await page.locator('#confirm-ok').click();
-    await expect(page.locator('#toast')).toContainText('noch nicht gespeichert, kann aber noch ankommen');
+    await expect(page.locator('#toast')).toContainText('Keine Antwort vom Server. Es wurde nichts geändert');
     await expect(page.locator('.hv-unarrange')).toHaveCount(0);
     expect(await where()).toEqual(before);
   });
@@ -285,7 +285,10 @@ const nudgeBoth = async (page, where) => {
   await page.locator('.hv-mode-ok').click();
   await expect.poll(where).not.toEqual(before);
   await expect(page.locator('.hv-unarrange')).toBeEnabled();
-  return where();
+  const after = await where(), by = Object.keys(before).map((id) => Math.round((after[id][0] - before[id][0]) * 100) / 100);
+  expect(by[0]).not.toBe(0); expect(by).toEqual(by.map(() => by[0]));
+  for (const id of Object.keys(before)) expect(after[id].slice(1)).toEqual(before[id].slice(1));
+  return after;
 };
 const removeBoth = async (page, where) => {
   await page.locator('.hv-group-remove').click();
@@ -309,27 +312,144 @@ test('two moves and a removal go back one after the other, on the spots the remo
   });
 });
 
-test('an undo that arrives late still leads back to the steps before it, after a move in between', async ({ page, context }) => {
+// Eine Anfrage, die nicht ankommt; send() stellt sie später zu und nennt den Status.
+const holdBack = async (page, call, hall) => {
+  let body = null;
+  await page.route('**/spots/geometry', (route) => { if (body) return route.fallback(); body = route.request().postDataJSON(); return route.abort(); });
+  return { sent: () => expect.poll(() => body).toBeTruthy(), send: () => call('PUT', '/halls/' + hall.id + '/spots/geometry', body).then(() => 'ausgeführt', (e) => String(e)) };
+};
+const takeBack = async (page, where, stand) => {
+  await expect(page.locator('.hv-unarrange')).toBeEnabled();
+  await page.locator('.hv-unarrange').click();
+  await expect.poll(where).toEqual(stand);
+};
+
+test('an undo that never arrived can be repeated, and is refused when it arrives late', async ({ page, context }) => {
   await withHall(page, context, [[1, 1], [7, 1]], async ({ call, hall, where }) => {
     await openHall(page, hall.id);
     const stands = [await where()];
     stands.push(await nudgeBoth(page, where));
     await removeBoth(page, where);
-    // Das Zurücknehmen bleibt unterwegs hängen; der Server weiß bei der Nachfrage noch nichts davon.
-    let late = null;
-    await page.route('**/spots/geometry', (route) => { if (late) return route.fallback(); late = route.request().postDataJSON(); return route.abort(); });
+    const held = await holdBack(page, call, hall);
     await page.locator('.hv-unarrange').click();
-    await expect.poll(() => late).toBeTruthy(); await expect(page.locator('.hv-unarrange')).toBeEnabled(); expect(await where()).toEqual({});
-    await call('PUT', '/halls/' + hall.id + '/spots/geometry', late);
-    await page.evaluate(() => { window.dispatchEvent(new Event('online')); });
-    await expect(page.locator('.hv-list .hv-row')).toHaveCount(2);
-    const between = await nudgeBoth(page, where);
-    expect(between).not.toEqual(stands[1]);
-    for (const back of [1, 0]) {
+    await held.sent();
+    await expect(page.locator('.hv-unarrange')).toBeEnabled();
+    expect(await held.send()).toContain('409');
+    expect(await where()).toEqual({});
+    await takeBack(page, where, stands[1]);
+    await takeBack(page, where, stands[0]);
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+  });
+});
+
+test('a step that never arrived does not cut off the ones before it', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1]], async ({ call, hall, where }) => {
+    await openHall(page, hall.id);
+    const first = await where(), second = await nudgeBoth(page, where);
+    // Der zweite Schritt bleibt hängen, und auch die Nachfrage kommt erst nicht durch.
+    let offline = true;
+    await page.route('**/spots/batches/**', (route) => (offline ? route.abort() : route.fallback()));
+    const held = await holdBack(page, call, hall);
+    await page.locator('.hv-group-move').click();
+    await page.keyboard.press('ArrowRight');
+    await page.locator('.hv-mode-ok').click();
+    await held.sent();
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    await expect(page.locator('.hv-arrange')).toBeEnabled();
+    const before = await where(); expect(before).toEqual(second);
+    await page.keyboard.press('Escape');
+    if (!await page.locator('.hv-group-move').isVisible()) await chooseBoth(page);
+    await page.locator('.hv-group-move').click();
+    await page.keyboard.press('ArrowDown');
+    await page.locator('.hv-mode-ok').click();
+    await expect.poll(where).not.toEqual(before);
+    // Ohne Klärung wird nichts zurückgenommen.
+    const third = await where();
+    await expect(page.locator('.hv-unarrange')).toBeEnabled();
+    await page.locator('.hv-unarrange').click();
+    await expect(page.locator('.hv-unarrange')).toBeEnabled();
+    expect(await where()).toEqual(third);
+    offline = false;
+    await takeBack(page, where, second);
+    expect(await held.send()).toContain('409');
+    await takeBack(page, where, first);
+  });
+});
+
+test('an undo still under way when the hall is opened again keeps the steps around it', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1]], async ({ hall, where }) => {
+    await openHall(page, hall.id);
+    const stands = [await where()];
+    stands.push(await nudgeBoth(page, where));
+    await removeBoth(page, where);
+    let release = () => {}, held = true; const gate = new Promise((r) => { release = () => r(undefined); });
+    await page.route('**/spots/geometry', async (route) => { if (!held) return route.fallback(); held = false; const res = await route.fetch(); await gate; await route.fulfill({ response: res }); });
+    await page.locator('.hv-unarrange').click();
+    await expect.poll(where).toEqual(stands[1]);
+    await page.evaluate(() => { location.hash = '#/dashboard'; });
+    await expect(page.locator('.hv')).toHaveCount(0);
+    await openHall(page, hall.id);
+    await nudgeBoth(page, where);
+    await takeBack(page, where, stands[1]);
+    release();
+    await takeBack(page, where, stands[0]);
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+  });
+});
+
+test('a vehicle someone else moved since ends the way back for the steps on it, not for the others', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1], [1, 9], [7, 9]], async ({ call, hall, vehicles, plan, where }) => {
+    await openHall(page, hall.id);
+    const start = await where();
+    const step = async (rows, key) => {
+      const before = await where();
+      await page.keyboard.press('Escape');
+      await page.locator('.hv-row', { hasText: rows[0] }).click(); await page.locator('.hv-row', { hasText: rows[1] }).click({ modifiers: ['Shift'] });
+      await page.locator('.hv-group-move').click(); await page.keyboard.press(key); await page.locator('.hv-mode-ok').click();
+      await expect.poll(where).not.toEqual(before);
       await expect(page.locator('.hv-unarrange')).toBeEnabled();
-      await page.locator('.hv-unarrange').click();
-      await expect.poll(where).toEqual(stands[back]);
-    }
+    };
+    await step(['W1 ', 'W2 '], 'ArrowRight'); await step(['W3 ', 'W4 '], 'ArrowRight'); await step(['W1 ', 'W2 '], 'ArrowDown');
+    const s = (await plan()).spots.find((x) => x.vehicle_id === vehicles[0].id);
+    await call('PUT', '/halls/' + hall.id + '/spots/geometry', { spots: [{ id: s.id, geometry: { ...s.geometry, y: 2 } }] });
+    const now = await where(), [, , c, d] = vehicles.map((v) => String(v.id));
+    // Der letzte Schritt wird abgelehnt und nimmt den ersten mit; der mittlere geht noch zurück.
+    const refused = page.waitForResponse((r) => r.url().includes('/spots/geometry') && r.status() === 409);
+    await page.locator('.hv-unarrange').click();
+    await refused;
+    await expect(page.locator('.hv-unarrange')).toBeEnabled();
+    expect(await where()).toEqual(now);
+    await page.locator('.hv-unarrange').click();
+    await expect.poll(where).toEqual({ ...now, [c]: start[c], [d]: start[d] });
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+  });
+});
+
+test('a single move in between ends the way back for the steps on that vehicle only', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1], [1, 9], [7, 9]], async ({ call, hall, vehicles, plan, where }) => {
+    await openHall(page, hall.id);
+    const start = await where(), [a, b, c, d] = vehicles.map((v) => String(v.id));
+    const step = async (rows, key) => {
+      const before = await where();
+      await page.keyboard.press('Escape');
+      await page.locator('.hv-row', { hasText: rows[0] }).click(); await page.locator('.hv-row', { hasText: rows[1] }).click({ modifiers: ['Shift'] });
+      await page.locator('.hv-group-move').click(); await page.keyboard.press(key); await page.locator('.hv-mode-ok').click();
+      await expect.poll(where).not.toEqual(before);
+      await expect(page.locator('.hv-unarrange')).toBeEnabled();
+    };
+    await step(['W3 ', 'W4 '], 'ArrowRight'); await step(['W1 ', 'W2 '], 'ArrowRight');
+    const s = (await plan()).spots.find((x) => x.vehicle_id === vehicles[0].id);
+    await call('PUT', '/halls/' + hall.id + '/spots/geometry', { spots: [{ id: s.id, geometry: { ...s.geometry, y: 2 } }] });
+    const between = await where();
+    const loaded = page.waitForResponse((r) => r.url().endsWith('/plan'));
+    await page.evaluate(() => { window.dispatchEvent(new Event('online')); });
+    await loaded;
+    await step(['W1 ', 'W2 '], 'ArrowDown');
+    await page.locator('.hv-unarrange').click();
+    await expect.poll(where).toEqual(between);
+    await expect(page.locator('.hv-unarrange')).toBeEnabled();
+    await page.locator('.hv-unarrange').click();
+    await expect.poll(where).toEqual({ [a]: between[a], [b]: between[b], [c]: start[c], [d]: start[d] });
     await expect(page.locator('.hv-unarrange')).toHaveCount(0);
   });
 });

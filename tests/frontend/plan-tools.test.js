@@ -105,7 +105,7 @@ test('rearrange: every vehicle stands validly afterwards and can drive out', asy
 
 test('rearrange: numbered places, absent, held and collected vehicles and empty spots stay', async () => {
   const { parseLayout, rearrange, wallBodies } = await load('plan-core.js');
-  const spots = [veh(1, 2, 8.5), veh(2, 12, 0.5, 4, 2, { away: true }), veh(3, 16.5, 0.5, 3, 2, { held: true }), veh(4, 12, 8, 4, 2, { vehStatus: 'collected' }), veh(5, 16.5, 8, 3, 2, { vehId: null }), veh(6, 8.5, 3)];
+  const spots = [veh(1, 2, 8.5), veh(2, 12, 0.5, 4, 2, { away: true }), veh(3, 16.5, 0.5, 3, 2, { held: true }), veh(4, 12, 8, 4, 2, { closed: true }), veh(5, 16.5, 8, 3, 2, { vehId: null }), veh(6, 8.5, 3)];
   const m = { ...parseLayout(geometry()), spots }, res = rearrange(PG, m, wallBodies(m));
   assert.ok(res.moved.every((x) => x.s.id === 6) && res.removed.every((s) => s.id === 6));
   assert.equal(res.kept, 5 - res.moved.length - res.removed.length); // fünf Gefährte, ein leerer Platz
@@ -161,7 +161,7 @@ test('previous place: the empty spot of last time, centred and valid, and nothin
 test('SVG export: a layout no area can be given for is drawn all the same', async () => {
   const { parseLayout } = await load('plan-core.js'), { planSVG } = await load('plan-export.js');
   const m = { ...parseLayout(geometry({ excl: Array.from({ length: 201 }, (_, i) => ({ kind: 'lane', x: i % 20, y: 1, w: 0.5, h: 0.5 })) })), name: 'Viele', spots: [] };
-  assert.match(planSVG(m, { date: '1.1.2027' }).svg, /Nutzbare Fläche nicht berechenbar · 0 Gefährte/);
+  assert.match(planSVG(m, '1.1.2027').svg, /Nutzbare Fläche nicht berechenbar · 0 Gefährte/);
 });
 
 test('several at once: each is checked where it ends up, the ones moved along included', async () => {

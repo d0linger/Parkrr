@@ -178,6 +178,11 @@ func (h *Handler) DeleteGarage(w http.ResponseWriter, r *http.Request) {
 
 // --- Halls ---
 
+// layoutForReader is the SQL for the layout of halls h a caller gets: without the building
+// plan drawn under it unless $2 (mayEditLayout). It is there to draw over; the hall view
+// never shows it.
+const layoutForReader = `CASE WHEN $2 OR jsonb_typeof(h.geometry) <> 'object' THEN h.geometry ELSE h.geometry - 'plan' END`
+
 // ListHalls returns the halls of a garage with a derived spot count.
 func (h *Handler) ListHalls(w http.ResponseWriter, r *http.Request) {
 	garageID, ok := pathID(r)
@@ -186,11 +191,11 @@ func (h *Handler) ListHalls(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows, err := h.Pool.Query(r.Context(),
-		`SELECT h.id, h.garage_id, h.name, h.geometry, h.sort_order, h.created_at, h.updated_at, h.rev,
+		`SELECT h.id, h.garage_id, h.name, `+layoutForReader+`, h.sort_order, h.created_at, h.updated_at, h.rev,
 		        (SELECT count(*) FROM spots WHERE hall_id = h.id)
 		   FROM halls h
 		  WHERE h.garage_id = $1
-		  ORDER BY h.sort_order, lower(h.name)`, garageID)
+		  ORDER BY h.sort_order, lower(h.name)`, garageID, mayEditLayout(r))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
@@ -707,7 +712,8 @@ func spotsOfHall(ctx context.Context, q dbQuerier, hallID int64) ([]models.Spot,
 		        (SELECT pz.id FROM vehicle_pauses pz WHERE pz.vehicle_id = v.id AND NOT pz.ended AND pz.start_date <= CURRENT_DATE ORDER BY pz.start_date DESC, pz.id DESC LIMIT 1),
 		        -- Held: an unended pause will bring its vehicle back here. The server refuses to
 		        -- delete such a spot, so a planner keeps it fixed instead of planning its removal.
-		        EXISTS (SELECT 1 FROM vehicle_pauses pz WHERE pz.prev_spot_id = s.id AND NOT pz.ended)
+		        EXISTS (SELECT 1 FROM vehicle_pauses pz WHERE pz.prev_spot_id = s.id AND NOT pz.ended),
+		        COALESCE(v.archived, false)
 		   FROM spots s
 		   LEFT JOIN vehicles   v   ON v.spot_id = s.id
 		   LEFT JOIN categories cat ON cat.id = v.category_id
@@ -723,10 +729,11 @@ func spotsOfHall(ctx context.Context, q dbQuerier, hallID int64) ([]models.Spot,
 		var s models.Spot
 		var vehID, personID *int64
 		var vehLabel, vehType, personName *string
+		var archived bool
 		if err := rows.Scan(&s.ID, &s.HallID, &s.Label, &s.Geometry, &s.CreatedAt, &s.UpdatedAt,
 			&vehID, &vehLabel, &vehType, &personID, &personName,
 			&s.LengthM, &s.WidthM, &s.HeightM, &s.WeightT, &s.NeedsPower, &s.PlannerSymbol, &s.PhotoID, &s.Away,
-			&s.LicensePlate, &s.VehicleStatus, &s.StartDate, &s.EndDate, &s.PauseID, &s.Held); err != nil {
+			&s.LicensePlate, &s.VehicleStatus, &s.StartDate, &s.EndDate, &s.PauseID, &s.Held, &archived); err != nil {
 			return nil, err
 		}
 		if vehID != nil {
@@ -735,6 +742,7 @@ func spotsOfHall(ctx context.Context, q dbQuerier, hallID int64) ([]models.Spot,
 			s.VehicleType = derefStr(vehType, "")
 			s.PersonID = personID
 			s.PersonName = derefStr(personName, "")
+			s.VehicleClosed = archived || !placeableStatus(s.VehicleStatus)
 		} else {
 			s.LicensePlate, s.VehicleStatus, s.StartDate, s.EndDate, s.PauseID = "", "", nil, nil, nil
 		}
@@ -768,10 +776,10 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	err = tx.QueryRow(ctx,
-		`SELECT h.id, h.garage_id, h.name, h.geometry, h.sort_order, h.created_at, h.updated_at, g.name,
+		`SELECT h.id, h.garage_id, h.name, `+layoutForReader+`, h.sort_order, h.created_at, h.updated_at, g.name,
 		        h.rev, h.draft_geometry IS NOT NULL, h.draft_by, h.draft_by_name, h.draft_at, h.draft_base_rev
 		   FROM halls h JOIN garages g ON g.id = h.garage_id
-		  WHERE h.id=$1`, id,
+		  WHERE h.id=$1`, id, mayEditLayout(r),
 	).Scan(&hl.ID, &hl.GarageID, &hl.Name, &hl.Geometry, &hl.SortOrder, &hl.CreatedAt, &hl.UpdatedAt, &garageName,
 		&hl.Rev, &hasDraft, &draftBy, &draftName, &draftAt, &draftBase)
 	if err != nil {
@@ -1796,7 +1804,7 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 		HallRev *int `json:"hall_rev"`
 		// Op, when present, names this request (newOp in hall-view.js): its result is
 		// kept, a repeat is answered with it instead of being carried out again, and
-		// SpotBatchResult tells a client that got no answer.
+		// SettleSpotBatch tells a client that got no answer.
 		Op string `json:"op"`
 	}
 	if err := decodeJSON(r, &req); err != nil {

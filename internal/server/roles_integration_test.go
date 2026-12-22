@@ -49,15 +49,12 @@ var hallWrites = set(
 	"POST /api/vehicles/{id}/handovers", "POST /api/handovers/{id}/photos", "POST /api/vehicles/{id}/photos",
 	"PUT /api/vehicles/{id}/photos/order", "DELETE /api/photos/{id}", "POST /api/halls/{id}/spots", "PUT /api/spots/{id}",
 	"DELETE /api/spots/{id}", "PUT /api/spots/{id}/vehicle", "DELETE /api/spots/{id}/vehicle", "PUT /api/halls/{id}/spots/geometry",
+	"POST /api/halls/{id}/spots/batches/{op}/settle",
 	"POST /api/halls/{id}/placements", "POST /api/spots/{id}/move",
 	"PUT /api/vehicles/{id}/planner", "PUT /api/vehicles/{id}/dimensions", "POST /api/service-tasks/{id}/done",
 	"DELETE /api/service-task-log/{id}", "POST /api/access-media/{id}/issue", "POST /api/access-media/{id}/return",
 	"POST /api/vehicle-pauses/{id}/return",
 )
-
-// Lesen nur für die, die in der Halle schreiben: was aus dem eigenen Speichern geworden ist.
-// Die Abfrage wartet auf ein laufendes Speichern und sperrt dafür kurz die Halle.
-var hallReads = set("GET /api/halls/{id}/spots/batches/{op}")
 
 // Lesen mit Beträgen: jede Rolle außer dem Hallendienst.
 var moneyReads = set(
@@ -91,7 +88,7 @@ func allowed(role, pattern string) bool {
 		return false
 	case isTaxRoute(path):
 		return role == "buchhaltung"
-	case hallWrites[pattern], hallReads[pattern]:
+	case hallWrites[pattern]:
 		return role == "editor" || role == "hallendienst"
 	case moneyReads[pattern]:
 		return role != "hallendienst"

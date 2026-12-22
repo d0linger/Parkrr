@@ -211,6 +211,77 @@ test('walls and openings: a rectangle hall, a wall by two clicks, a door in it, 
   expect(g.walls.edges[2].ops[0].kind).toBe('gate');
 });
 
+test('by keyboard: the panel keeps the focus after a change, and Tab after a number reaches the next field', async ({ page }) => {
+  const w = world();
+  w.hall.geometry.plan = { href: 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="8"/>'), x: 0, y: 0, w: 10, h: 8, opacity: 0.5 };
+  await open(page, w); await ready(page);
+  await page.keyboard.press('u');
+  const field = (label) => page.locator('.he-field', { hasText: label }).locator('input'), opacity = field('Deckkraft');
+  await opacity.focus();
+  await page.keyboard.press('ArrowRight'); await page.keyboard.press('ArrowRight');
+  await expect(opacity).toHaveValue('60');
+  await expect(opacity).toBeFocused();
+  const show = page.getByLabel('Im Editor zeigen');
+  await show.focus();
+  await page.keyboard.press('Space'); await page.keyboard.press('Space');
+  await expect(show).toBeChecked();
+  await expect(show).toBeFocused();
+  await field('Breite').focus();
+  await page.keyboard.press('ControlOrMeta+a'); await page.keyboard.type('12'); await page.keyboard.press('Tab');
+  await expect(field('Tiefe')).toBeFocused();
+  await page.keyboard.type('6'); await page.keyboard.press('Enter');
+  await expect(field('Tiefe')).toHaveValue('6');
+  await expect.poll(() => w.drafts.length && w.drafts[w.drafts.length - 1].geometry.plan).toMatchObject({ h: 6, opacity: 0.6 });
+});
+
+test('with the mouse: after a change in the panel the tool keys work again, and a button in it gets its click', async ({ page }) => {
+  const w = world();
+  await open(page, w); await ready(page);
+  const active = (key) => expect(page.locator('.he')).toHaveAttribute('data-tool', key);
+  await page.locator('[data-zone="za1"]').first().click();
+  const kind = page.locator('.he-field', { hasText: 'Art' }).locator('select');
+  await kind.click(); await page.keyboard.press('Escape');
+  await kind.selectOption('maint');
+  await expect(page.locator('.he-ihead h3')).toHaveText('Wartung');
+  await page.keyboard.press('w');
+  await active('wall');
+  await expect(page.locator('.he-ihead h3')).not.toHaveText('Wand');
+  await page.keyboard.press('v');
+  await page.locator('[data-zone="za1"]').first().click();
+  // Eine Zahl tippen und gleich „Duplizieren“ drücken: beides kommt an.
+  await page.locator('.he-field', { hasText: 'Breite' }).locator('input').click();
+  await page.keyboard.press('ControlOrMeta+a'); await page.keyboard.type('4');
+  await page.getByRole('button', { name: 'Duplizieren', exact: true }).click();
+  await expect.poll(() => w.drafts.length && w.drafts[w.drafts.length - 1].geometry.excl.filter((z) => z.kind === 'maint').map((z) => z.w)).toEqual([4, 4]);
+  // Von Zahl zu Zahl geklickt: das zweite Feld behält den Fokus, die Löschtaste löscht nicht die Fläche.
+  const size = (label) => page.locator('.he-field', { hasText: label }).locator('input');
+  await size('Breite').click(); await page.keyboard.press('ControlOrMeta+a'); await page.keyboard.type('5');
+  await size('Tiefe').click();
+  await expect(size('Tiefe')).toBeFocused();
+  await expect.poll(() => w.drafts[w.drafts.length - 1].geometry.excl.filter((z) => z.kind === 'maint').map((z) => z.w).sort()).toEqual([4, 5]);
+  await expect(size('Tiefe')).toBeFocused();
+  await page.keyboard.press('ControlOrMeta+a'); await page.keyboard.press('Backspace'); await page.keyboard.type('2'); await page.keyboard.press('Enter');
+  await expect.poll(() => w.drafts[w.drafts.length - 1].geometry.excl.filter((z) => z.kind === 'maint').map((z) => z.h).sort()).toEqual([2, 3.5]);
+  // Nach Enter im Feld gehört die nächste Taste wieder dem Plan.
+  await page.locator('.he-field', { hasText: 'Name' }).locator('input').click();
+  await page.keyboard.type('Grube'); await page.keyboard.press('Enter'); await expect(page.locator('.he-insp :focus, .he-field :focus')).toHaveCount(0);
+  await page.keyboard.press('z');
+  await active('zone');
+  await expect.poll(() => w.drafts[w.drafts.length - 1].geometry.excl.map((z) => z.name || '')).toContain('Grube');
+});
+
+test('wall length: two changes before the panel is drawn anew give the last number', async ({ page }) => {
+  const w = world();
+  await open(page, w); await ready(page);
+  await rectHall(page);
+  await page.keyboard.press('v');
+  await click(page, 12, 0);
+  const length = page.locator('.he-field', { hasText: 'Länge' }).locator('input');
+  await expect(length).toHaveValue('24');
+  await length.evaluate((n) => { for (const v of ['25', '26']) { n.value = v; n.dispatchEvent(new Event('change')); } });
+  await expect(length).toHaveValue('26');
+});
+
 test('apply names what breaks: a vehicle inside a new blocked area, and a stale revision is refused', async ({ page }) => {
   const w = world();
   w.applyStatus = 409;

@@ -2,12 +2,18 @@ package handlers
 
 import (
 	"encoding/json"
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/preining/parkrr/internal/auth"
+	"github.com/preining/parkrr/internal/models"
 )
 
 // A named batch is carried out once. Repeated, it is answered with the first result, and
@@ -18,20 +24,17 @@ func TestNamedSpotBatchResult(t *testing.T) {
 	op := strings.Repeat("0a", 16)
 	ask := func(hall int64, op string) (int, bool, map[string]time.Time) {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodGet, "/api/halls/x/spots/batches/x", nil)
+		req := httptest.NewRequest(http.MethodPost, "/api/halls/x/spots/batches/x/settle", nil)
 		req.SetPathValue("id", strconv.FormatInt(hall, 10))
 		req.SetPathValue("op", op)
 		rec := httptest.NewRecorder()
-		h.SpotBatchResult(rec, req)
+		h.SettleSpotBatch(rec, req)
 		var got struct {
 			Done     bool                 `json:"done"`
 			Versions map[string]time.Time `json:"versions"`
 		}
 		_ = json.Unmarshal(rec.Body.Bytes(), &got)
 		return rec.Code, got.Done, got.Versions
-	}
-	if code, done, _ := ask(hallID, op); code != http.StatusOK || done {
-		t.Fatalf("before: %d %v", code, done)
 	}
 	body := map[string]any{"op": op, "spots": []map[string]any{{"id": ids[0], "geometry": map[string]any{"x": 5, "y": 5, "w": 2, "h": 2}}}}
 	versions := func(rec *httptest.ResponseRecorder) map[string]time.Time {
@@ -51,6 +54,19 @@ func TestNamedSpotBatchResult(t *testing.T) {
 	}
 	if code, done, v := ask(hallID, op); code != http.StatusOK || !done || !v[key].Equal(first) {
 		t.Errorf("after: %d %v %v, want %v", code, done, v, first)
+	}
+	// Settled before it arrived, a batch is refused for good and writes nothing.
+	late := strings.Repeat("0c", 16)
+	for range 2 {
+		if code, done, _ := ask(hallID, late); code != http.StatusOK || done {
+			t.Fatalf("not arrived: %d %v", code, done)
+		}
+	}
+	wantConflict(t, "late", batchPut(t, h, hallID, map[string]any{"op": late, "hall_rev": 99, "spots": []map[string]any{
+		{"id": ids[0], "geometry": map[string]any{"x": 9, "y": 9, "w": 2, "h": 2}}}}), "cancelled")
+	var x float64
+	if err := h.Pool.QueryRow(t.Context(), `SELECT (geometry->>'x')::float8 FROM spots WHERE id=$1`, ids[0]).Scan(&x); err != nil || x != 5 {
+		t.Errorf("the cancelled batch wrote: x=%v err=%v", x, err)
 	}
 	// Bound to its hall; a refused batch leaves nothing behind.
 	other, _ := mkHallWithSpots(t, h, 0)
@@ -74,6 +90,61 @@ func TestNamedSpotBatchResult(t *testing.T) {
 	}
 	if code, _, _ := ask(1<<40, op); code != http.StatusNotFound {
 		t.Errorf("unknown hall: %d", code)
+	}
+}
+
+// A batch and the question what became of it at the same time: carried out and said so, or
+// refused and said so.
+func TestSettleSpotBatchRace(t *testing.T) {
+	h := testHandler(t)
+	hallID, ids := mkHallWithSpots(t, h, 1)
+	for i := range 20 {
+		op := fmt.Sprintf("%032x", i+1)
+		var put, settled *httptest.ResponseRecorder
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			put = batchPut(t, h, hallID, map[string]any{"op": op, "spots": []map[string]any{{"id": ids[0], "geometry": map[string]any{"x": i, "y": 5, "w": 2, "h": 2}}}})
+		})
+		wg.Go(func() {
+			req := httptest.NewRequest(http.MethodPost, "/api/halls/x/spots/batches/x/settle", nil)
+			req.SetPathValue("id", strconv.FormatInt(hallID, 10))
+			req.SetPathValue("op", op)
+			settled = httptest.NewRecorder()
+			h.SettleSpotBatch(settled, req)
+		})
+		wg.Wait()
+		var got struct {
+			Done bool `json:"done"`
+		}
+		if err := json.Unmarshal(settled.Body.Bytes(), &got); err != nil || settled.Code != http.StatusOK || got.Done != (put.Code == http.StatusOK) || (!got.Done && put.Code != http.StatusConflict) {
+			t.Fatalf("batch %d %s, settled %d %s", put.Code, put.Body.String(), settled.Code, settled.Body.String())
+		}
+	}
+}
+
+// The building plan under a layout is the editors': nobody else is sent it.
+func TestBuildingPlanOnlyForEditors(t *testing.T) {
+	h := testHandler(t)
+	garage, _ := testGarage(t, h)
+	hall := testHall(t, h, garage, "Unterlage", `{"Wm":9,"plan":{"href":"`+tinyPNGDataURL(t)+`"}}`)
+	testHall(t, h, garage, "Leer", `null`)
+	for _, c := range []struct {
+		user models.User
+		want bool
+	}{{models.User{IsAdmin: true}, true}, {models.User{Role: models.RoleEditor}, true}, {models.User{Role: models.RoleHall}, false}, {models.User{Role: "viewer"}, false}} {
+		for name, read := range map[string]struct {
+			fn http.HandlerFunc
+			id int64
+		}{"plan": {h.GetHallPlan, hall}, "list": {h.ListHalls, garage}} {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.SetPathValue("id", strconv.FormatInt(read.id, 10))
+			rec := httptest.NewRecorder()
+			read.fn(rec, req.WithContext(auth.ContextWithUser(req.Context(), &c.user)))
+			body := rec.Body.String()
+			if rec.Code != http.StatusOK || !strings.Contains(body, `"Wm"`) || strings.Contains(body, "base64") != c.want {
+				t.Errorf("%s as %q (admin %v): %d %s", name, c.user.Role, c.user.IsAdmin, rec.Code, body)
+			}
+		}
 	}
 }
 
@@ -120,6 +191,49 @@ func TestBatchUndoBoundToItsRemoval(t *testing.T) {
 	}
 	if rec := undo(second); rec.Code != http.StatusOK {
 		t.Errorf("undo of the last removal: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// The plan names the vehicles that could not be placed again once they are taken off it: the
+// end of a settled Pauschale archives a vehicle and leaves it on its spot.
+func TestHallPlanNamesClosedVehicles(t *testing.T) {
+	h := testHandler(t)
+	garage, _ := testGarage(t, h)
+	hallID := testHall(t, h, garage, "Archiv", `{}`)
+	testSpot(t, h, hallID, "Leer", `{"x":20,"y":1,"w":5,"h":2}`)
+	_, vid, _ := seasonFixture(t, h, "")
+	if w := callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/api/halls/x/placements", strconv.FormatInt(hallID, 10),
+		`{"vehicle_id":`+idStr(vid)+`,"geometry":{"x":1,"y":1,"w":5,"h":2}}`); w.Code != http.StatusCreated {
+		t.Fatalf("place: %d %s", w.Code, w.Body.String())
+	}
+	for _, archived := range []bool{false, true} {
+		if _, err := h.Pool.Exec(t.Context(), `UPDATE vehicles SET archived=$1 WHERE id=$2`, archived, vid); err != nil {
+			t.Fatal(err)
+		}
+		spots, err := spotsOfHall(t.Context(), h.Pool, hallID)
+		if err != nil || len(spots) != 2 {
+			t.Fatalf("spots: %v %v", spots, err)
+		}
+		for _, s := range spots {
+			if want := archived && s.VehicleID != nil; s.VehicleClosed != want {
+				t.Errorf("archived %v: %q closed %v, want %v", archived, s.Label, s.VehicleClosed, want)
+			}
+		}
+	}
+}
+
+// Shares nobody can mean are not given, and never wrap around.
+func TestAreaPct(t *testing.T) {
+	park := func(v float64) *float64 { return &v }
+	for _, c := range []struct {
+		used float64
+		park *float64
+		want int // -1: none
+	}{{40, park(80), 50}, {40, nil, -1}, {1, park(0.29), -1}, {0.3, park(0.3), 100}, {1e200, park(80), -1}, {math.NaN(), park(80), -1}, {math.Inf(1), park(80), -1}} {
+		got := areaPct(c.used, c.park)
+		if (got == nil) != (c.want < 0) || (got != nil && *got != c.want) {
+			t.Errorf("%v of %v: %v, want %d", c.used, c.park, got, c.want)
+		}
 	}
 }
 
