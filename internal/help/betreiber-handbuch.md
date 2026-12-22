@@ -476,11 +476,11 @@ Rolle getestet.
 
 ### Halle und Betrieb
 
-- **Flächenauslastung:** Startseite, Hallenansicht und Kennzahlen zeigen
-  dieselbe Zahl, belegte m² geteilt durch die nutzbare Fläche (ohne Wände,
-  Fahrstraßen und Sperrflächen). Der Server rechnet sie aus dem gespeicherten
-  Grundriss. Bei einer Halle ohne Grundriss zeigt die Startseite nur die Zahl der
-  Gefährte.
+- **Flächenauslastung:** Startseite und Hallenansicht zeigen dieselbe Zahl, belegte
+  m² geteilt durch die nutzbare Fläche (Hallenfläche ohne Fahrstraßen und
+  Sperrflächen). Sie wird jedes Mal aus dem gespeicherten Grundriss gerechnet. Ohne
+  Grundriss zeigt die Startseite nur die Zahl der Gefährte. Der bisherige Planer
+  rechnet etwas anders und kann leicht abweichen.
 - **Platz vorschlagen** (Planer, beim bereiten Gefährt): drei gültige Plätze,
   bewertet nach Strom, Abholtermin und dichtem Packen. Steht der Platz vom
   letzten Mal noch leer in der Halle, kommt er zuerst; beim Saisonwechsel ist das
