@@ -484,10 +484,10 @@ export function wallBodies(m) {
         if (!a || !b || !segs.length) return;
         const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy);
         const ux = dx / len, uy = dy / len, nx = -uy, ny = ux, h = e.thick / 2;
-        // Which side of a stretch is inside: the rooms, when any stretch of this wall
-        // borders one, else the drawn floor (a wall that encloses nothing). The floor is
-        // drawn separately and need not match the walls; taking the side from it where
-        // there are rooms pushed walls into the hall.
+        // Which side of a stretch is inside: the rooms, when the stretch borders one, else
+        // the drawn floor (a stretch that encloses nothing). The floor is drawn separately
+        // and need not match the walls; taking the side from it where there are rooms
+        // pushed walls into the hall.
         // Sampled beside the stretch as the rooms are built from it: between its two
         // points, which may lie a little off the drawn line where another wall's end
         // joined it (JOIN).
@@ -496,8 +496,8 @@ export function wallBodies(m) {
             const mx = (p.x + q.x) / 2, my = (p.y + q.y) / 2, d = f === inRoom ? 0.01 : h + 0.15;
             return [f(mx + sx * d, my + sy * d), f(mx - sx * d, my - sy * d)];
         };
-        const inside = segs.some((st) => sides(st, inRoom).some(Boolean)) ? inRoom : inFloor;
         for (const st of segs) {
+            const inside = sides(st, inRoom).some(Boolean) ? inRoom : inFloor;
             // Each stretch on its own: one drawn wall can be an outer wall along one part
             // and a partition along another. A drawn INNER face means the body sits
             // outside of it; a drawn OUTER face, inside. A stretch with the inside on both
@@ -545,7 +545,8 @@ export function wallBodies(m) {
         for (let j = 0; j < n; j++) {
             if (cen[j]) continue;
             if (turn(before[j], j) <= TOL) meets.push({ w: s[before[j]].w, o: s[j].w });
-            if (after[j] !== before[j] && turn(j, after[j]) <= TOL) meets.push({ w: s[after[j]].w, o: s[j].w });
+            // Both ways round, also when one centred stretch is both the one before and after.
+            if (turn(j, after[j]) <= TOL) meets.push({ w: s[after[j]].w, o: s[j].w });
         }
     }
     // The side each run takes: the one all shifted stretches it continues agree on.
@@ -589,6 +590,12 @@ export function wallBodies(m) {
                 const mid = (s1 + s2) / 2;
                 parts.push({ s1, s2, open: !inside(c.x + Math.cos(mid) * 0.005, c.y + Math.sin(mid) * 0.005) });
             }
+        }
+        // Where two centred stretches bend, their bodies leave the outside corner open
+        // (the square past both ends, in the sector wider than a half turn): it is wall,
+        // in a room or not.
+        if (angs.length === 2 && atPoint.get(k).every((w) => !w.ox && !w.oy)) {
+            for (const p of parts) if (Math.abs(angs[1] - angs[0] - Math.PI) > 1e-9 && ((p.s1 >= angs[0] && p.s2 <= angs[1]) === (angs[1] - angs[0] > Math.PI))) p.open = true;
         }
         const runs = [];
         if (parts.length && parts.every((p) => p.open)) runs.push([parts[0].s1, parts[0].s1 + 2 * Math.PI]);

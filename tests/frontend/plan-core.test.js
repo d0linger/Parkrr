@@ -323,8 +323,10 @@ test('walls: a wall that borders a room along part of its length takes its side 
   // das Stück am Raum außerhalb des Raums, das weiterlaufende in seiner Flucht.
   assert.equal(parts.length, 2);
   assert.ok(parts.every((w) => Math.abs(w.ay - 4.15) < 1e-9 && Math.abs(w.by - 4.15) < 1e-9), 'body y ' + parts.map((w) => w.ay));
-  // Am freien Ende (x 20, außerhalb jedes Raums) bekommt die Wand ihren Abschluss; an der Teilung nicht.
-  assert.equal(parts[1].cb, 0.15);
+  // Das weiterlaufende Stück grenzt an keinen Raum und nimmt seine Seiten vom Boden: sein
+  // freies Ende liegt in der Halle und bekommt keinen Abschluss über das gezeichnete Ende
+  // hinaus (wie jede Wand ohne Raum); an der Teilung auch nicht.
+  assert.equal(parts[1].cb, 0);
   assert.equal(parts[0].cb, 0);
   assert.equal(parts[1].ca, 0);
 });
@@ -536,6 +538,67 @@ test('walls: a shifted wall counts only for the walls it is itself in line with'
   assert.ok(Math.hypot(two.ax, two.ay) > 0.1, 'the 2° ray is shifted');
   assert.ok(Math.abs(ray.ay) > 0.1, 'the 0° ray is shifted, y ' + ray.ay);
   assert.ok(ray.ax * two.ax + ray.ay * two.ay > 0, 'to the side of the 2° ray');
+});
+
+test('walls: the shifted stretch in line counts on either side of one centred stretch', async () => {
+  const { parseLayout, wallBodies } = await core();
+  // Der Drei-Strahlen-Fall an der x-Achse gespiegelt: 0°, −2°, −4°.
+  const m = { ...parseLayout({
+    wallRef: 'inner',
+    floor: [[-10, 10], [110, 10], [110, -3.84], [0, 0], [110, -7.70], [110, -20], [-10, -20]],
+    walls: wallsOf([[0, 0], [100, 0], [99.94, -3.49], [99.76, -6.98]], [[0, 1], [0, 2], [0, 3]]),
+  }), spots: [] };
+  const w = wallBodies(m), ray = w.find((b) => b.i === 0), two = w.find((b) => b.i === 1);
+  assert.ok(Math.hypot(two.ax, two.ay) > 0.1, 'the −2° ray is shifted');
+  assert.ok(Math.abs(ray.ay) > 0.1, 'the 0° ray is shifted, y ' + ray.ay);
+  assert.ok(ray.ax * two.ax + ray.ay * two.ay > 0, 'to the side of the −2° ray');
+});
+
+test('walls: shifted stretches in line on both sides that disagree leave the stretch centred', async () => {
+  const { parseLayout, wallBodies } = await core();
+  // Strahlen bei 0°, +2° und −2°; +2° und −2° liegen auf verschiedenen Seiten.
+  const m = { ...parseLayout({
+    wallRef: 'inner',
+    floor: [[-10, -10], [110, -10], [110, -3.84], [0, 0], [110, 3.84], [110, 10], [-10, 10]],
+    walls: wallsOf([[0, 0], [100, 0], [99.94, 3.49], [99.94, -3.49]], [[0, 1], [0, 2], [0, 3]]),
+  }), spots: [] };
+  const w = wallBodies(m), ray = w.find((b) => b.i === 0), up = w.find((b) => b.i === 1), dn = w.find((b) => b.i === 2);
+  assert.ok(Math.hypot(up.ax, up.ay) > 0.1 && Math.hypot(dn.ax, dn.ay) > 0.1, 'both side rays shifted');
+  assert.ok(up.ax * dn.ax + up.ay * dn.ay < 0, 'to opposite sides');
+  assert.ok(Math.abs(ray.ay) < 1e-9, 'the 0° ray stays centred, y ' + ray.ay);
+});
+
+test('walls: a stretch that borders no room takes its side from the floor, though its wall borders a room elsewhere', async () => {
+  const { parseLayout, wallBodies, checkPlacement } = await core();
+  // Zwei Räume 0–10 × 0–5 und 0–10 × 5–10, getrennt durch eine Wand y 5, die als eine Wand
+  // bis x 20 weiterläuft. Dort ist sie Bodenkante (Boden darunter) und grenzt an keinen Raum.
+  const geo = { wallRef: 'inner', floor: [[0, 0], [20, 0], [20, 5], [10, 5], [10, 10], [0, 10]],
+    walls: wallsOf([[0, 0], [10, 0], [10, 10], [0, 10], [0, 5], [20, 5]], [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5]]) };
+  const m = { ...parseLayout(geo), spots: [] };
+  const w = wallBodies(m), parts = w.filter((b) => b.i === 4).sort((p, q) => p.t0 - q.t0);
+  assert.equal(parts.length, 2);
+  // Das Stück am Boden steht außerhalb, über y 5 (Innenkante), nicht halb in der Halle.
+  const free = parts[1];
+  assert.ok(Math.abs(free.ay - 5.15) < 1e-9 && Math.abs(free.by - 5.15) < 1e-9, 'body y ' + free.ay);
+  // Ein Gefährt bündig an der Bodenkante darunter passt.
+  assert.equal(checkPlacement(m, { x: 13, y: 2.5, w: 4, h: 2.5, rot: 0 }, null, w).ok, true);
+});
+
+test('caps: the outside corner of a bend of centred walls in a room is wall', async () => {
+  const { parseLayout, wallBodies, checkPlacement } = await core();
+  // Ein Raum −1…15 × −1…11, darin frei die Knickwand (0,6) → (8,6) → (8,9), mittig.
+  const geo = { wallRef: 'inner', floor: [[-1, -1], [15, -1], [15, 11], [-1, 11]],
+    walls: wallsOf([[-1, -1], [15, -1], [15, 11], [-1, 11], [0, 6], [8, 6], [8, 9]], [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6]]) };
+  const m = { ...parseLayout(geo), spots: [] };
+  const w = wallBodies(m);
+  assert.ok(w.some((b) => b.i === 4 && Math.abs(b.ay - 6) < 1e-9) && w.some((b) => b.i === 5 && Math.abs(b.ax - 8) < 1e-9), 'centred');
+  // Die Außenecke x 8–8.15, y 5.85–6 gehört zur Wand ...
+  const inCap = (x, y) => w.some((b) => b.caps.some((c) => { let inside = false; for (let i = 0, j = c.length - 1; i < c.length; j = i++) { const [xi, yi] = c[i], [xj, yj] = c[j]; if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside; } return inside; }));
+  assert.ok(inCap(8.07, 5.92), 'outside corner covered');
+  // ... und ein Gefährt, das in sie hineinragt, passt nicht.
+  assert.equal(checkPlacement(m, { x: 8.02, y: 3.48, w: 5, h: 2.5, rot: 0 }, null, w).ok, false);
+  // Die Innenecke bekommt nichts.
+  assert.ok(!inCap(7.93, 6.08), 'inside corner open');
 });
 
 test('walls: past the crossing budget no wall is split, not even where another ends on it', async () => {
