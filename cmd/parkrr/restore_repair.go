@@ -27,10 +27,10 @@ func finishCLIRestore(ctx context.Context, pool *pgxpool.Pool, requestUser strin
 	if err := database.ReassertGuards(ctx, pool, rep.Guards); err != nil {
 		return fmt.Errorf("the guard check failed: %w", err)
 	}
-	if _, err := pool.Exec(ctx, `DELETE FROM sessions`); err != nil {
+	post := handlers.New(pool)
+	if err := post.EndSessionsAfterRestore(ctx); err != nil {
 		return fmt.Errorf("could not purge sessions: %w", err)
 	}
-	post := handlers.New(pool)
 	if err := post.ReapplyLiveLinks(ctx, live); err != nil {
 		return fmt.Errorf("could not revoke outdated portal links: %w", err)
 	}

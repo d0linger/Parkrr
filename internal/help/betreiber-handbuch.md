@@ -612,8 +612,9 @@ zurückwechselt:
   freigegeben, bleibt er als Platz für die Rückkehr im Plan, bis das Gefährt zurück ist.
   Gespeichert wird alles oder nichts; der Knopf „… rückgängig“ über der Liste nimmt den
   letzten Schritt zurück, danach den davor. Das geht, solange niemand die Gefährte
-  umgestellt oder neu vermessen oder den Grundriss verändert hat. Haben sich Gefährte
-  vorher überschnitten, gibt es kein Rückgängig.
+  umgestellt oder neu vermessen oder den Grundriss verändert hat. Ist eines der
+  verschobenen Gefährte gerade kurz weg, geht es erst wieder, wenn es zurück ist. Haben
+  sich Gefährte vorher überschnitten, gibt es kein Rückgängig.
 - **Drehen und Einrasten:** das gewählte Gefährt direkt ziehen; es rastet bündig an
   Wänden, Flächen und Nachbarn ein (mit Mindestabstand, wenn er eingeschaltet ist).
   Der runde Griff dreht es in 15°-Schritten, mit Alt frei; „Drehen“ dreht um 90°.

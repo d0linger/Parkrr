@@ -280,6 +280,8 @@ type moveRequest struct {
 	// HallRev, when present, is the layout revision of the target hall the new
 	// position was computed against.
 	HallRev *int `json:"hall_rev"`
+	// ExpectPresent: the client saw the vehicle there, not "kurz weg" (checkPresent).
+	ExpectPresent bool `json:"expect_present"`
 }
 
 // errSpotGone: the spot vanished, or stands in another hall, between reading its
@@ -459,6 +461,16 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 	if !occupantMatches(req.VehicleID, req.ExpectEmpty, vehicleID) {
 		writeConflict(w, "changed", "another vehicle stands on the spot by now")
 		return
+	}
+	if req.ExpectPresent {
+		var away *spotConflict
+		if err := checkPresent(ctx, tx, []int64{spotID}); errors.As(err, &away) {
+			away.write(w)
+			return
+		} else if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not move spot")
+			return
+		}
 	}
 	if layoutMoved(w, req.HallRev, locked.ToRev) {
 		return

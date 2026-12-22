@@ -140,11 +140,11 @@ test('move: a suggestion is one tap, an invalid position cannot be confirmed, un
   await page.locator('.hv-mode-ok').click();
   await expect.poll(() => w.writes.length).toBe(1);
   // Der Zug nennt den Stand des Platzes, das Gefährt darauf und den Grundriss, für den er gilt.
-  expect(w.writes[0]).toEqual(['move', 11, { geometry: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect_version: V0, vehicle_id: 1, hall_rev: 3 }]);
+  expect(w.writes[0]).toEqual(['move', 11, { geometry: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect_version: V0, vehicle_id: 1, expect_present: true, hall_rev: 3 }]);
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
   await expect.poll(() => w.writes.length).toBe(2);
   // Rückgängig nennt die Stelle, an die der Zug das Gefährt gebracht hat.
-  expect(w.writes[1][2]).toEqual({ geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0 }, vehicle_id: 1, hall_rev: 3 });
+  expect(w.writes[1][2]).toEqual({ geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0 }, vehicle_id: 1, expect_present: true, hall_rev: 3 });
 });
 
 test('move: undo names the version the move answered with, when the server sends one', async ({ page }) => {
@@ -166,7 +166,7 @@ test('move: undo names the version the move answered with, when the server sends
   // Die Version ersetzt die Stelle: `expect` geht dann nicht mit. Es ist die des eigenen Zugs,
   // nicht mehr die aus dem Plan.
   expect(w.writes[0][2].expect_version).toBe(V0);
-  expect(w.writes[1][2]).toEqual({ geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect_version: '2026-12-10T12:00:00.123456Z', vehicle_id: 1, hall_rev: 3 });
+  expect(w.writes[1][2]).toEqual({ geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect_version: '2026-12-10T12:00:00.123456Z', vehicle_id: 1, expect_present: true, hall_rev: 3 });
 });
 
 test('move: undo is refused when the vehicle was moved again, and the plan is reloaded', async ({ page }) => {
@@ -203,7 +203,7 @@ test('move: a spot changed since the move began is refused, and the plan is relo
   w.spots[0].updated_at = '2026-12-10T11:59:00.654321Z';
   await page.locator('.hv-mode-ok').click();
   await expect(page.locator('.toast')).toContainText('Der Stellplatz wurde inzwischen geändert – Plan neu geladen');
-  expect(w.writes).toEqual([['move', 11, { geometry: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect_version: V0, vehicle_id: 1, hall_rev: 3 }]]);
+  expect(w.writes).toEqual([['move', 11, { geometry: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect_version: V0, vehicle_id: 1, expect_present: true, hall_rev: 3 }]]);
   // Der Plan zeigt, wohin der andere es gestellt hat; zurückzunehmen gibt es nichts.
   await expect(page.locator('.pl-veh[data-spot="11"]')).toHaveAttribute('transform', 'translate(15 2.1) rotate(0)');
   await expect(page.locator('.toast button', { hasText: 'Rückgängig' })).toHaveCount(0);
@@ -1052,7 +1052,7 @@ test('rotation handle: dragging it turns the vehicle in 15° steps and the angle
   await expect(page.locator('.hv-mode-why')).toHaveText('Freie Fläche · 15°');
   await page.locator('.hv-mode-ok').click();
   await expect.poll(() => w.writes.length).toBe(1);
-  expect(w.writes[0]).toEqual(['move', 11, { geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 15, status: 'busy' }, expect_version: V0, vehicle_id: 1, hall_rev: 3 }]);
+  expect(w.writes[0]).toEqual(['move', 11, { geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 15, status: 'busy' }, expect_version: V0, vehicle_id: 1, expect_present: true, hall_rev: 3 }]);
 });
 
 test('snap: dropped near a corner the vehicle lands flush on both edges', async ({ page }) => {

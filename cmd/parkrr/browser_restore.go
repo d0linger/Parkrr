@@ -249,10 +249,10 @@ func repairRestoredDatabase(
 	if err := restores.UpdatePhase(ctx, job.ID, restorectl.PhasePurgingSessions); err != nil {
 		return err
 	}
-	if _, err := pool.Exec(ctx, `DELETE FROM sessions`); err != nil {
+	post := handlers.New(pool)
+	if err := post.EndSessionsAfterRestore(ctx); err != nil {
 		return fmt.Errorf("purge restored sessions: %w", err)
 	}
-	post := handlers.New(pool)
 	if err := post.ReapplyLiveLinks(ctx, live); err != nil {
 		return err
 	}

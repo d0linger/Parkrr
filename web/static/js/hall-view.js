@@ -728,7 +728,6 @@ export function mountHallView(page, ctx) {
         const rev = m.rev;
         // What a move rests on: the spot as it was when the move began (`md.spot` is not replaced
         // by a reload) and the vehicle standing on it, or that none does. Changed since, the server refuses.
-        const held = (s) => ({ expect_version: s.version || undefined, ...occupant(s) });
         // The plan the position was checked against, for the way back of a move.
         const lay = m, layWalls = wallsC;
         // The previous spot under the position, read before leave() ends the mode.
@@ -755,7 +754,7 @@ export function mountHallView(page, ctx) {
             // the plan may have been reloaded while the vehicle was being moved, with a wall where it
             // stood. Then there is no way back to offer.
             const mine = res && res.version != null ? { expect_version: res.version } : { expect: geom };
-            if (res && checkPlacement(lay, before, s.id, layWalls).ok) app.toastAction(s.label + ' umgesetzt', 'Rückgängig', () => act(() => api.post('/spots/' + s.id + '/move', { geometry: before, ...mine, ...occupant(s), hall_rev: rev })));
+            if (res && checkPlacement(lay, before, s.id, layWalls).ok) app.toastAction(s.label + ' umgesetzt', 'Rückgängig', () => act(() => api.post('/spots/' + s.id + '/move', { geometry: before, ...mine, ...occupant(s), ...present(s), hall_rev: rev })));
             else if (res) toast(s.label + ' umgesetzt', 'success');
         } else {
             const s = md.spot;
@@ -865,7 +864,8 @@ export function mountHallView(page, ctx) {
     // the same for the request that takes it back. was: the version each moved or removed spot
     // had before. An older one can be taken back once the newer one was (undone).
     const arrangements = mem.arrangements = mem.arrangements || [];
-    const newOp = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+    // The name of a request begins with the hall's epoch: made right before it is sent.
+    const newOp = () => epoch + '-' + Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
     const lastArranged = () => { const r = arrangements[arrangements.length - 1]; return r && r.state === 'done' ? r : null; };
     const dropArranged = (rec) => { const i = arrangements.indexOf(rec); if (i >= 0) arrangements.splice(i, 1); };
     // Gone for good, and with it the older ones on the same spots, on theirs and so on: what
@@ -913,14 +913,14 @@ export function mountHallView(page, ctx) {
         }
         arrangements.splice(0, i + 1, ...older);
     }
-    // The server refused to take rec back. Someone merely in the way, or a failure: it can be
-    // tried again. A newer arrangement of the same spots came first: again after that one.
+    // The server refused to take rec back. Someone merely in the way or "kurz weg", or a
+    // failure: it can be tried again. A newer arrangement of the same spots came first: again after that one.
     // Else what it wrote was changed since, for good, and the older ones on those spots go with
     // it: theirs was overwritten before. After a new layout none of them can be taken back.
     function refusedUndo(rec, code) {
         const i = arrangements.indexOf(rec);
         rec.undo = null;
-        if (i < 0 || ['occupied', 'error'].includes(code)) return;
+        if (i < 0 || ['occupied', 'away', 'error'].includes(code)) return;
         if (code === 'layout_changed') arrangements.splice(0, i + 1);
         else if (!arrangements.slice(i + 1).some((o) => [...o.was.keys()].some((id) => rec.was.has(id)))) dropWithOlder(i);
     }
@@ -930,10 +930,10 @@ export function mountHallView(page, ctx) {
     // What became of a request, for good: { done, versions, placed }, or null without an answer
     // to that either. Not done means never: the server refuses it should it still arrive.
     const askBatch = async (op) => { try { return heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', {})); } catch (err) { return null; } };
-    // Enters the answer. A cancelled undo gets a new name, the old one is refused from now on.
+    // Enters the answer. A cancelled undo can be tried again, under a new name (undoArrange).
     function conclude(rec, op, res) {
         if (rec.op === op && rec.state !== 'done') { if (res.done) settleArranged(rec, res.versions || {}); else dropArranged(rec); }
-        else if (rec.undoOp === op) { if (res.done) undone(rec, res); else Object.assign(rec, { undo: null, undoOp: newOp() }); }
+        else if (rec.undoOp === op) { if (res.done) undone(rec, res); else Object.assign(rec, { undo: null, undoOp: null }); }
     }
     // Settles the requests without an answer, at once if the server can be reached, else with
     // the next plan that loads. all: also those a view left meanwhile still waits for; one that
@@ -958,7 +958,7 @@ export function mountHallView(page, ctx) {
     // Returns { versions, placed }, { refused: code } or { lost: true }.
     async function writeBatch(body) {
         let err;
-        try { const res = await api.put('/halls/' + hallId + '/spots/geometry', { ...body, batch_epoch: epoch }); return { versions: (res && res.versions) || {}, placed: (res && res.placed) || [] }; }
+        try { const res = await api.put('/halls/' + hallId + '/spots/geometry', body); return { versions: (res && res.versions) || {}, placed: (res && res.placed) || [] }; }
         catch (e) { err = e || {}; }
         const lost = unclear(err), was = lost ? await askBatch(body.op) : null;
         if (was && was.done) return { versions: was.versions || {}, placed: was.placed || [] };
@@ -974,15 +974,14 @@ export function mountHallView(page, ctx) {
     // Moves and takes off in one request and keeps its way back under `what`. moved [{ s, g }],
     // removed [s]; undoable as in rearrange. Returns the record when it was carried out.
     async function writeArranged(what, rev, { moved, removed, undoable }) {
-        const held = (s) => ({ expect_version: s.version || undefined, ...occupant(s) });
-        const rec = { what, op: newOp(), undoOp: newOp(), state: 'sent', rev, undoable,
+        const rec = { what, op: newOp(), undoOp: null, state: 'sent', rev, undoable,
             was: new Map(moved.map((x) => x.s).concat(removed).map((s) => [s.id, s.version])),
-            moved: moved.map(({ s }) => ({ id: s.id, geometry: spotGeom(s), ...occupant(s) })),
+            moved: moved.map(({ s }) => ({ id: s.id, geometry: spotGeom(s), ...occupant(s), ...present(s) })),
             place: removed.map((s) => ({ vehicle_id: s.vehId, geometry: spotGeom(s), label: s.spotLabel || undefined, ...undoOf(s) })) };
         arrangements.push(rec);
         const out = await writeBatch({ op: rec.op, hall_rev: rev,
             spots: moved.map(({ s, g }) => ({ id: s.id, geometry: spotGeom(s, g), ...held(s) })),
-            remove: removed.map((s) => ({ id: s.id, ...held(s), expect_present: true })) });
+            remove: removed.map((s) => ({ id: s.id, ...held(s) })) });
         if (out.versions) settleArranged(rec, out.versions);
         else if (out.lost) { if (rec.state === 'sent') rec.state = 'lost'; settle(); }
         else if (rec.state !== 'done') dropArranged(rec);
@@ -1072,7 +1071,7 @@ export function mountHallView(page, ctx) {
                     return;
                 }
             }
-            const op = u.undoOp;
+            const op = u.undoOp = newOp();
             u.undo = 'sent';
             const out = await writeBatch({ op, hall_rev: u.rev, spots: u.spots, place: u.place });
             // A view opened meanwhile may have settled it already.
@@ -1105,6 +1104,11 @@ export function mountHallView(page, ctx) {
     // Who stands on a spot as this view believes: the vehicle, or expressly nobody. A write that
     // names neither would skip the server's check of the occupant.
     const occupant = (s) => (s.vehId ? { vehicle_id: s.vehId } : { expect_empty: true });
+    // Not "kurz weg" as far as this view knows. Gone since, its spot is kept where it is for the
+    // return, and the server refuses to move or remove it.
+    const present = (s) => (s.vehId && !s.away ? { expect_present: true } : {});
+    // The spot as this view shows it: what a move or a removal is decided on.
+    const held = (s) => ({ expect_version: s.version || undefined, ...occupant(s), ...present(s) });
     // A delete names the stand of the spot it means (its version, where known, and its occupant):
     // a spot someone else moved or assigned since is refused, not taken out of the plan.
     // present: its vehicle is not "kurz weg" here; gone since, its spot is held and stays.

@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -362,6 +363,66 @@ func TestRemoveRefusedOnceAway(t *testing.T) {
 			if rec := c.remove(spot, vid, false); rec.Code != http.StatusOK {
 				t.Fatalf("known to be away: %d %s", rec.Code, rec.Body.String())
 			}
+		})
+	}
+}
+
+// The same for a move, alone or with others: the place kept for the return stays where it is
+// unless whoever moves it knows that the vehicle is away.
+func TestMoveRefusedOnceAway(t *testing.T) {
+	h := testHandler(t)
+	garage, _ := testGarage(t, h)
+	hallID := testHall(t, h, garage, "Kurz weg", `{}`)
+	for i, c := range []struct {
+		name string
+		move func(spot, vid int64, x int, present bool) *httptest.ResponseRecorder
+	}{
+		{"single", func(spot, vid int64, x int, present bool) *httptest.ResponseRecorder {
+			return callJSONRaw(h, h.MoveSpot, http.MethodPost, "/", idStr(spot),
+				fmt.Sprintf(`{"geometry":{"x":%d,"y":1,"w":5,"h":2},"vehicle_id":%d,"expect_present":%t}`, x, vid, present))
+		}},
+		{"batch", func(spot, vid int64, x int, present bool) *httptest.ResponseRecorder {
+			return batchPut(t, h, hallID, map[string]any{"spots": []map[string]any{{"id": spot, "vehicle_id": vid, "expect_present": present,
+				"geometry": map[string]any{"x": x, "y": 11, "w": 5, "h": 2}}}})
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, vid, _ := seasonFixture(t, h, "")
+			if rec := callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/", idStr(hallID),
+				`{"vehicle_id":`+idStr(vid)+`,"geometry":{"x":1,"y":`+strconv.Itoa(1+10*i)+`,"w":5,"h":2}}`); rec.Code != http.StatusCreated {
+				t.Fatalf("place: %d %s", rec.Code, rec.Body.String())
+			}
+			var spot int64
+			if err := h.Pool.QueryRow(t.Context(), `SELECT spot_id FROM vehicles WHERE id=$1`, vid).Scan(&spot); err != nil {
+				t.Fatal(err)
+			}
+			stands := func(want float64) {
+				t.Helper()
+				var x float64
+				if err := h.Pool.QueryRow(t.Context(), `SELECT (geometry->>'x')::float8 FROM spots WHERE id=$1`, spot).Scan(&x); err != nil || x != want {
+					t.Errorf("x=%v, want %v (%v)", x, want, err)
+				}
+			}
+			if rec := c.move(spot, vid, 2, true); rec.Code != http.StatusOK {
+				t.Fatalf("present: %d %s", rec.Code, rec.Body.String())
+			}
+			stands(2)
+			if _, err := h.Pool.Exec(t.Context(), `INSERT INTO vehicle_pauses (vehicle_id, start_date) VALUES ($1, CURRENT_DATE)`, vid); err != nil {
+				t.Fatal(err)
+			}
+			wantConflict(t, "away since", c.move(spot, vid, 3, true), "away")
+			stands(2)
+			if rec := c.move(spot, vid, 4, false); rec.Code != http.StatusOK {
+				t.Fatalf("known to be away: %d %s", rec.Code, rec.Body.String())
+			}
+			stands(4)
+			if _, err := h.Pool.Exec(t.Context(), `UPDATE vehicle_pauses SET ended=true, until=CURRENT_DATE WHERE vehicle_id=$1`, vid); err != nil {
+				t.Fatal(err)
+			}
+			if rec := c.move(spot, vid, 5, true); rec.Code != http.StatusOK {
+				t.Fatalf("back again: %d %s", rec.Code, rec.Body.String())
+			}
+			stands(5)
 		})
 	}
 }

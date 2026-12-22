@@ -460,9 +460,9 @@ test('a single move in between ends the way back for the steps on that vehicle o
 // Jemand anderes hat in derselben Halle eine Anfrage ohne Antwort abgebrochen: was vorher
 // geladen war, gilt nicht mehr. Der neu geladene Plan geht, das Zurücknehmen auch.
 test('a request someone else cancelled in this hall holds up the next step once, not for good', async ({ page, context }) => {
-  await withHall(page, context, [[1, 1], [7, 1]], async ({ call, hall, where }) => {
+  await withHall(page, context, [[1, 1], [7, 1]], async ({ call, hall, plan, where }) => {
     const before = await where(), toast = page.locator('#toast');
-    const cancel = (n) => call('POST', '/halls/' + hall.id + '/spots/batches/' + String(n).repeat(32) + '/settle', {});
+    const cancel = async (n) => call('POST', '/halls/' + hall.id + '/spots/batches/' + (await plan()).batch_epoch + '-' + String(n).repeat(32) + '/settle', {});
     await openHall(page, hall.id);
     await cancel(1);
     await page.locator('.hv-arrange').click();
@@ -512,6 +512,55 @@ test('a vehicle that went away after the plan was loaded keeps its place, alone 
     await call('POST', '/vehicles/' + vehicles[0].id + '/pause', { hold_spot: true });
     await page.locator('.hv-act-remove').click();
     await expect(toast).toContainText('Ein Gefährt ist inzwischen kurz weg, sein Platz ist gehalten');
+    expect(await where()).toEqual(before);
+  });
+});
+
+test('a vehicle that went away after the plan was loaded is not moved, neither forth nor back', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1]], async ({ call, hall, vehicles, where }) => {
+    const before = await where(), toast = page.locator('#toast');
+    const away = 'Ein Gefährt ist inzwischen kurz weg, sein Platz ist gehalten';
+    const leave = () => call('POST', '/vehicles/' + vehicles[0].id + '/pause', { hold_spot: true });
+    const back = (pause) => call('POST', '/vehicle-pauses/' + pause.id + '/return', {});
+    const arrange = async () => { await page.locator('.hv-arrange').click(); await page.locator('#confirm-ok').click(); };
+    await openHall(page, hall.id);
+    // Neu anordnen.
+    let pause = await leave();
+    await arrange();
+    await expect(toast).toContainText(away + '. Es wurde nichts geändert');
+    expect(await where()).toEqual(before);
+    await back(pause);
+    await openHall(page, hall.id); await page.reload();
+    await arrange();
+    await expect(page.locator('.hv-unarrange')).toBeEnabled();
+    const arranged = await where();
+    expect(arranged).not.toEqual(before);
+    // Zurücknehmen: erst wieder, wenn es da ist. Der Knopf bleibt so lange.
+    pause = await leave();
+    await page.locator('.hv-unarrange').click();
+    await expect(toast).toContainText(away + '. Es wurde nichts geändert');
+    expect(await where()).toEqual(arranged);
+    await back(pause);
+    await expect(page.locator('.hv-unarrange')).toBeEnabled();
+    await page.locator('.hv-unarrange').click();
+    await expect.poll(where).toEqual(before);
+    // Gemeinsam und einzeln verschieben.
+    pause = await leave();
+    await chooseBoth(page);
+    await page.locator('.hv-group-move').click();
+    await page.keyboard.press('ArrowDown');
+    await page.locator('.hv-mode-ok').click();
+    await expect(toast).toContainText(away + '. Es wurde nichts geändert');
+    expect(await where()).toEqual(before);
+    await back(pause);
+    await openHall(page, hall.id); await page.reload();
+    await page.locator('.hv-row', { hasText: 'W1 ' }).click();
+    await expect(page.locator('.hv-detail')).not.toContainText('kurz weg');
+    await leave();
+    await page.locator('.hv-act-move').click();
+    await page.keyboard.press('ArrowDown');
+    await page.locator('.hv-mode-ok').click();
+    await expect(toast).toContainText(away);
     expect(await where()).toEqual(before);
   });
 });
