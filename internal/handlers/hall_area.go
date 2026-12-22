@@ -142,7 +142,7 @@ var hallMarkings = map[string]bool{"stell": true, "power": true}
 
 // maxAreaBlocks: past it, overlaps of blocks are not looked for (BLOCK_LIMIT in
 // plan-core.js), so no stored layout can stall the dashboard.
-const maxAreaBlocks = 1000
+const maxAreaBlocks = 200
 
 // hallNetArea is the usable area of a hall from its stored layout: the floor without
 // the areas nothing may stand in, each only as far as it lies on the floor, and what

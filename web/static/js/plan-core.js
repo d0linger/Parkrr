@@ -880,14 +880,14 @@ export function packVehicles(PG, m, walls, items, pad) {
 }
 
 // A new arrangement of the vehicles already in the hall. What stays where it is: a vehicle
-// that stands properly on its numbered place, one that is away or whose spot a pause holds,
+// that stands properly on its numbered place or, needing power, in a power area, one that is away or whose spot a pause holds,
 // a spot without a vehicle, and one whose vehicle could not be placed again (collected).
 // Returns
-//   moved [{ s, g }], removed [s] (no place found), kept (count), exits, undoable:
+//   moved [{ s, g }], removed [s] (no place found), kept (vehicles that stay), exits, undoable:
 //   whether the old positions could be put back (not when two of them overlap).
 export function rearrange(PG, m, walls) {
     const placeable = (s) => !s.vehStatus || s.vehStatus === 'stored' || s.vehStatus === 'reserved';
-    const onPlace = (s) => placeOf(m, s) && checkPlacement(m, s, s.id, walls).ok;
+    const onPlace = (s) => (placeOf(m, s) || (s.needsPower && inPower(m, s))) && checkPlacement(m, s, s.id, walls).ok;
     const loose = m.spots.filter((s) => s.vehId && !s.held && !s.away && placeable(s) && !onPlace(s));
     const base = { ...m, spots: m.spots.filter((s) => !loose.includes(s)) };
     const items = loose.map((s) => ({ key: s.id, w: s.w, h: s.h, noBuf: s.noBuf, label: s.label, s }));
@@ -906,7 +906,7 @@ export function rearrange(PG, m, walls) {
         if (best.plan.length === items.length) break;
     }
     const by = new Map(best.plan.map((p) => [p.it.s, p.g])), moved = [], removed = [];
-    let kept = m.spots.length - loose.length;
+    let kept = m.spots.filter((s) => s.vehId).length - loose.length;
     for (const s of loose) {
         const g = by.get(s);
         if (!g) removed.push(s);
@@ -934,7 +934,7 @@ const inward = (poly) => poly.map((a, i) => { const b = poly[(i + 1) % poly.leng
 // The floor area the blocks cover: only what lies on the floor, and an area under two
 // blocks once. The server works out the same figure for the dashboard (hallNetArea in
 // internal/handlers/hall_area.go); tests/fixtures/hall-area-cases.json holds both to it.
-const BLOCK_LIMIT = 1000;
+const BLOCK_LIMIT = 200;
 export function coveredArea(floor, blocks) {
     const quads = blocks.map((b) => { const q = quad(b), xs = q.map((p) => p[0]), ys = q.map((p) => p[1]); return { q, x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) }; });
     let sum = 0;

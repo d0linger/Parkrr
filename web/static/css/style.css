@@ -3986,7 +3986,7 @@ div.hv-row{cursor:default}
   .hv{height:calc(100dvh - var(--header-h) - var(--tabbar-h) - 1.6rem - env(safe-area-inset-bottom));gap:.45rem}
   .hv-head{gap:.35rem .5rem}
   .hv-head-actions{margin-left:auto}
-  .hv-head-actions .hv-edit,.hv-head-actions .btn-ghost:not(.hv-classic),.hv-eyebrow{display:none}
+  .hv-head-actions .hv-edit,.hv-head-actions .btn-ghost:not(.hv-classic,.hv-export),.hv-eyebrow{display:none}
   .hv-titles:has(~ .hv-hallpick:not([hidden])){display:none}
   .hv-counts{width:100%;order:5;font-size:var(--text-sm)}
   .hv-sugg{flex-direction:row}

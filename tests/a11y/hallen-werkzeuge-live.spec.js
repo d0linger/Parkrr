@@ -89,20 +89,38 @@ test('taking an arrangement back is refused as a whole once someone moved a vehi
   });
 });
 
+test('leaving the hall while the arrangement is being saved keeps the way back', async ({ page, context }) => {
+  await withHall(page, context, SPREAD, async ({ hall, where }) => {
+    const before = await where();
+    let release = () => {}; const gate = new Promise((r) => { release = () => r(undefined); });
+    await page.route('**/spots/geometry', async (route) => { const res = await route.fetch(); await gate; await route.fulfill({ response: res }); });
+    await openHall(page, hall.id);
+    await page.locator('.hv-arrange').click();
+    await page.locator('#confirm-ok').click();
+    await expect.poll(where).not.toEqual(before);
+    await page.evaluate(() => { location.hash = '#/dashboard'; });
+    await expect(page.locator('.hv')).toHaveCount(0);
+    await openHall(page, hall.id);
+    release();
+    await expect(page.locator('.hv-unarrange')).toBeVisible();
+    await page.locator('.hv-unarrange').click();
+    await expect.poll(where).toEqual(before);
+  });
+});
+
 test('a vehicle without room leaves the plan and comes back with the undo', async ({ page, context }) => {
-  // Zwölf Gefährte, von denen nicht alle einen Platz mit Weg zur Fahrstraße finden.
+  // Sechzehn Gefährte in Doppelreihen, von denen nicht alle einen Platz mit Weg zur Fahrstraße finden.
   const many = []; for (let i = 0; i < 4; i++) for (const y of [0.05, 2.1, 7.9, 9.95]) many.push([i * 5, y]);
   await withHall(page, context, many, async ({ hall, where }) => {
     const before = await where();
     await openHall(page, hall.id);
     await page.locator('.hv-arrange').click();
-    const text = await page.locator('#confirm').innerText();
-    test.info().annotations.push({ type: 'dialog', description: text });
-    if (!await page.locator('#confirm').evaluate((d) => /** @type {HTMLDialogElement} */ (d).open)) return;
+    await expect(page.locator('#confirm')).toContainText('Keinen Platz');
     await page.locator('#confirm-ok').click();
     await expect(page.locator('.hv-unarrange')).toBeVisible();
-    const gone = 16 - Object.keys(await where()).length;
-    if (/Keinen Platz/.test(text)) expect(gone).toBeGreaterThan(0); else expect(gone).toBe(0);
+    const left = Object.keys(await where()).length;
+    expect(left).toBeLessThan(16); expect(left).toBeGreaterThan(4);
+    await expect(page.locator('.hv-tab', { hasText: 'Nicht platziert' })).toContainText(/[1-9]/);
     await page.locator('.hv-unarrange').click();
     await expect(page.locator('.hv-unarrange')).toHaveCount(0);
     expect(await where()).toEqual(before);
@@ -198,6 +216,10 @@ test('icons, power and the usable area: the hall view offers and shows what the 
     await page.locator('.iconmodal .btn', { hasText: 'Schließen' }).click();
     await expect(page.locator('.iconmodal')).toHaveCount(0);
     await page.locator('.hv-row').first().click();
+    // Lehnt der Server ab, zeigt der Schalter wieder, was gilt.
+    await page.route('**/api/vehicles/*/planner', (r) => r.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"x"}' }), { times: 1 });
+    await page.locator('.hv-power input').click();
+    await expect(page.locator('.hv-power input')).toBeEnabled(); await expect(page.locator('.hv-power input')).not.toBeChecked();
     await page.locator('.hv-power input').click();
     await expect.poll(async () => (await plan()).spots[0].needs_power).toBe(true);
     await expect(page.locator('.hv-power input')).toBeChecked();

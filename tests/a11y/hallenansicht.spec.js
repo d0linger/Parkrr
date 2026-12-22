@@ -396,7 +396,7 @@ test('status: the toggle names the version, the layout and the vehicle it was sh
   expect(w.puts[0]).toEqual({ label: 'Demo Hobby #1', geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 0, status: 'resv' }, expect_version: V0, hall_rev: 3, vehicle_id: 1 });
   await expect(page.locator('.hv-statseg .hv-seg-btn', { hasText: 'Reserviert' })).toHaveAttribute('aria-pressed', 'true');
   // The next write names the version the reloaded plan gives.
-  await page.locator('.hv-check input').check();
+  await page.getByRole('checkbox', { name: 'ohne Abstand' }).check();
   await expect.poll(() => w.puts.length).toBe(2);
   expect(w.puts[1]).toMatchObject({ geometry: { status: 'resv', noBuf: true }, expect_version: '2026-12-10T12:00:01.5Z', hall_rev: 3, vehicle_id: 1 });
   await expect(page.locator('.toast')).not.toContainText('inzwischen');
@@ -426,7 +426,7 @@ test('status: when the reload after a save fails, the next write sends the saved
   await page.locator('.hv-statseg .hv-seg-btn', { hasText: 'Reserviert' }).click();
   await expect.poll(() => w.puts.length).toBe(1);
   await expect(page.locator('.hv-offline')).toBeVisible();
-  await page.locator('.hv-check input').check();
+  await page.getByRole('checkbox', { name: 'ohne Abstand' }).check();
   await expect.poll(() => w.puts.length).toBe(2);
   // Not the old status under the new version: that would take the saved change back.
   expect(w.puts[1]).toMatchObject({ geometry: { status: 'resv', noBuf: true }, expect_version: '2026-12-10T12:00:01.5Z' });

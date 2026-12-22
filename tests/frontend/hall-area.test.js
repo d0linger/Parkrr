@@ -20,10 +20,14 @@ for (const c of cases) {
   });
 }
 
-test('usable area: many overlapping blocks stay quick', async () => {
+test('usable area: no stored layout stalls it', async () => {
   const { parseLayout, occupancy } = await core();
-  const excl = Array.from({ length: 400 }, (_, i) => ({ kind: 'maint', x: (i % 20) * 0.9, y: Math.floor(i / 20) * 0.9, w: 1, h: 1, rot: i % 7 }));
-  const t = Date.now(), o = occupancy({ ...parseLayout({ floor: [[0, 0], [30, 0], [30, 30], [0, 30]], excl }), spots: [] });
-  assert.ok(o.net > 500 && o.net < 600, String(o.net));
-  assert.ok(Date.now() - t < 1500);
+  // Schmale Streifen, die sich alle kreuzen: jeder zerfällt an jedem anderen.
+  const grid = (n) => Array.from({ length: 2 * n }, (_, i) => (i < n ? { kind: 'lane', x: 0, y: i * 60 / n, w: 60, h: 0.05 } : { kind: 'lane', x: (i - n) * 60 / n, y: 0, w: 0.05, h: 60 }));
+  const area = (excl) => { const t = process.hrtime.bigint(), o = occupancy({ ...parseLayout({ floor: [[0, 0], [60, 0], [60, 60], [0, 60]], excl }), spots: [] }); return [o.net, Number(process.hrtime.bigint() - t) / 1e6]; };
+  const [net, ms] = area(grid(100));
+  assert.ok(Math.abs(net - (3600 - 600 + 25)) < 0.01, String(net));
+  assert.ok(ms < 1000, ms + ' ms');
+  // Darüber werden Überschneidungen nicht mehr gesucht.
+  assert.ok(area(grid(1000))[1] < 1000);
 });

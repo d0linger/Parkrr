@@ -305,7 +305,7 @@ export function mountHallView(page, ctx) {
         if (tab === 'plan') {
             const h = hits();
             if (canAct && !t && (mem.arranged || m.spots.filter((s) => s.vehId).length > 1)) {
-                const arr = el('button', { type: 'button', class: 'btn btn-sm hv-arrange', title: 'Sucht für die Gefährte im Plan eine neue, platzsparende Anordnung. Wer auf einem nummerierten Platz steht oder kurz weg ist, bleibt.', onclick: rearrangeAll }, 'Neu anordnen');
+                const arr = el('button', { type: 'button', class: 'btn btn-sm hv-arrange', title: 'Sucht für die Gefährte im Plan eine neue, platzsparende Anordnung. Wer auf einem nummerierten Platz oder bei Bedarf im Strombereich steht oder kurz weg ist, bleibt.', onclick: rearrangeAll }, 'Neu anordnen');
                 const back = mem.arranged ? el('button', { type: 'button', class: 'btn btn-sm btn-ghost hv-unarrange', title: 'Stellt alle Gefährte dorthin zurück, wo sie vor „Neu anordnen“ standen', onclick: undoArrange }, 'Anordnung rückgängig') : null;
                 arr.disabled = busyAll; if (back) back.disabled = busyAll;
                 put(list, el('div', { class: 'hv-acts hv-arr' }, arr, back));
@@ -426,7 +426,7 @@ export function mountHallView(page, ctx) {
             Object.entries(STATUS).forEach(([k, lab]) => seg.append(el('button', { type: 'button', class: 'hv-seg-btn' + (s.status === k ? ' on' : ''), 'aria-pressed': String(s.status === k), onclick: () => (s.status === k ? null : saveSpot(s, { status: k })) }, lab)));
             detail.append(el('div', { class: 'hv-d-sec' }, el('span', { class: 'hv-d-lab' }, 'Stellplatz'), seg));
             if (m.settings.buffer) detail.append(el('label', { class: 'hv-check' }, (() => { const c = el('input', { type: 'checkbox' }); c.checked = !!s.noBuf; c.addEventListener('change', () => saveSpot(s, { noBuf: c.checked })); return c; })(), ' ohne Abstand zu den Nachbarn'));
-            if (s.vehId) detail.append(el('label', { class: 'hv-check hv-power' }, (() => { const c = el('input', { type: 'checkbox' }); c.checked = s.needsPower; c.addEventListener('change', () => { c.disabled = true; act(() => api.put('/vehicles/' + s.vehId + '/planner', { needs_power: c.checked, planner_symbol: s.symbol })); }); return c; })(), ' braucht Strom'));
+            if (s.vehId) detail.append(el('label', { class: 'hv-check hv-power' }, (() => { const c = el('input', { type: 'checkbox' }); c.checked = s.needsPower; c.addEventListener('change', async () => { c.disabled = true; if (!await act(() => api.put('/vehicles/' + s.vehId + '/planner', { needs_power: c.checked, planner_symbol: s.symbol })) && alive) paintDetail(); }); return c; })(), ' braucht Strom'));
             const more = el('div', { class: 'hv-acts hv-acts-quiet' });
             if (halls.length > 1) more.append(btn('In andere Halle', () => toOtherHall(s), 'btn-ghost'));
             more.append(btn('Aus dem Plan nehmen', () => removeSpot(s), 'btn-ghost hv-act-remove'));
@@ -709,6 +709,10 @@ export function mountHallView(page, ctx) {
     // since, so an old one can do no harm.
     const count = (n) => n + (n === 1 ? ' Gefährt' : ' Gefährte');
     const names = (l) => l.slice(0, 6).map((s) => s.label).join(', ') + (l.length > 6 ? ' …' : '');
+    // Left while the request was under way, this view has handed its memory over: the next
+    // one reads the copy, or already uses it and is told.
+    const keepArranged = (v) => { mem.arranged = v; const cur = memo.get(hallId); if (cur && cur !== mem) { cur.arranged = v; if (cur.told) cur.told(); } };
+    mem.told = () => { if (alive) refresh({ quiet: true }); };
     const MAX_BATCH = 500; // the server takes no more entries in one request
     // One request that changes many spots, then the truth from the server: also when no
     // answer came, for then nobody knows whether it was carried out.
@@ -751,9 +755,9 @@ export function mountHallView(page, ctx) {
             if (!ans) return;
             const versions = ans.versions || {};
             // Only a way back that names each write it takes back.
-            mem.arranged = res.undoable && moved.every(({ s }) => versions[s.id]) ? { rev,
+            keepArranged(res.undoable && moved.every(({ s }) => versions[s.id]) ? { rev,
                 spots: moved.map(({ s }) => ({ id: s.id, geometry: old.get(s.id), expect_version: versions[s.id], ...occupant(s) })),
-                place: removed.map((s) => ({ vehicle_id: s.vehId, geometry: old.get(s.id), label: s.spotLabel || undefined })) } : null;
+                place: removed.map((s) => ({ vehicle_id: s.vehId, geometry: old.get(s.id), label: s.spotLabel || undefined })) } : null);
             if (!alive) return;
             const done = count(moved.length) + ' umgestellt' + (removed.length ? ' · ' + removed.length + ' unter „Nicht platziert“' : '');
             toast(done, 'success');
@@ -770,7 +774,7 @@ export function mountHallView(page, ctx) {
             // nothing left to take back. It stays when someone merely stands in the way, and
             // without an answer: a second try cannot undo twice (the versions it names are gone
             // by then).
-            if (ans || (refused && refused !== 'occupied')) mem.arranged = null;
+            if (ans || (refused && refused !== 'occupied')) keepArranged(null);
             if (ans && alive) toast('Anordnung zurückgenommen', 'success');
         } finally { busyAll = false; if (alive) paintList(); }
     }

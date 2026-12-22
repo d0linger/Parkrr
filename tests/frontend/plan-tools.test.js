@@ -108,8 +108,17 @@ test('rearrange: numbered places, absent, held and collected vehicles and empty 
   const spots = [veh(1, 2, 8.5), veh(2, 12, 0.5, 4, 2, { away: true }), veh(3, 16.5, 0.5, 3, 2, { held: true }), veh(4, 12, 8, 4, 2, { vehStatus: 'collected' }), veh(5, 16.5, 8, 3, 2, { vehId: null }), veh(6, 8.5, 3)];
   const m = { ...parseLayout(geometry()), spots }, res = rearrange(PG, m, wallBodies(m));
   assert.ok(res.moved.every((x) => x.s.id === 6) && res.removed.every((s) => s.id === 6));
-  assert.ok(res.kept >= 5);
+  assert.equal(res.kept, 5 - res.moved.length - res.removed.length); // fünf Gefährte, ein leerer Platz
   assert.equal(res.undoable, true);
+});
+
+test('rearrange: a vehicle that needs power keeps its place in the power area', async () => {
+  const { parseLayout, rearrange, wallBodies } = await load('plan-core.js');
+  const g = geometry(); g.excl.push({ kind: 'power', x: 12, y: 0.3, w: 7.5, h: 4, rot: 0 });
+  const spots = [veh(1, 13, 1.5, 4, 2, { needsPower: true }), veh(2, 2, 2, 4, 2, { needsPower: true }), veh(3, 7, 1.7, 4, 2)];
+  const m = { ...parseLayout(g), spots }, res = rearrange(PG, m, wallBodies(m));
+  assert.ok(!res.moved.some((x) => x.s.id === 1) && !res.removed.length);
+  assert.ok(res.moved.length > 0);
 });
 
 test('rearrange: who does not fit is named, nobody is put on top of another', async () => {

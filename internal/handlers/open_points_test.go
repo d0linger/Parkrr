@@ -143,6 +143,35 @@ func TestHallAreaCasesFixture(t *testing.T) {
 	}
 }
 
+// Kein gespeicherter Grundriss hält die Übersicht auf: Streifen, die sich alle kreuzen,
+// zerfallen aneinander in immer mehr Teile.
+func TestHallNetAreaStaysQuick(t *testing.T) {
+	grid := func(n int) []byte {
+		var excl []map[string]any
+		for i := range n {
+			at := float64(i) * 60 / float64(n)
+			excl = append(excl, map[string]any{"kind": "lane", "x": 0, "y": at, "w": 60, "h": 0.05})
+		}
+		for i := range n {
+			at := float64(i) * 60 / float64(n)
+			excl = append(excl, map[string]any{"kind": "lane", "x": at, "y": 0, "w": 0.05, "h": 60})
+		}
+		raw, err := json.Marshal(map[string]any{"floor": [][2]int{{0, 0}, {60, 0}, {60, 60}, {0, 60}}, "excl": excl})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	start := time.Now()
+	if net := hallNetArea(grid(100)); net == nil || math.Abs(*net-3025) > 0.01 {
+		t.Errorf("crossing lanes: %v, want 3025", net)
+	}
+	hallNetArea(grid(1000))
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("took %s", d)
+	}
+}
+
 // PUT /api/halls/{id}/park-area schreibt nur geometry.park und prüft den Wert.
 func TestSetHallParkArea(t *testing.T) {
 	h := testHandler(t)
