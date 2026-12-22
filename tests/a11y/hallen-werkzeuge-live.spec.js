@@ -149,6 +149,58 @@ test('without any connection the way back appears with the next plan that loads'
   });
 });
 
+test('a plan read before a lost arrangement was carried out is loaded again', async ({ page, context }) => {
+  await withHall(page, context, SPREAD, async ({ hall, where }) => {
+    const before = await where();
+    await openHall(page, hall.id);
+    // Der Plan, der nach der verlorenen Antwort kommt, trägt noch den alten Stand; die erste Nachfrage kommt nicht durch.
+    const stale = await (await page.request.get('/api/halls/' + hall.id + '/plan')).text();
+    let plans = 0, asked = 0;
+    await loseAnswers(page);
+    await page.route('**/spots/batches/**', (route) => (asked++ ? route.fallback() : route.abort()));
+    await page.route('**/halls/*/plan', (route) => (plans++ > 1 ? route.fallback() : route.fulfill({ status: 200, contentType: 'application/json', body: stale })));
+    await page.locator('.hv-arrange').click();
+    await page.locator('#confirm-ok').click();
+    await expect.poll(() => plans).toBe(1);
+    // Der nächste Plan ist noch vor dem Speichern gelesen; erst die Nachfrage danach weiß es besser.
+    await page.evaluate(() => { window.dispatchEvent(new Event('online')); });
+    await expect(page.locator('.hv-unarrange')).toBeVisible();
+    await expect.poll(() => plans).toBe(3);
+    expect(await where()).not.toEqual(before);
+  });
+});
+
+test('the way back belongs to whoever arranged: the next user on the same page is not offered it', async ({ page, context }) => {
+  await withHall(page, context, SPREAD, async ({ hall }) => {
+    await openHall(page, hall.id);
+    await page.locator('.hv-arrange').click();
+    await page.locator('#confirm-ok').click();
+    await expect(page.locator('.hv-unarrange')).toBeVisible();
+    // Ab- und wieder anmelden, ohne die Seite neu zu laden; der Server nennt dann jemand anderen.
+    let other = true;
+    const as = (path) => page.route(path, async (route) => { const res = await route.fetch(); if (!other || !res.ok()) return route.fulfill({ response: res }); const b = await res.json(), u = b.user || b; if (u.id) u.id += 100000; await route.fulfill({ response: res, json: b }); });
+    const login = async () => {
+      await page.evaluate(() => { location.hash = '#/dashboard'; });
+      await expect(page.locator('.hv')).toHaveCount(0);
+      await page.getByRole('button', { name: 'Menü', exact: true }).click();
+      await page.getByRole('button', { name: 'Abmelden', exact: true }).click();
+      await page.locator('#login-username').fill(process.env.PARKRR_E2E_USER || 'admin');
+      await page.locator('#login-password').fill(process.env.PARKRR_E2E_PASS || 'ci-a11y-admin-password');
+      await page.locator('#login-form button[type="submit"]').click();
+      await expect(page.locator('#app-view')).toBeVisible();
+      await page.evaluate((id) => { location.hash = '#/hall/' + id; }, hall.id);
+      await expect(page.locator('.hv')).toBeVisible();
+      await expect(page.locator('.hv-arrange')).toBeVisible();
+    };
+    await as('**/api/auth/login'); await as('**/api/auth/me');
+    await login();
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    other = false;
+    await login();
+    await expect(page.locator('.hv-unarrange')).toBeVisible();
+  });
+});
+
 test('an arrangement the server never got leaves no way back and says so', async ({ page, context }) => {
   await withHall(page, context, SPREAD, async ({ hall, where }) => {
     const before = await where();
@@ -156,7 +208,7 @@ test('an arrangement the server never got leaves no way back and says so', async
     await openHall(page, hall.id);
     await page.locator('.hv-arrange').click();
     await page.locator('#confirm-ok').click();
-    await expect(page.locator('#toast')).toContainText('Die Änderung ist nicht gespeichert');
+    await expect(page.locator('#toast')).toContainText('noch nicht gespeichert, kann aber noch ankommen');
     await expect(page.locator('.hv-unarrange')).toHaveCount(0);
     expect(await where()).toEqual(before);
   });

@@ -143,6 +143,26 @@ func TestHallAreaCasesFixture(t *testing.T) {
 	}
 }
 
+// Die Fläche wird je Grundriss einmal gerechnet; ein geänderter zählt sofort.
+func TestHallAreaCache(t *testing.T) {
+	var c areaCache
+	a, b := []byte(`{"Wm":10,"Hm":5}`), []byte(`{"Wm":10,"Hm":6}`)
+	first := c.of(map[int64][]byte{1: a, 2: b, 3: []byte(`{}`)})
+	if *first[1] != 50 || *first[2] != 60 || first[3] != nil {
+		t.Fatalf("areas %v", first)
+	}
+	again := c.of(map[int64][]byte{1: a, 2: a})
+	if again[1] != first[1] {
+		t.Error("an unchanged layout was worked out again")
+	}
+	if *again[2] != 50 {
+		t.Errorf("changed layout: %v, want 50", *again[2])
+	}
+	if len(c.last) != 2 {
+		t.Errorf("%d halls kept, want 2", len(c.last))
+	}
+}
+
 // Kein gespeicherter Grundriss hält die Übersicht auf: Streifen, die sich alle kreuzen,
 // zerfallen aneinander in immer mehr Teile.
 func TestHallNetAreaStaysQuick(t *testing.T) {
@@ -169,6 +189,24 @@ func TestHallNetAreaStaysQuick(t *testing.T) {
 	// Past the limit, and past what a float64 holds: no figure rather than a wrong one.
 	if net := hallNetArea(grid(101)); net != nil {
 		t.Errorf("202 blocks: %v, want none", *net)
+	}
+	// A long outline: every piece is cut out of all of it.
+	outline := make([][2]float64, 20000)
+	for i := range outline {
+		a := 2 * math.Pi * float64(i) / float64(len(outline))
+		outline[i] = [2]float64{30 + 30*math.Cos(a), 30 + 30*math.Sin(a)}
+	}
+	var g map[string]any
+	if err := json.Unmarshal(grid(100), &g); err != nil {
+		t.Fatal(err)
+	}
+	g["floor"] = outline
+	long, err := json.Marshal(g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if net := hallNetArea(long); net != nil {
+		t.Errorf("long outline: %v, want none", *net)
 	}
 	for _, g := range []string{`{"Wm":1e200,"Hm":1e200}`, `{"floor":[[0,0],[1e307,0],[1e307,1],[0,1]]}`} {
 		if net := hallNetArea([]byte(g)); net != nil {

@@ -957,7 +957,8 @@ export function rearrange(PG, m, walls) {
 
 // The part of a polygon on one side of a line (f >= 0). Its area stays right for a
 // bent outline too: pieces that fall apart are joined by a side of no area.
-function halfPlane(poly, f) {
+function halfPlane(poly, f, work = null) {
+    if (work) work.n += poly.length;
     const out = [];
     for (let j = 0; j < poly.length; j++) {
         const p = poly[j], q = poly[(j + 1) % poly.length], fp = f(p), fq = f(q);
@@ -971,32 +972,47 @@ const inward = (poly) => poly.map((a, i) => { const b = poly[(i + 1) % poly.leng
 // The floor area the blocks cover: only what lies on the floor, and an area under two
 // blocks once. The server works out the same figure for the dashboard (hallNetArea in
 // internal/handlers/hall_area.go); tests/fixtures/hall-area-cases.json holds both to it.
-// null past BLOCK_LIMIT blocks (the server alike): every pair is compared, and no stored
-// layout may stall the plan; a sum that counts overlaps twice would be a wrong figure.
-const BLOCK_LIMIT = 200;
+// null past BLOCK_LIMIT blocks or WORK_LIMIT pieces and corners looked at (the server alike): every pair
+// is compared, blocks lying on each other fall into many pieces, and each piece is cut out of
+// the whole outline. No stored layout may stall the plan; a rougher sum would be a wrong figure.
+const BLOCK_LIMIT = 200, WORK_LIMIT = 2000000;
+function boxed(q) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const [x, y] of q) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+    return { q, x0, y0, x1, y1 };
+}
+const apart = (a, b) => a.x0 >= b.x1 || a.x1 <= b.x0 || a.y0 >= b.y1 || a.y1 <= b.y0;
 export function coveredArea(floor, blocks) {
     if (blocks.length > BLOCK_LIMIT) return null;
-    const quads = blocks.map((b) => { const q = quad(b), xs = q.map((p) => p[0]), ys = q.map((p) => p[1]); return { q, x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) }; });
+    const quads = blocks.map((b) => boxed(quad(b)));
+    const work = { n: 0 };
     let sum = 0;
-    quads.forEach((z, i) => {
-        let parts = [z.q];
+    for (const [i, z] of quads.entries()) {
+        let parts = [z];
         for (let n = 0; n < i && parts.length; n++) {
             const o = quads[n];
-            if (o.x0 >= z.x1 || o.x1 <= z.x0 || o.y0 >= z.y1 || o.y1 <= z.y0) continue;
+            if (apart(o, z)) continue;
             const next = [];
-            for (let part of parts) {
+            for (const piece of parts) {
+                work.n++;
+                if (apart(o, piece)) { next.push(piece); continue; }
+                let part = piece.q;
                 // What lies outside `o`, side by side: past its first side, then past the second of the rest …
                 for (const f of inward(o.q)) {
-                    const past = halfPlane(part, (p) => -f(p));
-                    if (past.length >= 3 && polyArea(past) > 1e-9) next.push(past);
-                    part = halfPlane(part, f);
+                    const past = halfPlane(part, (p) => -f(p), work);
+                    if (past.length >= 3 && polyArea(past) > 1e-9) next.push(boxed(past));
+                    part = halfPlane(part, f, work);
                     if (part.length < 3) break;
                 }
+                if (work.n > WORK_LIMIT) return null;
             }
             parts = next;
         }
-        for (const part of parts) sum += polyArea(inward(part).reduce((f, side) => halfPlane(f, side), floor));
-    });
+        for (const { q: part } of parts) {
+            sum += polyArea(inward(part).reduce((f, side) => halfPlane(f, side, work), floor));
+            if (work.n > WORK_LIMIT) return null;
+        }
+    }
     return sum;
 }
 

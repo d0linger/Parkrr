@@ -605,6 +605,14 @@ test('several at once on a phone: "Mehrere wählen" makes a tap add', async ({ p
   await expect(page.locator('.hv-list .hv-row.on')).toHaveCount(0);
 });
 
+test('numbers: a layout no usable area can be given for shows none, neither free nor excluded', async ({ page }) => {
+  const w = world();
+  w.hall.geometry.excl = Array.from({ length: 201 }, (_, i) => ({ kind: 'maint', x: 12 + (i % 10) * 0.5, y: 1, w: 0.4, h: 0.4, zid: 'z' + i }));
+  await open(page, w);
+  await expect(page.locator('.hv-stat', { hasText: 'frei' })).toHaveText('– frei');
+  await expect(page.locator('.hv-stat', { hasText: 'ausgenommen' })).toHaveText('– ausgenommen');
+});
+
 test('several at once: a reader selects one, never a group', async ({ page }) => {
   await open(page, world(), { role: 'reader' });
   await page.locator('.hv-list .hv-row').nth(0).click(); await page.locator('.hv-list .hv-row').nth(1).click({ modifiers: ['Shift'] });

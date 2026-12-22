@@ -1351,7 +1351,7 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rows.Close()
-	net := map[int64]*float64{}
+	layouts := map[int64][]byte{}
 	for rows.Next() {
 		var ho hallOccupancy
 		var layout, geo []byte
@@ -1359,7 +1359,7 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "query failed")
 			return
 		}
-		net[ho.HallID] = hallNetArea(layout)
+		layouts[ho.HallID] = layout
 		ho.Geometry = json.RawMessage(geo)
 		ho.Spots = []occSpot{}
 		resp.Halls = append(resp.Halls, ho)
@@ -1383,6 +1383,9 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "query failed", err)
 		return
 	}
+	// Everything is read: the areas are worked out without holding the connection.
+	_ = tx.Rollback(ctx)
+	net := hallAreas.of(layouts)
 	for i := range resp.Halls {
 		ho := &resp.Halls[i]
 		m2 := math.Round(used[ho.HallID]*100) / 100

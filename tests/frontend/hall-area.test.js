@@ -32,5 +32,8 @@ test('usable area: no stored layout stalls it', async () => {
   const [none, quick] = area(grid(1000));
   assert.equal(none, null);
   assert.ok(quick < 1000);
+  // Ein sehr langer Umriss: jedes Stück wird aus ihm ganz ausgeschnitten.
+  const floor = Array.from({ length: 20000 }, (_, i) => { const a = 2 * Math.PI * i / 20000; return [30 + 30 * Math.cos(a), 30 + 30 * Math.sin(a)]; });
+  assert.equal(occupancy({ ...parseLayout({ floor, excl: grid(100) }), spots: [] }).net, null);
   assert.equal(occupancy({ ...parseLayout({ Wm: 1e200, Hm: 1e200 }), spots: [] }).net, null);
 });

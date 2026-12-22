@@ -617,6 +617,8 @@ zurückwechselt:
 - **Weg zur Fahrstraße:** Vorschläge nennen nur Stellen, von denen ein Weg zur
   Fahrstraße oder zum Tor führt und die niemanden zuparken. Von Hand geht jede freie
   Stelle; fehlt der Weg oder wird jemand zugeparkt, steht das als Warnung dabei.
+  Ausnahme: „Bisheriger Platz“ und „Vorjahresplatz“ werden auch ohne Weg
+  vorgeschlagen, dann mit dieser Warnung.
 - **Alle automatisch einstellen** (Reiter „Nicht platziert“, ab zwei Gefährten):
   füllt zuerst freie nummerierte Plätze, ordnet den Rest so an, dass jedes Gefährt
   einen Weg zur Fahrstraße behält. Bereits platzierte bleiben stehen. Mit „Rückgängig“.
@@ -634,8 +636,16 @@ zurückwechselt:
   erhalten.
 - **Scannen:** liest Etiketten und Platzschilder in Chrome und Edge. Wo der Browser
   das nicht kann (iPhone), öffnet die Kamera-App dieselben Codes.
+- **Neu anordnen:** ordnet die Gefährte im Plan platzsparend neu. Stehen bleiben, was
+  richtig auf einem nummerierten Platz steht, Gefährte mit Strombedarf im Strombereich
+  und wer kurz weg ist. Die Rückfrage nennt vorher, wie viele umziehen und wer keinen
+  Platz findet. „Anordnung rückgängig“ stellt alles mit einem Tipp zurück, auch
+  herausgenommene Gefährte. Der Knopf bleibt, bis die Seite neu geladen wird; hat
+  inzwischen jemand ein betroffenes Gefährt umgestellt, ändert er nichts und sagt das.
+- **Exportieren:** Hallenplan als PNG, PDF, SVG oder DXF.
+- **Icons:** eigene Draufsicht-Bilder für Gefährte (nur Administrator und Bearbeiter).
+- **Bauplan** (Grundriss-Editor, Taste U): Bild oder DXF hinter den Grundriss legen,
+  verschieben, auf Maß ziehen, Deckkraft wählen. Nur im Editor zu sehen.
 
-Nicht in der neuen Ansicht, weiterhin im bisherigen Planer: Bauplan hinterlegen (Bild,
-DXF), automatisch anordnen, Vorlagen, Export als SVG oder DXF. Nach einer Änderung im
-neuen Editor die Halle einmal als Bearbeiter im bisherigen Planer öffnen, damit die
-Flächenauslastung der Startseite neu gerechnet wird.
+Nur im bisherigen Planer: Vorlagen für Wände. „Halle duplizieren“ in der Garage
+übernimmt einen ganzen Grundriss.

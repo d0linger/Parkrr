@@ -63,10 +63,10 @@ export function planSVG(m, date = '') {
     }
     for (const v of m.spots) { const c = centre(v); s += text(X(c.x), n1((c.y + oy) * S + 4), short(v.label, across(v) * S, 6.2), 'text-anchor="middle" font-size="11" font-weight="600" fill="#173a5a"'); }
     // Title block: hall, date, usable area and a scale bar of one metre.
-    const bx = W - 14 - S, ty = planH;
+    const bx = W - 14 - S, ty = planH, net = occupancy(m).net;
     s += '<rect x="0" y="' + n1(ty) + '" width="' + n1(W) + '" height="' + TITLE + '" fill="#f4f6f8" stroke="#cbd5e1"/>'
         + text('14', n1(ty + 27), short(m.name || 'Hallenplan', W - 110, 8.5), 'font-size="15" font-weight="700" fill="#1f2937"')
-        + text('14', n1(ty + 48), (date ? date + ' · ' : '') + 'Nutzbare Fläche ' + fmtM(occupancy(m).net) + ' m² · ' + m.spots.length + (m.spots.length === 1 ? ' Gefährt' : ' Gefährte'), 'font-size="11" fill="#4b5563"')
+        + text('14', n1(ty + 48), (date ? date + ' · ' : '') + 'Nutzbare Fläche ' + (net == null ? 'nicht berechenbar' : fmtM(net) + ' m²') + ' · ' + m.spots.length + (m.spots.length === 1 ? ' Gefährt' : ' Gefährte'), 'font-size="11" fill="#4b5563"')
         + '<path d="M' + n1(bx) + ' ' + n1(ty + 26) + 'v8m0 -4h' + S + 'm0 -4v8" fill="none" stroke="#1f2937" stroke-width="2"/>'
         + text(n1(bx + S / 2), n1(ty + 48), '1 m', 'text-anchor="middle" font-size="10" fill="#4b5563"');
     return { W, H, svg: '<svg xmlns="http://www.w3.org/2000/svg" width="' + n1(W) + '" height="' + n1(H) + '" viewBox="0 0 ' + n1(W) + ' ' + n1(H) + '" font-family="system-ui, Segoe UI, Roboto, Arial, sans-serif">' + s + '</svg>' };

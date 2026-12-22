@@ -158,6 +158,12 @@ test('previous place: the empty spot of last time, centred and valid, and nothin
   assert.ok(previousPlace({ ...near, spots: [near.spots[0], { ...old, noBuf: true, x: 8.6 }] }, v, 6, 2.2));
 });
 
+test('SVG export: a layout no area can be given for is drawn all the same', async () => {
+  const { parseLayout } = await load('plan-core.js'), { planSVG } = await load('plan-export.js');
+  const m = { ...parseLayout(geometry({ excl: Array.from({ length: 201 }, (_, i) => ({ kind: 'lane', x: i % 20, y: 1, w: 0.5, h: 0.5 })) })), name: 'Viele', spots: [] };
+  assert.match(planSVG(m, { date: '1.1.2027' }).svg, /Nutzbare Fläche nicht berechenbar · 0 Gefährte/);
+});
+
 test('several at once: each is checked where it ends up, the ones moved along included', async () => {
   const { parseHall, checkGroup, boxAround, spotsInFrame } = await load('plan-core.js');
   const at = (id, x, y, rot = 0) => ({ id, vehicle_id: id, vehicle_label: 'G' + id, geometry: { x, y, w: 4, h: 2, rot } });

@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"math"
@@ -9,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -130,10 +132,24 @@ func hallUsedArea(ctx context.Context, q pgx.Tx) (map[int64]float64, error) {
 	return out, rows.Err()
 }
 
-// hallBlock is an area of the layout nothing may stand in, by its corners.
+// hallBlock is an area of the layout nothing may stand in, or a piece of one: its
+// corners and the upright box around them.
 type hallBlock struct {
 	quad           [][2]float64
 	x0, y0, x1, y1 float64
+}
+
+func newHallBlock(quad [][2]float64) hallBlock {
+	b := hallBlock{quad: quad, x0: math.Inf(1), y0: math.Inf(1), x1: math.Inf(-1), y1: math.Inf(-1)}
+	for _, p := range quad {
+		b.x0, b.x1 = math.Min(b.x0, p[0]), math.Max(b.x1, p[0])
+		b.y0, b.y1 = math.Min(b.y0, p[1]), math.Max(b.y1, p[1])
+	}
+	return b
+}
+
+func (b hallBlock) apart(o hallBlock) bool {
+	return b.x0 >= o.x1 || b.x1 <= o.x0 || b.y0 >= o.y1 || b.y1 <= o.y0
 }
 
 // hallMarkings are the kinds of areas a vehicle may stand in (ZONES in plan-core.js);
@@ -145,11 +161,16 @@ var hallMarkings = map[string]bool{"stell": true, "power": true}
 // dashboard; a sum that counts overlaps twice would be a wrong figure.
 const maxAreaBlocks = 200
 
+// maxAreaWork: neither does one whose cutting looks at more than this many
+// pieces and corners (WORK_LIMIT in plan-core.js). Blocks lying on each other fall into
+// many pieces, and each piece is cut out of the whole outline, however long that is.
+const maxAreaWork = 2000000
+
 // hallNetArea is the usable area of a hall from its stored layout: the floor without
 // the areas nothing may stand in, each only as far as it lies on the floor, and what
 // two of them share once. nil for a hall whose layout names neither an outline nor an
-// extent, and where no figure can be given: too many blocks, or sizes past what a
-// float64 holds. Port of occupancy and coveredArea in plan-core.js.
+// extent, and where no figure can be given: too many blocks, too much to
+// cut, or sizes past what a float64 holds. Port of occupancy and coveredArea in plan-core.js.
 func hallNetArea(geometry []byte) *float64 {
 	var g map[string]json.RawMessage
 	if json.Unmarshal(geometry, &g) != nil {
@@ -192,21 +213,54 @@ func hallNetArea(geometry []byte) *float64 {
 			W: math.Max(0.05, jsNum(e["w"], 1)), H: math.Max(0.05, jsNum(e["h"], 1)),
 			Rot: jsNum(e["rot"], 0),
 		}.quad()
-		b := hallBlock{quad: q[:], x0: math.Inf(1), y0: math.Inf(1), x1: math.Inf(-1), y1: math.Inf(-1)}
-		for _, p := range q {
-			b.x0, b.x1 = math.Min(b.x0, p[0]), math.Max(b.x1, p[0])
-			b.y0, b.y1 = math.Min(b.y0, p[1]), math.Max(b.y1, p[1])
-		}
-		blocks = append(blocks, b)
+		blocks = append(blocks, newHallBlock(q[:]))
 	}
 	if len(blocks) > maxAreaBlocks {
 		return nil
 	}
-	net := math.Max(0, ringArea(floor)-coveredArea(floor, blocks))
+	covered, ok := coveredArea(floor, blocks)
+	if !ok {
+		return nil
+	}
+	net := math.Max(0, ringArea(floor)-covered)
 	if !finite(net) || !finite(round2(net)) {
 		return nil
 	}
 	return &net
+}
+
+// hallAreas keeps the last area of each hall with the hash of the layout it was worked
+// out from: the dashboard asks with every load, the layout hardly ever changes.
+var hallAreas areaCache
+
+type areaCache struct {
+	mu   sync.Mutex
+	last map[int64]cachedArea
+}
+
+type cachedArea struct {
+	layout [sha256.Size]byte
+	net    *float64
+}
+
+// of returns the usable area per hall. layouts names every hall there is; what is kept
+// for any other goes.
+func (c *areaCache) of(layouts map[int64][]byte) map[int64]*float64 {
+	c.mu.Lock()
+	last := c.last
+	c.mu.Unlock()
+	next, out := make(map[int64]cachedArea, len(layouts)), make(map[int64]*float64, len(layouts))
+	for id, layout := range layouts {
+		a, sum := last[id], sha256.Sum256(layout)
+		if a.layout != sum {
+			a = cachedArea{layout: sum, net: hallNetArea(layout)}
+		}
+		next[id], out[id] = a, a.net
+	}
+	c.mu.Lock()
+	c.last = next // replaced, never written to: a reader may still hold the old one
+	c.mu.Unlock()
+	return out
 }
 
 // finite: JSON has no infinity and no NaN; one such figure fails a whole answer.
@@ -222,8 +276,9 @@ func ringArea(pts [][2]float64) float64 {
 }
 
 // halfPlane keeps the part of a polygon where side >= 0, side being the line through
-// a and b (sign -1: its other side).
-func halfPlane(poly [][2]float64, a, b [2]float64, sign float64) [][2]float64 {
+// a and b (sign -1: its other side). work counts the corners looked at.
+func halfPlane(poly [][2]float64, a, b [2]float64, sign float64, work *int) [][2]float64 {
+	*work += len(poly)
 	f := func(p [2]float64) float64 {
 		return sign * ((b[0]-a[0])*(p[1]-a[1]) - (b[1]-a[1])*(p[0]-a[0]))
 	}
@@ -242,39 +297,52 @@ func halfPlane(poly [][2]float64, a, b [2]float64, sign float64) [][2]float64 {
 	return out
 }
 
-func coveredArea(floor [][2]float64, blocks []hallBlock) float64 {
-	sum := 0.0
+// coveredArea is the floor area the blocks cover; false past maxAreaWork.
+func coveredArea(floor [][2]float64, blocks []hallBlock) (float64, bool) {
+	sum, work := 0.0, 0
 	for i, z := range blocks {
-		parts := [][][2]float64{z.quad}
+		parts := []hallBlock{z}
 		for n := 0; n < i && len(parts) > 0; n++ {
 			o := blocks[n]
-			if o.x0 >= z.x1 || o.x1 <= z.x0 || o.y0 >= z.y1 || o.y1 <= z.y0 {
+			if o.apart(z) {
 				continue
 			}
-			var next [][][2]float64
-			for _, part := range parts {
+			var next []hallBlock
+			for _, piece := range parts {
+				work++
+				if o.apart(piece) {
+					next = append(next, piece)
+					continue
+				}
+				part := piece.quad
 				// What lies outside o, side by side.
 				for s := range o.quad {
 					a, b := o.quad[s], o.quad[(s+1)%len(o.quad)]
-					if past := halfPlane(part, a, b, -1); len(past) >= 3 && ringArea(past) > 1e-9 {
-						next = append(next, past)
+					if past := halfPlane(part, a, b, -1, &work); len(past) >= 3 && ringArea(past) > 1e-9 {
+						next = append(next, newHallBlock(past))
 					}
-					if part = halfPlane(part, a, b, 1); len(part) < 3 {
+					if part = halfPlane(part, a, b, 1, &work); len(part) < 3 {
 						break
 					}
+				}
+				if work > maxAreaWork {
+					return 0, false
 				}
 			}
 			parts = next
 		}
-		for _, part := range parts {
-			on := floor
+		for _, piece := range parts {
+			on, part := floor, piece.quad
 			for s := range part {
-				on = halfPlane(on, part[s], part[(s+1)%len(part)], 1)
+				on = halfPlane(on, part[s], part[(s+1)%len(part)], 1, &work)
 			}
 			sum += ringArea(on)
+			if work > maxAreaWork {
+				return 0, false
+			}
 		}
 	}
-	return sum
+	return sum, true
 }
 
 // minParkArea: darunter gilt eine Halle als ohne nutzbare Fläche.

@@ -14,7 +14,8 @@ import { openExport } from './plan-export.js';
 // Sets window.PG: packing, way-out check and scored suggestions.
 import './geometry.js';
 
-// What survives a rebuild of the route (the app re-renders after its own dialogs).
+// What survives a rebuild of the route (the app re-renders after its own dialogs), per
+// user and hall: signing out keeps the page, and the next user starts with nothing of it.
 const memo = new Map();
 // How vehicles are drawn on the plan, kept per browser. The previous planner's key is read on.
 const SHOW = { symbol: 'Symbol', foto: 'Foto', rect: 'Rechteck' };
@@ -39,7 +40,7 @@ export function mountHallView(page, ctx) {
     const { app, hallId } = ctx;
     const { el, api, toast } = app;
     const canAct = app.canHall(), canEdit = app.canManage();
-    const mem = memo.get(hallId) || {};
+    const memKey = app.userId + ':' + hallId, mem = memo.get(memKey) || {};
     let m = null, unplaced = [], halls = ctx.halls || [];
     let sel = mem.sel || null, mode = null, q = '', tab = mem.tab || 'plan', overlay = mem.overlay || 'belegung';
     let conflicts = new Map(), placeHi = null, stale = null, alive = true, firstFit = true, wallsC = null, busyAll = false;
@@ -246,7 +247,7 @@ export function mountHallView(page, ctx) {
         stats.replaceChildren(
             stat('frei', occ.net == null ? '–' : Math.round(Math.max(0, occ.net - occ.used)) + ' m²'),
             stat('belegt' + (occ.pct != null ? ' · ' + occ.pct + ' %' : ''), Math.round(occ.used) + ' m²'),
-            stat('ausgenommen', Math.round(occ.floorArea - occ.net) + ' m²'),
+            stat('ausgenommen', occ.net == null ? '–' : Math.round(occ.floorArea - occ.net) + ' m²'),
             stat('Halle', fmtM(Math.max(...fx) - Math.min(...fx)) + ' × ' + fmtM(Math.max(...fy) - Math.min(...fy)) + ' m'),
             stat('Torhöhe', fmtM(m.tor) + ' m'));
         hallPick.hidden = halls.length < 2;
@@ -869,7 +870,7 @@ export function mountHallView(page, ctx) {
         arrangements.splice(0, i + 1, ...older);
     }
     // Left while the request was under way: the view open by now is told.
-    const tellNext = () => { const cur = memo.get(hallId); if (cur && cur !== mem && cur.told) cur.told(); };
+    const tellNext = () => { const cur = memo.get(memKey); if (cur && cur !== mem && cur.told) cur.told(); };
     mem.told = () => { if (alive) refresh({ quiet: true }); };
     // What became of a request: { done, versions }, or null without an answer to that either.
     const askBatch = async (op) => { try { return await api.get('/halls/' + hallId + '/spots/batches/' + op); } catch (err) { return null; } };
@@ -879,16 +880,20 @@ export function mountHallView(page, ctx) {
         const open = arrangements.filter((r) => r.state === 'lost' || r.undoLost);
         if (settling || !open.length) return;
         settling = true;
+        let done = false;
         try {
             for (const r of open) {
                 const res = await askBatch(r.undoLost ? r.undoOp : r.op);
-                if (!res) return;
+                if (!res) break;
+                done = done || res.done;
                 if (r.undoLost) { r.undoLost = false; if (res.done) undone(r, res.versions || {}); }
                 else if (res.done) settleArranged(r, res.versions || {});
                 // Not carried out so far. It may still arrive, so it is asked for again.
                 else r.absent = true;
             }
         } finally { settling = false; if (alive) paintList(); }
+        // The plan on screen may have been read before that request was carried out.
+        if (done && alive) refresh({ quiet: true });
     }
     const MAX_BATCH = 500; // the server takes no more entries in one request
     // One request that changes many spots, then the truth from the server. Without an answer
@@ -903,7 +908,7 @@ export function mountHallView(page, ctx) {
         const fresh = await refresh({ quiet: true });
         if (alive) {
             const why = !lost ? (conflictText(err) || (err.status === 409 ? 'Der Plan wurde inzwischen geändert' : err.message) || 'Das hat nicht geklappt') + '. Es wurde nichts geändert'
-                : was ? 'Keine Antwort vom Server. Die Änderung ist nicht gespeichert' : 'Keine Antwort vom Server. Ob die Änderung gespeichert ist, zeigt der Plan';
+                : was ? 'Keine Antwort vom Server. Die Änderung ist noch nicht gespeichert, kann aber noch ankommen' : 'Keine Antwort vom Server. Ob die Änderung gespeichert ist, zeigt der Plan';
             toast(why + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
         }
         return lost ? { lost: true } : { refused: err.status === 409 ? (err.data && err.data.code) || 'conflict' : 'error' };
@@ -1091,7 +1096,7 @@ export function mountHallView(page, ctx) {
             save: async (d) => { target = Number(d.hall); },
         });
         if (!target) return;
-        incoming = { spotId: s.id, from: m.name, target, s: { ...s } };
+        incoming = { by: app.userId, spotId: s.id, from: m.name, target, s: { ...s } };
         app.navigate('hall/' + target + '?ansicht=neu');
     }
     async function hallSettings() {
@@ -1214,14 +1219,14 @@ export function mountHallView(page, ctx) {
     window.addEventListener('online', onOnline);
     // A question of "Alle platzieren" still open is closed with the view, which answers it with no.
     const closeAsk = () => { const c = asking && document.getElementById('confirm'); if (c && c.open) c.close(); };
-    app.setCleanup(() => { alive = false; closeAsk(); if (stopScan) stopScan(); ro.disconnect(); document.removeEventListener('keydown', onKey); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('online', onOnline); memo.set(hallId, { ...mem, sel, tab, overlay, pane: root.dataset.pane }); });
-    memo.set(hallId, mem);
+    app.setCleanup(() => { alive = false; closeAsk(); if (stopScan) stopScan(); ro.disconnect(); document.removeEventListener('keydown', onKey); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('online', onOnline); memo.set(memKey, { ...mem, sel, tab, overlay, pane: root.dataset.pane }); });
+    memo.set(memKey, mem);
 
     // ---------- start ----------
     apply(ctx.data, ctx.unplaced);
     settleLost();
     const start = ctx.start || {};
-    if (incoming && incoming.target === hallId && canAct) {
+    if (incoming && incoming.by === app.userId && incoming.target === hallId && canAct) {
         const s = incoming.s;
         enter({ type: 'incoming', title: s.label + ' hierher umsetzen', spot: s, spotId: incoming.spotId, from: incoming.from, cand: { x: 1, y: 1, w: s.w, h: s.h, rot: 0, noBuf: s.noBuf }, keep: false, selfId: null, needsPower: s.needsPower, okLabel: 'Hier abstellen' });
     } else {
