@@ -21,6 +21,11 @@ import (
 // left reversed — the guard sees the existing row and skips it.
 func (h *Handler) BackfillPeriodPayments(ctx context.Context) error {
 	now := h.now()
+	// Prepaid periods first: they carry their real payment date, which the generic
+	// booking below does not know.
+	if _, _, err := h.BookPrepaidPeriods(ctx); err != nil {
+		return err
+	}
 	agByPerson, err := h.loadAllAgreements(ctx, 0)
 	if err != nil {
 		return err

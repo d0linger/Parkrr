@@ -11,6 +11,19 @@ der Implementierung („neue Spalte in export.go").
 
 ## [Unreleased]
 
+### Geld richtig gebucht · 22. Dezember 2026
+
+- Kontobuchungen mit langem Verwendungszweck lassen sich zuordnen, eine Kaution
+  auch mit ausführlicher Begründung einbehalten.
+- Deckt eine Pauschale alle Gefährte, bleibt das so, wenn im selben Dialog ein
+  neues Gefährt dazukommt. Bisher galt sie danach nur noch für das neue.
+- Eine Pauschale lässt sich nicht mehr über Monate legen, die für ein Gefährt
+  schon fakturiert sind. Die Meldung nennt die Rechnung und den frühesten Beginn.
+- Wird eine laufende Periode im Voraus ganz bezahlt, bucht Parkrr die Zahlung,
+  sobald die Periode vorbei ist – mit dem Datum, an dem sie als bezahlt markiert
+  wurde. Bisher fehlte sie in Zahlungen und Steuerjahr. Das gilt auch rückwirkend;
+  Zahlungen in einem gesperrten Steuerjahr bleiben unangetastet.
+
 ### Hallenansicht statt Planer · 22. Dezember 2026
 
 - Die Hallenansicht ersetzt den bisherigen Planer; der Wechsel „Bisherige Ansicht“

@@ -219,7 +219,7 @@ func (h *Handler) CreateDeposit(w http.ResponseWriter, r *http.Request) {
 		if in.Kind == "einbehalten" {
 			prepared, err := h.prepareInvoicePayment(r, pid, payInvoicesRequest{
 				Amount: in.Amount, PaidOn: booked.Format(dateLayout), Method: "sonstiges",
-				Note: "Kaution einbehalten: " + in.Note, Auto: true,
+				Note: truncBytes("Kaution einbehalten: "+in.Note, maxNoteLen), Auto: true,
 			}, "deposit-"+strconv.FormatInt(depID, 10))
 			if err != nil {
 				return err

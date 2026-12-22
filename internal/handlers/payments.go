@@ -775,7 +775,7 @@ func (h *Handler) validatePayment(req *paymentRequest) (time.Time, string) {
 	if req.Amount > maxMoneyAmount {
 		return time.Time{}, "amount exceeds the allowed maximum"
 	}
-	if !validNameLength(req.Note) {
+	if !validNoteLength(req.Note) {
 		return time.Time{}, "note is too long"
 	}
 	paidOn := h.now()

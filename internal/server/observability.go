@@ -226,6 +226,42 @@ func startFlatRateArchival(h *handlers.Handler, stop <-chan struct{}) {
 	}
 }
 
+// startPrepaidBooking books the payment for periods that were paid in advance, once
+// they are complete: at startup, then hourly. A period in a closed tax year stays
+// unbooked; that is reported when the number changes, not every hour.
+func startPrepaidBooking(h *handlers.Handler, stop <-chan struct{}) {
+	parent, cancelWorker := worker.UntilStop(stop)
+	defer cancelWorker()
+	ticker := time.NewTicker(1 * time.Hour)
+	defer ticker.Stop()
+	reported := 0
+	sweep := func() {
+		ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
+		defer cancel()
+		booked, skipped, err := h.BookPrepaidPeriods(ctx)
+		if booked > 0 {
+			slog.Info("booked prepaid periods", "count", booked)
+		}
+		if err != nil {
+			slog.Warn("prepaid period booking failed", "err", err)
+			return
+		}
+		if skipped != reported {
+			slog.Warn("prepaid periods not booked: closed tax year", "count", skipped)
+			reported = skipped
+		}
+	}
+	sweep() // once at startup
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			sweep()
+		}
+	}
+}
+
 // startOccupancySnapshot records today's occupancy KPIs into occupancy_snapshots
 // on a background loop — once at startup, then hourly (the upsert is idempotent
 // per day). Writing the snapshot here rather than from the dashboard GET keeps that

@@ -109,3 +109,25 @@ test('R03 recurring master conflict restores the paid state without changing its
   expect(payloads).toEqual([{ paid: false }]);
   expect(writes(requests)).toEqual([{ path: '/recurring/8/paid', method: 'POST' }]);
 });
+
+test('adding a new vehicle keeps a Pauschale that covers all vehicles', async ({ page }) => {
+  const puts = [];
+  const agreement = { id: 7, person_id: 1, amount: 100, period: 'monthly', start_date: '2026-08-01', end_date: null, paid: false, note: '', vehicle_ids: [], paid_periods: [] };
+  await mockUI(page, { role: 'admin', overrides: {
+    ...overrides,
+    '/persons/1/stats': { ...overrides['/persons/1/stats'], agreements: [agreement], recurring_charges: [] },
+    '/agreements/7': route => { puts.push(route.request().postDataJSON()); return route.fulfill({ json: [agreement] }); },
+  } });
+  await page.goto(origin + '/#/persons/1');
+  await page.getByRole('button', { name: /^Pauschale ab .* bearbeiten$/ }).click();
+  const dialog = page.locator('#modal');
+  const note = dialog.getByText('Die Pauschale deckt alle Gefährte der Person, auch neu angelegte.');
+  await expect(note).toBeVisible();
+  await dialog.getByRole('button', { name: '+ Neues Gefährt' }).click();
+  await expect(note).toBeVisible();
+  await dialog.getByRole('button', { name: 'Speichern', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  expect(puts).toHaveLength(1);
+  expect(puts[0].vehicle_ids).toEqual([]);
+  expect(puts[0].new_vehicles).toHaveLength(1);
+});

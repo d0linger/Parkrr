@@ -588,7 +588,7 @@ func (h *Handler) CreateAgreement(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
-	h.persistAgreement(w, r, 0, pid, maxAgreementVehicles)
+	h.persistAgreement(w, r, 0, pid, maxAgreementVehicles, false)
 }
 
 // UpdateAgreement edits an existing agreement.
@@ -610,15 +610,16 @@ func (h *Handler) UpdateAgreement(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
 	}
-	h.persistAgreement(w, r, id, pid, max(maxAgreementVehicles, bound))
+	h.persistAgreement(w, r, id, pid, max(maxAgreementVehicles, bound), bound == 0)
 }
 
 // persistAgreement runs the shared create/update pipeline: parse, validate,
 // save in one transaction, then audit and an immediate archive sweep. id==0
 // inserts (verb/audit wording and the failure message are derived from that);
 // everything else is identical between the two entry points. maxVehicles caps the
-// resulting vehicle count (see maxAgreementVehicles).
-func (h *Handler) persistAgreement(w http.ResponseWriter, r *http.Request, id, pid int64, maxVehicles int) {
+// resulting vehicle count (see maxAgreementVehicles). personWide says the stored
+// agreement covers all vehicles; saveAgreement decides that again under its lock.
+func (h *Handler) persistAgreement(w http.ResponseWriter, r *http.Request, id, pid int64, maxVehicles int, personWide bool) {
 	create := id == 0
 	var req agreementRequest
 	if err := decodeJSON(r, &req); err != nil {
@@ -630,7 +631,7 @@ func (h *Handler) persistAgreement(w http.ResponseWriter, r *http.Request, id, p
 		writeError(w, http.StatusBadRequest, msg)
 		return
 	}
-	if m, code := h.validateAgreement(r.Context(), pid, id, cand, len(req.NewVehicles) > 0); m != "" {
+	if m, code := h.validateAgreement(r.Context(), pid, id, cand, len(req.NewVehicles) > 0 && !personWide); m != "" {
 		writeError(w, code, m)
 		return
 	}
@@ -676,10 +677,29 @@ func (h *Handler) saveAgreement(r *http.Request, id, personID int64, a models.Fl
 		`SELECT pg_advisory_xact_lock(hashtextextended('parkrr.agreement-person:' || ($1::bigint)::text, 0))`, personID); err != nil {
 		return err
 	}
-	if msg, status, err := validateAgreementTx(ctx, tx, personID, id, a, len(news) > 0); err != nil {
+	// A Pauschale without bound vehicles covers all of them, the new ones included.
+	// Binding only the new ones would drop every other vehicle out of it, so it stays
+	// person-wide — and is then checked for overlaps as such.
+	staysPersonWide := false
+	if !isCreate && len(a.VehicleIDs) == 0 && len(news) > 0 {
+		bound, err := currentAgreementVehicles(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		staysPersonWide = len(bound) == 0
+	}
+	if msg, status, err := validateAgreementTx(ctx, tx, personID, id, a, len(news) > 0 && !staysPersonWide); err != nil {
 		return err
 	} else if msg != "" {
 		return &agreementValidationError{message: msg, status: status}
+	}
+	// New vehicles have no invoices yet, so only existing coverage matters here.
+	if len(a.VehicleIDs) > 0 || len(news) == 0 || staysPersonWide {
+		if msg, err := agreementOverInvoicedRentTx(ctx, tx, personID, id, a); err != nil {
+			return err
+		} else if msg != "" {
+			return &agreementValidationError{message: msg, status: http.StatusConflict}
+		}
 	}
 
 	// Create inline devices in this same transaction and cover them, so a later
@@ -688,8 +708,10 @@ func (h *Handler) saveAgreement(r *http.Request, id, personID int64, a models.Fl
 	if err != nil {
 		return err
 	}
-	for _, c := range created {
-		a.VehicleIDs = append(a.VehicleIDs, c.id)
+	if !staysPersonWide {
+		for _, c := range created {
+			a.VehicleIDs = append(a.VehicleIDs, c.id)
+		}
 	}
 	edited := make([]int64, 0, len(edits))
 	for _, ev := range edits {

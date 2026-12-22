@@ -56,6 +56,9 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	// Archive vehicles of finished-and-settled Pauschalen in the background.
 	startWorker(func() { startFlatRateArchival(h, stop) })
 
+	// Book prepaid Pauschale/Nebenkosten periods once they are complete.
+	startWorker(func() { startPrepaidBooking(h, stop) })
+
 	// Record daily occupancy snapshots off the dashboard GET (finding L-02).
 	startWorker(func() { startOccupancySnapshot(h, stop) })
 

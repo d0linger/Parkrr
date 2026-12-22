@@ -1,6 +1,9 @@
 package handlers
 
-import netmail "net/mail"
+import (
+	netmail "net/mail"
+	"unicode/utf8"
+)
 
 // Input length policy — the single source of truth for how much user-supplied
 // text each endpoint accepts. Caps are enforced up front to protect against
@@ -114,6 +117,18 @@ func validEmail(s string) bool {
 // validNoteLength reports whether s is within the note length cap.
 func validNoteLength(s string) bool {
 	return len(s) <= maxNoteLen
+}
+
+// truncBytes shortens s to at most n bytes without splitting a character. The
+// length caps count bytes, so text with an added prefix is cut by bytes, too.
+func truncBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // validPhoneLength reports whether s is within the phone length cap.
