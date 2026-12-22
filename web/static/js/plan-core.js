@@ -1142,8 +1142,16 @@ export function bindPointer(svg, cam, hooks = {}) {
     const local = (e) => { const r = svg.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
     const world = (e) => { const p = local(e); return cam.toWorld(p.x, p.y); };
     // What was pressed, as it is drawn now. The plan may have been drawn anew since: a field that
-    // loses the focus by this press reports its change then, or the plan was loaded again.
-    const aim = (e) => (svg.contains(e.target) ? e.target : document.elementFromPoint(e.clientX, e.clientY) || svg);
+    // loses the focus by this press reports its change then, or the plan was loaded again. It is
+    // the one with the same names (data-…), wherever it is by now: what lies at the point of the
+    // press may be something else. What had no name, or is gone, is the plan itself.
+    const named = (n) => JSON.stringify({ ...n.dataset });
+    const aim = (e) => {
+        let n = e.target;
+        if (svg.contains(n)) return n;
+        while (n && !Object.keys(n.dataset || {}).length) n = n.parentNode;
+        return (n && [...svg.querySelectorAll(n.tagName)].find((o) => named(o) === named(n))) || svg;
+    };
     const pinchNow = () => { const [a, b] = [...pts.values()]; return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }; };
     const down = (e) => {
         if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;

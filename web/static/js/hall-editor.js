@@ -686,10 +686,11 @@ export function mountHallEditor(page, ctx) {
     const drawLater = () => setTimeout(() => { if (alive && due) paintInsp(); });
     const onPress = (e) => {
         pressed = insp.contains(e.target) ? { id: e.pointerId, box: e.target.closest('select') } : null;
-        if (!svg.contains(e.target)) { inField(() => pointer.cancelDrag()); return; }
+        if (!svg.contains(e.target)) inField(() => pointer.cancelDrag());
         // A finger does not take the focus from a field, so what was typed there would be lost
         // with the panel. It counts from now on, before anything on the plan is picked up.
-        if (insp.contains(document.activeElement)) document.activeElement.blur();
+        else if (insp.contains(document.activeElement)) document.activeElement.blur();
+        if (due && !pressed) drawLater(); // it was waiting for another finger
     };
     const onRelease = (e) => {
         if (!pressed || pressed.id !== e.pointerId) return;

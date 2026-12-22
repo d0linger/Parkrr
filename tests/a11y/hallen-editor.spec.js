@@ -1581,6 +1581,50 @@ test.describe('a drag held while something else happens', () => {
     await expect.poll(areas).toEqual([[1, 4, 5], [10, 8, 4]]);
   });
 
+  // Die eingetippte Zahl verschiebt, woran gerade gezogen wird: gemeint bleibt, was gedrückt wurde.
+  test('a number typed, then straight on to a handle: the handle stays the one that was pressed', async ({ page }) => {
+    const w = world(), field = (name) => page.locator('.he-insp .he-field', { hasText: name }).locator('input');
+    const type = async (name, v) => { await field(name).click(); await page.keyboard.press('Control+a'); await page.keyboard.type(v); };
+    const area = () => { const e = w.drafts.length && w.drafts.at(-1).geometry.excl[0]; return e && [e.x, e.y, e.w, e.h]; };
+    await open(page, w); await ready(page);
+    await page.locator('[data-zone="za1"]').first().click();
+    await type('Breite', '5');
+    await drag(page, [4, 11.5], [7, 11]);
+    await expect.poll(area).toEqual([1, 8, 6, 3]);
+    await type('Breite', '2');
+    await drag(page, [7, 11], [5, 11]);
+    await expect.poll(area).toEqual([1, 8, 4, 3]);
+    // Freier Boden bleibt freier Boden, auch wenn dort jetzt die Fläche liegt.
+    await type('Breite', '9');
+    await click(page, 8, 9.5);
+    await expect(page.locator('.he-insp .he-ihead h3')).toHaveText('Halle');
+    await rectHall(page);
+    await page.keyboard.press('v');
+    const nodes = () => page.locator('.pl-node').evaluateAll((l) => l.map((n) => [Number(n.getAttribute('cx')), Number(n.getAttribute('cy'))]));
+    const start = await nodes(), [x, y] = start[2];
+    await click(page, x, y);
+    await expect(page.locator('.he-insp .he-ihead h3')).toHaveText('Wandpunkt');
+    await type('X', String(x - 2));
+    await page.keyboard.down('Alt'); await drag(page, [x, y], [x - 3, y - 1]); await page.keyboard.up('Alt');
+    const now = await nodes();
+    expect(now[2][0]).toBeCloseTo(x - 3, 1); expect(now[2][1]).toBeCloseTo(y - 1, 1);
+    expect([now[0], now[1], now[3]]).toEqual([start[0], start[1], start[3]]);
+  });
+
+  test('a redraw waiting for one finger comes with the next press on the plan', async ({ page }) => {
+    const w = world(), width = page.locator('.he-insp .he-field', { hasText: 'Breite' }).locator('input');
+    await open(page, w); await ready(page);
+    await page.locator('[data-zone="za1"]').first().click();
+    await hold(page, [4, 11.5], [6, 11.5]);
+    await expect(width).toHaveValue('5');
+    await page.locator('.he-insp button').first().dispatchEvent('pointerdown', { pointerId: 7, pointerType: 'touch' });
+    await page.mouse.up();
+    await expect(width).toHaveValue('5');
+    const p = await at(page, 15, 3); await page.mouse.move(p[0], p[1]); await page.mouse.down();
+    await expect(width).toHaveValue('3');
+    await page.mouse.up();
+  });
+
   // Firefox meldet kein Verlassen, wenn das Feld mit dem Fokus entfernt wird: hier nachgestellt.
   test('a list opened again stays open: no earlier redraw is left waiting', async ({ page }) => {
     await page.addInitScript(() => { for (const t of ['blur', 'focusout']) window.addEventListener(t, (e) => { if (window.noBlur) e.stopImmediatePropagation(); }, true); });
