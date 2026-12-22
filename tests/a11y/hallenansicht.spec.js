@@ -593,6 +593,47 @@ test('several at once: Shift adds, a frame selects, Esc lets go; a group that do
   expect(writesOf(requests)).toEqual([]);
 });
 
+test('several at once on the plan itself: Shift + click and "Mehrere wählen" add by a press on a vehicle', async ({ page }) => {
+  await open(page, world());
+  const press = async (id, modifiers) => { const p = await middle(page, id); if (modifiers) await page.keyboard.down('Shift'); await page.mouse.click(p.x, p.y); if (modifiers) await page.keyboard.up('Shift'); };
+  await press(11); await press(12, true);
+  await expect(page.locator('.hv-detail h3')).toHaveText('2 Gefährte ausgewählt');
+  await press(11, true);
+  await expect(page.locator('.pl-veh.is-sel')).toHaveCount(1);
+  await expect(page.locator('.hv-detail h3')).toHaveText('Demo Knaus');
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Mehrere wählen' }).click();
+  await press(11); await press(12);
+  await expect(page.locator('.hv-detail h3')).toHaveText('2 Gefährte ausgewählt');
+  await press(12);
+  await expect(page.locator('.hv-detail h3')).toHaveText('1 Gefährt ausgewählt');
+});
+
+for (const gone of [false, true]) test('several at once: the plan is loaded again during the move' + (gone ? ', one vehicle is gone' : ''), async ({ page }) => {
+  const w = world(), sent = [];
+  w.overrides['/halls/1/spots/geometry'] = (route) => {
+    const b = route.request().postDataJSON(); sent.push(b);
+    if (gone) return w.json(route, 409, { error: 'spot was changed', code: 'changed' });
+    b.spots.forEach((x) => { w.spots.find((s) => s.id === x.id).geometry = x.geometry; });
+    return w.json(route, 200, { versions: Object.fromEntries(b.spots.map((x) => [x.id, V1])) });
+  };
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-row', { hasText: 'Demo Knaus' }).click({ modifiers: ['Shift'] });
+  await page.locator('.hv-group-move').click();
+  if (gone) w.spots = w.spots.filter((s) => s.id !== 12);
+  const again = page.waitForResponse((r) => r.url().endsWith('/halls/1/plan'));
+  await page.evaluate(() => { window.dispatchEvent(new Event('online')); });
+  await again;
+  await expect(page.locator('.pl-veh')).toHaveCount(gone ? 1 : 2);
+  await page.keyboard.press('ArrowRight');
+  await page.locator('.hv-mode-ok').click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0].spots.map((s) => s.id)).toEqual([11, 12]);
+  if (gone) { await expect(page.locator('#toast')).toContainText('Es wurde nichts geändert'); await expect(page.locator('.hv-unarrange')).toHaveCount(0); }
+  else await expect(page.locator('.hv-unarrange')).toHaveText('Verschieben rückgängig');
+});
+
 test('several at once on a phone: "Mehrere wählen" makes a tap add', async ({ page }) => {
   await open(page, world(), { width: 390, height: 800 });
   await page.getByRole('button', { name: 'Mehrere wählen' }).click();

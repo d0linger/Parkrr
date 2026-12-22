@@ -158,14 +158,11 @@ test('a plan read before a lost arrangement was carried out is loaded again', as
     let plans = 0, asked = 0;
     await loseAnswers(page);
     await page.route('**/spots/batches/**', (route) => (asked++ ? route.fallback() : route.abort()));
-    await page.route('**/halls/*/plan', (route) => (plans++ > 1 ? route.fallback() : route.fulfill({ status: 200, contentType: 'application/json', body: stale })));
+    await page.route('**/halls/*/plan', (route) => (plans++ ? route.fallback() : route.fulfill({ status: 200, contentType: 'application/json', body: stale })));
     await page.locator('.hv-arrange').click();
     await page.locator('#confirm-ok').click();
-    await expect.poll(() => plans).toBe(1);
-    // Der nächste Plan ist noch vor dem Speichern gelesen; erst die Nachfrage danach weiß es besser.
-    await page.evaluate(() => { window.dispatchEvent(new Event('online')); });
     await expect(page.locator('.hv-unarrange')).toBeVisible();
-    await expect.poll(() => plans).toBe(3);
+    await expect.poll(() => plans).toBe(2);
     expect(await where()).not.toEqual(before);
   });
 });

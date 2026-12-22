@@ -874,7 +874,8 @@ export function mountHallView(page, ctx) {
     mem.told = () => { if (alive) refresh({ quiet: true }); };
     // What became of a request: { done, versions }, or null without an answer to that either.
     const askBatch = async (op) => { try { return await api.get('/halls/' + hallId + '/spots/batches/' + op); } catch (err) { return null; } };
-    // Requests whose answer never came are settled with the next plan that loads.
+    // Requests whose answer never came are settled at once if the server can be reached,
+    // else with the next plan that loads.
     let settling = false;
     async function settleLost() {
         const open = arrangements.filter((r) => r.state === 'lost' || r.undoLost);
@@ -926,7 +927,7 @@ export function mountHallView(page, ctx) {
             spots: moved.map(({ s, g }) => ({ id: s.id, geometry: spotGeom(s, g), ...held(s) })),
             remove: removed.map((s) => ({ id: s.id, ...held(s) })) });
         if (out.versions) settleArranged(rec, out.versions);
-        else if (out.lost) rec.state = 'lost';
+        else if (out.lost) { rec.state = 'lost'; settleLost(); }
         else dropArranged(rec);
         tellNext();
         if (!out.versions) return null;
@@ -934,8 +935,9 @@ export function mountHallView(page, ctx) {
         return rec;
     }
     // Whether the old positions could be put back: the server takes no overlap back in, and
-    // a spot without a vehicle cannot be placed again.
-    const canUndo = (changed, removed) => removed.every((s) => s.vehId) && changed.every((s) => m.spots.every((o) => o === s || !window.PG.serverOverlap(s, o)));
+    // a spot without a vehicle cannot be placed again. By id: the plan may have been loaded
+    // again since the vehicles were chosen.
+    const canUndo = (changed, removed) => removed.every((s) => s.vehId) && changed.every((s) => m.spots.every((o) => o.id === s.id || !window.PG.serverOverlap(s, o)));
     const undoToast = (text, rec) => (rec.state === 'done' ? app.toastAction(text, 'Rückgängig', () => undoArrange(rec), 7000) : toast(text, 'success'));
     async function confirmGroup() {
         const md = mode, d = shiftOf(md.cand);
@@ -1003,7 +1005,7 @@ export function mountHallView(page, ctx) {
             // without an answer: a second try names the same op, so it cannot undo twice.
             if (out.versions) undone(u, out.versions);
             else if (out.refused && !['occupied', 'error'].includes(out.refused)) dropArranged(u);
-            else if (out.lost) u.undoLost = true;
+            else if (out.lost) { u.undoLost = true; settleLost(); }
             tellNext();
             if (!out.versions || !alive) return;
             await refresh({ quiet: true });

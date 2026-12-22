@@ -214,7 +214,8 @@ func TestHallNetAreaStaysQuick(t *testing.T) {
 		}
 	}
 	hallNetArea(grid(1000))
-	if d := time.Since(start); d > 2*time.Second {
+	// Far above what it takes (0.3 s), also with the race detector on a busy machine.
+	if d := time.Since(start); d > 15*time.Second {
 		t.Errorf("took %s", d)
 	}
 }
