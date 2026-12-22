@@ -55,6 +55,10 @@ var hallWrites = set(
 	"POST /api/vehicle-pauses/{id}/return",
 )
 
+// Lesen nur für die, die in der Halle schreiben: was aus dem eigenen Speichern geworden ist.
+// Die Abfrage wartet auf ein laufendes Speichern und sperrt dafür kurz die Halle.
+var hallReads = set("GET /api/halls/{id}/spots/batches/{op}")
+
 // Lesen mit Beträgen: jede Rolle außer dem Hallendienst.
 var moneyReads = set(
 	"GET /api/bank-transactions", "GET /api/charges", "GET /api/cpi", "GET /api/indexation", "GET /api/indexation/preview",
@@ -87,7 +91,7 @@ func allowed(role, pattern string) bool {
 		return false
 	case isTaxRoute(path):
 		return role == "buchhaltung"
-	case hallWrites[pattern]:
+	case hallWrites[pattern], hallReads[pattern]:
 		return role == "editor" || role == "hallendienst"
 	case moneyReads[pattern]:
 		return role != "hallendienst"
