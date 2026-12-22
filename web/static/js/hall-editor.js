@@ -6,7 +6,7 @@
 // Vehicles are shown for orientation and cannot be moved here.
 
 import {
-    parseHall, parseLayout, layoutOut, layoutBounds, checkPlacement, wallBodies, places, centre, quad, pointInBlock, polyArea,
+    parseHall, parseLayout, layoutOut, toSaved, layoutBounds, checkPlacement, wallBodies, wallOutline, places, centre, quad, pointInBlock, polyArea,
     Camera, bindPointer, createRenderer, svgEl, r2, fmtM, newId, ZONES, WALLS, OPENINGS,
 } from './plan-core.js';
 
@@ -174,6 +174,7 @@ export function mountHallEditor(page, ctx) {
         // Inert covers pointer and focus; a change that still arrives (a field that
         // loses focus as the editor freezes) is taken back.
         if (!ready || busy || stale) { if (hist.length) restore(hist[hpos]); redraw(); paintInsp(); return; }
+        toSaved(m);
         const s = snapshot();
         if (s === hist[hpos]) { redraw(); return; }
         // An edit that makes openings overlap (set in, moved, widened, or the wall
@@ -420,26 +421,13 @@ export function mountHallEditor(page, ctx) {
         });
         commit(); fit();
     }
-    // The floor follows the walls when they form one closed outline.
+    // The floor follows the outside outline of the walls. Inner walls (a partition, a
+    // wall that branches off) and walls that end freely do not change it.
     function floorFromWalls() {
-        const edges = E();
-        if (edges.length < 3) { toast('Dafür braucht es mindestens drei Wände.', 'error'); return; }
-        const deg = new Map();
-        edges.forEach((e) => { deg.set(e.a, (deg.get(e.a) || []).concat(e.b)); deg.set(e.b, (deg.get(e.b) || []).concat(e.a)); });
-        const startNode = [...deg.keys()].find((k) => deg.get(k).length === 2);
-        const loop = [];
-        let prev = -1, cur = startNode;
-        while (cur != null && loop.length <= N().length) {
-            loop.push(cur);
-            const next = (deg.get(cur) || []).find((n) => n !== prev);
-            prev = cur; cur = next;
-            if (cur === startNode) break;
-            if (cur == null || (deg.get(cur) || []).length !== 2) { cur = null; break; }
-        }
-        // One outline means every wall is part of the walk. A second, separate
-        // outline would otherwise be dropped and the floor follow only the first.
-        if (cur !== startNode || loop.length < 3 || loop.length !== edges.length || deg.size !== loop.length) { toast('Die Wände bilden keinen geschlossenen Umriss ohne Abzweigung. Boden bitte von Hand anpassen.', 'error'); return; }
-        const pts = loop.map((i) => [N()[i].x, N()[i].y]);
+        if (E().length < 3) { toast('Dafür braucht es mindestens drei Wände.', 'error'); return; }
+        const res = wallOutline(m.walls);
+        if (res.error) { toast(res.error, 'error'); return; }
+        const pts = res.pts;
         // A closed walk whose walls cross is no outline: the floor would fall into
         // lobes, with an area that still passes the check before applying.
         if (crossing(pts)) { toast('Die Wände kreuzen sich. Der Boden bleibt, wie er ist.', 'error'); return; }
@@ -720,10 +708,11 @@ export function mountHallEditor(page, ctx) {
         const names = m.zones.filter((z) => z.kind === 'stell' && z.name).map((z) => z.name);
         const dup = [...new Set(names.filter((n, i) => names.indexOf(n) !== i))];
         if (dup.length) errors.push('Platznummern doppelt vergeben: ' + dup.join(', ') + '.');
-        const walls = wallBodies(m);
-        const bad = m.spots.filter((s) => !checkPlacement(m, s, s.id, walls).ok);
-        if (bad.length) warns.push(bad.length + (bad.length === 1 ? ' Gefährt steht' : ' Gefährte stehen') + ' danach ungültig (in einer Wand, in einer gesperrten Fläche oder außerhalb): ' + bad.slice(0, 8).map((s) => s.label).join(', ') + (bad.length > 8 ? ' …' : '') + '. Sie bleiben stehen und sind in der Hallenansicht als Konflikt markiert.');
         const before = parseLayout(JSON.parse(liveGeom));
+        // Judged on the geometry as it is published (to the centimetre), not as edited.
+        const pub = { ...parseLayout(layoutOut(m)), spots: m.spots }, walls = wallBodies(pub);
+        const bad = m.spots.filter((s) => !checkPlacement(pub, s, s.id, walls).ok);
+        if (bad.length) warns.push(bad.length + (bad.length === 1 ? ' Gefährt steht' : ' Gefährte stehen') + ' danach ungültig (in einer Wand, in einer gesperrten Fläche oder außerhalb): ' + bad.slice(0, 8).map((s) => s.label).join(', ') + (bad.length > 8 ? ' …' : '') + '. Sie bleiben stehen und sind in der Hallenansicht als Konflikt markiert.');
         const pb = before.zones.filter((z) => z.kind === 'stell' && z.name).length, pa = names.length;
         const gone = before.zones.filter((z) => z.kind === 'stell' && z.name && !names.includes(z.name)).map((z) => z.name);
         if (gone.length) warns.push((gone.length === 1 ? 'Platz ' : 'Plätze ') + gone.slice(0, 12).join(', ') + (gone.length > 12 ? ' …' : '') + (gone.length === 1 ? ' entfällt.' : ' entfallen.') + ' Gedruckte Platzschilder dazu führen dann ins Leere.');
