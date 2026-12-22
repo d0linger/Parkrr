@@ -683,6 +683,23 @@ export function checkPlacement(m, cand, selfId = null, walls = null) {
     return { ok: true };
 }
 
+// Whether `cand` runs into the spot `s`, with the minimum distance as checkPlacement keeps it.
+export function meetsSpot(m, cand, s) {
+    const b = m.settings.buffer && !cand.noBuf && !s.noBuf ? m.settings.bufferM / 2 : 0;
+    return quadsOverlap(b ? quad(grow(cand, b)) : quad(cand), b ? quad(grow(s, b)) : quad(s));
+}
+// The spot an unplaced vehicle stood on last (or, for one stored again for a new season, its
+// predecessor), when it is in this hall, still there and empty: { spot, x, y, w, h, rot } with
+// the vehicle's footprint centred on it, or null when it does not stand there validly. A spot
+// a pause keeps for its vehicle is not offered.
+export function previousPlace(m, v, L, W, walls = null) {
+    if (!v || !v.prev_spot_id || Number(v.prev_hall_id) !== Number(m.id)) return null;
+    const s = m.spots.find((x) => x.id === v.prev_spot_id);
+    if (!s || s.vehId || s.held) return null;
+    const c = centre(s), g = { x: r2(c.x - L / 2), y: r2(c.y - W / 2), w: L, h: W, rot: s.rot || 0 };
+    return checkPlacement(m, { ...g, noBuf: s.noBuf }, s.id, walls).ok ? { spot: s, ...g } : null;
+}
+
 // ---------- places ----------
 // A Stellplatz zone with a name is a place. The vehicle whose centre lies in it
 // occupies it; a vehicle outside every place is placed but "ohne Platz".

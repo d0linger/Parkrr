@@ -362,6 +362,75 @@ test('place: an unplaced vehicle goes onto the plan with one request', async ({ 
   await expect(page.locator('.hv-detail h3')).toHaveText('Demo Käfer');
 });
 
+// Der Platz vom letzten Mal steht leer noch im Plan. Er kommt als erster Vorschlag und wird
+// mit einem Request wieder verknüpft; daneben gilt ein gewöhnliches Einstellen.
+function worldWithOldSpot(extra = {}) {
+  const w = world();
+  w.spots.push({ id: 15, hall_id: 1, label: 'Alt #3', geometry: { x: 12, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' }, updated_at: V0, vehicle_id: null, vehicle_label: '', vehicle_type: '' });
+  Object.assign(w.unplaced[0], { prev_spot_id: 15, prev_hall_id: 1, prev_spot_label: 'Alt #3', ...extra });
+  w.overrides['/spots/15/vehicle'] = (route) => {
+    const b = route.request().postDataJSON(); w.writes.push(['link', b]);
+    if (w.refuse) return w.json(route, 409, { error: 'the spot was changed in the meantime', code: 'changed' });
+    const s = w.spots.find((x) => x.id === 15), v = w.unplaced.shift();
+    Object.assign(s, { geometry: b.geometry, vehicle_id: v.id, vehicle_label: v.label, vehicle_type: v.type });
+    return w.json(route, 200, { status: 'ok', version: V0 });
+  };
+  return w;
+}
+async function armKaefer(page) {
+  await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+  await page.locator('.hv-row', { hasText: 'Demo Käfer' }).click();
+  await expect(page.locator('.hv-detail h3')).toHaveText('Demo Käfer einstellen');
+}
+for (const [fromCopy, label] of [[false, 'Bisheriger Platz'], [true, 'Vorjahresplatz']]) {
+  test('previous place: "' + label + '" is the first suggestion and links the old spot in one request', async ({ page }) => {
+    const w = worldWithOldSpot({ prev_from_copy: fromCopy });
+    await open(page, w);
+    await armKaefer(page);
+    await expect(page.locator('.hv-sugg-btn').first()).toHaveAccessibleName('Vorschlag 1, ' + label);
+    await expect(page.locator('.hv-banner')).toContainText('Hier ist frei');
+    await page.locator('.hv-mode-ok').click();
+    await expect.poll(() => w.writes).toEqual([['link', { vehicle_id: 3, geometry: { x: 12.9, y: 1.25, w: 4.2, h: 1.7, rot: 0, status: 'busy' }, hall_rev: 3, expect_version: V0, expect_empty: true }]]);
+    await expect(page.locator('.hv-detail h3')).toHaveText('Demo Käfer');
+  });
+}
+test('previous place: another suggestion is an ordinary placement; the old spot stays', async ({ page }) => {
+  const w = worldWithOldSpot();
+  await open(page, w);
+  await armKaefer(page);
+  await page.locator('.hv-sugg-btn').nth(1).click();
+  await page.locator('.hv-mode-ok').click();
+  await expect.poll(() => w.writes.map((x) => x[0])).toEqual(['place']);
+  expect(w.spots.find((s) => s.id === 15).vehicle_id).toBe(null);
+});
+test('previous place: nudged on the old spot it still takes it over', async ({ page }) => {
+  const w = worldWithOldSpot();
+  await open(page, w);
+  await armKaefer(page);
+  await page.locator('.hv-sugg-btn').first().click();
+  await page.locator('.hv-detail h3').click();
+  await page.keyboard.press('ArrowRight');
+  await expect(page.locator('.hv-mode-ok')).toBeEnabled();
+  await page.locator('.hv-mode-ok').click();
+  await expect.poll(() => w.writes.map((x) => [x[0], x[1].geometry.x])).toEqual([['link', 13]]);
+});
+test('previous place: occupied by now, it is not offered', async ({ page }) => {
+  const taken = worldWithOldSpot();
+  Object.assign(taken.spots.find((s) => s.id === 15), { vehicle_id: 9, vehicle_label: 'Demo Neuer' });
+  await open(page, taken);
+  await armKaefer(page);
+  await expect(page.locator('.hv-sugg-btn').first()).toBeVisible();
+  await expect(page.getByRole('button', { name: /Bisheriger Platz/ })).toHaveCount(0);
+});
+test('previous place: changed in the meantime it is refused and the plan is reloaded', async ({ page }) => {
+  const w = worldWithOldSpot(); w.refuse = true;
+  await open(page, w);
+  await armKaefer(page);
+  await page.locator('.hv-mode-ok').click();
+  await expect(page.locator('#toast')).toContainText('Plan neu geladen');
+  await expect(page.locator('.pl-veh')).toHaveCount(3);
+});
+
 test('remove: one tap with undo, which places the vehicle where it stood', async ({ page }) => {
   const w = world();
   await open(page, w);

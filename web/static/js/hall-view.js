@@ -6,7 +6,7 @@
 // screen always shows what the server holds.
 
 import {
-    parseHall, layoutBounds, checkPlacement, wallBodies, places, placeOf, fitInZone, suggest, occupancy,
+    parseHall, layoutBounds, checkPlacement, wallBodies, places, placeOf, fitInZone, suggest, meetsSpot, previousPlace, occupancy,
     inPower, hasPowerZones, heightOK, weightOK, centre, pointInBlock, quad, Camera, bindPointer, createRenderer, svgEl, r2, fmtM, STATUS,
     exitContext, canExit, magnet, placeId, packVehicles, rearrange,
 } from './plan-core.js';
@@ -464,23 +464,33 @@ export function mountHallView(page, ctx) {
 
     // ---------- modes: einstellen, umsetzen, aus anderer Halle ----------
     const footOf = (v) => { const f = app.catFoot(v.type); return { w: v.length_m || f[0], h: v.width_m || f[1] }; };
+    // The vehicle's previous spot, still there and empty as the plan stands now. A position on
+    // it takes the spot over instead of running into it.
+    const prevSpot = () => (mode && mode.prevId ? m.spots.find((s) => s.id === mode.prevId && !s.vehId && !s.held) || null : null);
+    function spotUnder(c) { const s = prevSpot(); return s && meetsSpot(m, { ...c, noBuf: s.noBuf }, s) ? s : null; }
+    function selfOf(c) { const s = mode.selfId == null ? spotUnder(c) : null; return s ? s.id : mode.selfId; }
     function snapCand(c) {
         // Flush to walls, areas and neighbours first; an axis that catches nothing lands on
         // a 5 cm raster. A catch that would make the position invalid is not taken.
         const reach = Math.max(0.15, Math.min(0.6, 14 / cam.k));
-        const d = magnet(m, c, mode.selfId, wallsC, reach), rnd = (n) => Math.round(n * 20) / 20;
+        const self = selfOf(c), d = magnet(m, c, self, wallsC, reach), rnd = (n) => Math.round(n * 20) / 20;
         const at = (dx, dy) => ({ ...c, x: dx ? c.x + dx : rnd(c.x), y: dy ? c.y + dy : rnd(c.y) });
         const tries = [[d.dx, d.dy], [d.dx, 0], [0, d.dy], [0, 0]].map(([dx, dy]) => at(dx, dy));
-        const out = tries.find((t) => checkPlacement(m, t, mode.selfId, wallsC).ok) || tries[0];
+        const out = tries.find((t) => checkPlacement(m, t, self, wallsC).ok) || tries[0];
         // A named place pulls the vehicle in when it fits: that is what the number is for.
         const cc = centre(out), z = m.zones.find((x) => x.kind === 'stell' && x.name && pointInBlock(cc.x, cc.y, x));
-        if (z) { const f = fitInZone(z, out.w, out.h); if (f.fits && places(m).list.find((p) => p.zone === z).spots.every((s) => s.id === mode.selfId)) return { ...out, x: f.x, y: f.y, rot: f.rot }; }
+        if (z) { const f = fitInZone(z, out.w, out.h); if (f.fits && places(m).list.find((p) => p.zone === z).spots.every((s) => s.id === self)) return { ...out, x: f.x, y: f.y, rot: f.rot }; }
         return out;
     }
     function enter(next) {
         mode = next;
         mode.cx = exitContext(window.PG, m, wallsC);
         mode.sugg = suggest(m, mode.cand.w, mode.cand.h, { limit: 4, needsPower: mode.needsPower, selfId: mode.selfId, PG: window.PG, urgency: mode.urgency || 0 });
+        const prev = mode.veh ? previousPlace(m, mode.veh, mode.cand.w, mode.cand.h, wallsC) : null;
+        if (prev) {
+            mode.prevId = prev.spot.id;
+            mode.sugg = [{ x: prev.x, y: prev.y, w: prev.w, h: prev.h, rot: prev.rot, place: null, power: inPower(m, prev), prev: mode.veh.prev_from_copy ? 'Vorjahresplatz' : 'Bisheriger Platz' }].concat(mode.sugg.slice(0, 3));
+        }
         if (!mode.keep && mode.sugg.length) mode.cand = { ...mode.cand, ...pick(mode.sugg[0]) };
         root.classList.add('in-mode');
         if (isNarrow()) setPane('plan');
@@ -510,16 +520,17 @@ export function mountHallView(page, ctx) {
         if (!light) { paintModePanel(); cam.reveal(spotBox(mode.cand), pad()); }
     }
     function modeCheck() {
-        const c = checkPlacement(m, mode.cand, mode.selfId, wallsC);
+        const under = mode.selfId == null ? spotUnder(mode.cand) : null, self = under ? under.id : mode.selfId;
+        const c = checkPlacement(m, under ? { ...mode.cand, noBuf: under.noBuf } : mode.cand, self, wallsC);
         if (!c.ok) return c;
         const pz = m.zones.find((z) => z.kind === 'stell' && z.name && pointInBlock(centre(mode.cand).x, centre(mode.cand).y, z));
         const res = { ok: true, place: pz ? pz.name : null, power: inPower(m, mode.cand) };
         // Way out: allowed either way, but said. Skipped while the pointer is still dragging.
         if (!mode.light && mode.cx && mode.cx.on) {
-            const others = m.spots.filter((s) => s.id !== mode.selfId), without = (s) => others.filter((o) => o !== s);
+            const others = m.spots.filter((s) => s.id !== self), without = (s) => others.filter((o) => o !== s);
             if (!canExit(mode.cx, mode.cand, others)) res.warn = 'von hier führt kein Weg zur Fahrstraße';
             else {
-                if (!mode.free) mode.free = others.filter((s) => canExit(mode.cx, s, without(s)));
+                if (!mode.free || mode.freeOf !== self) { mode.free = others.filter((s) => canExit(mode.cx, s, without(s))); mode.freeOf = self; }
                 const shut = mode.free.filter((s) => !canExit(mode.cx, s, without(s).concat([mode.cand])));
                 if (shut.length) res.warn = (shut.length === 1 ? shut[0].label + ' wäre' : shut.length + ' Gefährte wären') + ' zugeparkt';
             }
@@ -565,8 +576,8 @@ export function mountHallView(page, ctx) {
         detail.replaceChildren();
         detail.hidden = false;
         const sugg = el('div', { class: 'hv-sugg' });
-        if (mode.sugg.length) mode.sugg.forEach((sg, i) => sugg.append(el('button', { type: 'button', class: 'hv-sugg-btn', 'aria-label': 'Vorschlag ' + (i + 1) + (sg.place ? ', Platz ' + sg.place : '') + (sg.power ? ', mit Strom' : ''), onclick: () => setCand(pick(sg)) },
-            el('span', { class: 'hv-sugg-no' }, String(i + 1)), el('span', { class: 'hv-sugg-txt' }, sg.place ? 'Platz ' + sg.place : ((sg.reasons || []).filter((r) => r !== 'Strom').join(' · ') || 'Freie Fläche')), sg.power ? el('span', { class: 'hv-chip hv-chip-ok' }, 'Strom') : null)));
+        if (mode.sugg.length) mode.sugg.forEach((sg, i) => sugg.append(el('button', { type: 'button', class: 'hv-sugg-btn', 'aria-label': 'Vorschlag ' + (i + 1) + (sg.prev ? ', ' + sg.prev : '') + (sg.place ? ', Platz ' + sg.place : '') + (sg.power ? ', mit Strom' : ''), onclick: () => setCand(pick(sg)) },
+            el('span', { class: 'hv-sugg-no' }, String(i + 1)), el('span', { class: 'hv-sugg-txt' }, sg.prev ? sg.prev : sg.place ? 'Platz ' + sg.place : ((sg.reasons || []).filter((r) => r !== 'Strom').join(' · ') || 'Freie Fläche')), sg.power ? el('span', { class: 'hv-chip hv-chip-ok' }, 'Strom') : null)));
         else sugg.append(el('p', { class: 'hv-note' }, mode.cx && mode.cx.on ? 'Kein freier Vorschlag mit Weg zur Fahrstraße für diese Größe. Stelle auf dem Plan antippen.' : 'Kein freier Vorschlag für diese Größe. Stelle auf dem Plan antippen.'));
         detail.append(
             el('div', { class: 'hv-d-head' }, el('div', { class: 'hv-d-title' }, el('h3', {}, mode.title), el('p', {}, fmtM(mode.cand.w) + ' × ' + fmtM(mode.cand.h) + ' m' + (mode.from ? ' · aus ' + mode.from : '')))),
@@ -592,7 +603,15 @@ export function mountHallView(page, ctx) {
         const held = (s) => ({ expect_version: s.version || undefined, ...occupant(s) });
         // The plan the position was checked against, for the way back of a move.
         const lay = m, layWalls = wallsC;
-        if (md.type === 'place') {
+        // The previous spot under the position, read before leave() ends the mode.
+        const under = md.type === 'place' ? spotUnder(c) : null;
+        if (under) {
+            // Cut to the footprint and linked in one request: the server writes both or neither.
+            leave();
+            const res = await act(() => api.put('/spots/' + under.id + '/vehicle', { vehicle_id: md.veh.id, geometry: { ...geom, status: 'busy', noBuf: under.noBuf || undefined }, hall_rev: rev, expect_version: under.version || undefined, expect_empty: true }),
+                md.veh.label + (md.veh.prev_from_copy ? ' steht wieder auf dem Platz vom Vorjahr' : ' steht wieder auf dem bisherigen Platz'));
+            if (res) { tab = 'plan'; paintTabs(); paintList(); select(under.id); }
+        } else if (md.type === 'place') {
             leave();
             const res = await act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: md.veh.id, geometry: { ...geom, status: 'busy' }, hall_rev: rev }), md.veh.label + ' steht im Plan');
             if (res && res.id) { tab = 'plan'; paintTabs(); paintList(); select(res.id); }

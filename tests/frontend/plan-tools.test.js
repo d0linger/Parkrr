@@ -134,3 +134,26 @@ test('rearrange: running it twice settles instead of losing vehicles', async () 
   let m = { ...parseLayout(geometry()), spots: [veh(1, 1, 1), veh(2, 6, 1), veh(3, 11, 1), veh(4, 1, 9.5)] };
   for (let i = 0; i < 3; i++) { const res = rearrange(PG, m, wallBodies(m)); assert.equal(res.removed.length, 0); m = { ...m, spots: applied(m, res) }; }
 });
+
+// ---------- bisheriger Platz ----------
+test('previous place: the empty spot of last time, centred and valid, and nothing else', async () => {
+  const { parseLayout, previousPlace, checkPlacement, meetsSpot } = await load('plan-core.js');
+  const old = { ...veh(7, 8, 1, 6, 2.2), vehId: null };
+  const m = { ...parseLayout(geometry()), id: 1, spots: [veh(1, 1, 1), old] };
+  const v = { id: 3, prev_spot_id: 7, prev_hall_id: 1 };
+  const got = previousPlace(m, v, 4, 1.8);
+  assert.equal(got.spot, old);
+  assert.deepEqual([got.x, got.y, got.w, got.h, got.rot], [9, 1.2, 4, 1.8, 0]);
+  assert.equal(checkPlacement(m, got).ok, false, 'as a fresh placement the old spot is in the way');
+  assert.ok(meetsSpot(m, got, old) && !meetsSpot(m, { ...got, x: 1, y: 8.5 }, old));
+  assert.equal(previousPlace(m, { id: 3 }, 4, 1.8), null, 'never stood anywhere');
+  assert.equal(previousPlace(m, { ...v, prev_hall_id: 2 }, 4, 1.8), null, 'another hall');
+  assert.equal(previousPlace(m, { ...v, prev_spot_id: 1 }, 4, 1.8), null, 'occupied');
+  assert.equal(previousPlace(m, { ...v, prev_spot_id: 99 }, 4, 1.8), null, 'gone');
+  assert.equal(previousPlace({ ...m, spots: [{ ...old, held: true }] }, v, 4, 1.8), null, 'kept for a vehicle that is away');
+  assert.equal(previousPlace(m, v, 13, 1.8), null, 'too long by now');
+  // Der Mindestabstand gilt gegen die anderen, nicht gegen den eigenen alten Platz.
+  const near = { ...m, settings: { ...m.settings, buffer: true, bufferM: 1 }, spots: [veh(1, 4.5, 1, 4, 2.2), old] };
+  assert.equal(previousPlace(near, v, 6, 2.2), null);
+  assert.ok(previousPlace({ ...near, spots: [near.spots[0], { ...old, noBuf: true, x: 8.6 }] }, v, 6, 2.2));
+});

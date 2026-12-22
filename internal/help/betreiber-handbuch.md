@@ -599,6 +599,8 @@ zurückwechselt:
 - **Einstellen:** Reiter „Nicht platziert“, Gefährt antippen. Der Plan zeigt bis zu
   vier freie Stellen; eine antippen oder selbst auf den Plan tippen, dann „Hier
   einstellen“. Rot heißt: hier geht es nicht, der Grund steht dabei.
+  Stand das Gefährt schon einmal in dieser Halle und ist der Platz noch da und frei,
+  steht er als „Bisheriger Platz“ oben, nach „Erneut einstellen“ als „Vorjahresplatz“.
 - **Umsetzen:** Gefährt antippen, „Umsetzen“. Gespeichert wird erst mit „Hier
   abstellen“; danach gibt es einige Sekunden „Rückgängig“.
 - **Drehen und Einrasten:** das gewählte Gefährt direkt ziehen; es rastet bündig an
