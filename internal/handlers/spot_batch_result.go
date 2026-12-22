@@ -99,7 +99,11 @@ func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 		if res, done, err = storedSpotBatch(ctx, tx, hallID, op); err != nil || done {
 			return err
 		}
-		return tx.QueryRow(ctx, `UPDATE halls SET batch_epoch=batch_epoch+1 WHERE id=$1 RETURNING batch_epoch`, hallID).Scan(&epoch)
+		// The time in microseconds, or one more than the last: after an older backup was
+		// restored the new epoch is still above any an open page has heard before.
+		return tx.QueryRow(ctx,
+			`UPDATE halls SET batch_epoch = GREATEST(batch_epoch + 1, (extract(epoch FROM clock_timestamp()) * 1000000)::bigint)
+			  WHERE id=$1 RETURNING batch_epoch`, hallID).Scan(&epoch)
 	})
 	if err != nil {
 		serverError(w, r, "could not settle the request", err)

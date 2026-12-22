@@ -165,6 +165,14 @@ func TestCancelledSpotBatchStaysRefused(t *testing.T) {
 	if rec := put(hallID, ids[0], 12, last); rec.Code != http.StatusOK {
 		t.Errorf("from the new plan: %d %s", rec.Code, rec.Body.String())
 	}
+	// A restored backup knows none of these cancellations, a page left open does.
+	if _, err := h.Pool.Exec(t.Context(), `UPDATE halls SET batch_epoch=0 WHERE id=$1`, hallID); err != nil {
+		t.Fatal(err)
+	}
+	if done, epoch := settle(97); done || epoch <= last {
+		t.Errorf("after a restore: done %v, epoch %d, heard before %d", done, epoch, last)
+	}
+	wantConflict(t, "sent by the page left open", put(hallID, ids[0], 97, last), "cancelled")
 	// Another hall has its own epoch, and a named batch has to say which it knows.
 	if rec := put(other, otherIDs[0], 3, planEpoch(t, h, other)); rec.Code != http.StatusOK {
 		t.Errorf("another hall: %d %s", rec.Code, rec.Body.String())
