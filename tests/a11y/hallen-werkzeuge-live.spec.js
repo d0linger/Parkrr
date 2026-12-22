@@ -1,0 +1,209 @@
+// @ts-check
+// Werkzeuge der Hallenansicht gegen den echten Server: Neu anordnen und zurücknehmen,
+// Bauplan hinterlegen, Export, Icons, Strom, Auslastung in der Übersicht.
+const { test, expect } = require('@playwright/test');
+const fs = require('node:fs');
+
+test.use({ serviceWorkers: 'block' });
+test.beforeEach(async ({ page }) => { await page.setViewportSize({ width: 1440, height: 900 }); await page.emulateMedia({ reducedMotion: 'reduce' }); });
+
+// Halle 20 × 12 m mit Fahrstraße und den Gefährten an den genannten Stellen. fn bekommt
+// die Halle; danach wird alles wieder entfernt.
+async function withHall(page, context, places, fn) {
+  await page.goto('/');
+  await page.locator('#login-username').fill(process.env.PARKRR_E2E_USER || 'admin');
+  await page.locator('#login-password').fill(process.env.PARKRR_E2E_PASS || 'ci-a11y-admin-password');
+  await page.locator('#login-form button[type="submit"]').click();
+  await expect(page.locator('#app-view')).toBeVisible();
+  const csrf = (await context.cookies()).find((c) => c.name === 'parkrr_csrf');
+  const call = async (method, path, data, ok = [200, 201]) => {
+    const res = await page.request.fetch('/api' + path, { method, headers: { 'X-CSRF-Token': csrf.value }, data });
+    expect(ok, method + ' ' + path + ': ' + res.status() + ' ' + await res.text()).toContain(res.status());
+    const text = await res.text();
+    return text ? JSON.parse(text) : null;
+  };
+  const tag = Date.now() + '-' + Math.random().toString(36).slice(2, 6), made = [];
+  try {
+    const person = await call('POST', '/persons', { first_name: 'Werkzeug', last_name: 'Live-' + tag }); made.push('/persons/' + person.id);
+    const category = await call('POST', '/categories', { name: 'Werkzeug-' + tag, default_monthly_cost: 20, default_yearly_cost: 200 }); made.unshift('/categories/' + category.id);
+    const garage = await call('POST', '/garages', { name: 'Werkzeug-' + tag }); made.unshift('/garages/' + garage.id);
+    const hall = await call('POST', '/garages/' + garage.id + '/halls', { name: 'Werkzeug ' + tag, geometry: { Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 4, load: 10, excl: [{ kind: 'lane', x: 0, y: 5, w: 20, h: 3, rot: 0, label: 'Fahrstraße' }] } });
+    const vehicles = [];
+    for (const [i, at] of places.entries()) {
+      const v = await call('POST', '/vehicles', { person_id: person.id, category_id: category.id, label: 'W' + (i + 1) + ' ' + tag, start_date: '2026-01-01', billing_period: 'monthly', status: 'stored' });
+      made.unshift('/vehicles/' + v.id);
+      await call('PUT', '/vehicles/' + v.id + '/dimensions', { length_m: 5, width_m: 2, height_m: 2.5, weight_t: 2 });
+      if (at) await call('POST', '/halls/' + hall.id + '/placements', { vehicle_id: v.id, geometry: { x: at[0], y: at[1], w: 5, h: 2, rot: at[2] || 0 } });
+      vehicles.push(v);
+    }
+    const plan = () => call('GET', '/halls/' + hall.id + '/plan');
+    const where = async () => Object.fromEntries((await plan()).spots.map((s) => [s.vehicle_id, [s.geometry.x, s.geometry.y, s.geometry.rot || 0]]));
+    await fn({ call, hall, vehicles, plan, where, tag });
+  } finally {
+    for (const p of made) await page.request.fetch('/api' + p, { method: 'DELETE', headers: { 'X-CSRF-Token': csrf.value } }).catch(() => {});
+  }
+}
+const openHall = async (page, id) => { await page.goto('/#/hall/' + id + '?ansicht=neu'); await expect(page.locator('.hv')).toBeVisible(); await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false'); };
+const SPREAD = [[1.5, 1.2, 12], [8, 1.6, 100], [13, 8.8, 30], [3, 9.1, 170]];
+
+test('rearranging moves everyone in one step and is taken back in one step, also after a reload of the view', async ({ page, context }) => {
+  await withHall(page, context, SPREAD, async ({ hall, where }) => {
+    const before = await where();
+    await openHall(page, hall.id);
+    const writes = [];
+    page.on('request', (r) => { if (r.method() !== 'GET' && r.url().includes('/api/')) writes.push(r.method() + ' ' + new URL(r.url()).pathname); });
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    await page.locator('.hv-arrange').click();
+    await expect(page.locator('#confirm-message, #confirm')).toContainText(['zurücknehmen']);
+    await page.locator('#confirm-ok').click();
+    await expect(page.locator('.hv-unarrange')).toBeVisible();
+    const after = await where();
+    expect(Object.keys(after).length).toBe(4);
+    expect(after).not.toEqual(before);
+    expect(writes).toEqual(['PUT /api/halls/' + hall.id + '/spots/geometry']);
+    // Der Knopf bleibt, auch wenn man die Halle verlässt und zurückkommt.
+    await page.evaluate(() => { location.hash = '#/dashboard'; });
+    await expect(page.locator('.hv')).toHaveCount(0);
+    await openHall(page, hall.id);
+    await page.locator('.hv-unarrange').click();
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    expect(await where()).toEqual(before);
+  });
+});
+
+test('taking an arrangement back is refused as a whole once someone moved a vehicle', async ({ page, context }) => {
+  await withHall(page, context, SPREAD, async ({ call, hall, plan, where }) => {
+    await openHall(page, hall.id);
+    await page.locator('.hv-arrange').click();
+    await page.locator('#confirm-ok').click();
+    await expect(page.locator('.hv-unarrange')).toBeVisible();
+    // Jemand dreht ein umgestelltes Gefährt auf der Stelle um.
+    const s = (await plan()).spots.find((x) => x.vehicle_id);
+    await call('PUT', '/halls/' + hall.id + '/spots/geometry', { hall_rev: (await plan()).hall.rev, spots: (await plan()).spots.map((x) => ({ id: x.id, geometry: { ...x.geometry, rot: ((x.geometry.rot || 0) + 180) % 360 }, vehicle_id: x.vehicle_id })) });
+    expect(s).toBeTruthy();
+    const now = await where();
+    await page.locator('.hv-unarrange').click();
+    await expect(page.locator('#toast')).toContainText('nichts geändert', { timeout: 10000 });
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    expect(await where()).toEqual(now);
+  });
+});
+
+test('a vehicle without room leaves the plan and comes back with the undo', async ({ page, context }) => {
+  // Zwölf Gefährte, von denen nicht alle einen Platz mit Weg zur Fahrstraße finden.
+  const many = []; for (let i = 0; i < 4; i++) for (const y of [0.05, 2.1, 7.9, 9.95]) many.push([i * 5, y]);
+  await withHall(page, context, many, async ({ hall, where }) => {
+    const before = await where();
+    await openHall(page, hall.id);
+    await page.locator('.hv-arrange').click();
+    const text = await page.locator('#confirm').innerText();
+    test.info().annotations.push({ type: 'dialog', description: text });
+    if (!await page.locator('#confirm').evaluate((d) => /** @type {HTMLDialogElement} */ (d).open)) return;
+    await page.locator('#confirm-ok').click();
+    await expect(page.locator('.hv-unarrange')).toBeVisible();
+    const gone = 16 - Object.keys(await where()).length;
+    if (/Keinen Platz/.test(text)) expect(gone).toBeGreaterThan(0); else expect(gone).toBe(0);
+    await page.locator('.hv-unarrange').click();
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    expect(await where()).toEqual(before);
+  });
+});
+
+test('building plan: load a picture, place it, reload the draft, apply, replace it by a DXF and remove it', async ({ page, context }) => {
+  await withHall(page, context, [], async ({ hall, plan }) => {
+    const loaded = () => expect(page.locator('.he')).toHaveAttribute('aria-busy', 'false');
+    const saved = () => expect(page.locator('.he-status')).toHaveText(/Entwurf gespeichert/);
+    await page.goto('/#/hall/' + hall.id + '?grundriss=1');
+    await loaded();
+    await page.keyboard.press('u');
+    const picture = await page.evaluate(() => { const c = document.createElement('canvas'); c.width = 2400; c.height = 1200; const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, 2400, 1200); x.strokeRect(10, 10, 2380, 1180); return c.toDataURL('image/png').split(',')[1]; });
+    await page.locator('.he-planfile').setInputFiles({ name: 'plan.png', mimeType: 'image/png', buffer: Buffer.from(picture, 'base64') });
+    await expect(page.locator('.pl-under image')).toHaveCount(1);
+    await expect(page.locator('.pl-floor')).toHaveClass(/is-clear/);
+    const num = (label) => page.locator('.he-insp .he-field', { hasText: label }).locator('input');
+    // 2:1 in 20 × 12 m: so breit wie die Halle, in der Mitte.
+    await expect(num('Breite')).toHaveValue('20'); await expect(num('Tiefe')).toHaveValue('10'); await expect(num('Y')).toHaveValue('1');
+    // Ziehen verschiebt, die Ecke behält das Seitenverhältnis, Esc-artiges Rückgängig nimmt es zurück.
+    const mid = await page.locator('.pl-ubox').boundingBox();
+    await page.mouse.move(mid.x + mid.width / 2, mid.y + mid.height / 2); await page.mouse.down(); await page.mouse.move(mid.x + mid.width / 2 + 60, mid.y + mid.height / 2, { steps: 4 }); await page.mouse.up();
+    await expect(num('X')).not.toHaveValue('0');
+    const h = await page.locator('[data-uh="se"]').boundingBox();
+    await page.mouse.move(h.x + 5, h.y + 5); await page.mouse.down(); await page.mouse.move(h.x - 95, h.y + 5, { steps: 4 }); await page.mouse.up();
+    await page.mouse.move(h.x - 300, h.y - 100);
+    const w = Number(await num('Breite').inputValue()), d = Number(await num('Tiefe').inputValue());
+    expect(Math.abs(w / d - 2)).toBeLessThan(0.01);
+    await num('Breite').fill('16'); await num('Breite').press('Tab');
+    await expect(num('Tiefe')).toHaveValue('8');
+    await saved();
+    await page.reload(); await loaded();
+    await expect(page.locator('.pl-under image')).toHaveCount(1);
+    await page.locator('.he-apply').click();
+    await page.locator('.he-apply-ok').click();
+    await expect(page.locator('.hv')).toBeVisible();
+    // Nur im Editor zu sehen.
+    await expect(page.locator('.pl-under image')).toHaveCount(0);
+    expect((await plan()).hall.geometry.plan.w).toBe(16);
+
+    await page.goto('/#/hall/' + hall.id + '?grundriss=1'); await loaded();
+    await page.keyboard.press('u');
+    const line = (a, b, c, e) => ['0', 'LINE', '10', a, '20', b, '11', c, '21', e].join('\n');
+    await page.locator('.he-planfile').setInputFiles({ name: 'PLAN.DXF', mimeType: 'application/octet-stream', buffer: Buffer.from('0\nSECTION\n2\nENTITIES\n' + line(0, 0, 40000, 0) + '\n' + line(40000, 0, 40000, 12000) + '\n0\nENDSEC\n0\nEOF\n') });
+    await expect(page.locator('.pl-under path.pl-dxf')).toHaveCount(1);
+    // Die Zeichnung liegt mit der Unterkante unten: y zählt in DXF nach oben.
+    const box = await page.locator('.pl-ubox').boundingBox(), dxf = await page.locator('.pl-dxf').boundingBox();
+    expect(Math.abs(dxf.y + dxf.height - box.y - box.height)).toBeLessThan(4); expect(Math.abs(dxf.x - box.x)).toBeLessThan(4);
+    await page.locator('.he-planfile').setInputFiles({ name: 'kaputt.png', mimeType: 'image/png', buffer: Buffer.from('nix') });
+    await expect(page.locator('#toast')).toContainText('nicht gelesen', { timeout: 10000 });
+    await expect(page.locator('.pl-under path.pl-dxf')).toHaveCount(1);
+    await page.locator('.he-insp .he-del').click();
+    await expect(page.locator('.pl-under *')).toHaveCount(0);
+    await page.keyboard.press('v');
+    await page.keyboard.press('Control+z');
+    await expect(page.locator('.pl-under path.pl-dxf')).toHaveCount(1);
+  });
+});
+
+test('export: PNG, SVG and DXF are files named after the hall; print opens a window without blocked styles', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [8, 9]], async ({ hall, tag }) => {
+    const violations = [];
+    context.on('page', (p) => p.on('console', (m) => { if (/Content Security Policy/.test(m.text())) violations.push(m.text()); }));
+    page.on('console', (m) => { if (/Content Security Policy/.test(m.text())) violations.push(m.text()); });
+    await context.addInitScript(() => { window.print = () => { document.title = 'gedruckt'; }; });
+    await openHall(page, hall.id);
+    for (const [fmt, ext, check] of [
+      ['PNG', 'png', (b) => b.subarray(1, 4).toString() === 'PNG' && b.length > 5000],
+      ['SVG', 'svg', (b) => b.toString().includes('W1 ' ) && b.toString().startsWith('<svg')],
+      ['DXF', 'dxf', (b) => b.toString().includes('VEHICLES')],
+    ]) {
+      await page.locator('.hv-export').click();
+      const [dl] = await Promise.all([page.waitForEvent('download'), page.locator('.hv-export-list .btn', { hasText: fmt }).click()]);
+      expect(dl.suggestedFilename()).toBe('Werkzeug-' + tag + '.' + ext);
+      expect(check(fs.readFileSync(await dl.path())), fmt).toBe(true);
+      await expect(page.locator('.hv-export-dlg')).toHaveCount(0);
+    }
+    await page.locator('.hv-export').click();
+    const [win] = await Promise.all([context.waitForEvent('page'), page.locator('.hv-export-list .btn', { hasText: 'PDF' }).click()]);
+    await expect(win.locator('svg text', { hasText: 'Nutzbare Fläche' })).toHaveCount(1);
+    await expect.poll(() => win.locator('svg').evaluate((n) => Math.round(n.getBoundingClientRect().width) === document.documentElement.clientWidth)).toBe(true);
+    await win.close();
+    expect(violations).toEqual([]);
+  });
+});
+
+test('icons, power and the usable area: the hall view offers and shows what the overview counts', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1]], async ({ call, hall, plan }) => {
+    await openHall(page, hall.id);
+    await page.locator('.hv-icons').click();
+    await expect(page.locator('.iconmodal')).toBeVisible();
+    await page.locator('.iconmodal .btn', { hasText: 'Schließen' }).click();
+    await expect(page.locator('.iconmodal')).toHaveCount(0);
+    await page.locator('.hv-row').first().click();
+    await page.locator('.hv-power input').click();
+    await expect.poll(async () => (await plan()).spots[0].needs_power).toBe(true);
+    await expect(page.locator('.hv-power input')).toBeChecked();
+    const row = (await call('GET', '/occupancy')).halls.find((h) => h.hall_id === hall.id);
+    // 20 × 12 m ohne die 60 m² Fahrstraße; ein Gefährt mit 10 m².
+    expect([row.park_m2, row.used_m2, row.pct]).toEqual([180, 10, 6]);
+    await expect(page.locator('.hv-counts')).toContainText('6 %');
+  });
+});

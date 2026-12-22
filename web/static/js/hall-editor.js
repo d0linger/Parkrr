@@ -7,8 +7,9 @@
 
 import {
     parseHall, parseLayout, layoutOut, toSaved, layoutBounds, checkPlacement, wallBodies, wallOutline, places, centre, quad, pointInBlock, polyArea,
-    Camera, bindPointer, createRenderer, svgEl, r2, fmtM, newId, ZONES, WALLS, OPENINGS,
+    Camera, bindPointer, createRenderer, svgEl, r2, fmtM, newId, hasUnderlay, ZONES, WALLS, OPENINGS,
 } from './plan-core.js';
+import { readUnderlay, MAX_LAYOUT } from './plan-underlay.js';
 
 const TOOLS = [
     ['select', 'V', 'Auswählen', 'Anklicken wählt, Ziehen verschiebt. Umschalt + Ziehen auf freier Fläche wählt mehrere Flächen.'],
@@ -19,9 +20,11 @@ const TOOLS = [
     ['places', 'P', 'Plätze', 'Ein Rechteck aufziehen; danach Anzahl und Nummern wählen.'],
     ['measure', 'M', 'Messen', 'Zwei Punkte anklicken.'],
     ['floor', 'B', 'Boden', 'Eckpunkte ziehen. Ein Klick auf eine Kante fügt einen Eckpunkt ein.'],
+    ['plan', 'U', 'Bauplan', 'Bild oder DXF hinterlegen und passend schieben. Eine Ecke ziehen ändert die Größe, mit Alt auch das Seitenverhältnis.'],
 ];
 const ZONE_KINDS = ['stell', 'power', 'lane', 'maint', 'exit', 'column'];
 const MIN_WIDTH = 1024;
+const MAX_HIST = 12e6; // characters kept for undo
 // What an editor that was just left is still doing, per hall: its last save, or an
 // Apply or Discard under way. An editor opened right after it waits for that
 // before it reads the draft.
@@ -187,7 +190,9 @@ export function mountHallEditor(page, ctx) {
         }
         opClash = clash;
         hist = hist.slice(0, hpos + 1); hist.push(s);
-        if (hist.length > 120) hist.shift();
+        // A layout with a building plan takes some 200 KB per step.
+        let size = hist.reduce((n, h) => n + h.length, 0);
+        while (hist.length > 120 || (hist.length > 10 && size > MAX_HIST)) size -= hist.shift().length;
         hpos = hist.length - 1;
         touch(); redraw(); paintInsp();
     }
@@ -293,6 +298,11 @@ export function mountHallEditor(page, ctx) {
             hg.append(svgEl('circle', { cx: 0, cy: -z.h / 2 - px(22), r: px(6), class: 'pl-handle pl-rot', 'data-h': 'rot' }));
             [['nw', -1, -1], ['ne', 1, -1], ['se', 1, 1], ['sw', -1, 1]].forEach(([k, sx, sy]) => hg.append(svgEl('rect', { x: sx * z.w / 2 - hs, y: sy * z.h / 2 - hs, width: 2 * hs, height: 2 * hs, class: 'pl-handle', 'data-h': k })));
             g.append(hg);
+        }
+        if (tool === 'plan' && planShown()) {
+            const u = planBox();
+            g.append(svgEl('rect', { x: u.x, y: u.y, width: u.w, height: u.h, class: 'pl-prev pl-ubox' }));
+            [['nw', 0, 0], ['ne', 1, 0], ['se', 1, 1], ['sw', 0, 1]].forEach(([k, fx, fy]) => g.append(svgEl('rect', { x: u.x + fx * u.w - hs, y: u.y + fy * u.h - hs, width: 2 * hs, height: 2 * hs, class: 'pl-handle', 'data-uh': k })));
         }
         guides.forEach((gl) => g.append(svgEl('line', { x1: gl[0], y1: gl[1], x2: gl[2], y2: gl[3], class: 'pl-guide' })));
         if (tool === 'wall' && chain != null && hoverPt && N()[chain]) {
@@ -467,6 +477,50 @@ export function mountHallEditor(page, ctx) {
         return { dx: bx ? bx.d : 0, dy: by ? by.d : 0 };
     }
 
+    // ---------- building plan ----------
+    const planShown = () => hasUnderlay(m) && !m.underlay.hidden;
+    // A stored plan may name no size: then it lies over the whole hall, as it is drawn.
+    function planBox() {
+        const u = m.underlay;
+        for (const [k, d] of [['x', 0], ['y', 0]]) if (!Number.isFinite(u[k])) u[k] = d;
+        for (const [k, d] of [['w', m.Wm], ['h', m.Hm]]) if (!(Number.isFinite(u[k]) && u[k] > 0)) u[k] = d;
+        return u;
+    }
+    const planInput = el('input', { type: 'file', class: 'he-planfile', accept: 'image/png,image/jpeg,image/webp,.dxf', 'aria-label': 'Bauplan-Datei' });
+    planInput.hidden = true;
+    root.append(planInput);
+    let reading = false;
+    planInput.addEventListener('change', async () => {
+        const file = planInput.files && planInput.files[0];
+        if (!file || reading) return;
+        reading = true; paintInsp();
+        try {
+            const b = layoutBounds({ ...m, spots: [], zones: [], walls: { nodes: [], edges: [] } });
+            const u = await readUnderlay(file, { x: b.x0, y: b.y0, w: b.w, h: b.h });
+            if (!alive) return;
+            if (!ready || busy || stale) { toast('Der Bauplan wurde nicht hinterlegt. Bitte versuche es noch einmal.', 'error'); return; }
+            if (new TextEncoder().encode(JSON.stringify(layoutOut({ ...m, underlay: u }))).length > MAX_LAYOUT) throw new Error('Der Grundriss wird mit diesem Bauplan zu groß zum Speichern. Bitte einen kleineren verwenden.');
+            m.underlay = u;
+            commit();
+            toast('Bauplan hinterlegt. Jetzt so ziehen, dass er zu den Wänden passt.', 'success');
+        } catch (err) { if (alive) toast((err && err.message) || 'Der Bauplan konnte nicht gelesen werden.', 'error'); }
+        // Emptied only now (some browsers drop the file with it), so that the same file can be chosen again.
+        finally { reading = false; planInput.value = ''; if (alive) paintInsp(); }
+    });
+    function dragPlan(w, corner) {
+        const before = snapshot(), u = planBox(), o = { x: u.x, y: u.y, w: u.w, h: u.h };
+        const place = !corner ? (e2, w2) => { u.x = r2(o.x + w2.x - w.x); u.y = r2(o.y + w2.y - w.y); }
+            : (e2, w2) => {
+                const sx = corner.includes('e') ? 1 : -1, sy = corner.includes('s') ? 1 : -1;
+                let nw = Math.max(0.5, o.w + sx * (w2.x - w.x)), nh = Math.max(0.5, o.h + sy * (w2.y - w.y));
+                if (!e2.altKey) { const k = Math.max(nw / o.w, nh / o.h); nw = o.w * k; nh = o.h * k; }
+                u.w = r2(nw); u.h = r2(nh);
+                // The corner across stays where it is.
+                u.x = r2(sx > 0 ? o.x : o.x + o.w - u.w); u.y = r2(sy > 0 ? o.y : o.y + o.h - u.h);
+            };
+        return { move(e2, w2) { place(e2, w2); redraw(); paintInsp(); }, end() { commit(); }, cancel() { restore(before); redraw(); paintInsp(); } };
+    }
+
     const pointer = bindPointer(svg, cam, {
         hover(ev, w) { if (tool === 'wall' || tool === 'measure') { hoverPt = w; drawOverlay(); } },
         tap(ev, w) {
@@ -516,6 +570,7 @@ export function mountHallEditor(page, ctx) {
                 const i = Number(ds.fv), before = snapshot(); sel = { type: 'fv', i };
                 return { move(e2, w2) { const p = snapP(w2, e2), s = e2.altKey ? { dx: 0, dy: 0 } : smart({ x0: p.x, x1: p.x, cx: p.x, y0: p.y, y1: p.y, cy: p.y }, null); m.floor[i] = [r2(p.x + s.dx), r2(p.y + s.dy)]; redraw(); }, end: done, cancel: undoDrag(before) };
             }
+            if (tool === 'plan') return planShown() ? dragPlan(w, ds.uh) : null;
             if (tool !== 'select') return null;
             const before = snapshot();
             if (ds.h) {
@@ -611,7 +666,26 @@ export function mountHallEditor(page, ctx) {
         insp.replaceChildren();
         const add = (...k) => insp.append(...k.filter(Boolean));
         const zs = selZones();
-        if (zs.length === 1) {
+        if (tool === 'plan') {
+            const has = hasUnderlay(m), u = has ? planBox() : null;
+            const load = ibtn(reading ? 'Wird gelesen …' : has ? 'Anderen Bauplan laden …' : 'Bild oder DXF laden …', () => planInput.click(), 'he-planload' + (has ? '' : ' btn-primary'));
+            load.disabled = reading;
+            add(head('Bauplan', has ? (u.href ? 'Bild' : 'DXF-Zeichnung') + ' unter dem Grundriss' : 'Noch keiner hinterlegt'));
+            if (has) {
+                const show = el('input', { type: 'checkbox' }); show.checked = !u.hidden;
+                show.addEventListener('change', () => { if (show.checked) delete u.hidden; else u.hidden = true; commit(); });
+                const op = el('input', { type: 'range', class: 'he-range', min: '10', max: '100', step: '5' }); op.value = String(Math.round((Number.isFinite(u.opacity) ? u.opacity : 0.55) * 100));
+                op.addEventListener('input', () => { u.opacity = Number(op.value) / 100; redraw(); });
+                op.addEventListener('change', () => commit());
+                const size = (key, other) => (v) => { const k = v / u[key]; u[key] = r2(v); u[other] = Math.max(0.1, r2(u[other] * k)); commit(); };
+                add(el('label', { class: 'hv-check' }, show, ' Im Editor zeigen'), field('Deckkraft', op),
+                    el('div', { class: 'he-grid2' },
+                        field('X', numIn(u.x, (v) => { u.x = r2(v); commit(); }), 'm'), field('Y', numIn(u.y, (v) => { u.y = r2(v); commit(); }), 'm'),
+                        field('Breite', numIn(u.w, size('w', 'h'), { min: 0.5, max: 2000 }), 'm'), field('Tiefe', numIn(u.h, size('h', 'w'), { min: 0.5, max: 2000 }), 'm')));
+            }
+            add(el('div', { class: 'he-acts' }, load, has ? ibtn('Entfernen', () => { m.underlay = null; commit(); }, 'he-del') : null),
+                el('p', { class: 'he-note' }, 'Der Bauplan hilft beim Nachzeichnen der Wände und ist nur hier im Editor zu sehen. Mit dem Werkzeug Messen (M) prüfst du eine bekannte Länge.'));
+        } else if (zs.length === 1) {
             const z = zs[0], isStell = z.kind === 'stell';
             const kinds = ZONE_KINDS.concat(ZONE_KINDS.includes(z.kind) ? [] : [z.kind]).map((k) => [k, ZONES[k].label]);
             const name = el('input', { type: 'text', class: 'he-text', maxlength: '40', value: z.name || '', placeholder: isStell ? 'z. B. A12' : 'optional' });
@@ -671,15 +745,13 @@ export function mountHallEditor(page, ctx) {
                 el('div', { class: 'he-acts' }, ibtn('Löschen', removeSel, 'he-del')));
         } else {
             const pl = places(m), area = polyArea(m.floor);
-            const u = m.underlay;
             add(head('Halle', fmtM(area, 0) + ' m² Boden · ' + pl.total + (pl.total === 1 ? ' Platz' : ' Plätze') + ' · ' + m.spots.length + (m.spots.length === 1 ? ' Gefährt' : ' Gefährte')),
                 field('Torhöhe', numIn(m.tor, (v) => { m.tor = v; commit(); }, { min: 0.5, max: 20 }), 'm'),
                 field('Bodenlast', numIn(m.load, (v) => { m.load = v; commit(); }, { min: 0.1, max: 100 }), 't'),
                 field('Wandmaß bezieht sich auf', selIn([['axis', 'Wandachse'], ['inner', 'Innenkante'], ['outer', 'Außenkante']], m.wallRef, (k) => { m.wallRef = k; commit(); })),
-                u && u.href ? el('label', { class: 'hv-check' }, (() => { const c = el('input', { type: 'checkbox' }); c.checked = !u.hidden; c.addEventListener('change', () => { if (c.checked) delete u.hidden; else u.hidden = true; commit(); }); return c; })(), ' Hinterlegten Bauplan zeigen') : null,
                 el('div', { class: 'he-acts' }, ibtn('Rechteck-Halle …', rectHall), ibtn('Boden an Wände anpassen', floorFromWalls)),
                 el('p', { class: 'he-note' }, 'Gefährte sind hier nur zur Orientierung zu sehen. Was du änderst, gilt erst nach „Übernehmen“.'),
-                el('p', { class: 'he-note' }, 'Einen Bauplan (Bild oder DXF) hinterlegst du weiterhin in der bisherigen Planer-Ansicht.'));
+                el('p', { class: 'he-note' }, 'Einen Bauplan (Bild oder DXF) zum Nachzeichnen hinterlegst du mit dem Werkzeug Bauplan (U).'));
         }
     }
     function duplicate() {

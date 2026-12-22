@@ -13,11 +13,10 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Hallen-Auslastung als Fläche (Ausbauplan O1, Entscheidung vom 22.10.2026): belegte m²
-// geteilt durch die nutzbare Fläche, dieselbe Zahl wie im Planer. Die nutzbare Fläche
-// rechnet nur der Planer (Wände, Räume, Fahrstraßen); er legt sie als geometry.park in
-// den Grundriss. Der Server zählt nur die belegten m² und teilt — eine zweite
-// Flächenrechnung, die vom Planer abweichen könnte, gibt es so nicht.
+// Hallen-Auslastung als Fläche (Ausbauplan O1): belegte m² geteilt durch die nutzbare
+// Fläche, dieselbe Zahl wie in der Hallenansicht (occupancy in plan-core.js). Beide
+// Seiten rechnen sie aus dem gespeicherten Grundriss; die Tabelle
+// tests/fixtures/hall-area-cases.json hält sie gleich.
 
 // catKeyRules ist catKey aus app.js (gleiche Reihenfolge, gleiche Muster).
 var catKeyRules = []struct {
@@ -131,7 +130,143 @@ func hallUsedArea(ctx context.Context, q pgx.Tx) (map[int64]float64, error) {
 	return out, rows.Err()
 }
 
-// minParkArea: darunter gilt eine Fläche als nicht gezeichnet (enc.area > 0.3 im Planer).
+// hallBlock is an area of the layout nothing may stand in, by its corners.
+type hallBlock struct {
+	quad           [][2]float64
+	x0, y0, x1, y1 float64
+}
+
+// hallMarkings are the kinds of areas a vehicle may stand in (ZONES in plan-core.js);
+// every other kind blocks.
+var hallMarkings = map[string]bool{"stell": true, "power": true}
+
+// maxAreaBlocks: past it, overlaps of blocks are not looked for (BLOCK_LIMIT in
+// plan-core.js), so no stored layout can stall the dashboard.
+const maxAreaBlocks = 1000
+
+// hallNetArea is the usable area of a hall from its stored layout: the floor without
+// the areas nothing may stand in, each only as far as it lies on the floor, and what
+// two of them share once. nil for a hall whose layout names neither an outline nor an
+// extent. Port of occupancy and coveredArea in plan-core.js.
+func hallNetArea(geometry []byte) *float64 {
+	var g map[string]json.RawMessage
+	if json.Unmarshal(geometry, &g) != nil {
+		return nil
+	}
+	var floor [][2]float64
+	var pts [][]json.RawMessage
+	if json.Unmarshal(g["floor"], &pts) == nil && len(pts) >= 3 {
+		at := func(p []json.RawMessage, i int) float64 {
+			if i >= len(p) {
+				return 0
+			}
+			return round2(jsNum(p[i], 0))
+		}
+		for _, p := range pts {
+			floor = append(floor, [2]float64{at(p, 0), at(p, 1)})
+		}
+	} else {
+		if g["Wm"] == nil && g["Hm"] == nil {
+			return nil
+		}
+		w, h := jsNum(g["Wm"], 14), jsNum(g["Hm"], 9)
+		floor = [][2]float64{{0, 0}, {w, 0}, {w, h}, {0, h}}
+	}
+	var blocks []hallBlock
+	var excl []json.RawMessage
+	_ = json.Unmarshal(g["excl"], &excl)
+	for _, raw := range excl {
+		var e map[string]json.RawMessage
+		if json.Unmarshal(raw, &e) != nil || e == nil {
+			continue
+		}
+		var kind string
+		_ = json.Unmarshal(e["kind"], &kind)
+		if hallMarkings[kind] {
+			continue
+		}
+		q := footprint{
+			X: jsNum(e["x"], 0), Y: jsNum(e["y"], 0),
+			W: math.Max(0.05, jsNum(e["w"], 1)), H: math.Max(0.05, jsNum(e["h"], 1)),
+			Rot: jsNum(e["rot"], 0),
+		}.quad()
+		b := hallBlock{quad: q[:], x0: math.Inf(1), y0: math.Inf(1), x1: math.Inf(-1), y1: math.Inf(-1)}
+		for _, p := range q {
+			b.x0, b.x1 = math.Min(b.x0, p[0]), math.Max(b.x1, p[0])
+			b.y0, b.y1 = math.Min(b.y0, p[1]), math.Max(b.y1, p[1])
+		}
+		blocks = append(blocks, b)
+	}
+	net := math.Max(0, ringArea(floor)-coveredArea(floor, blocks))
+	return &net
+}
+
+func ringArea(pts [][2]float64) float64 {
+	a := 0.0
+	for i := range pts {
+		p, q := pts[i], pts[(i+1)%len(pts)]
+		a += p[0]*q[1] - q[0]*p[1]
+	}
+	return math.Abs(a / 2)
+}
+
+// halfPlane keeps the part of a polygon where side >= 0, side being the line through
+// a and b (sign -1: its other side).
+func halfPlane(poly [][2]float64, a, b [2]float64, sign float64) [][2]float64 {
+	f := func(p [2]float64) float64 {
+		return sign * ((b[0]-a[0])*(p[1]-a[1]) - (b[1]-a[1])*(p[0]-a[0]))
+	}
+	var out [][2]float64
+	for j := range poly {
+		p, q := poly[j], poly[(j+1)%len(poly)]
+		fp, fq := f(p), f(q)
+		if fp >= 0 {
+			out = append(out, p)
+		}
+		if (fp > 0 && fq < 0) || (fp < 0 && fq > 0) {
+			t := fp / (fp - fq)
+			out = append(out, [2]float64{p[0] + (q[0]-p[0])*t, p[1] + (q[1]-p[1])*t})
+		}
+	}
+	return out
+}
+
+func coveredArea(floor [][2]float64, blocks []hallBlock) float64 {
+	sum := 0.0
+	for i, z := range blocks {
+		parts := [][][2]float64{z.quad}
+		for n := 0; len(blocks) <= maxAreaBlocks && n < i && len(parts) > 0; n++ {
+			o := blocks[n]
+			if o.x0 >= z.x1 || o.x1 <= z.x0 || o.y0 >= z.y1 || o.y1 <= z.y0 {
+				continue
+			}
+			var next [][][2]float64
+			for _, part := range parts {
+				// What lies outside o, side by side.
+				for s := range o.quad {
+					a, b := o.quad[s], o.quad[(s+1)%len(o.quad)]
+					if past := halfPlane(part, a, b, -1); len(past) >= 3 && ringArea(past) > 1e-9 {
+						next = append(next, past)
+					}
+					if part = halfPlane(part, a, b, 1); len(part) < 3 {
+						break
+					}
+				}
+			}
+			parts = next
+		}
+		for _, part := range parts {
+			on := floor
+			for s := range part {
+				on = halfPlane(on, part[s], part[(s+1)%len(part)], 1)
+			}
+			sum += ringArea(on)
+		}
+	}
+	return sum
+}
+
+// minParkArea: darunter gilt eine Halle als ohne nutzbare Fläche.
 const minParkArea = 0.3
 
 // areaPct ist die Auslastung in ganzen Prozent, nil ohne nutzbare Fläche.

@@ -12,6 +12,8 @@ const SHELL = [
     '/js/route-modules.js',
     '/js/geometry.js',
     '/js/plan-core.js',
+    '/js/plan-export.js',
+    '/js/plan-underlay.js',
     '/js/hall-view.js',
     '/js/hall-editor.js',
     '/js/api.js',

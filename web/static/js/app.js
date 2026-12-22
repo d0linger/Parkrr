@@ -2479,7 +2479,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         }
 
         // Belegung — wie viele aktive Gefährte im Hallenplan stehen, als Zweiteiler
-        // platziert/ohne Platz, dazu je Halle die Flächenauslastung wie im Planer. Der Plan
+        // platziert/ohne Platz, dazu je Halle die Flächenauslastung wie in der Hallenansicht. Der Plan
         // ist flächenbasiert (keine festen Plätze): eine Platzierungszahl, keine "freien Plätze".
         if (occ && occ.active > 0) {
             const unplaced = Math.max(0, occ.active - occ.placed);
@@ -2506,15 +2506,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             // UX4 — per-hall occupancy as a small proportional bar chart (inline SVG-free, CSP-safe).
             // Jede Halle ist ein Weg in ihren Planer, auch eine leere: gerade die freie
             // Halle ist die Antwort auf "wo stelle ich das nächste Gefährt hin?".
-            // Ausbauplan O1: der Balken ist die Flächenauslastung, dieselbe Zahl wie im Planer
-            // (belegte m² / nutzbare Fläche). Eine Halle, die noch nie im Planer offen war,
-            // kennt ihre Fläche nicht; sie zeigt die Zahl der Gefährte ohne Balken.
+            // Ausbauplan O1: der Balken ist die Flächenauslastung, dieselbe Zahl wie in der Hallenansicht
+            // (belegte m² / nutzbare Fläche). Eine Halle ohne gezeichneten Grundriss
+            // hat keine; sie zeigt die Zahl der Gefährte ohne Balken.
             const halls = occ.halls || [];
-            if (halls.length) occCard.append(el('p', { class: 'occ-cap' }, 'Je Halle · Fläche belegt, wie im Planer'));
+            if (halls.length) occCard.append(el('p', { class: 'occ-cap' }, 'Je Halle · Fläche belegt'));
             const m2 = (v) => Math.round(v).toLocaleString('de-DE') + ' m²';
             halls.forEach((hh) => {
                 const n = hh.placed || 0, pct = hh.pct, count = n ? n + (n === 1 ? ' Gefährt' : ' Gefährte') : 'leer';
-                const detail = pct != null ? pct + ' % belegt, ' + m2(hh.used_m2) + ' von ' + m2(hh.park_m2) + ', ' + count : count + ', Fläche im Planer noch nicht gerechnet';
+                const detail = pct != null ? pct + ' % belegt, ' + m2(hh.used_m2) + ' von ' + m2(hh.park_m2) + ', ' + count : count + ', Grundriss noch nicht gezeichnet';
                 const mini = planMini(hh.geometry, hh.spots, { width: 72, height: 44, cls: 'occ-mini' });
                 occCard.append(el('button', { class: 'status-row dash-occrow dash-occrow-btn' + (mini ? ' has-mini' : ''), type: 'button',
                     'aria-label': hh.name + ' (' + hh.garage_name + ') im Planer öffnen, ' + detail,
@@ -9937,7 +9937,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
     // es an die neue Seite zu hängen.
     const hallApp = (seq) => ({
         el, api, toast, toastAction, confirmDialog, formModal, navigate, canManage, canHall, catFoot, fmtDate, today,
-        vehIcon: hallVehIcon, handoverForm, pauseSheet,
+        vehIcon: hallVehIcon, handoverForm, pauseSheet, iconsDialog: plannerIconsDialog,
         setCleanup: (fn) => { if (seq !== renderSeq) { fn(); return; } const prev = routeLayoutCleanup; routeLayoutCleanup = () => { if (prev) prev(); fn(); }; },
         openClassic: (hallId) => { setHallUi('alt'); navigate('hall/' + hallId); },
         openView: (hallId) => { setHallUi('neu'); navigate('hall/' + hallId); },

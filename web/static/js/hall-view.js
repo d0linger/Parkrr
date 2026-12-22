@@ -8,9 +8,10 @@
 import {
     parseHall, layoutBounds, checkPlacement, wallBodies, places, placeOf, fitInZone, suggest, occupancy,
     inPower, hasPowerZones, heightOK, weightOK, centre, pointInBlock, quad, Camera, bindPointer, createRenderer, svgEl, r2, fmtM, STATUS,
-    exitContext, canExit, routeBlocks, magnet, placeId,
+    exitContext, canExit, magnet, placeId, packVehicles, rearrange,
 } from './plan-core.js';
-// Sets window.PG: packing, way-out check and scored suggestions, shared with the previous planner.
+import { openExport } from './plan-export.js';
+// Sets window.PG: packing, way-out check and scored suggestions.
 import './geometry.js';
 
 // What survives a rebuild of the route (the app re-renders after its own dialogs).
@@ -248,6 +249,8 @@ export function mountHallView(page, ctx) {
             if (m.foreign) { b.disabled = true; b.title = 'Der Grundriss muss zuerst im Editor übernommen werden'; }
             headActions.append(b);
         }
+        headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-export', title: 'Hallenplan als Bild, PDF oder CAD-Datei speichern', onclick: () => openExport({ m, app, root, date: app.fmtDate(app.today()) }) }, 'Exportieren'));
+        if (canEdit) headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-icons', title: 'Eigene Draufsicht-Symbole für Gefährte verwalten', onclick: async () => { await app.iconsDialog(); if (alive) refresh({ quiet: true }); } }, 'Icons'));
         headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-classic', title: 'Zur bisherigen Planer-Ansicht wechseln', onclick: () => app.openClassic(hallId) }, 'Bisherige Ansicht'));
     }
     function paintPanes() {
@@ -301,6 +304,12 @@ export function mountHallView(page, ctx) {
         const empty = (text) => list.append(el('p', { class: 'hv-empty' }, text));
         if (tab === 'plan') {
             const h = hits();
+            if (canAct && !t && (mem.arranged || m.spots.filter((s) => s.vehId).length > 1)) {
+                const arr = el('button', { type: 'button', class: 'btn btn-sm hv-arrange', title: 'Sucht für die Gefährte im Plan eine neue, platzsparende Anordnung. Wer auf einem nummerierten Platz steht oder kurz weg ist, bleibt.', onclick: rearrangeAll }, 'Neu anordnen');
+                const back = mem.arranged ? el('button', { type: 'button', class: 'btn btn-sm btn-ghost hv-unarrange', title: 'Stellt alle Gefährte dorthin zurück, wo sie vor „Neu anordnen“ standen', onclick: undoArrange }, 'Anordnung rückgängig') : null;
+                arr.disabled = busyAll; if (back) back.disabled = busyAll;
+                put(list, el('div', { class: 'hv-acts hv-arr' }, arr, back));
+            }
             let rows = m.spots.filter((s) => !h || h.has(s.id));
             if (overlay === 'abholung') rows = rows.slice().sort((a, b) => (a.endDate || '9999').localeCompare(b.endDate || '9999'));
             else rows = rows.slice().sort((a, b) => a.label.localeCompare(b.label, 'de', { numeric: true }));
@@ -417,6 +426,7 @@ export function mountHallView(page, ctx) {
             Object.entries(STATUS).forEach(([k, lab]) => seg.append(el('button', { type: 'button', class: 'hv-seg-btn' + (s.status === k ? ' on' : ''), 'aria-pressed': String(s.status === k), onclick: () => (s.status === k ? null : saveSpot(s, { status: k })) }, lab)));
             detail.append(el('div', { class: 'hv-d-sec' }, el('span', { class: 'hv-d-lab' }, 'Stellplatz'), seg));
             if (m.settings.buffer) detail.append(el('label', { class: 'hv-check' }, (() => { const c = el('input', { type: 'checkbox' }); c.checked = !!s.noBuf; c.addEventListener('change', () => saveSpot(s, { noBuf: c.checked })); return c; })(), ' ohne Abstand zu den Nachbarn'));
+            if (s.vehId) detail.append(el('label', { class: 'hv-check hv-power' }, (() => { const c = el('input', { type: 'checkbox' }); c.checked = s.needsPower; c.addEventListener('change', () => { c.disabled = true; act(() => api.put('/vehicles/' + s.vehId + '/planner', { needs_power: c.checked, planner_symbol: s.symbol })); }); return c; })(), ' braucht Strom'));
             const more = el('div', { class: 'hv-acts hv-acts-quiet' });
             if (halls.length > 1) more.append(btn('In andere Halle', () => toOtherHall(s), 'btn-ghost'));
             more.append(btn('Aus dem Plan nehmen', () => removeSpot(s), 'btn-ghost hv-act-remove'));
@@ -609,56 +619,25 @@ export function mountHallView(page, ctx) {
     }
 
     // ---------- alle einstellen ----------
-    // Places every unplaced vehicle at once: free numbered places first, then the packer
-    // of the previous planner, which keeps a way out for every vehicle, the ones already
-    // standing included. A numbered place is taken under the same rule: not without a way
-    // out, and not if it shuts in a vehicle that can leave. Vehicles already on the plan
-    // are not moved.
+    // Places every unplaced vehicle at once (packVehicles: free numbered places first, a way
+    // out for everyone). Vehicles already on the plan are not moved.
     let asking = false; // the question of this run is the one open in the app's confirm dialog
     async function placeAll() {
         const PG = window.PG;
         if (!PG || busyAll || mode || !unplaced.length) return;
         busyAll = true;
         try {
-            const walls = wallsC, cx = exitContext(PG, m, walls), pad = m.settings.buffer ? m.settings.bufferM : 0.3;
+            const walls = wallsC, pad = m.settings.buffer ? m.settings.bufferM : 0.3;
             // The layout this run is worked out for. The plan may be reloaded while the question
             // is open; the positions stay those of this revision, and the server refuses them
             // if the layout is another one by then.
             const rev = m.rev;
-            const rect = (s) => ({ x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot || 0 });
-            const sim = { ...m, spots: m.spots.slice() }, plan = [];
-            const without = (s) => sim.spots.filter((o) => o !== s);
-            const free = cx.on ? sim.spots.filter((s) => canExit(cx, s, without(s))) : [];
-            const wayOut = (g) => !cx.on || (canExit(cx, g, sim.spots) && free.every((s) => canExit(cx, s, without(s).concat([g]))));
-            const take = (v, g) => { const s = { id: 'new' + v.id, label: v.label, ...g }; plan.push({ v, g }); sim.spots.push(s); if (cx.on) free.push(s); };
-            let rest = unplaced.map((v) => ({ v, f: footOf(v) }));
-            for (const p of places(m).list) {
-                if (p.spots.length) continue;
-                const i = rest.findIndex((it) => { const f = fitInZone(p.zone, it.f.w, it.f.h), g = { x: f.x, y: f.y, w: f.w, h: f.h, rot: f.rot }; return f.fits && checkPlacement(sim, g, null, walls).ok && wayOut(g); });
-                if (i < 0) continue;
-                const it = rest.splice(i, 1)[0], f = fitInZone(p.zone, it.f.w, it.f.h);
-                take(it.v, { x: f.x, y: f.y, w: r2(f.w), h: r2(f.h), rot: f.rot });
-            }
-            if (rest.length) {
-                const grown = (s) => ({ x: s.x - pad, y: s.y - pad, w: s.w + 2 * pad, h: s.h + 2 * pad, rot: s.rot || 0 });
-                const hard = routeBlocks(m, walls).concat(m.zones.filter((z) => z.kind === 'lane' || z.kind === 'maint' || z.kind === 'exit' || z.kind === 'gate' || z.kind === 'door' || z.kind === 'window').map(rect), sim.spots.map(grown));
-                // A vehicle that cannot leave as it stands (behind a wall, parked in by hand) must not
-                // veto every new place: it only stays in the way. The others must keep their way out.
-                const stuck = cx.on ? sim.spots.filter((s) => !free.includes(s)) : [];
-                const res = PG.packRects(rest.map((it) => ({ id: it.v.id, w: it.f.w, h: it.f.h })), hard, cx.bounds, m.floor,
-                    { margin: pad, gap: pad, gates: cx.targets, routeObstacles: cx.blocks.concat(stuck.map(rect)), allowBlocking: !cx.on, driveways: m.zones.filter((z) => z.kind === 'lane').map(rect), preplaced: (cx.on ? free : sim.spots).map(rect) });
-                const by = new Map(res.placements.map((p) => [p.id, p]));
-                for (const it of rest) {
-                    const p = by.get(it.v.id);
-                    if (!p || !p.ok) continue;
-                    const g = { x: r2(p.x), y: r2(p.y), w: r2(it.f.w), h: r2(it.f.h), rot: Math.round(p.rot || 0) };
-                    if (checkPlacement(sim, g, null, walls).ok) take(it.v, g);
-                }
-            }
-            if (!plan.length) { toast(cx.on ? 'Für kein Gefährt ist ein Platz mit Weg zur Fahrstraße frei.' : 'Für kein Gefährt ist ein Platz frei.', 'error'); return; }
+            const res = packVehicles(PG, m, walls, unplaced.map((v) => ({ key: v.id, ...footOf(v), label: v.label, v })), pad);
+            const plan = res.plan.map(({ it, g }) => ({ v: it.v, g }));
+            if (!plan.length) { toast(res.exits ? 'Für kein Gefährt ist ein Platz mit Weg zur Fahrstraße frei.' : 'Für kein Gefährt ist ein Platz frei.', 'error'); return; }
             const all = unplaced.length, n = plan.length;
             const msg = (n === all ? (n === 1 ? 'Das Gefährt passt' : 'Alle ' + n + ' Gefährte passen') : n + ' von ' + all + ' Gefährten passen') + ' in die Halle.'
-                + (cx.on ? ' Jedes behält einen Weg zur Fahrstraße.' : ' Diese Halle hat keine Fahrstraße und kein Tor; ein Weg hinaus wird deshalb nicht geprüft.')
+                + (res.exits ? ' Jedes behält einen Weg zur Fahrstraße.' : ' Diese Halle hat keine Fahrstraße und kein Tor; ein Weg hinaus wird deshalb nicht geprüft.')
                 + ' Bereits platzierte Gefährte bleiben stehen.' + (n < all ? ' Die übrigen bleiben unter „Nicht platziert“.' : '');
             // The question belongs to this view: left while it waits in the queue, it does not open;
             // left while it is open, the cleanup closes it. Whatever it answers, a view that is
@@ -720,6 +699,80 @@ export function mountHallView(page, ctx) {
             }, 9000);
             else if (made.length) toast(done, skipped ? '' : 'success');
         } finally { busyAll = false; }
+    }
+
+    // ---------- neu anordnen ----------
+    // A new arrangement of the vehicles already on the plan (rearrange in plan-core.js). It
+    // goes out as one request, all or nothing, and so does taking it back. What the way back
+    // needs is kept until it is used or the hall page is closed for good (mem outlives a
+    // rebuild of the route): the server refuses it as soon as one of the vehicles was moved
+    // since, so an old one can do no harm.
+    const count = (n) => n + (n === 1 ? ' Gefährt' : ' Gefährte');
+    const names = (l) => l.slice(0, 6).map((s) => s.label).join(', ') + (l.length > 6 ? ' …' : '');
+    const MAX_BATCH = 500; // the server takes no more entries in one request
+    // One request that changes many spots, then the truth from the server: also when no
+    // answer came, for then nobody knows whether it was carried out.
+    let refused = '';
+    async function writeBatch(body) {
+        refused = '';
+        try { const res = await api.put('/halls/' + hallId + '/spots/geometry', body); await refresh({ quiet: true }); return res || {}; }
+        catch (err) {
+            const fresh = await refresh({ quiet: true });
+            if (!alive) return null;
+            const known = err && err.status;
+            refused = err && err.status === 409 ? (err.data && err.data.code) || 'conflict' : '';
+            const why = !known ? 'Keine Antwort vom Server. Ob die Änderung gespeichert ist, zeigt der Plan' : (conflictText(err) || (err.status === 409 ? 'Der Plan wurde inzwischen geändert' : err.message) || 'Das hat nicht geklappt') + '. Es wurde nichts geändert';
+            toast(why + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
+            return null;
+        }
+    }
+    async function rearrangeAll() {
+        const PG = window.PG;
+        if (!PG || busyAll || mode) return;
+        busyAll = true; paintList();
+        try {
+            const rev = m.rev, res = rearrange(PG, m, wallsC), { moved, removed } = res;
+            if (!moved.length && !removed.length) { toast('Es gibt nichts umzustellen.', ''); return; }
+            if (moved.length + removed.length > MAX_BATCH) { toast('Das sind zu viele Gefährte für ein Anordnen (höchstens ' + MAX_BATCH + ').', 'error'); return; }
+            const msg = count(moved.length) + (moved.length === 1 ? ' bekommt' : ' bekommen') + ' einen neuen Platz'
+                + (res.kept ? ', ' + res.kept + (res.kept === 1 ? ' bleibt' : ' bleiben') + ' stehen' : '') + '.'
+                + (removed.length ? ' Keinen Platz ' + (removed.length === 1 ? 'findet ' : 'finden ') + names(removed) + '; ' + (removed.length === 1 ? 'es kommt' : 'sie kommen') + ' unter „Nicht platziert“.' : '')
+                + (res.exits ? ' Beim Umstellen behält jedes einen Weg zur Fahrstraße.' : ' Diese Halle hat keine Fahrstraße und kein Tor; ein Weg hinaus wird deshalb nicht geprüft.')
+                + (res.undoable ? ' Du kannst die Anordnung danach zurücknehmen.' : ' Achtung: Das lässt sich nicht zurücknehmen, weil sich jetzt Gefährte überschneiden.');
+            let ok = false;
+            try { ok = await app.confirmDialog('Gefährte neu anordnen', msg, 'Neu anordnen', { valid: () => (asking = alive), tone: res.undoable && !removed.length ? 'neutral' : 'danger' }); }
+            finally { asking = false; }
+            if (!ok || !alive) return;
+            const held = (s) => ({ expect_version: s.version || undefined, ...occupant(s) });
+            const old = new Map(moved.map((x) => x.s).concat(removed).map((s) => [s.id, spotGeom(s)]));
+            const ans = await writeBatch({ hall_rev: rev,
+                spots: moved.map(({ s, g }) => ({ id: s.id, geometry: spotGeom(s, g), ...held(s) })),
+                remove: removed.map((s) => ({ id: s.id, ...held(s) })) });
+            if (!ans) return;
+            const versions = ans.versions || {};
+            // Only a way back that names each write it takes back.
+            mem.arranged = res.undoable && moved.every(({ s }) => versions[s.id]) ? { rev,
+                spots: moved.map(({ s }) => ({ id: s.id, geometry: old.get(s.id), expect_version: versions[s.id], ...occupant(s) })),
+                place: removed.map((s) => ({ vehicle_id: s.vehId, geometry: old.get(s.id), label: s.spotLabel || undefined })) } : null;
+            if (!alive) return;
+            const done = count(moved.length) + ' umgestellt' + (removed.length ? ' · ' + removed.length + ' unter „Nicht platziert“' : '');
+            toast(done, 'success');
+        } finally { busyAll = false; if (alive) paintList(); }
+    }
+    async function undoArrange() {
+        const u = mem.arranged;
+        if (!u || busyAll || !alive) return;
+        if (mode) { toast('Erst das Umsetzen abschließen oder abbrechen.', ''); return; }
+        busyAll = true; paintList();
+        try {
+            const ans = await writeBatch({ hall_rev: u.rev, spots: u.spots, place: u.place });
+            // Carried out, or refused because a vehicle or the layout was changed since: there is
+            // nothing left to take back. It stays when someone merely stands in the way, and
+            // without an answer: a second try cannot undo twice (the versions it names are gone
+            // by then).
+            if (ans || (refused && refused !== 'occupied')) mem.arranged = null;
+            if (ans && alive) toast('Anordnung zurückgenommen', 'success');
+        } finally { busyAll = false; if (alive) paintList(); }
     }
 
     // ---------- actions ----------

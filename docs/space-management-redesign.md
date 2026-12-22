@@ -904,3 +904,16 @@ The review rounds 6 to 13 patched the previous planner with client-side guards; 
 - Known limit: a printed place sign names its hall and place number. If a place is retired and its number reused for another zone in the same hall, an old sign leads to the new zone; replace the sign when reusing a number.
 
 Known limits: vehicle edits other than dimensions, collection and the end of a pause do not advance a spot's version (publication compares footprints instead); occupant changes are guarded by naming the vehicle (`vehicle_id`) or an empty spot (`expect_empty`) instead.
+
+### 10.20 What the hall view takes over from the previous planner (2026-12-22)
+
+First of two steps to retire the previous planner. This one adds what only it could do; the second removes it.
+
+- **Rearrange ("Neu anordnen").** Finds a new, space-saving arrangement for the vehicles on the plan. Vehicles standing properly on a numbered place, absent ones ("Kurz weg"), spots held by a pause, collected vehicles and empty spots stay. The question before it names how many move, who finds no room and whether it can be taken back. It is one request, all or nothing.
+- **Undo ("Anordnung rückgängig")** is a button that stays until it is used, also after leaving the hall (within the same page session). It is one request too, and puts vehicles that lost their spot back. The server refuses it, changing nothing, once one of the vehicles or the layout was changed since. Positions that overlapped before cannot be restored (server rule); the question says so beforehand.
+- **Building plan ("Bauplan", key U)** in the layout editor: picture or DXF as an underlay, moved and scaled by dragging or by numbers, with opacity and visibility. It is part of the draft and shown in the editor only.
+- **Export** as PNG, PDF (print), SVG and DXF (release 12, metres). DXF now holds the wall faces instead of the wall axes, and the names.
+- **Icons** and **"braucht Strom"** per vehicle are reachable from the hall view.
+- **Area utilisation** on the dashboard is worked out by the server from the stored layout (floor minus blocking areas, each only where it lies on the floor, overlaps counted once), the same figure the hall view shows. A shared table (`tests/fixtures/hall-area-cases.json`) holds Go and JavaScript to the same result. The value the previous planner stored (`geometry.park`) is no longer read, so percentages can shift slightly.
+
+Not taken over: wall templates ("Halle duplizieren" remains), the wall material picker (stored values are kept), the area label per room and the "Zuparken erlaubt" switch.

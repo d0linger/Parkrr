@@ -27,7 +27,7 @@ async function open(page, route) {
   await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
 }
 
-test('Startseite: Belegung je Halle als Flächenauslastung wie im Planer', async ({ page }) => {
+test('Startseite: Belegung je Halle als Flächenauslastung wie in der Hallenansicht', async ({ page }) => {
   await mockUI(page, { role: 'admin', overrides: { ...overrides,
     '/occupancy': { active: 5, placed: 3, trend: [], halls: [
       { hall_id: 1, name: 'Halle Nord', garage_name: 'Standort Nord', placed: 2, used_m2: 33.6, park_m2: 80, pct: 42 },
@@ -38,7 +38,7 @@ test('Startseite: Belegung je Halle als Flächenauslastung wie im Planer', async
   await expect(nord.locator('.bar-val')).toHaveText('42 %');
   await expect(nord.locator('.dash-bar-fill')).toHaveAttribute('style', /width: ?42%/);
   const sued = page.getByRole('button', { name: /^Halle Süd/ });
-  await expect(sued).toHaveAccessibleName(/1 Gefährt, Fläche im Planer noch nicht gerechnet$/);
+  await expect(sued).toHaveAccessibleName(/1 Gefährt, Grundriss noch nicht gezeichnet$/);
   await expect(sued.locator('.dash-bar-fill')).toHaveCount(0);
 });
 

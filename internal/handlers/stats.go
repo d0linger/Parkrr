@@ -1273,9 +1273,9 @@ type hallOccupancy struct {
 	Name       string `json:"name"`
 	GarageName string `json:"garage_name"`
 	Placed     int    `json:"placed"`
-	// Ausbauplan O1: belegte m² (alle Plätze der Halle, wie „Belegt“ im Planer), die
-	// nutzbare Fläche aus dem Planer (nil, solange die Halle dort nicht geöffnet wurde)
-	// und daraus die Auslastung in Prozent.
+	// Ausbauplan O1: belegte m² (alle Plätze der Halle, wie „belegt“ in der
+	// Hallenansicht), die nutzbare Fläche aus dem gespeicherten Grundriss (nil, solange
+	// er weder Umriss noch Maße hat) und daraus die Auslastung in Prozent.
 	UsedM2 float64  `json:"used_m2"`
 	ParkM2 *float64 `json:"park_m2"`
 	Pct    *int     `json:"pct"`
@@ -1335,7 +1335,8 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := tx.Query(ctx,
 		`SELECT h.id, h.name, g.name, count(v.id) FILTER (WHERE v.archived = false),
-		        CASE WHEN jsonb_typeof(h.geometry->'park') = 'number' THEN (h.geometry->>'park')::float8 END,
+		        jsonb_strip_nulls(jsonb_build_object('Wm', h.geometry->'Wm', 'Hm', h.geometry->'Hm',
+		                          'floor', h.geometry->'floor', 'excl', h.geometry->'excl')),
 		        jsonb_strip_nulls(jsonb_build_object('Wm', h.geometry->'Wm', 'Hm', h.geometry->'Hm',
 		                          'shape', h.geometry->'shape', 'floor', h.geometry->'floor'))
 		   FROM halls h
@@ -1349,13 +1350,15 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rows.Close()
+	net := map[int64]*float64{}
 	for rows.Next() {
 		var ho hallOccupancy
-		var geo []byte
-		if err := rows.Scan(&ho.HallID, &ho.Name, &ho.GarageName, &ho.Placed, &ho.ParkM2, &geo); err != nil {
+		var layout, geo []byte
+		if err := rows.Scan(&ho.HallID, &ho.Name, &ho.GarageName, &ho.Placed, &layout, &geo); err != nil {
 			writeError(w, http.StatusInternalServerError, "query failed")
 			return
 		}
+		net[ho.HallID] = hallNetArea(layout)
 		ho.Geometry = json.RawMessage(geo)
 		ho.Spots = []occSpot{}
 		resp.Halls = append(resp.Halls, ho)
@@ -1382,7 +1385,10 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 	for i := range resp.Halls {
 		ho := &resp.Halls[i]
 		ho.UsedM2 = math.Round(used[ho.HallID]*100) / 100
-		ho.Pct = areaPct(used[ho.HallID], ho.ParkM2)
+		if park := net[ho.HallID]; park != nil {
+			m2 := round2(*park)
+			ho.ParkM2, ho.Pct = &m2, areaPct(used[ho.HallID], park)
+		}
 	}
 	// FE4: today's snapshot is written by the background occupancy loop (see
 	// RecordOccupancySnapshot), so this dashboard GET stays a pure read and never
