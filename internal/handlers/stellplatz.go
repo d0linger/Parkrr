@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"time"
 
@@ -1066,8 +1068,8 @@ func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 // spotDeleteExpect is what a client believes about the spot it deletes, from the
 // query of DELETE /api/spots/{id}: expect_version (the spot's version as the
 // plan or a move gave it) and vehicle_id or expect_empty=1 (who stands on it).
-// expect_present=1 says its vehicle is not "kurz weg" as far as the client knows:
-// the spot is not kept for its return.
+// expect_away=0 or 1 says whether its vehicle is "kurz weg" as far as the client
+// knows, the spot kept for its return.
 // Undo of a placement sends them, so it does not take away a placement another
 // operator has moved or re-assigned since. hall_rev is the layout revision of the
 // spot's hall the client decided against: the previous planner's auto-arrange
@@ -1077,12 +1079,12 @@ type spotDeleteExpect struct {
 	Version   *time.Time
 	VehicleID *int64
 	Empty     bool
-	Present   bool
+	Away      *bool
 	HallRev   *int
 }
 
 func (e spotDeleteExpect) any() bool {
-	return e.Version != nil || e.VehicleID != nil || e.Empty || e.Present || e.HallRev != nil
+	return e.Version != nil || e.VehicleID != nil || e.Empty || e.Away != nil || e.HallRev != nil
 }
 
 // parseSpotDeleteExpect reads the preconditions; ok is false for a value that
@@ -1111,19 +1113,23 @@ func parseSpotDeleteExpect(q url.Values) (e spotDeleteExpect, ok bool) {
 		}
 		e.HallRev = &rev
 	}
-	for key, to := range map[string]*bool{"expect_empty": &e.Empty, "expect_present": &e.Present} {
-		if !q.Has(key) {
-			continue
-		}
-		v, err := strconv.ParseBool(q.Get(key))
+	if q.Has("expect_away") {
+		v, err := strconv.ParseBool(q.Get("expect_away"))
 		if err != nil {
 			return e, false
 		}
-		*to = v
+		e.Away = &v
 	}
-	// expect_empty=0 or expect_present=0 alone states nothing to check.
-	if (q.Has("expect_empty") || q.Has("expect_present")) && !e.any() {
-		return e, false
+	if q.Has("expect_empty") {
+		v, err := strconv.ParseBool(q.Get("expect_empty"))
+		if err != nil {
+			return e, false
+		}
+		e.Empty = v
+		// expect_empty=0 alone states nothing to check.
+		if !e.any() {
+			return e, false
+		}
 	}
 	return e, true
 }
@@ -1164,22 +1170,35 @@ func (h *Handler) deleteSpotIfUnchanged(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
-// checkPresent refuses spots whose vehicle is "kurz weg" (as spotsOfHall tells: away), for a
-// client that saw it there. Going away keeps the spot for the return and changes neither its
-// version nor its occupant. The caller holds the vehicles on the spots locked, which a new
-// pause waits for.
-func checkPresent(ctx context.Context, tx pgx.Tx, spotIDs []int64) error {
-	var away int64
-	err := tx.QueryRow(ctx,
-		`SELECT v.spot_id FROM vehicle_pauses pz JOIN vehicles v ON v.id = pz.vehicle_id
-		  WHERE v.spot_id = ANY($1) AND NOT pz.ended AND pz.start_date <= CURRENT_DATE ORDER BY v.spot_id LIMIT 1`, spotIDs).Scan(&away)
-	if errors.Is(err, pgx.ErrNoRows) {
+// checkAway compares, per spot, whether the client saw its vehicle as "kurz weg" (as
+// spotsOfHall tells: away) with whether it is. Going away keeps the spot for the return, coming
+// back ends that, and neither changes the spot's version or its occupant. Whoever saw the
+// vehicle there does not move or remove the place kept since, and whoever meant a place kept
+// does not take it from under a vehicle that is back. The caller holds the vehicles on the
+// spots locked, which a new pause waits for.
+func checkAway(ctx context.Context, tx pgx.Tx, want map[int64]bool) error {
+	if len(want) == 0 {
 		return nil
 	}
+	rows, err := tx.Query(ctx,
+		`SELECT DISTINCT v.spot_id FROM vehicle_pauses pz JOIN vehicles v ON v.id = pz.vehicle_id
+		  WHERE v.spot_id = ANY($1) AND NOT pz.ended AND pz.start_date <= CURRENT_DATE`, slices.Collect(maps.Keys(want)))
 	if err != nil {
 		return err
 	}
-	return (&spotConflict{status: http.StatusConflict, code: "away", msg: "the vehicle is away for a while and its spot is kept"}).naming("id", away)
+	gone, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return err
+	}
+	for _, id := range slices.Sorted(maps.Keys(want)) {
+		switch is := slices.Contains(gone, id); {
+		case is && !want[id]:
+			return (&spotConflict{status: http.StatusConflict, code: "away", msg: "the vehicle is away for a while and its spot is kept"}).naming("id", id)
+		case !is && want[id]:
+			return (&spotConflict{status: http.StatusConflict, code: "back", msg: "the vehicle is back on its spot"}).naming("id", id)
+		}
+	}
+	return nil
 }
 
 // removeSpotTx deletes a spot the caller has locked (its hall, then the spot)
@@ -1209,8 +1228,8 @@ func (h *Handler) removeSpotTx(ctx context.Context, tx pgx.Tx, r *http.Request, 
 	} else if held {
 		return changedConflict("a paused vehicle returns to this spot")
 	}
-	if expect.Present {
-		if err := checkPresent(ctx, tx, []int64{id}); err != nil {
+	if expect.Away != nil {
+		if err := checkAway(ctx, tx, map[int64]bool{id: *expect.Away}); err != nil {
 			return err
 		}
 	}
@@ -1271,6 +1290,12 @@ type assignRequest struct {
 	// ExpectEmpty says the client believes nobody stands on the spot: a vehicle
 	// there by now (this one included) is 409 "changed".
 	ExpectEmpty bool `json:"expect_empty"`
+	// ExpectUnplaced says the client believes the vehicle stands nowhere and can be
+	// placed: refused as a placement is otherwise (placeableConflict). Without it a vehicle
+	// that stands elsewhere is moved here.
+	ExpectUnplaced bool `json:"expect_unplaced"`
+	// ExpectSize, when present, is the vehicle's size the geometry was made for.
+	ExpectSize *vehicleSize `json:"expect_size"`
 	// Geometry and Label, when present, are written to the spot in the same
 	// transaction, after the checks and before the link: the previous planner
 	// cuts the spot to the vehicle's footprint as it places it, and a cut without
@@ -1389,6 +1414,15 @@ func (h *Handler) AssignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 		writeConflict(w, "changed", "another vehicle stands on the spot by now")
 		return
 	}
+	if req.ExpectUnplaced || req.ExpectSize != nil {
+		if c, err := assignVehicleConflict(ctx, tx, req); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+			return
+		} else if c != nil {
+			c.write(w)
+			return
+		}
+	}
 	// The footprint before: a new geometry, or the new vehicle's size on a spot
 	// without one of its own, must not reach into another spot.
 	footBefore, err := storedSpotFootprint(ctx, tx, spotID)
@@ -1454,6 +1488,26 @@ func (h *Handler) AssignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": version})
+}
+
+// assignVehicleConflict checks what the client believes about the vehicle it puts on a spot
+// (assignRequest). The caller holds the vehicle locked.
+func assignVehicleConflict(ctx context.Context, tx pgx.Tx, req assignRequest) (*spotConflict, error) {
+	var archived bool
+	var status string
+	var on *int64
+	var length, width *float64
+	if err := tx.QueryRow(ctx,
+		`SELECT v.archived, v.status, v.spot_id, COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m)
+		   FROM vehicles v LEFT JOIN categories cat ON cat.id = v.category_id WHERE v.id=$1`, req.VehicleID).Scan(&archived, &status, &on, &length, &width); err != nil {
+		return nil, err
+	}
+	if req.ExpectUnplaced {
+		if c := placeableConflict(archived, status, on); c != nil {
+			return c, nil
+		}
+	}
+	return req.ExpectSize.conflict(length, width), nil
 }
 
 // UnassignSpotVehicle frees whichever Gefährt currently stands on the spot (editor).
@@ -1866,6 +1920,10 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 		// HallRev: der Grundriss-Stand, gegen den der Client die Positionen geprüft
 		// hat (optional). Weicht er vom Stand der Halle ab, wird nichts geschrieben.
 		HallRev *int `json:"hall_rev"`
+		// SpotsSeen, when present, are the spots of the hall the arrangement was worked
+		// out for (spotsSeenConflict): it also rests on the ones it leaves where they are,
+		// the way out of every vehicle for example.
+		SpotsSeen *[]seenSpot `json:"spots_seen"`
 		// Op, when present, names this request (newOp in hall-view.js): its result is
 		// kept, a repeat is answered with it instead of being carried out again, and
 		// SettleSpotBatch tells a client that got no answer.
@@ -1882,6 +1940,10 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 	}
 	if len(req.Spots)+len(req.Remove)+len(req.Place) == 0 {
 		writeError(w, http.StatusBadRequest, "spots is empty")
+		return
+	}
+	if !validSpotsSeen(req.SpotsSeen) {
+		writeError(w, http.StatusBadRequest, "spots_seen is invalid or too large")
 		return
 	}
 	batch, bad := parseSpotBatch(req.Spots, req.Remove, req.Place, maxBatchSpots)
@@ -1917,6 +1979,11 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 		if c := layoutConflict(req.HallRev, rev); c != nil {
 			return c
 		}
+		if c, err := spotsSeenConflict(ctx, tx, hallID, req.SpotsSeen); err != nil {
+			return err
+		} else if c != nil {
+			return c
+		}
 		if res, err = h.applySpotBatchTx(ctx, tx, r, hallID, rev, batch); err != nil || req.Op == "" {
 			return err
 		}
@@ -1946,8 +2013,8 @@ type spotBatchMove struct {
 	// change its version.
 	VehicleID   *int64 `json:"vehicle_id"`
 	ExpectEmpty bool   `json:"expect_empty"`
-	// ExpectPresent: the client saw the vehicle there, not "kurz weg" (checkPresent).
-	ExpectPresent bool `json:"expect_present"`
+	// ExpectAway: whether the client saw the vehicle as "kurz weg" (checkAway).
+	ExpectAway *bool `json:"expect_away"`
 }
 
 // spotBatchRemove is a "remove" entry: a spot taken away with the checks of a
@@ -1956,7 +2023,7 @@ type spotBatchRemove struct {
 	ID            int64      `json:"id"`
 	VehicleID     *int64     `json:"vehicle_id"`
 	ExpectEmpty   bool       `json:"expect_empty"`
-	ExpectPresent bool       `json:"expect_present"`
+	ExpectAway    *bool      `json:"expect_away"`
 	ExpectVersion *time.Time `json:"expect_version"`
 }
 
@@ -2130,7 +2197,7 @@ func (h *Handler) applySpotBatchTx(ctx context.Context, tx pgx.Tx, r *http.Reque
 			// Gone, or in another hall: not the spot the client decided to remove.
 			return res, changedConflict("the spot is gone").naming("id", rm.ID)
 		}
-		expect := spotDeleteExpect{Version: rm.ExpectVersion, VehicleID: rm.VehicleID, Empty: rm.ExpectEmpty, Present: rm.ExpectPresent}
+		expect := spotDeleteExpect{Version: rm.ExpectVersion, VehicleID: rm.VehicleID, Empty: rm.ExpectEmpty, Away: rm.ExpectAway}
 		if err := h.removeSpotTx(ctx, tx, r, rm.ID, s, expect); err != nil {
 			var c *spotConflict
 			if errors.As(err, &c) {
@@ -2139,10 +2206,10 @@ func (h *Handler) applySpotBatchTx(ctx context.Context, tx pgx.Tx, r *http.Reque
 			return res, err
 		}
 	}
-	var present []int64
+	away := map[int64]bool{}
 	for _, u := range b.updates {
-		if u.ExpectPresent {
-			present = append(present, u.ID)
+		if u.ExpectAway != nil {
+			away[u.ID] = *u.ExpectAway
 		}
 		s, ok := locked[u.ID]
 		if !ok {
@@ -2162,7 +2229,7 @@ func (h *Handler) applySpotBatchTx(ctx context.Context, tx pgx.Tx, r *http.Reque
 			return res, changedConflict("another vehicle stands on the spot by now").naming("id", u.ID)
 		}
 	}
-	if err := checkPresent(ctx, tx, present); err != nil {
+	if err := checkAway(ctx, tx, away); err != nil {
 		return res, err
 	}
 	if b.shift != nil {

@@ -7,7 +7,7 @@
 
 import {
     parseHall, parseLayout, layoutOut, toSaved, layoutBounds, checkPlacement, wallBodies, wallOutline, places, centre, quad, pointInBlock, polyArea,
-    Camera, bindPointer, createRenderer, svgEl, r2, fmtM, newId, hasUnderlay, keepFocus, ZONES, WALLS, OPENINGS,
+    Camera, bindPointer, createRenderer, svgEl, r2, fmtM, newId, hasUnderlay, keepFocus, ZONES, WALLS, OPENINGS, seenSpots,
 } from './plan-core.js';
 import { readUnderlay, MAX_LAYOUT } from './plan-underlay.js';
 
@@ -812,12 +812,8 @@ export function mountHallEditor(page, ctx) {
         notes.push('Plätze: ' + pb + ' → ' + pa + ' · Wände: ' + before.walls.edges.length + ' → ' + E().length + ' · Flächen: ' + before.zones.length + ' → ' + m.zones.length);
         notes.push('Boden: ' + fmtM(polyArea(before.floor), 0) + ' → ' + fmtM(polyArea(m.floor), 0) + ' m²');
         // The positions this review was made from; Apply names them, and the server
-        // refuses when a vehicle was placed or moved since. Without a known version
-        // the entry goes out blank, so the server refuses instead of skipping it.
-        // Each spot with the footprint the review drew: a spot sized by its vehicle changes when
-        // the vehicle leaves or is collected, which does not move its version.
-        const seen = m.spots.map((s) => ({ id: s.id, version: s.version || '', x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot || 0 }));
-        return { errors, warns, notes, seen };
+        // refuses when a vehicle was placed or moved since.
+        return { errors, warns, notes, seen: seenSpots(m) };
     }
     // Where the vehicles stand now. Placing or moving one does not advance the
     // layout revision, so the review before Apply reads them itself.

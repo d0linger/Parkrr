@@ -28,7 +28,41 @@ type placementRequest struct {
 	// HallRev, when present, is the revision of the hall's layout the position was
 	// computed against; the placement is refused when the layout is another by now.
 	HallRev *int `json:"hall_rev"`
+	// SpotsSeen, when present, are the spots of the hall the position was worked out for
+	// (spotsAsSeen): another vehicle in the way by now does not only take the place, it can
+	// also block the way out the client promised.
+	SpotsSeen *[]seenSpot `json:"spots_seen"`
 	removalUndo
+}
+
+// vehicleSize is a vehicle's size (its own, else the category's) as a client saw it.
+type vehicleSize struct {
+	LengthM *float64 `json:"length_m"`
+	WidthM  *float64 `json:"width_m"`
+}
+
+// conflict refuses a vehicle measured anew since: it would stand on a spot of its former
+// size. nil when the size is the same or the client named none.
+func (s *vehicleSize) conflict(length, width *float64) *spotConflict {
+	if s == nil || (sameDim(s.LengthM, length) && sameDim(s.WidthM, width)) {
+		return nil
+	}
+	return &spotConflict{status: http.StatusConflict, code: "resized", msg: "the vehicle has another size by now"}
+}
+
+// placeableConflict is why a vehicle cannot be put on the plan, or nil. The list of unplaced
+// vehicles leaves these out, but the plan in the browser may be older.
+func placeableConflict(archived bool, status string, spotID *int64) *spotConflict {
+	if archived {
+		return &spotConflict{status: http.StatusConflict, code: "not_eligible", msg: "an archived vehicle cannot be placed"}
+	}
+	if !placeableStatus(status) {
+		return &spotConflict{status: http.StatusConflict, code: "not_eligible", msg: "a collected or canceled vehicle cannot be placed"}
+	}
+	if spotID != nil {
+		return &spotConflict{status: http.StatusConflict, code: "already_placed", msg: "this vehicle already stands on a spot"}
+	}
+	return nil
 }
 
 // removalUndo makes a placement the Undo of one removal. It is refused (409 "changed")
@@ -39,13 +73,9 @@ type removalUndo struct {
 	// placement and removal of the same vehicle by someone else names another spot, and
 	// the Undo does not restore the superseded position.
 	UndoOfSpot *int64 `json:"undo_of_spot"`
-	// UndoSize, when present, is the vehicle's size (its own, else the category's) as the
-	// plan showed it before the removal. A vehicle measured anew since would come back on
-	// a spot of its former size.
-	UndoSize *struct {
-		LengthM *float64 `json:"length_m"`
-		WidthM  *float64 `json:"width_m"`
-	} `json:"undo_size"`
+	// ExpectSize, when present, is the size the geometry was made for: the vehicle's as the
+	// plan showed it. It applies without an Undo as well.
+	ExpectSize *vehicleSize `json:"expect_size"`
 }
 
 // lastLeftSpot reports whether spotID is the spot the vehicle stood on last and
@@ -111,6 +141,10 @@ func (h *Handler) PlaceVehicle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
 		return
 	}
+	if !validSpotsSeen(req.SpotsSeen) {
+		writeError(w, http.StatusBadRequest, "spots_seen is invalid or too large")
+		return
+	}
 	ctx := r.Context()
 	tx, err := h.Pool.Begin(ctx)
 	if err != nil {
@@ -130,6 +164,13 @@ func (h *Handler) PlaceVehicle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if layoutMoved(w, req.HallRev, rev) {
+		return
+	}
+	if c, err := spotsSeenConflict(ctx, tx, hallID, req.SpotsSeen); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not place vehicle")
+		return
+	} else if c != nil {
+		c.write(w)
 		return
 	}
 	placed, err := h.placeVehicleTx(ctx, tx, r, hallID, req.VehicleID, geom, "", req.removalUndo)
@@ -192,19 +233,11 @@ func (h *Handler) placeVehicleTx(ctx context.Context, tx pgx.Tx, r *http.Request
 			return p, changedConflict("the vehicle was placed or removed again since")
 		}
 	}
-	if s := undo.UndoSize; s != nil && (!sameDim(s.LengthM, length) || !sameDim(s.WidthM, width)) {
-		return p, changedConflict("the vehicle has another size by now")
+	if c := placeableConflict(archived, status, spotID); c != nil {
+		return p, c
 	}
-	if archived {
-		return p, &spotConflict{status: http.StatusConflict, code: "not_eligible", msg: "an archived vehicle cannot be placed"}
-	}
-	// The list of unplaced vehicles leaves these out, but the plan in the browser
-	// may be older than the collection.
-	if !placeableStatus(status) {
-		return p, &spotConflict{status: http.StatusConflict, code: "not_eligible", msg: "a collected or canceled vehicle cannot be placed"}
-	}
-	if spotID != nil {
-		return p, &spotConflict{status: http.StatusConflict, code: "already_placed", msg: "this vehicle already stands on a spot"}
+	if c := undo.ExpectSize.conflict(length, width); c != nil {
+		return p, c
 	}
 	if taken, err := footprintOccupied(ctx, tx, hallID, 0, spotFootprintOf(geom, length, width, typ)); err != nil {
 		return p, err
@@ -280,8 +313,8 @@ type moveRequest struct {
 	// HallRev, when present, is the layout revision of the target hall the new
 	// position was computed against.
 	HallRev *int `json:"hall_rev"`
-	// ExpectPresent: the client saw the vehicle there, not "kurz weg" (checkPresent).
-	ExpectPresent bool `json:"expect_present"`
+	// ExpectAway: whether the client saw the vehicle as "kurz weg" (checkAway).
+	ExpectAway *bool `json:"expect_away"`
 }
 
 // errSpotGone: the spot vanished, or stands in another hall, between reading its
@@ -462,10 +495,10 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 		writeConflict(w, "changed", "another vehicle stands on the spot by now")
 		return
 	}
-	if req.ExpectPresent {
-		var away *spotConflict
-		if err := checkPresent(ctx, tx, []int64{spotID}); errors.As(err, &away) {
-			away.write(w)
+	if req.ExpectAway != nil {
+		var refused *spotConflict
+		if err := checkAway(ctx, tx, map[int64]bool{spotID: *req.ExpectAway}); errors.As(err, &refused) {
+			refused.write(w)
 			return
 		} else if err != nil {
 			writeError(w, http.StatusInternalServerError, "could not move spot")
@@ -849,47 +882,45 @@ func (s seenSpot) sameFootprint(f footprint) bool {
 	return near(s.X, f.X, 0.006) && near(s.Y, f.Y, 0.006) && near(s.W, f.W, 0.006) && near(s.H, f.H, 0.006) && near(s.Rot, f.Rot, 0.5)
 }
 
-// spotsAsSeen reports whether the hall holds exactly the spots the editor saw,
-// each with the same last write and, where the client sent it, the same
-// footprint. The caller holds the hall row FOR UPDATE, which keeps out placing,
-// moving and every insert of a spot (the foreign-key check on the hall row). FOR
-// SHARE on the spots keeps out the writes that do not lock the hall, a plain
-// update or delete of a spot, until the layout is published; FOR SHARE on the
-// vehicles standing on them keeps out a collection or reassignment that would
-// change a footprint drawn with the vehicle's size. Hall, spots, then vehicles,
-// as every writer locks.
-func spotsAsSeen(ctx context.Context, tx pgx.Tx, hallID int64, seen []seenSpot) (bool, error) {
-	want := make(map[int64]seenSpot, len(seen))
-	for _, s := range seen {
+// validSpotsSeen: no list, or one that can be a plan. A spot named twice is none.
+func validSpotsSeen(seen *[]seenSpot) bool {
+	if seen == nil {
+		return true
+	}
+	ids := make(map[int64]bool, len(*seen))
+	for _, s := range *seen {
+		ids[s.ID] = true
+	}
+	return len(*seen) <= maxSeenSpots && len(ids) == len(*seen)
+}
+
+// lockHallPlanShared keeps the plan of a hall as it is until the caller commits, against the
+// writes that do not lock the hall: FOR SHARE on the spots keeps out a plain update or delete
+// of a spot, FOR SHARE on the vehicles standing on them a collection or reassignment that
+// would change a footprint drawn with the vehicle's size. The caller holds the hall row FOR
+// UPDATE. Hall, spots, then vehicles, as every writer locks.
+func lockHallPlanShared(ctx context.Context, tx pgx.Tx, hallID int64) error {
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM spots WHERE hall_id=$1 ORDER BY id FOR SHARE`, hallID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx,
+		`SELECT 1 FROM vehicles WHERE spot_id IN (SELECT id FROM spots WHERE hall_id=$1) ORDER BY id FOR SHARE`, hallID)
+	return err
+}
+
+// spotsSeenConflict refuses unless the hall holds exactly the spots the client saw, each with
+// the same last write and, where the client sent it, the same footprint. nil when it does or
+// the client named none. The caller holds the hall lock, which keeps out placing and moving.
+func spotsSeenConflict(ctx context.Context, tx pgx.Tx, hallID int64, seen *[]seenSpot) (*spotConflict, error) {
+	if seen == nil {
+		return nil, nil
+	}
+	want := make(map[int64]seenSpot, len(*seen))
+	for _, s := range *seen {
 		want[s.ID] = s
 	}
-	rows, err := tx.Query(ctx, `SELECT id, updated_at FROM spots WHERE hall_id=$1 ORDER BY id FOR SHARE`, hallID)
-	if err != nil {
-		return false, err
-	}
-	same, n := true, 0
-	for rows.Next() {
-		var id int64
-		var version time.Time
-		if err := rows.Scan(&id, &version); err != nil {
-			rows.Close()
-			return false, err
-		}
-		n++
-		if v, ok := want[id]; !ok || !v.Version.Equal(version) {
-			same = false
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil || !same || n != len(want) {
-		return false, err
-	}
-	if _, err := tx.Exec(ctx,
-		`SELECT 1 FROM vehicles WHERE spot_id IN (SELECT id FROM spots WHERE hall_id=$1) ORDER BY id FOR SHARE`, hallID); err != nil {
-		return false, err
-	}
-	rows, err = tx.Query(ctx,
-		`SELECT s.id, s.geometry,
+	rows, err := tx.Query(ctx,
+		`SELECT s.id, s.updated_at, s.geometry,
 		        COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m),
 		        COALESCE(cat.name, '')
 		   FROM spots s
@@ -897,22 +928,31 @@ func spotsAsSeen(ctx context.Context, tx pgx.Tx, hallID int64, seen []seenSpot) 
 		   LEFT JOIN categories cat ON cat.id = v.category_id
 		  WHERE s.hall_id = $1`, hallID)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer rows.Close()
+	same, n := true, 0
 	for rows.Next() {
 		var id int64
+		var version time.Time
 		var geom []byte
 		var length, width *float64
 		var typ string
-		if err := rows.Scan(&id, &geom, &length, &width, &typ); err != nil {
-			return false, err
+		if err := rows.Scan(&id, &version, &geom, &length, &width, &typ); err != nil {
+			return nil, err
 		}
-		if !want[id].sameFootprint(spotFootprintOf(geom, length, width, typ)) {
+		n++
+		if v, ok := want[id]; !ok || !v.Version.Equal(version) || !v.sameFootprint(spotFootprintOf(geom, length, width, typ)) {
 			same = false
 		}
 	}
-	return same, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if !same || n != len(want) {
+		return &spotConflict{status: http.StatusConflict, code: "spots_changed", msg: "vehicles were placed or moved in the meantime"}, nil
+	}
+	return nil, nil
 }
 
 // ApplyHallDraft publishes the draft as the live layout: POST /api/halls/{id}/draft/apply.
@@ -942,16 +982,9 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "geometry is invalid or too large")
 		return
 	}
-	if req.SpotsSeen != nil {
-		ids := make(map[int64]bool, len(*req.SpotsSeen))
-		for _, s := range *req.SpotsSeen {
-			ids[s.ID] = true
-		}
-		// A spot named twice is not a plan either.
-		if len(*req.SpotsSeen) > maxSeenSpots || len(ids) != len(*req.SpotsSeen) {
-			writeError(w, http.StatusBadRequest, "spots_seen is invalid or too large")
-			return
-		}
+	if !validSpotsSeen(req.SpotsSeen) {
+		writeError(w, http.StatusBadRequest, "spots_seen is invalid or too large")
+		return
 	}
 	actorID, _ := actorFrom(r)
 	ctx := r.Context()
@@ -983,13 +1016,15 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.SpotsSeen != nil {
-		same, err := spotsAsSeen(ctx, tx, id, *req.SpotsSeen)
-		if err != nil {
+		if err := lockHallPlanShared(ctx, tx, id); err != nil {
 			writeError(w, http.StatusInternalServerError, "could not apply draft")
 			return
 		}
-		if !same {
-			writeConflict(w, "spots_changed", "vehicles were placed or moved in the meantime")
+		if c, err := spotsSeenConflict(ctx, tx, id, req.SpotsSeen); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not apply draft")
+			return
+		} else if c != nil {
+			c.write(w)
 			return
 		}
 	}

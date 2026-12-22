@@ -13120,7 +13120,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             try {
                 // Zuschnitt und Verknüpfen in einem Request, nur auf dem Stand, den der Planer
                 // kennt: der Server schreibt beides oder nichts.
-                const link = await write(() => api.put('/spots/' + sp._id + '/vehicle', { vehicle_id: p.id, geometry: toServer(geometry), label: sp.spotLabel || sp.label, hall_rev: P.rev, expect_version: sp._version, expect_empty: true }));
+                const link = await write(() => api.put('/spots/' + sp._id + '/vehicle', { vehicle_id: p.id, geometry: toServer(geometry), label: sp.spotLabel || sp.label, hall_rev: P.rev, expect_version: sp._version, expect_empty: true, expect_unplaced: true }));
                 Object.assign(sp, { x: geometry.x, y: geometry.y, w: geometry.w, h: geometry.h, rot: geometry.rot, status: 'busy',
                     label: p.label, type: p.type || '', vehId: p.id, personId: p.person_id || null, personName: p.person_name || '',
                     L: p.length_m, W: p.width_m, H: p.height_m, t: p.weight_t, needsPower: !!p.needs_power, _dirty: false });

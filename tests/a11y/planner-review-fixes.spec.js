@@ -774,7 +774,7 @@ test('Planer: der bisherige Platz wird in einem Request zugeschnitten und verkn�
   const { calls, veh } = await openPrevSpot(page, json({ id: 3, version: 'v3-belegt' }));
   await expect(page.locator('#toast')).toContainText('steht wieder auf dem Platz vom Vorjahr');
   expect(calls.map(c => c[0])).toEqual(['PUT /spots/3/vehicle']);
-  expect(calls[0][1]).toEqual({ vehicle_id: veh.id, geometry: expect.objectContaining({ status: 'busy', rot: 0 }), label: 'Leerer Platz #3', hall_rev: 0, expect_version: 'v3', expect_empty: true });
+  expect(calls[0][1]).toEqual({ vehicle_id: veh.id, geometry: expect.objectContaining({ status: 'busy', rot: 0 }), label: 'Leerer Platz #3', hall_rev: 0, expect_version: 'v3', expect_empty: true, expect_unplaced: true });
   await expect(page.locator('.gp-vehc', { hasText: veh.label })).toHaveCount(0);
 });
 test('Planer: lehnt der Server das Verknüpfen auf dem bisherigen Platz ab, hält das Speichern an', async ({ page }) => {

@@ -3,13 +3,17 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/preining/parkrr/internal/database"
+	"github.com/preining/parkrr/internal/handlers"
+	"github.com/preining/parkrr/internal/restorectl"
 )
 
 // A CLI restore that stopped after its replacement committed is finished by the
@@ -103,5 +107,75 @@ func TestResumeCLIRestoreRepairsWithSingleConnectionPool(t *testing.T) {
 	}
 	if _, ok, _ := database.LoadRestoreRepair(ctx, pool, id); ok {
 		t.Fatal("uncommitted marker left behind")
+	}
+}
+
+// Whichever way a database was restored: nobody stays signed in, and what a plan loaded
+// before it still sends is refused. The epoch of every hall is above any such plan's.
+func TestRestoreEndsSessionsAndEarlierPlans(t *testing.T) {
+	pool := bootstrapTestPool(t)
+	ctx := t.Context()
+	snap, err := database.CaptureGuards(ctx, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tag := time.Now().UnixNano()
+	var garage, hall, user int64
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM garages WHERE id=$1`, garage)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id=$1`, user)
+	})
+	for _, q := range []struct {
+		to  *int64
+		sql string
+		arg any
+	}{
+		{&garage, `INSERT INTO garages (name) VALUES ($1) RETURNING id`, fmt.Sprintf("Restore-%d", tag)},
+		{&hall, `INSERT INTO halls (garage_id, name) VALUES ($1, 'Halle') RETURNING id`, &garage},
+		{&user, `INSERT INTO users (username, email, password_hash, role) VALUES ($1, $1 || '@example.invalid', 'x', 'reader') RETURNING id`, fmt.Sprintf("restore-%d", tag)},
+	} {
+		if err := pool.QueryRow(ctx, q.sql, q.arg).Scan(q.to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, restored := range map[string]func(id string) error{
+		"command line": func(id string) error {
+			return finishCLIRestore(ctx, pool, "", database.RestoreRepair{ID: id, Committed: true, Guards: snap}, handlers.LiveLinks{}, io.Discard)
+		},
+		"browser": func(string) error {
+			restores, err := restorectl.New(ctx, pool, true)
+			if err != nil {
+				return err
+			}
+			defer restores.Close()
+			job, err := restores.Submit(ctx, restorectl.SubmitRequest{SourcePath: "none", SourceName: "none", Key: "none", ChecksumSHA256: strings.Repeat("0", 64)})
+			if err != nil {
+				return err
+			}
+			defer func() {
+				restores.ForgetLocal(job.ID)
+				_, _ = pool.Exec(context.Background(), `DELETE FROM parkrr_control.restore_jobs WHERE id=$1`, job.ID)
+			}()
+			return repairRestoredDatabase(ctx, pool, restores, job, handlers.LiveLinks{})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := pool.Exec(ctx, `INSERT INTO sessions (token, user_id, expires_at) VALUES ($1, $2, now() + interval '1 hour')`, fmt.Sprintf("%s-%d", name, tag), user); err != nil {
+				t.Fatal(err)
+			}
+			var before, after, sessions int64
+			if err := pool.QueryRow(ctx, `SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint`).Scan(&before); err != nil {
+				t.Fatal(err)
+			}
+			if err := restored(fmt.Sprintf("cli-ends-%d", tag)); err != nil {
+				t.Fatal(err)
+			}
+			if err := pool.QueryRow(ctx, `SELECT batch_epoch, (SELECT count(*) FROM sessions WHERE user_id=$2) FROM halls WHERE id=$1`, hall, user).Scan(&after, &sessions); err != nil {
+				t.Fatal(err)
+			}
+			if after <= before || sessions != 0 {
+				t.Errorf("epoch %d, want more than %d; %d sessions left", after, before, sessions)
+			}
+		})
 	}
 }

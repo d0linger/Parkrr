@@ -565,6 +565,58 @@ test('a vehicle that went away after the plan was loaded is not moved, neither f
   });
 });
 
+// Was die Frage zusagt, gilt für die ganze Halle: auch ein neu eingestelltes Gefährt, das selbst
+// niemandem den Platz nimmt, kann im Weg stehen.
+test('rearranging is refused once anything else changed in the hall', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1], null], async ({ call, hall, vehicles, where }) => {
+    const toast = page.locator('#toast');
+    await openHall(page, hall.id);
+    await page.locator('.hv-arrange').click();
+    await expect(page.locator('#confirm')).toContainText('behält jedes einen Weg');
+    await call('POST', '/halls/' + hall.id + '/placements', { vehicle_id: vehicles[2].id, geometry: { x: 14, y: 9, w: 5, h: 2, rot: 0 } });
+    const before = await where();
+    await page.locator('#confirm-ok').click();
+    await expect(toast).toContainText('In der Halle wurde inzwischen etwas umgestellt. Es wurde nichts geändert – Plan neu geladen');
+    expect(await where()).toEqual(before);
+    await page.locator('.hv-arrange').click();
+    await page.locator('#confirm-ok').click();
+    await expect(page.locator('.hv-unarrange')).toBeEnabled();
+  });
+});
+
+test('the previous place does not take a vehicle off the spot someone else gave it', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1]], async ({ call, hall, plan, vehicles, where }) => {
+    const toast = page.locator('#toast'), id = vehicles[0].id;
+    const old = (await plan()).spots.find((s) => s.vehicle_id === id);
+    await call('DELETE', '/spots/' + old.id + '/vehicle');
+    await openHall(page, hall.id);
+    await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+    await page.locator('.hv-row', { hasText: 'W1 ' }).click();
+    await expect(page.locator('.hv-sugg-btn').first()).toHaveAccessibleName('Vorschlag 1, Bisheriger Platz');
+    await call('POST', '/halls/' + hall.id + '/placements', { vehicle_id: id, geometry: { x: 14, y: 9, w: 5, h: 2, rot: 0 } });
+    const before = await where();
+    await page.locator('.hv-mode-ok').click();
+    await expect(toast).toContainText('Dieses Gefährt steht inzwischen schon im Plan');
+    expect(await where()).toEqual(before);
+    expect(before[id].slice(0, 2)).toEqual([14, 9]);
+  });
+});
+
+test('a place kept for the return is not removed once the vehicle is back', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1]], async ({ call, hall, vehicles, where }) => {
+    const before = await where(), toast = page.locator('#toast');
+    const pause = await call('POST', '/vehicles/' + vehicles[0].id + '/pause', { hold_spot: true });
+    await openHall(page, hall.id);
+    await page.locator('.hv-row', { hasText: 'W1 ' }).click();
+    await page.locator('.hv-act-remove').click();
+    await expect(page.locator('#confirm')).toContainText('ist nur kurz weg');
+    await call('POST', '/vehicle-pauses/' + pause.id + '/return', {});
+    await page.locator('#confirm-ok').click();
+    await expect(toast).toContainText('Das Gefährt ist inzwischen wieder da');
+    expect(await where()).toEqual(before);
+  });
+});
+
 test('a hall is copied from the garage page: the whole layout, no vehicles', async ({ page, context }) => {
   await withHall(page, context, [[1, 1]], async ({ call, hall, tag, plan }) => {
     await page.goto('/#/garage/' + hall.garage_id);

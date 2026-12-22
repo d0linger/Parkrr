@@ -278,7 +278,7 @@ func TestUndoRefusedAfterNewSize(t *testing.T) {
 				return body
 			}
 			undo := func(size map[string]any) *httptest.ResponseRecorder {
-				return way.put(entry(map[string]any{"undo_of_spot": spot, "undo_size": size}))
+				return way.put(entry(map[string]any{"undo_of_spot": spot, "expect_size": size}))
 			}
 			remove := func() {
 				t.Helper()
@@ -300,12 +300,12 @@ func TestUndoRefusedAfterNewSize(t *testing.T) {
 			none, own, category := map[string]any{"length_m": nil, "width_m": nil}, map[string]any{"length_m": 5.35, "width_m": 2.1}, map[string]any{"length_m": 7, "width_m": 2.3}
 			allowed("no size known", undo(none))
 			exec(`UPDATE categories SET default_length_m=7, default_width_m=2.3 WHERE id=$1`, cat)
-			wantConflict(t, "size from the category since", undo(none), "changed")
+			wantConflict(t, "size from the category since", undo(none), "resized")
 			allowed("size of the category", undo(category))
 			if rec := callJSONRaw(h, h.SetVehicleDimensions, http.MethodPut, "/", idStr(vid), `{"length_m":5.35,"width_m":2.1}`); rec.Code != http.StatusOK {
 				t.Fatalf("dimensions: %d %s", rec.Code, rec.Body.String())
 			}
-			wantConflict(t, "measured since", undo(category), "changed")
+			wantConflict(t, "measured since", undo(category), "resized")
 			allowed("its own size", undo(own))
 		})
 	}
@@ -322,10 +322,10 @@ func TestRemoveRefusedOnceAway(t *testing.T) {
 		remove func(spot, vid int64, present bool) *httptest.ResponseRecorder
 	}{
 		{"delete", func(spot, vid int64, present bool) *httptest.ResponseRecorder {
-			return callJSONRaw(h, h.DeleteSpot, http.MethodDelete, "/api/spots/x?vehicle_id="+idStr(vid)+"&expect_present="+strconv.FormatBool(present), idStr(spot), "")
+			return callJSONRaw(h, h.DeleteSpot, http.MethodDelete, "/api/spots/x?vehicle_id="+idStr(vid)+"&expect_away="+strconv.FormatBool(!present), idStr(spot), "")
 		}},
 		{"batch", func(spot, vid int64, present bool) *httptest.ResponseRecorder {
-			return batchPut(t, h, hallID, map[string]any{"remove": []map[string]any{{"id": spot, "vehicle_id": vid, "expect_present": present}}})
+			return batchPut(t, h, hallID, map[string]any{"remove": []map[string]any{{"id": spot, "vehicle_id": vid, "expect_away": !present}}})
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -354,6 +354,8 @@ func TestRemoveRefusedOnceAway(t *testing.T) {
 			pause(`INSERT INTO vehicle_pauses (vehicle_id, start_date) VALUES ($1, CURRENT_DATE)`)
 			wantConflict(t, "away since", c.remove(spot, vid, true), "away")
 			pause(`UPDATE vehicle_pauses SET ended=true, until=CURRENT_DATE WHERE vehicle_id=$1`)
+			// Whoever meant to give up the place kept does not take it from under the vehicle.
+			wantConflict(t, "back since", c.remove(spot, vid, false), "back")
 			if rec := c.remove(spot, vid, true); rec.Code != http.StatusOK {
 				t.Fatalf("back again: %d %s", rec.Code, rec.Body.String())
 			}
@@ -379,10 +381,10 @@ func TestMoveRefusedOnceAway(t *testing.T) {
 	}{
 		{"single", func(spot, vid int64, x int, present bool) *httptest.ResponseRecorder {
 			return callJSONRaw(h, h.MoveSpot, http.MethodPost, "/", idStr(spot),
-				fmt.Sprintf(`{"geometry":{"x":%d,"y":1,"w":5,"h":2},"vehicle_id":%d,"expect_present":%t}`, x, vid, present))
+				fmt.Sprintf(`{"geometry":{"x":%d,"y":1,"w":5,"h":2},"vehicle_id":%d,"expect_away":%t}`, x, vid, !present))
 		}},
 		{"batch", func(spot, vid int64, x int, present bool) *httptest.ResponseRecorder {
-			return batchPut(t, h, hallID, map[string]any{"spots": []map[string]any{{"id": spot, "vehicle_id": vid, "expect_present": present,
+			return batchPut(t, h, hallID, map[string]any{"spots": []map[string]any{{"id": spot, "vehicle_id": vid, "expect_away": !present,
 				"geometry": map[string]any{"x": x, "y": 11, "w": 5, "h": 2}}}})
 		}},
 	} {
@@ -419,10 +421,121 @@ func TestMoveRefusedOnceAway(t *testing.T) {
 			if _, err := h.Pool.Exec(t.Context(), `UPDATE vehicle_pauses SET ended=true, until=CURRENT_DATE WHERE vehicle_id=$1`, vid); err != nil {
 				t.Fatal(err)
 			}
+			wantConflict(t, "back since", c.move(spot, vid, 6, false), "back")
+			stands(4)
 			if rec := c.move(spot, vid, 5, true); rec.Code != http.StatusOK {
 				t.Fatalf("back again: %d %s", rec.Code, rec.Body.String())
 			}
 			stands(5)
+		})
+	}
+}
+
+// Putting a vehicle on a spot that exists already checks the vehicle as a placement does, if
+// the client believes it stands nowhere: placed by someone else meanwhile, it is not taken off
+// the spot it got there.
+func TestAssignRefusedOncePlacedElsewhere(t *testing.T) {
+	h := testHandler(t)
+	_, spots := mkHallWithSpots(t, h, 2)
+	_, vid, cat := seasonFixture(t, h, "")
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := h.Pool.Exec(t.Context(), sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assign := func(spot int64, more string) *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.AssignSpotVehicle, http.MethodPut, "/", idStr(spot), `{"vehicle_id":`+idStr(vid)+more+`}`)
+	}
+	stands := func(want *int64) {
+		t.Helper()
+		var on *int64
+		if err := h.Pool.QueryRow(t.Context(), `SELECT spot_id FROM vehicles WHERE id=$1`, vid).Scan(&on); err != nil || (on == nil) != (want == nil) || (on != nil && *on != *want) {
+			t.Errorf("stands on %v, want %v (%v)", on, want, err)
+		}
+	}
+	for i, id := range spots {
+		exec(`UPDATE spots SET geometry=jsonb_build_object('x', 1, 'y', $2::int, 'w', 6, 'h', 2.3) WHERE id=$1`, id, 1+10*i)
+	}
+	const unplaced = `,"expect_empty":true,"expect_unplaced":true`
+	exec(`UPDATE categories SET default_length_m=6, default_width_m=2.3 WHERE id=$1`, cat)
+	wantConflict(t, "measured since", assign(spots[0], unplaced+`,"expect_size":{"length_m":5,"width_m":2}`), "resized")
+	exec(`UPDATE vehicles SET status='collected' WHERE id=$1`, vid)
+	wantConflict(t, "collected since", assign(spots[0], unplaced), "not_eligible")
+	exec(`UPDATE vehicles SET status='stored' WHERE id=$1`, vid)
+	stands(nil)
+	if rec := assign(spots[0], unplaced+`,"expect_size":{"length_m":6,"width_m":2.3}`); rec.Code != http.StatusOK {
+		t.Fatalf("assign: %d %s", rec.Code, rec.Body.String())
+	}
+	stands(&spots[0])
+	wantConflict(t, "placed since", assign(spots[1], unplaced), "already_placed")
+	stands(&spots[0])
+	// Without that belief it moves a vehicle that stands elsewhere, as before.
+	if rec := assign(spots[1], `,"expect_empty":true`); rec.Code != http.StatusOK {
+		t.Fatalf("reassign: %d %s", rec.Code, rec.Body.String())
+	}
+	stands(&spots[1])
+}
+
+// An arrangement and a placement can rest on the vehicles they leave alone: one placed, moved
+// or removed since may stand in the way out that was promised.
+func TestWriteRefusedOnceTheHallChanged(t *testing.T) {
+	h := testHandler(t)
+	for _, way := range []string{"batch", "placement"} {
+		t.Run(way, func(t *testing.T) {
+			hallID, spots := mkHallWithSpots(t, h, 2)
+			y := 0
+			write := func(seen any) *httptest.ResponseRecorder {
+				y += 5
+				if way == "batch" {
+					return batchPut(t, h, hallID, map[string]any{"spots_seen": seen,
+						"spots": []map[string]any{{"id": spots[0], "geometry": map[string]any{"x": 60, "y": y, "w": 2, "h": 2}}}})
+				}
+				_, vid, _ := seasonFixture(t, h, "")
+				body, err := json.Marshal(map[string]any{"vehicle_id": vid, "spots_seen": seen, "geometry": map[string]any{"x": 80, "y": y, "w": 5, "h": 2}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/", idStr(hallID), string(body))
+			}
+			allowed := func(what string, rec *httptest.ResponseRecorder) {
+				t.Helper()
+				if rec.Code != http.StatusOK && rec.Code != http.StatusCreated {
+					t.Fatalf("%s: %d %s", what, rec.Code, rec.Body.String())
+				}
+			}
+			see := func() (seen []map[string]any) {
+				t.Helper()
+				rows, err := h.Pool.Query(t.Context(), `SELECT id, updated_at FROM spots WHERE hall_id=$1`, hallID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rows.Close()
+				for rows.Next() {
+					var id int64
+					var version time.Time
+					if err := rows.Scan(&id, &version); err != nil {
+						t.Fatal(err)
+					}
+					seen = append(seen, map[string]any{"id": id, "version": version})
+				}
+				return seen
+			}
+			allowed("as seen", write(see()))
+			before := see()
+			allowed("someone else moves another one", batchPut(t, h, hallID, map[string]any{"spots": []map[string]any{{"id": spots[1], "geometry": map[string]any{"x": 40, "y": 1, "w": 2, "h": 2}}}}))
+			wantConflict(t, "moved since", write(before), "spots_changed")
+			wantConflict(t, "one unknown", write(see()[1:]), "spots_changed")
+			before = see()
+			if rec := callJSONRaw(h, h.DeleteSpot, http.MethodDelete, "/", idStr(spots[1]), ""); rec.Code != http.StatusOK {
+				t.Fatalf("delete: %d %s", rec.Code, rec.Body.String())
+			}
+			wantConflict(t, "removed since", write(before), "spots_changed")
+			allowed("seen again", write(see()))
+			allowed("not said", write(nil))
+			if rec := write(append(see(), see()...)); rec.Code != http.StatusBadRequest {
+				t.Errorf("named twice: %d %s", rec.Code, rec.Body.String())
+			}
 		})
 	}
 }

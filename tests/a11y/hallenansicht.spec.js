@@ -140,11 +140,11 @@ test('move: a suggestion is one tap, an invalid position cannot be confirmed, un
   await page.locator('.hv-mode-ok').click();
   await expect.poll(() => w.writes.length).toBe(1);
   // Der Zug nennt den Stand des Platzes, das Gefährt darauf und den Grundriss, für den er gilt.
-  expect(w.writes[0]).toEqual(['move', 11, { geometry: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect_version: V0, vehicle_id: 1, expect_present: true, hall_rev: 3 }]);
+  expect(w.writes[0]).toEqual(['move', 11, { geometry: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect_version: V0, vehicle_id: 1, expect_away: false, hall_rev: 3 }]);
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
   await expect.poll(() => w.writes.length).toBe(2);
   // Rückgängig nennt die Stelle, an die der Zug das Gefährt gebracht hat.
-  expect(w.writes[1][2]).toEqual({ geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0 }, vehicle_id: 1, expect_present: true, hall_rev: 3 });
+  expect(w.writes[1][2]).toEqual({ geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0 }, vehicle_id: 1, expect_away: false, hall_rev: 3 });
 });
 
 test('move: undo names the version the move answered with, when the server sends one', async ({ page }) => {
@@ -166,7 +166,7 @@ test('move: undo names the version the move answered with, when the server sends
   // Die Version ersetzt die Stelle: `expect` geht dann nicht mit. Es ist die des eigenen Zugs,
   // nicht mehr die aus dem Plan.
   expect(w.writes[0][2].expect_version).toBe(V0);
-  expect(w.writes[1][2]).toEqual({ geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect_version: '2026-12-10T12:00:00.123456Z', vehicle_id: 1, expect_present: true, hall_rev: 3 });
+  expect(w.writes[1][2]).toEqual({ geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect_version: '2026-12-10T12:00:00.123456Z', vehicle_id: 1, expect_away: false, hall_rev: 3 });
 });
 
 test('move: undo is refused when the vehicle was moved again, and the plan is reloaded', async ({ page }) => {
@@ -203,7 +203,7 @@ test('move: a spot changed since the move began is refused, and the plan is relo
   w.spots[0].updated_at = '2026-12-10T11:59:00.654321Z';
   await page.locator('.hv-mode-ok').click();
   await expect(page.locator('.toast')).toContainText('Der Stellplatz wurde inzwischen geändert – Plan neu geladen');
-  expect(w.writes).toEqual([['move', 11, { geometry: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect_version: V0, vehicle_id: 1, expect_present: true, hall_rev: 3 }]]);
+  expect(w.writes).toEqual([['move', 11, { geometry: { x: 9.5, y: 8.4, w: 6, h: 2.2, rot: 0, status: 'busy' }, expect_version: V0, vehicle_id: 1, expect_away: false, hall_rev: 3 }]]);
   // Der Plan zeigt, wohin der andere es gestellt hat; zurückzunehmen gibt es nichts.
   await expect(page.locator('.pl-veh[data-spot="11"]')).toHaveAttribute('transform', 'translate(15 2.1) rotate(0)');
   await expect(page.locator('.toast button', { hasText: 'Rückgängig' })).toHaveCount(0);
@@ -390,7 +390,7 @@ for (const [fromCopy, label] of [[false, 'Bisheriger Platz'], [true, 'Vorjahresp
     await expect(page.locator('.hv-sugg-btn').first()).toHaveAccessibleName('Vorschlag 1, ' + label);
     await expect(page.locator('.hv-banner')).toContainText('Hier ist frei');
     await page.locator('.hv-mode-ok').click();
-    await expect.poll(() => w.writes).toEqual([['link', { vehicle_id: 3, geometry: { x: 12.9, y: 1.25, w: 4.2, h: 1.7, rot: 0, status: 'busy' }, hall_rev: 3, expect_version: V0, expect_empty: true }]]);
+    await expect.poll(() => w.writes).toEqual([['link', { vehicle_id: 3, geometry: { x: 12.9, y: 1.25, w: 4.2, h: 1.7, rot: 0, status: 'busy' }, hall_rev: 3, expect_version: V0, expect_empty: true, expect_unplaced: true, expect_size: { length_m: 4.2, width_m: 1.7 } }]]);
     await expect(page.locator('.hv-detail h3')).toHaveText('Demo Käfer');
   });
 }
@@ -439,7 +439,7 @@ test('remove: one tap with undo, which places the vehicle where it stood', async
   await expect(page.locator('.pl-veh')).toHaveCount(1);
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
   await expect.poll(() => w.writes.some((x) => x[0] === 'place')).toBe(true);
-  expect(w.writes.find((x) => x[0] === 'place')[1]).toMatchObject({ vehicle_id: 1, geometry: { x: 1, y: 1, w: 6, h: 2.2 }, hall_rev: 3, undo_of_spot: 11, undo_size: { length_m: 6, width_m: 2.2 } });
+  expect(w.writes.find((x) => x[0] === 'place')[1]).toMatchObject({ vehicle_id: 1, geometry: { x: 1, y: 1, w: 6, h: 2.2 }, hall_rev: 3, undo_of_spot: 11, expect_size: { length_m: 6, width_m: 2.2 } });
 });
 
 // Vom Platz genommen und noch „kurz weg“ wieder darauf gestellt: der Server gibt ihn nicht her.
@@ -1052,7 +1052,7 @@ test('rotation handle: dragging it turns the vehicle in 15° steps and the angle
   await expect(page.locator('.hv-mode-why')).toHaveText('Freie Fläche · 15°');
   await page.locator('.hv-mode-ok').click();
   await expect.poll(() => w.writes.length).toBe(1);
-  expect(w.writes[0]).toEqual(['move', 11, { geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 15, status: 'busy' }, expect_version: V0, vehicle_id: 1, expect_present: true, hall_rev: 3 }]);
+  expect(w.writes[0]).toEqual(['move', 11, { geometry: { x: 1, y: 1, w: 6, h: 2.2, rot: 15, status: 'busy' }, expect_version: V0, vehicle_id: 1, expect_away: false, hall_rev: 3 }]);
 });
 
 test('snap: dropped near a corner the vehicle lands flush on both edges', async ({ page }) => {
@@ -1357,7 +1357,7 @@ test('remove: the delete names the stand and the vehicle; a spot changed since s
   w.spots[0].updated_at = '2026-12-10T11:59:00.654321Z';
   await page.locator('.hv-act-remove').click();
   await expect(page.locator('.toast')).toContainText('Der Stellplatz wurde inzwischen geändert – Plan neu geladen');
-  expect(w.writes).toEqual([['DELETE', 11, { expect_present: '1', expect_version: V0, vehicle_id: '1' }]]);
+  expect(w.writes).toEqual([['DELETE', 11, { expect_away: '0', expect_version: V0, vehicle_id: '1' }]]);
   await expect(page.locator('.pl-veh[data-spot="11"]')).toHaveAttribute('transform', 'translate(15 2.1) rotate(0)');
   await expect(page.locator('.toast button', { hasText: 'Rückgängig' })).toHaveCount(0);
 });
@@ -1388,7 +1388,7 @@ test('place all: undo leaves a vehicle that someone moved since, takes the other
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
   await expect(page.locator('.toast')).toContainText('1 Gefährt konnte nicht zurückgenommen werden');
   // Der Stand ist der aus der Antwort auf das Einstellen.
-  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 20, { expect_version: V0, vehicle_id: '3' }], ['DELETE', 21, { expect_version: V0, vehicle_id: '4' }]]);
+  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 20, { expect_away: '0', expect_version: V0, vehicle_id: '3' }], ['DELETE', 21, { expect_away: '0', expect_version: V0, vehicle_id: '4' }]]);
   await expect(page.locator('.pl-veh')).toHaveCount(3);
   await expect(page.locator('.pl-veh[data-spot="21"]')).toHaveCount(1);
 });
@@ -1404,6 +1404,11 @@ test('place all: undo sends the version of the placement answer, also when the p
   await runAll(page, 2);
   await expect(page.locator('.toast')).toContainText('2 Gefährte eingestellt');
   await expect(page.locator('.pl-veh')).toHaveCount(2);
+  // Jede Anfrage nennt die Halle, für die der Weg hinaus gilt, samt den schon eingestellten, und die Maße.
+  const placed = w.writes.filter((x) => x[0] === 'place').map((x) => x[1]);
+  expect(placed.map((b) => b.spots_seen.map((x) => [x.id, x.version]))).toEqual([[[11, V0], [12, V0]], [[11, V0], [12, V0], [20, V0]]]);
+  expect(placed[0].spots_seen[0]).toEqual({ id: 11, version: V0, x: 1, y: 1, w: 6, h: 2.2, rot: 0 });
+  expect(placed[0].expect_size).toEqual({ length_m: 4.2, width_m: 1.7 });
   // Jemand anderes setzt das zweite Gefährt um: gleiches Gefährt, neuer Stand.
   const moved = w.spots.find((x) => x.id === 21);
   moved.geometry = { ...moved.geometry, x: moved.geometry.x + 0.5 };
@@ -1452,7 +1457,7 @@ test('place all: with only some versions known, undo takes those back and counts
   await expect(page.locator('.toast')).toContainText('2 Gefährte eingestellt. 1 davon lässt sich nicht zurücknehmen');
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
   await expect(page.locator('.toast')).toContainText('1 Gefährt konnte nicht zurückgenommen werden');
-  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 20, { expect_version: V0, vehicle_id: '3' }]]);
+  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 20, { expect_away: '0', expect_version: V0, vehicle_id: '3' }]]);
   await expect(page.locator('.pl-veh[data-spot="21"]')).toHaveCount(1);
 });
 
@@ -1509,7 +1514,7 @@ test('place all: a vehicle moved while the run was still going is refused on und
   await expect(page.locator('.toast')).toContainText('1 Gefährt konnte nicht zurückgenommen werden');
   // Der neue Stand aus dem Plan würde die Bedingung erfüllen; genannt wird der aus der Antwort,
   // und den lehnt der Server ab.
-  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 20, { expect_version: V0, vehicle_id: '3' }], ['DELETE', 21, { expect_version: V0, vehicle_id: '4' }]]);
+  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 20, { expect_away: '0', expect_version: V0, vehicle_id: '3' }], ['DELETE', 21, { expect_away: '0', expect_version: V0, vehicle_id: '4' }]]);
   await expect(page.locator('.pl-veh')).toHaveCount(3);
   await expect(page.locator('.pl-veh[data-spot="20"]')).toHaveCount(1);
 });
