@@ -914,6 +914,11 @@ func StartExpiryCleanup(pool *pgxpool.Pool, authMgr *auth.Manager, stop <-chan s
 				slog.Info("expiry cleanup: removed expired rows", "table", s.table, "rows", n)
 			}
 		}
+		if n, err := handlers.RetireSpotBatches(ctx, pool); err != nil {
+			slog.Warn("expiry cleanup failed", "table", "hall_spot_batches", "err", err)
+		} else if n > 0 {
+			slog.Info("expiry cleanup: removed expired rows", "table", "hall_spot_batches", "rows", n)
+		}
 	}
 	sweep() // einmal beim Start, damit ein lange nicht gelaufener Bestand nicht erst in einer Stunde schrumpft
 	for {

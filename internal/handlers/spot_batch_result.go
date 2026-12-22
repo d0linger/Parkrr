@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // batchOpRe: the name a client gives a spot batch: the hall's batch_epoch as it last heard
@@ -29,9 +30,8 @@ func batchOpEpoch(op string) (int64, bool) {
 
 // storeSpotBatch keeps what a named batch wrote, in its own transaction: whoever finds
 // the row knows that the batch was carried out. Only ids and versions are kept, no
-// label. The caller holds the hall lock. A row stays as long as its hall: without it a
-// repeat would be carried out as a new batch, and one that was carried out be reported as
-// not.
+// label. The caller holds the hall lock. A row stays until RetireSpotBatches can remove it
+// without a repeat being carried out as a new batch.
 func storeSpotBatch(ctx context.Context, tx pgx.Tx, hallID int64, op string, res spotBatchResult) error {
 	placed := make([]placedVehicle, len(res.placed))
 	for i, p := range res.placed {
@@ -79,6 +79,38 @@ func checkBatchEpoch(ctx context.Context, tx pgx.Tx, hallID, epoch int64) error 
 		return errSpotBatchCancelled
 	}
 	return nil
+}
+
+// spotBatchRetention is how long the result of a named batch is kept, in SQL: longer than a
+// client can sensibly wait for an answer, or a page stay open with an Undo in it.
+const spotBatchRetention = `interval '90 days'`
+
+// RetireSpotBatches removes the results past spotBatchRetention and returns how many. A result
+// only goes once the hall's epoch is above the one in its name: a repeat is refused then
+// (checkBatchEpoch) instead of being carried out again. Without a cancellation the epoch stays
+// where it is, so it is raised here, at most once per retention time. That refuses what
+// open pages have prepared, once, so it waits until nobody has written such a batch for half a
+// day, at most another 30 days. A hall in use this moment is left for the next run.
+func RetireSpotBatches(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
+	var removed int64
+	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE halls SET batch_epoch = `+batchEpochRaised+` WHERE id IN (
+			SELECT h.id FROM halls h
+			 WHERE h.batch_epoch < (extract(epoch FROM now() - `+spotBatchRetention+`) * 1000000)::bigint
+			   AND EXISTS (SELECT 1 FROM hall_spot_batches b WHERE b.hall_id = h.id AND b.created_at < now() - `+spotBatchRetention+`)
+			   AND (NOT EXISTS (SELECT 1 FROM hall_spot_batches b WHERE b.hall_id = h.id AND b.created_at > now() - interval '12 hours')
+			        OR EXISTS (SELECT 1 FROM hall_spot_batches b WHERE b.hall_id = h.id AND b.created_at < now() - `+spotBatchRetention+` - interval '30 days'))
+			 ORDER BY h.id FOR UPDATE OF h SKIP LOCKED)`); err != nil {
+			return err
+		}
+		// A name without an epoch (from before there was one) is not accepted any more at all.
+		tag, err := tx.Exec(ctx, `DELETE FROM hall_spot_batches b USING halls h
+			 WHERE h.id = b.hall_id AND b.created_at < now() - `+spotBatchRetention+`
+			   AND CASE WHEN b.op ~ '^[0-9]{1,18}-' THEN split_part(b.op, '-', 1)::bigint < h.batch_epoch ELSE true END`)
+		removed = tag.RowsAffected()
+		return err
+	})
+	return removed, err
 }
 
 // EndSessionsAfterRestore signs everybody out of a restored database and raises the epoch of

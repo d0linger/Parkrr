@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -485,5 +486,106 @@ func TestNewHallIgnoresEarlierSpotBatches(t *testing.T) {
 	if rec := batchPut(t, h, hallID, map[string]any{"op": strconv.FormatInt(epoch, 10) + "-" + strings.Repeat("b", 32),
 		"spots": []map[string]any{{"id": spots[0], "geometry": map[string]any{"x": 60, "y": 5, "w": 2, "h": 2}}}}); rec.Code != http.StatusOK {
 		t.Errorf("work prepared here: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// Results go after 90 days, but only once a repeat is refused: it must not be carried out as a
+// new batch. A hall used less than half a day ago is left alone, for another 30 days at most.
+func TestSpotBatchResultsRetire(t *testing.T) {
+	h := testHandler(t)
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := h.Pool.Exec(t.Context(), sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const old = `(extract(epoch FROM now() - interval '120 days') * 1000000)::bigint`
+	type hall struct {
+		id, spot int64
+		ops      []string
+	}
+	put := func(l hall, op string, x int) *httptest.ResponseRecorder {
+		return batchPut(t, h, l.id, map[string]any{"op": op, "spots": []map[string]any{{"id": l.spot, "geometry": map[string]any{"x": x, "y": 5, "w": 2, "h": 2}}}})
+	}
+	// A hall from before with one batch per age.
+	setup := func(ages ...string) hall {
+		t.Helper()
+		id, spots := mkHallWithSpots(t, h, 1)
+		l := hall{id: id, spot: spots[0]}
+		exec(`UPDATE halls SET batch_epoch = `+old+` WHERE id=$1`, id)
+		for i, age := range ages {
+			op := spotOp(planEpoch(t, h, id), i)
+			if rec := put(l, op, 10*i); rec.Code != http.StatusOK {
+				t.Fatalf("batch: %d %s", rec.Code, rec.Body.String())
+			}
+			exec(`UPDATE hall_spot_batches SET created_at = now() - $3::interval WHERE hall_id=$1 AND op=$2`, id, op, age)
+			l.ops = append(l.ops, op)
+		}
+		return l
+	}
+	kept := func(l hall) (n int) {
+		t.Helper()
+		if err := h.Pool.QueryRow(t.Context(), `SELECT count(*) FROM hall_spot_batches WHERE hall_id=$1`, l.id).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	quiet, busy, held := setup("100 days", "80 days", "13 hours"), setup("100 days", "1 hour"), setup("100 days", "2 days")
+	raised, young, overdue := setup("100 days"), setup("80 days"), setup("121 days", "1 hour")
+	exec(`UPDATE halls SET batch_epoch = `+old+` + 1 WHERE id=$1`, young.id)
+	exec(`UPDATE halls SET batch_epoch = `+batchEpochRaised+` WHERE id=$1`, raised.id)
+	exec(`INSERT INTO hall_spot_batches (hall_id, op, versions, placed, created_at) VALUES ($1, $2, '{}', '[]', now() - interval '100 days')`, raised.id, strings.Repeat("ab", 16))
+	was := map[int64]int64{}
+	for _, l := range []hall{busy, held, raised, young} {
+		was[l.id] = planEpoch(t, h, l.id)
+	}
+	// held: a batch is being written there.
+	tx, err := h.Pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, _, err := lockHallPlacements(t.Context(), tx, held.id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RetireSpotBatches(t.Context(), h.Pool); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		l    hall
+		want int
+	}{{"quiet", quiet, 2}, {"busy", busy, 2}, {"held", held, 2}, {"raised", raised, 0}, {"young", young, 1}, {"overdue", overdue, 1}} {
+		if n := kept(c.l); n != c.want {
+			t.Errorf("%s: %d results kept, want %d", c.name, n, c.want)
+		}
+		if epoch, ok := was[c.l.id]; ok && planEpoch(t, h, c.l.id) != epoch {
+			t.Errorf("%s: the epoch was raised", c.name)
+		}
+	}
+	if err := tx.Rollback(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// The one removed is refused, the ones kept are answered with what they wrote.
+	wantConflict(t, "repeat of a removed one", put(quiet, quiet.ops[0], 50), "cancelled")
+	for _, op := range quiet.ops[1:] {
+		if rec := put(quiet, op, 50); rec.Code != http.StatusOK {
+			t.Errorf("repeat of one kept: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	var x float64
+	if err := h.Pool.QueryRow(t.Context(), `SELECT (geometry->>'x')::float8 FROM spots WHERE id=$1`, quiet.spot).Scan(&x); err != nil || x != 20 {
+		t.Errorf("a repeat was carried out: x=%v err=%v", x, err)
+	}
+	// Raised once, not with every run.
+	epoch := planEpoch(t, h, quiet.id)
+	if _, err := RetireSpotBatches(t.Context(), h.Pool); err != nil {
+		t.Fatal(err)
+	}
+	if now := planEpoch(t, h, quiet.id); now != epoch || kept(quiet) != 2 || kept(held) != 1 {
+		t.Errorf("second run: epoch %d after %d, %d and %d results kept, want 2 and 1", now, epoch, kept(quiet), kept(held))
+	}
+	if rec := put(quiet, spotOp(epoch, 9), 60); rec.Code != http.StatusOK {
+		t.Errorf("from the new plan: %d %s", rec.Code, rec.Body.String())
 	}
 }
