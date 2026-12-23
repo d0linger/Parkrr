@@ -22,15 +22,12 @@ import (
 func TestNamedSpotBatchResult(t *testing.T) {
 	h := testHandler(t)
 	hallID, ids := mkHallWithSpots(t, h, 2)
-	op := spotOp(planEpoch(t, h, hallID), 1)
+	u := mkHallUser(t, h, "batch")
+	op := spotOp(planEpoch(t, h, hallID, u), 1)
 	hex := op[strings.Index(op, "-"):]
 	ask := func(hall int64, op string) (int, bool, map[string]time.Time) {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "/api/halls/x/spots/batches/x/settle", nil)
-		req.SetPathValue("id", strconv.FormatInt(hall, 10))
-		req.SetPathValue("op", op)
-		rec := httptest.NewRecorder()
-		h.SettleSpotBatch(rec, req)
+		rec := settleBatch(h, hall, op, u)
 		var got struct {
 			Done     bool                 `json:"done"`
 			Versions map[string]time.Time `json:"versions"`
@@ -50,15 +47,15 @@ func TestNamedSpotBatchResult(t *testing.T) {
 		return got.Versions
 	}
 	key := strconv.FormatInt(ids[0], 10)
-	first := versions(batchPut(t, h, hallID, body))[key]
-	if again := versions(batchPut(t, h, hallID, body))[key]; !again.Equal(first) {
+	first := versions(batchPut(t, h, hallID, body, u))[key]
+	if again := versions(batchPut(t, h, hallID, body, u))[key]; !again.Equal(first) {
 		t.Errorf("the repeat wrote again: %v, first %v", again, first)
 	}
 	if code, done, v := ask(hallID, op); code != http.StatusOK || !done || !v[key].Equal(first) {
 		t.Errorf("after: %d %v %v, want %v", code, done, v, first)
 	}
 	// Settled before it arrived, a batch is refused for good and writes nothing.
-	late := spotOp(planEpoch(t, h, hallID), 2)
+	late := spotOp(planEpoch(t, h, hallID, u), 2)
 	for range 2 {
 		if code, done, _ := ask(hallID, late); code != http.StatusOK || done {
 			t.Fatalf("not arrived: %d %v", code, done)
@@ -69,15 +66,15 @@ func TestNamedSpotBatchResult(t *testing.T) {
 	if _, err := h.Pool.Exec(t.Context(), `UPDATE hall_spot_batches SET created_at = now() - interval '1 year' WHERE hall_id=$1`, hallID); err != nil {
 		t.Fatal(err)
 	}
-	versions(batchPut(t, h, hallID, map[string]any{"op": spotOp(planEpoch(t, h, hallID), 3), "spots": []map[string]any{{"id": ids[1], "geometry": map[string]any{"x": 20, "y": 20, "w": 2, "h": 2}}}}))
-	if code, done, _ := ask(hallID, spotOp(planEpoch(t, h, hallID), 4)); code != http.StatusOK || done {
+	versions(batchPut(t, h, hallID, map[string]any{"op": spotOp(planEpoch(t, h, hallID, u), 3), "spots": []map[string]any{{"id": ids[1], "geometry": map[string]any{"x": 20, "y": 20, "w": 2, "h": 2}}}}, u))
+	if code, done, _ := ask(hallID, spotOp(planEpoch(t, h, hallID, u), 4)); code != http.StatusOK || done {
 		t.Fatalf("another one settled: %d %v", code, done)
 	}
 	if _, done, v := ask(hallID, op); !done || !v[key].Equal(first) {
 		t.Errorf("a year later: %v %v, want %v", done, v, first)
 	}
 	wantConflict(t, "late", batchPut(t, h, hallID, map[string]any{"op": late, "hall_rev": 99, "spots": []map[string]any{
-		{"id": ids[0], "geometry": map[string]any{"x": 9, "y": 9, "w": 2, "h": 2}}}}), "cancelled")
+		{"id": ids[0], "geometry": map[string]any{"x": 9, "y": 9, "w": 2, "h": 2}}}}, u), "cancelled")
 	var x float64
 	if err := h.Pool.QueryRow(t.Context(), `SELECT (geometry->>'x')::float8 FROM spots WHERE id=$1`, ids[0]).Scan(&x); err != nil || x != 5 {
 		t.Errorf("the cancelled batch wrote: x=%v err=%v", x, err)
@@ -87,9 +84,9 @@ func TestNamedSpotBatchResult(t *testing.T) {
 	if _, done, _ := ask(other, op); done {
 		t.Error("another hall knows the batch")
 	}
-	bad := spotOp(planEpoch(t, h, hallID), 5)
+	bad := spotOp(planEpoch(t, h, hallID, u), 5)
 	rec := batchPut(t, h, hallID, map[string]any{"op": bad, "spots": []map[string]any{
-		{"id": ids[0], "geometry": map[string]any{"x": 9, "y": 9, "w": 2, "h": 2}, "expect_version": "2000-01-01T00:00:00Z"}}})
+		{"id": ids[0], "geometry": map[string]any{"x": 9, "y": 9, "w": 2, "h": 2}, "expect_version": "2000-01-01T00:00:00Z"}}}, u)
 	wantConflict(t, "outdated", rec, "changed")
 	if _, done, _ := ask(hallID, bad); done {
 		t.Error("a refused batch counts as carried out")
@@ -105,24 +102,27 @@ func TestNamedSpotBatchResult(t *testing.T) {
 	if code, _, _ := ask(1<<40, op); code != http.StatusNotFound {
 		t.Errorf("unknown hall: %d", code)
 	}
+	if rec := settleBatch(h, hallID, op); rec.Code != http.StatusUnauthorized {
+		t.Errorf("nobody signed in: %d", rec.Code)
+	}
 }
 
 // Canceling keeps nothing about the request, which the server has never seen, and is final
 // all the same: the epoch is part of its name, so it is refused however late and however it
-// is sent, and so is any other named before. A plan loaded since carries the new epoch.
+// is sent, and so is any other its user named before. A plan loaded since carries the new epoch.
+// What another user has prepared from an older plan goes through all the same.
 func TestCancelledSpotBatchStaysRefused(t *testing.T) {
 	h := testHandler(t)
 	hallID, ids := mkHallWithSpots(t, h, 1)
 	other, otherIDs := mkHallWithSpots(t, h, 1)
+	u, colleague := mkHallUser(t, h, "cancels"), mkHallUser(t, h, "colleague")
+	putAs := func(as *models.User, hall, spot int64, op string, x int) *httptest.ResponseRecorder {
+		return batchPut(t, h, hall, map[string]any{"op": op, "spots": []map[string]any{{"id": spot, "geometry": map[string]any{"x": x, "y": 5, "w": 2, "h": 2}}}}, as)
+	}
 	put := func(hall, spot int64, op string, x int) *httptest.ResponseRecorder {
-		return batchPut(t, h, hall, map[string]any{"op": op, "spots": []map[string]any{{"id": spot, "geometry": map[string]any{"x": x, "y": 5, "w": 2, "h": 2}}}})
+		return putAs(u, hall, spot, op, x)
 	}
-	ask := func(op string) *httptest.ResponseRecorder {
-		return callJSONRaw(h, func(w http.ResponseWriter, r *http.Request) {
-			r.SetPathValue("op", op)
-			h.SettleSpotBatch(w, r)
-		}, http.MethodPost, "/", idStr(hallID), "")
-	}
+	ask := func(op string) *httptest.ResponseRecorder { return settleBatch(h, hallID, op, u) }
 	settle := func(op string) (done bool, epoch int64) {
 		t.Helper()
 		var got struct {
@@ -134,8 +134,8 @@ func TestCancelledSpotBatchStaysRefused(t *testing.T) {
 		}
 		return got.Done, got.Epoch
 	}
-	first := planEpoch(t, h, hallID)
-	carriedOut := spotOp(first, 1)
+	first := planEpoch(t, h, hallID, u)
+	carriedOut, prepared := spotOp(first, 1), spotOp(planEpoch(t, h, hallID, colleague), 70)
 	if rec := put(hallID, ids[0], carriedOut, 1); rec.Code != http.StatusOK {
 		t.Fatalf("batch: %d %s", rec.Code, rec.Body.String())
 	}
@@ -149,8 +149,8 @@ func TestCancelledSpotBatchStaysRefused(t *testing.T) {
 		}
 		cancelled, last = append(cancelled, op), epoch
 	}
-	// Asked again, or about one that was refused before: the answer is the same, and nobody
-	// else's plan becomes outdated by it.
+	// Asked again, or about one that was refused before: the answer is the same, and no plan
+	// loaded since becomes outdated by it.
 	for _, op := range append(cancelled, spotOp(first, 99)) {
 		if done, epoch := settle(op); done || epoch != last {
 			t.Errorf("asked again: done %v, epoch %d, want %d", done, epoch, last)
@@ -159,8 +159,11 @@ func TestCancelledSpotBatchStaysRefused(t *testing.T) {
 	if done, _ := settle(carriedOut); !done {
 		t.Error("the batch carried out counts as not")
 	}
-	if now := planEpoch(t, h, hallID); now != last {
+	if now := planEpoch(t, h, hallID, u); now != last {
 		t.Errorf("the plan carries epoch %d, want %d", now, last)
+	}
+	if now := planEpoch(t, h, hallID, colleague); now != first {
+		t.Errorf("the colleague's plan carries epoch %d, want it to stay %d", now, first)
 	}
 	for _, op := range append(cancelled, spotOp(first, 99), spotOp(last-1, 98)) {
 		wantConflict(t, "named before the epoch was raised", put(hallID, ids[0], op, 9), "cancelled")
@@ -185,8 +188,20 @@ func TestCancelledSpotBatchStaysRefused(t *testing.T) {
 	if rec := put(hallID, ids[0], spotOp(last, 12), 12); rec.Code != http.StatusOK {
 		t.Errorf("from the new plan: %d %s", rec.Code, rec.Body.String())
 	}
+	// Prepared by somebody else before all these cancellations, sent after them. Their own
+	// cancellation counts for them, and again for nobody else.
+	if rec := putAs(colleague, hallID, ids[0], prepared, 14); rec.Code != http.StatusOK {
+		t.Errorf("a colleague's: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := settleBatch(h, hallID, spotOp(first, 71), colleague); rec.Code != http.StatusOK {
+		t.Errorf("the colleague cancels: %d %s", rec.Code, rec.Body.String())
+	}
+	wantConflict(t, "cancelled by the colleague", putAs(colleague, hallID, ids[0], spotOp(first, 71), 9), "cancelled")
+	if rec := put(hallID, ids[0], spotOp(last, 15), 16); rec.Code != http.StatusOK {
+		t.Errorf("after the colleague's cancellation: %d %s", rec.Code, rec.Body.String())
+	}
 	// Another hall has its own epoch.
-	if rec := put(other, otherIDs[0], spotOp(planEpoch(t, h, other), 3), 3); rec.Code != http.StatusOK {
+	if rec := put(other, otherIDs[0], spotOp(planEpoch(t, h, other, u), 3), 3); rec.Code != http.StatusOK {
 		t.Errorf("another hall: %d %s", rec.Code, rec.Body.String())
 	}
 }
@@ -196,23 +211,31 @@ func TestCancelledSpotBatchStaysRefused(t *testing.T) {
 func TestRestoreRefusesEarlierSpotBatches(t *testing.T) {
 	h := testHandler(t)
 	hallID, ids := mkHallWithSpots(t, h, 1)
+	u := mkHallUser(t, h, "restore")
 	put := func(op string) *httptest.ResponseRecorder {
-		return batchPut(t, h, hallID, map[string]any{"op": op, "spots": []map[string]any{{"id": ids[0], "geometry": map[string]any{"x": 7, "y": 5, "w": 2, "h": 2}}}})
+		return batchPut(t, h, hallID, map[string]any{"op": op, "spots": []map[string]any{{"id": ids[0], "geometry": map[string]any{"x": 7, "y": 5, "w": 2, "h": 2}}}}, u)
 	}
+	// Also what the user themself cancelled: the backup knows their epoch as little.
+	if rec := settleBatch(h, hallID, spotOp(planEpoch(t, h, hallID, u), 1), u); rec.Code != http.StatusOK {
+		t.Fatalf("settle: %d %s", rec.Code, rec.Body.String())
+	}
+	own := planEpoch(t, h, hallID, u)
 	var heard int64
 	if err := h.Pool.QueryRow(t.Context(), `UPDATE halls SET batch_epoch=`+batchEpochRaised+` WHERE id=$1 RETURNING batch_epoch`, hallID).Scan(&heard); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.Pool.Exec(t.Context(), `UPDATE halls SET batch_epoch=0 WHERE id=$1`, hallID); err != nil {
-		t.Fatal(err)
+	for _, sql := range []string{`UPDATE halls SET batch_epoch=0 WHERE id=$1`, `DELETE FROM hall_user_epochs WHERE hall_id=$1`} {
+		if _, err := h.Pool.Exec(t.Context(), sql, hallID); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := h.reconcileSchemaAfterRestore(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	for n, epoch := range []int64{0, heard} {
+	for n, epoch := range []int64{0, own, heard} {
 		wantConflict(t, "named before the restore", put(spotOp(epoch, n)), "cancelled")
 	}
-	if rec := put(spotOp(planEpoch(t, h, hallID), 9)); rec.Code != http.StatusOK {
+	if rec := put(spotOp(planEpoch(t, h, hallID, u), 9)); rec.Code != http.StatusOK {
 		t.Errorf("after the restore: %d %s", rec.Code, rec.Body.String())
 	}
 }
@@ -220,13 +243,14 @@ func TestRestoreRefusesEarlierSpotBatches(t *testing.T) {
 // spotOp is the name of a batch, as the hall view makes it.
 func spotOp(epoch int64, n int) string { return fmt.Sprintf("%d-%032x", epoch, n) }
 
-// planEpoch is the batch_epoch the hall's plan carries.
-func planEpoch(t *testing.T, h *Handler, hallID int64) int64 {
+// planEpoch is the batch_epoch the hall's plan carries, for the user who loads it.
+func planEpoch(t *testing.T, h *Handler, hallID int64, as ...*models.User) int64 {
 	t.Helper()
 	var got struct {
 		Epoch *int64 `json:"batch_epoch"`
 	}
-	if rec := callJSONRaw(h, h.GetHallPlan, http.MethodGet, "/", idStr(hallID), ""); rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &got) != nil || got.Epoch == nil {
+	plan := func(w http.ResponseWriter, r *http.Request) { h.GetHallPlan(w, signedIn(r, as)) }
+	if rec := callJSONRaw(h, plan, http.MethodGet, "/", idStr(hallID), ""); rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &got) != nil || got.Epoch == nil {
 		t.Fatalf("plan: %d %s", rec.Code, rec.Body.String())
 	}
 	return *got.Epoch
@@ -237,20 +261,15 @@ func planEpoch(t *testing.T, h *Handler, hallID int64) int64 {
 func TestSettleSpotBatchRace(t *testing.T) {
 	h := testHandler(t)
 	hallID, ids := mkHallWithSpots(t, h, 1)
+	u := mkHallUser(t, h, "race")
 	for i := range 20 {
-		op := spotOp(planEpoch(t, h, hallID), i+1)
+		op := spotOp(planEpoch(t, h, hallID, u), i+1)
 		var put, settled *httptest.ResponseRecorder
 		var wg sync.WaitGroup
 		wg.Go(func() {
-			put = batchPut(t, h, hallID, map[string]any{"op": op, "spots": []map[string]any{{"id": ids[0], "geometry": map[string]any{"x": i, "y": 5, "w": 2, "h": 2}}}})
+			put = batchPut(t, h, hallID, map[string]any{"op": op, "spots": []map[string]any{{"id": ids[0], "geometry": map[string]any{"x": i, "y": 5, "w": 2, "h": 2}}}}, u)
 		})
-		wg.Go(func() {
-			req := httptest.NewRequest(http.MethodPost, "/api/halls/x/spots/batches/x/settle", nil)
-			req.SetPathValue("id", strconv.FormatInt(hallID, 10))
-			req.SetPathValue("op", op)
-			settled = httptest.NewRecorder()
-			h.SettleSpotBatch(settled, req)
-		})
+		wg.Go(func() { settled = settleBatch(h, hallID, op, u) })
 		wg.Wait()
 		var got struct {
 			Done bool `json:"done"`
@@ -469,23 +488,20 @@ func TestNewHallIgnoresEarlierSpotBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	hallID, spots := mkHallWithSpots(t, h, 1)
-	epoch := planEpoch(t, h, hallID)
+	u := mkHallUser(t, h, "new-hall")
+	epoch := planEpoch(t, h, hallID, u)
 	if epoch <= before {
 		t.Fatalf("a new hall starts at %d, want it after %d", epoch, before)
 	}
 	for _, earlier := range []int64{0, before} {
 		op := strconv.FormatInt(earlier, 10) + "-" + strings.Repeat("a", 32)
-		req := httptest.NewRequest(http.MethodPost, "/", nil)
-		req.SetPathValue("id", idStr(hallID))
-		req.SetPathValue("op", op)
-		rec := httptest.NewRecorder()
-		h.SettleSpotBatch(rec, req)
-		if rec.Code != http.StatusOK || planEpoch(t, h, hallID) != epoch {
-			t.Errorf("settling %s: %d %s, epoch %d, want it to stay %d", op, rec.Code, rec.Body.String(), planEpoch(t, h, hallID), epoch)
+		rec := settleBatch(h, hallID, op, u)
+		if rec.Code != http.StatusOK || planEpoch(t, h, hallID, u) != epoch {
+			t.Errorf("settling %s: %d %s, epoch %d, want it to stay %d", op, rec.Code, rec.Body.String(), planEpoch(t, h, hallID, u), epoch)
 		}
 	}
 	if rec := batchPut(t, h, hallID, map[string]any{"op": strconv.FormatInt(epoch, 10) + "-" + strings.Repeat("b", 32),
-		"spots": []map[string]any{{"id": spots[0], "geometry": map[string]any{"x": 60, "y": 5, "w": 2, "h": 2}}}}); rec.Code != http.StatusOK {
+		"spots": []map[string]any{{"id": spots[0], "geometry": map[string]any{"x": 60, "y": 5, "w": 2, "h": 2}}}}, u); rec.Code != http.StatusOK {
 		t.Errorf("work prepared here: %d %s", rec.Code, rec.Body.String())
 	}
 }
@@ -539,6 +555,20 @@ func TestSpotBatchResultsRetire(t *testing.T) {
 	exec(`UPDATE halls SET batch_epoch = `+old+` + 1 WHERE id=$1`, young.id)
 	exec(`UPDATE halls SET batch_epoch = `+batchEpochRaised+` WHERE id=$1`, raised.id)
 	exec(`INSERT INTO hall_spot_batches (hall_id, op, versions, placed, created_at) VALUES ($1, $2, '{}', '[]', now() - interval '100 days')`, raised.id, strings.Repeat("ab", 16))
+	// Named after a cancellation: by an epoch of the user's own, above the hall's.
+	own := setup()
+	u := mkHallUser(t, h, "retire")
+	if rec := settleBatch(h, own.id, spotOp(planEpoch(t, h, own.id, u), 1), u); rec.Code != http.StatusOK {
+		t.Fatalf("settle: %d %s", rec.Code, rec.Body.String())
+	}
+	mine := spotOp(planEpoch(t, h, own.id, u), 2)
+	repeat := func() *httptest.ResponseRecorder {
+		return batchPut(t, h, own.id, map[string]any{"op": mine, "spots": []map[string]any{{"id": own.spot, "geometry": map[string]any{"x": 30, "y": 5, "w": 2, "h": 2}}}}, u)
+	}
+	if rec := repeat(); rec.Code != http.StatusOK {
+		t.Fatalf("batch: %d %s", rec.Code, rec.Body.String())
+	}
+	exec(`UPDATE hall_spot_batches SET created_at = now() - interval '100 days' WHERE hall_id=$1`, own.id)
 	was := map[int64]int64{}
 	for _, l := range []hall{busy, held, raised, young} {
 		was[l.id] = planEpoch(t, h, l.id)
@@ -562,7 +592,7 @@ func TestSpotBatchResultsRetire(t *testing.T) {
 		name string
 		l    hall
 		want int
-	}{{"quiet", quiet, 2}, {"busy", busy, 2}, {"held", held, 2}, {"leaving", leaving, 1}, {"raised", raised, 0}, {"young", young, 1}, {"overdue", overdue, 1}} {
+	}{{"quiet", quiet, 2}, {"busy", busy, 2}, {"held", held, 2}, {"leaving", leaving, 1}, {"raised", raised, 0}, {"young", young, 1}, {"overdue", overdue, 1}, {"own", own, 0}} {
 		if n := kept(c.l); n != c.want {
 			t.Errorf("%s: %d results kept, want %d", c.name, n, c.want)
 		}
@@ -575,6 +605,7 @@ func TestSpotBatchResultsRetire(t *testing.T) {
 	}
 	// The one removed is refused, the ones kept are answered with what they wrote.
 	wantConflict(t, "repeat of a removed one", put(quiet, quiet.ops[0], 50), "cancelled")
+	wantConflict(t, "repeat of one named by the user's own epoch", repeat(), "cancelled")
 	for _, op := range quiet.ops[1:] {
 		if rec := put(quiet, op, 50); rec.Code != http.StatusOK {
 			t.Errorf("repeat of one kept: %d %s", rec.Code, rec.Body.String())

@@ -32,13 +32,17 @@ const hallOverrides = { ...overrides, '/overview': forbidden, '/persons/outstand
 
 test('Hallendienst: eigene Startseite, kein Tarife-Reiter, keine Rechnungen im Menü', async ({ page }) => {
   const asked = [];
-  page.on('request', (req) => { const u = new URL(req.url()); if (u.pathname.startsWith('/api/')) asked.push(u.pathname); });
-  await mockUI(page, { role: 'hallendienst', overrides: { ...hallOverrides,
+  page.on('request', (req) => { const u = new URL(req.url()); if (u.pathname.startsWith('/api/')) asked.push(u.pathname + u.search); });
+  await mockUI(page, { role: 'hallendienst', overrides: { ...hallOverrides, '/occupancy': { active: 5, placed: 3, trend: [], halls: [] },
     '/service-tasks/due': { overdue: 1, power_without_task: 0, items: [{ task_id: 3, title: 'Batterie laden', vehicle_id: 1, vehicle_label: 'Demo Wohnmobil 1', due_on: '2026-10-14T00:00:00Z' }] } } });
   await open(page, 'dashboard');
   await expect(page.locator('#page').getByRole('heading', { name: 'Heute in der Halle' })).toBeVisible();
   await expect(page.getByText('1 Serviceaufgabe fällig')).toBeVisible();
-  expect(asked).not.toContain('/api/overview');
+  expect(asked.filter((p) => p.startsWith('/api/overview'))).toEqual([]);
+  // Gebraucht wird nur die Zahl ohne Platz, nicht die Fläche jeder Halle.
+  await page.locator('.today-more summary').click();
+  await expect(page.getByText('2 aktive Gefährte ohne Platz')).toBeVisible();
+  expect(asked.filter((p) => p.startsWith('/api/occupancy'))).toEqual(['/api/occupancy?area=0']);
   await expect(page.locator('.tab[data-route="tariffs"]')).toBeHidden();
   await page.locator('#menu-btn').click();
   const menu = page.locator('#menu');

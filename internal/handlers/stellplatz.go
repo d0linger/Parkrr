@@ -812,9 +812,9 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = tx.Rollback(ctx) }()
 	err = tx.QueryRow(ctx,
 		`SELECT h.id, h.garage_id, h.name, `+layoutForReader+`, h.sort_order, h.created_at, h.updated_at, g.name,
-		        h.rev, h.draft_geometry IS NOT NULL, h.draft_by, h.draft_by_name, h.draft_at, h.draft_base_rev, h.batch_epoch
+		        h.rev, h.draft_geometry IS NOT NULL, h.draft_by, h.draft_by_name, h.draft_at, h.draft_base_rev, `+batchEpochFor("$3")+`
 		   FROM halls h JOIN garages g ON g.id = h.garage_id
-		  WHERE h.id=$1`, id, mayEditLayout(r),
+		  WHERE h.id=$1`, id, mayEditLayout(r), batchUserID(r),
 	).Scan(&hl.ID, &hl.GarageID, &hl.Name, &hl.Geometry, &hl.SortOrder, &hl.CreatedAt, &hl.UpdatedAt, &garageName,
 		&hl.Rev, &hasDraft, &draftBy, &draftName, &draftAt, &draftBase, &batchEpoch)
 	if err != nil {
@@ -2022,7 +2022,7 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 			if res, done, err = storedSpotBatch(ctx, tx, hallID, req.Op); err != nil || done {
 				return err
 			}
-			if err := checkBatchEpoch(ctx, tx, hallID, epoch); err != nil {
+			if err := checkBatchEpoch(ctx, tx, hallID, batchUserID(r), epoch); err != nil {
 				return err
 			}
 		}

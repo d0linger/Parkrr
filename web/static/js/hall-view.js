@@ -56,8 +56,9 @@ export function mountHallView(page, ctx) {
     let sel = mem.sel || null, mode = null, q = '', tab = mem.tab || 'plan', overlay = mem.overlay || 'belegung';
     let conflicts = new Map(), placeHi = null, stale = null, alive = true, firstFit = true, wallsC = null, busyAll = false;
     let loadSeq = 0, latest = null;
-    // The hall's batch_epoch as last heard: a request of an older one is refused, because one
-    // was cancelled since (settle) or old results were cleared away. A plan asked for before the newest such answer may have an
+    // The batch_epoch of this user in the hall as last heard: a request of an older one is
+    // refused, because one of theirs was cancelled since (settle, also in another window) or old
+    // results were cleared away. A plan asked for before the newest such answer may have an
     // older one, so that does not lower it; one asked for after it is the truth.
     // Without one the server is of an older version, which takes no named requests (older).
     let epoch = 0, answers = 0, older = false;
@@ -880,7 +881,7 @@ export function mountHallView(page, ctx) {
     // the same for the request that takes it back. was: the version each moved or removed spot
     // had before. An older one can be taken back once the newer one was (undone).
     const arrangements = mem.arrangements = mem.arrangements || [];
-    // The name of a request begins with the hall's epoch: made right before it is sent.
+    // The name of a request begins with the epoch: made right before it is sent.
     const newOp = () => epoch + '-' + Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
     const lastArranged = () => { const r = arrangements[arrangements.length - 1]; return r && r.state === 'done' ? r : null; };
     const dropArranged = (rec) => { const i = arrangements.indexOf(rec); if (i >= 0) arrangements.splice(i, 1); };

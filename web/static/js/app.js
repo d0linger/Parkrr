@@ -2237,7 +2237,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
     async function hallDashboard(page) {
         const optional = (path, fallback) => api.get(path).then((d) => d ?? fallback).catch((err) => { if (err.status === 401) throw err; return fallback; });
         const [occ, ending, incomplete, service, pauses] = await Promise.all([
-            optional('/occupancy', null), optional('/vehicles/ending-soon?days=14', []),
+            // Nur die Zahl der Gefährte ohne Platz: ohne die Flächen, die der Server sonst je Halle rechnet.
+            optional('/occupancy?area=0', null), optional('/vehicles/ending-soon?days=14', []),
             optional('/vehicles/incomplete', null), optional('/service-tasks/due?days=0', null), optional('/pauses/due', [])]);
         page.innerHTML = '';
         page.classList.add('dashboard-view');

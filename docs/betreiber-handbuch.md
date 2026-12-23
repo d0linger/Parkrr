@@ -199,6 +199,13 @@ Wiederherstellung des Backups von vor dem Update (deshalb Schritt 1).
 In jedem Fall danach offene Browser neu laden. Die Knöpfe „… rückgängig“ der
 Hallenansicht gibt es für frühere Schritte dann nicht mehr; von Hand lassen sich
 die Gefährte weiter umstellen.
+Baupläne beim Rollback: Ältere Versionen liefern den Bauplan einer Halle an jedes
+angemeldete Konto aus, auch an Hallendienst und Buchhaltung, nicht nur an
+Administrator und Bearbeiter. Soll ihn sonst niemand sehen, vor dem Rückweg in jeder
+betroffenen Halle den Bauplan im Grundriss-Editor entfernen und „Übernehmen“. Oder
+Parkrr stoppen, das Backup von vor dem Update wiederherstellen und die ältere Version
+erst danach starten; Baupläne, die schon in diesem Backup sind, sehen dort wieder
+alle, wie vor dem Update.
 
 ## 4. Die Schalter, die Verhalten ändern (alle Default AUS)
 

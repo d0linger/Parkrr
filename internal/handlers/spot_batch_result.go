@@ -11,10 +11,12 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/preining/parkrr/internal/auth"
 )
 
-// batchOpRe: the name a client gives a spot batch: the hall's batch_epoch as it last heard
-// it, and 16 random bytes in hex. The epoch is part of the name, so that a name that was
+// batchOpRe: the name a client gives a spot batch: the batch_epoch of the hall as it last
+// heard it, and 16 random bytes in hex. The epoch is part of the name, so that a name that was
 // refused for its epoch once is refused whenever and however it is sent again.
 var batchOpRe = regexp.MustCompile(`^(0|[1-9][0-9]{0,17})-[0-9a-f]{32}$`)
 
@@ -49,28 +51,45 @@ func storeSpotBatch(ctx context.Context, tx pgx.Tx, hallID int64, op string, res
 	return err
 }
 
-// errSpotBatchCancelled: a request of this hall was settled as not carried out since the
-// client loaded its plan. It may have been this one.
+// errSpotBatchCancelled: a request of the same user in this hall was settled as not carried out
+// since the client loaded its plan. It may have been this one.
 var errSpotBatchCancelled = &spotConflict{status: http.StatusConflict, code: "cancelled", msg: "the plan is no longer current, load it again"}
 
 // batchEpochClock is the time in microseconds, in SQL. A raised epoch is above it, and so above
 // any that an open page has heard, also after an older backup was restored.
 const batchEpochClock = `(extract(epoch FROM clock_timestamp()) * 1000000)::bigint`
 
-// batchEpochRaised is the epoch after the present one, in SQL.
-const batchEpochRaised = `GREATEST(batch_epoch, ` + batchEpochClock + `) + 1`
+// batchEpochRaised is the hall's own epoch after the present one, in SQL for an UPDATE of halls:
+// above that of each of its users as well.
+const batchEpochRaised = `GREATEST(batch_epoch, (SELECT max(e.epoch) FROM hall_user_epochs e WHERE e.hall_id = halls.id), ` + batchEpochClock + `) + 1`
 
-// checkBatchEpoch refuses a named batch from before the hall's epoch was last raised. Every
-// plan carries the epoch and every name of a batch begins with it, so whatever was named before
-// is refused, however late it arrives. A cancellation (SettleSpotBatch) raises it instead of
-// keeping the name of a batch the server has never seen, the clean-up (RetireSpotBatches)
-// before it forgets one that was carried out, and a restore for what it does not know. Another
-// client's batch from an older plan is refused with it, once: the plan it loads then has the
-// new epoch. An epoch no plan can have carried is a 400: it would outlive all that. The caller
-// holds the hall lock.
-func checkBatchEpoch(ctx context.Context, tx pgx.Tx, hallID, epoch int64) error {
+// batchEpochFor is the epoch that counts for a user in a hall, in SQL for a query of halls h:
+// the hall's own, or a higher one from a cancellation of theirs. param holds the user's id.
+func batchEpochFor(param string) string {
+	return `GREATEST(h.batch_epoch, (SELECT e.epoch FROM hall_user_epochs e WHERE e.hall_id = h.id AND e.user_id = ` + param + `))`
+}
+
+// batchUserID is the id of the signed-in user, 0 without one.
+func batchUserID(r *http.Request) int64 {
+	if u, ok := auth.UserFrom(r.Context()); ok && u != nil {
+		return u.ID
+	}
+	return 0
+}
+
+// checkBatchEpoch refuses a named batch from before the epoch of its user in this hall was last
+// raised. Every plan carries the epoch and every name of a batch begins with it, so whatever was
+// named before is refused, however late it arrives. A cancellation (SettleSpotBatch) raises it
+// for the user who cancels, instead of keeping the name of a batch the server has never seen;
+// what others have prepared in the hall stays valid. The clean-up
+// (RetireSpotBatches) raises the hall's own, for everybody, before it forgets a batch that was
+// carried out, and a restore for what it does not know. A batch from an older plan is refused
+// with that, once: the plan loaded then has the new epoch. An epoch no plan can have carried is
+// a 400: it would outlive all that. The caller holds the hall lock.
+func checkBatchEpoch(ctx context.Context, tx pgx.Tx, hallID, userID, epoch int64) error {
 	var now, latest int64
-	if err := tx.QueryRow(ctx, `SELECT batch_epoch, GREATEST(batch_epoch, `+batchEpochClock+`) FROM halls WHERE id=$1`, hallID).Scan(&now, &latest); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT `+batchEpochFor("$2")+`, GREATEST(`+batchEpochFor("$2")+`, `+batchEpochClock+`) FROM halls h WHERE h.id=$1`,
+		hallID, userID).Scan(&now, &latest); err != nil {
 		return err
 	}
 	if epoch > latest {
@@ -87,9 +106,9 @@ func checkBatchEpoch(ctx context.Context, tx pgx.Tx, hallID, epoch int64) error 
 const spotBatchRetention = `interval '90 days'`
 
 // RetireSpotBatches removes the results past spotBatchRetention and returns how many. A result
-// only goes once the hall's epoch is above the one in its name: a repeat is refused then
-// (checkBatchEpoch) instead of being carried out again. Without a cancellation the epoch stays
-// where it is, so it is raised here, at most once per retention time. That refuses what
+// only goes once the hall's own epoch is above the one in its name: a repeat is refused then,
+// whoever sends it (checkBatchEpoch), instead of being carried out again. Nothing else raises
+// that one but a restore, so it is raised here, at most once per retention time. That refuses what
 // open pages have prepared, once, so it waits until nobody has written such a batch for half a
 // day, at most another 30 days. Everything happens in halls locked here, before their rows as
 // everywhere else: one in use this moment is left for the next run.
@@ -106,10 +125,10 @@ func RetireSpotBatches(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 		if err != nil || len(halls) == 0 {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE halls h SET batch_epoch = `+batchEpochRaised+`
-			 WHERE h.id = ANY($1) AND h.batch_epoch < (extract(epoch FROM now() - `+spotBatchRetention+`) * 1000000)::bigint
-			   AND (NOT EXISTS (SELECT 1 FROM hall_spot_batches b WHERE b.hall_id = h.id AND b.created_at > now() - interval '12 hours')
-			        OR EXISTS (SELECT 1 FROM hall_spot_batches b WHERE b.hall_id = h.id AND b.created_at < now() - `+spotBatchRetention+` - interval '30 days'))`, halls); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE halls SET batch_epoch = `+batchEpochRaised+`
+			 WHERE id = ANY($1) AND batch_epoch < (extract(epoch FROM now() - `+spotBatchRetention+`) * 1000000)::bigint
+			   AND (NOT EXISTS (SELECT 1 FROM hall_spot_batches b WHERE b.hall_id = halls.id AND b.created_at > now() - interval '12 hours')
+			        OR EXISTS (SELECT 1 FROM hall_spot_batches b WHERE b.hall_id = halls.id AND b.created_at < now() - `+spotBatchRetention+` - interval '30 days'))`, halls); err != nil {
 			return err
 		}
 		// A name without an epoch (from before there was one) is not accepted any more at all.
@@ -165,8 +184,9 @@ func undoneBatchConflict(ctx context.Context, tx pgx.Tx, hallID int64, op string
 
 // SettleSpotBatch answers POST /api/halls/{id}/spots/batches/{op}/settle, for a client whose
 // batch got no answer: what the batch wrote, or done=false, and then for good. A batch not
-// carried out so far is cancelled, so that it is refused should it still arrive
-// (checkBatchEpoch); batch_epoch is what the client puts into names from then on. One that is
+// carried out so far is cancelled, so that it is refused should this user's request still arrive
+// (checkBatchEpoch); batch_epoch is what the client puts into names from then on. Only names of
+// this user are refused by that, not what others have prepared in the hall. One that is
 // running holds the hall lock and is waited for. Asked again, the answer is the same as long as
 // the result is kept (RetireSpotBatches), and the epoch is not raised again: a name with an
 // older one is refused already.
@@ -176,6 +196,11 @@ func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 	epoch, named := batchOpEpoch(op)
 	if !ok || !named {
 		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	userID := batchUserID(r)
+	if userID == 0 {
+		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
 	ctx := r.Context()
@@ -189,13 +214,15 @@ func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 		if res, done, err = storedSpotBatch(ctx, tx, hallID, op); err != nil || done {
 			return err
 		}
-		sql := `UPDATE halls SET batch_epoch = ` + batchEpochRaised + ` WHERE id=$1 RETURNING batch_epoch`
-		if err := checkBatchEpoch(ctx, tx, hallID, epoch); errors.Is(err, errSpotBatchCancelled) {
-			sql = `SELECT batch_epoch FROM halls WHERE id=$1`
+		sql := `INSERT INTO hall_user_epochs AS u (hall_id, user_id, epoch)
+			SELECT h.id, $2, GREATEST(` + batchEpochFor("$2") + `, ` + batchEpochClock + `) + 1 FROM halls h WHERE h.id=$1
+			ON CONFLICT (hall_id, user_id) DO UPDATE SET epoch = EXCLUDED.epoch RETURNING u.epoch`
+		if err := checkBatchEpoch(ctx, tx, hallID, userID, epoch); errors.Is(err, errSpotBatchCancelled) {
+			sql = `SELECT ` + batchEpochFor("$2") + ` FROM halls h WHERE h.id=$1`
 		} else if err != nil {
 			return err
 		}
-		return tx.QueryRow(ctx, sql, hallID).Scan(&epoch)
+		return tx.QueryRow(ctx, sql, hallID, userID).Scan(&epoch)
 	})
 	var refused *spotConflict
 	if errors.As(err, &refused) {

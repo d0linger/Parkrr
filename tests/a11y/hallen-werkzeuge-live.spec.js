@@ -568,9 +568,48 @@ test('a single move in between ends the way back for the steps on that vehicle o
   });
 });
 
-// Jemand anderes hat in derselben Halle eine Anfrage ohne Antwort abgebrochen: was vorher
-// geladen war, gilt nicht mehr. Der neu geladene Plan geht, das Zurücknehmen auch.
-test('a request someone else cancelled in this hall holds up the next step once, not for good', async ({ page, context }) => {
+// Jemand anderes hat in derselben Halle Anfragen ohne Antwort abgebrochen: was hier vorher
+// geladen war, gilt weiter, beim Anordnen wie beim Zurücknehmen.
+test('requests another user cancelled in this hall hold nobody else up', async ({ page, context, browser }) => {
+  await withHall(page, context, [[1, 1], [7, 1]], async ({ call, hall, where, tag }) => {
+    const before = await where(), name = 'halle-' + tag, password = 'e2e-hallendienst-' + tag;
+    const user = await call('POST', '/users', { username: name, email: name + '@example.com', role: 'hallendienst', password });
+    const theirs = await browser.newContext({ baseURL: new URL(page.url()).origin });
+    try {
+      const other = await theirs.newPage();
+      await other.goto('/');
+      await other.locator('#login-username').fill(name);
+      await other.locator('#login-password').fill(password);
+      await other.locator('#login-form button[type="submit"]').click();
+      await expect(other.locator('#app-view')).toBeVisible();
+      const cancel = async (n) => {
+        const { batch_epoch: epoch } = await (await other.request.get('/api/halls/' + hall.id + '/plan')).json();
+        const csrf = (await theirs.cookies()).find((c) => c.name === 'parkrr_csrf').value;
+        const res = await other.request.post('/api/halls/' + hall.id + '/spots/batches/' + epoch + '-' + String(n).repeat(32) + '/settle', { headers: { 'X-CSRF-Token': csrf }, data: {} });
+        expect(res.status()).toBe(200);
+        const said = await res.json();
+        expect(said.done).toBe(false); expect(said.batch_epoch).toBeGreaterThan(epoch);
+      };
+      await openHall(page, hall.id);
+      for (const n of [1, 2]) await cancel(n);
+      await page.locator('.hv-arrange').click();
+      await page.locator('#confirm-ok').click();
+      await expect(page.locator('.hv-unarrange')).toBeEnabled();
+      expect(await where()).not.toEqual(before);
+      for (const n of [3, 4]) await cancel(n);
+      await page.locator('.hv-unarrange').click();
+      await expect.poll(where).toEqual(before);
+      await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    } finally {
+      await theirs.close();
+      await call('DELETE', '/users/' + user.id);
+    }
+  });
+});
+
+// Dasselbe Konto in einem anderen Fenster: was vorher geladen war, gilt nicht mehr. Der neu
+// geladene Plan geht, das Zurücknehmen auch.
+test('a request the same user cancelled in another window holds up the next step once, not for good', async ({ page, context }) => {
   await withHall(page, context, [[1, 1], [7, 1]], async ({ call, hall, plan, where }) => {
     const before = await where(), toast = page.locator('#toast');
     const cancel = async (n) => call('POST', '/halls/' + hall.id + '/spots/batches/' + (await plan()).batch_epoch + '-' + String(n).repeat(32) + '/settle', {});
