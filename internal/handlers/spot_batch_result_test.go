@@ -601,12 +601,23 @@ func TestSpotBatchResultsRetire(t *testing.T) {
 	exec(`UPDATE halls SET batch_epoch = `+batchEpochRaised+` WHERE id=$1`, raised.id)
 	exec(`INSERT INTO hall_spot_batches (hall_id, op, versions, placed, created_at) VALUES ($1, $2, '{}', '[]', now() - interval '100 days')`, raised.id, strings.Repeat("ab", 16))
 	// Named after a cancellation: by an epoch of the user's own, above the hall's.
-	own := setup()
+	own := setup("100 days")
 	u := mkHallUser(t, h, "retire")
 	if rec := settleBatch(h, own.id, spotOp(planEpoch(t, h, own.id, u), 1), u); rec.Code != http.StatusOK {
 		t.Fatalf("settle: %d %s", rec.Code, rec.Body.String())
 	}
-	mine := spotOp(planEpoch(t, h, own.id, u), 2)
+	planSeq := func(hallID int64) int64 {
+		t.Helper()
+		var plan struct {
+			Seq *int64 `json:"batch_seq"`
+		}
+		rec := callJSONRaw(h, func(w http.ResponseWriter, r *http.Request) { h.GetHallPlan(w, signedIn(r, []*models.User{u})) }, http.MethodGet, "/", idStr(hallID), "")
+		if json.Unmarshal(rec.Body.Bytes(), &plan) != nil || plan.Seq == nil {
+			t.Fatalf("plan: %d %s", rec.Code, rec.Body.String())
+		}
+		return *plan.Seq
+	}
+	mine, heard := spotOp(planEpoch(t, h, own.id, u), 2), planSeq(own.id)
 	repeat := func() *httptest.ResponseRecorder {
 		return batchPut(t, h, own.id, map[string]any{"op": mine, "spots": []map[string]any{{"id": own.spot, "geometry": map[string]any{"x": 30, "y": 5, "w": 2, "h": 2}}}}, u)
 	}
@@ -653,26 +664,20 @@ func TestSpotBatchResultsRetire(t *testing.T) {
 	wantConflict(t, "repeat of one named by the user's own epoch", repeat(), "cancelled")
 	// Asked about, nobody can say any more what became of it: not that it was not carried out.
 	// A name since then that never arrived is known not to have been.
-	// So is an older name that was sent within the 90 days: its result would still be there.
+	// The numbers tell that apart: a batch has a higher one than its page had heard. No clock does.
 	fresh := spotOp(planEpoch(t, h, own.id, u), 5)
 	for _, c := range []struct {
 		op      string
-		sent    time.Duration
+		after   int64
 		unknown bool
-	}{{mine, 91 * 24 * time.Hour, true}, {mine, 89 * 24 * time.Hour, false}, {mine, 0, false}, {fresh, 91 * 24 * time.Hour, false}} {
-		rec := settleBatchBody(h, own.id, c.op, fmt.Sprintf(`{"user_id":%d,"sent_after":%d}`, u.ID, time.Now().Add(-c.sent).UnixMicro()), u)
+	}{{mine, heard, true}, {mine, 0, true}, {mine, planSeq(own.id), false}, {fresh, planSeq(own.id), false}} {
+		rec := settleBatchBody(h, own.id, c.op, fmt.Sprintf(`{"user_id":%d,"after_seq":%d}`, u.ID, c.after), u)
 		if want := fmt.Sprintf(`"done":false,"unknown":%v`, c.unknown); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), want) {
-			t.Errorf("%s, sent %v ago: %d %s, want %s", c.op, c.sent, rec.Code, rec.Body.String(), want)
+			t.Errorf("%s, sent after %d: %d %s, want %s", c.op, c.after, rec.Code, rec.Body.String(), want)
 		}
 	}
-	if rec := settleBatch(h, own.id, mine, u); !strings.Contains(rec.Body.String(), `"unknown":true`) {
-		t.Errorf("without saying when it was sent: %d %s", rec.Code, rec.Body.String())
-	}
-	var plan struct {
-		Time int64 `json:"batch_time"`
-	}
-	if rec := callJSONRaw(h, func(w http.ResponseWriter, r *http.Request) { h.GetHallPlan(w, signedIn(r, []*models.User{u})) }, http.MethodGet, "/", idStr(own.id), ""); json.Unmarshal(rec.Body.Bytes(), &plan) != nil || time.Since(time.UnixMicro(plan.Time)).Abs() > time.Hour {
-		t.Errorf("the plan says it is %v", time.UnixMicro(plan.Time))
+	if now := planSeq(own.id); now <= heard {
+		t.Errorf("the plan says %d after the removal, had said %d before the batch", now, heard)
 	}
 	for _, op := range quiet.ops[1:] {
 		if rec := put(quiet, op, 50); rec.Code != http.StatusOK {

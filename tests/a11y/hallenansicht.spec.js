@@ -619,7 +619,20 @@ test('photos on the plan: one that cannot be loaded gives way to the symbol', as
   await expect(page.locator('.pl-veh-photo')).toHaveCount(0);
 });
 
-const middle = async (page, id) => { const b = await page.locator('[data-spot="' + id + '"] .pl-veh-body').boundingBox(); return { x: b.x + b.width / 2, y: b.y + b.height / 2, b }; };
+// Where a vehicle is on screen, read when the plan stands still: what opens or closes beside the
+// plan changes its scale a frame later, and a press on the place from before would miss.
+const middle = async (page, id) => {
+  const b = await page.locator('[data-spot="' + id + '"] .pl-veh-body').evaluate((node) => new Promise((done) => {
+    let last = '', same = 0;
+    const look = () => {
+      const { x, y, width, height } = node.getBoundingClientRect(), now = [x, y, width, height].join();
+      same = now === last ? same + 1 : 0; last = now;
+      if (same < 3) requestAnimationFrame(look); else done({ x, y, width, height });
+    };
+    look();
+  }));
+  return { x: b.x + b.width / 2, y: b.y + b.height / 2, b };
+};
 test('several at once: Shift adds, a frame selects, Esc lets go; a group that does not fit cannot be saved', async ({ page }) => {
   const w = world(), requests = await open(page, w);
   const one = await middle(page, 11);

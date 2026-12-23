@@ -77,6 +77,10 @@ func batchUserID(r *http.Request) int64 {
 	return 0
 }
 
+// batchSeqNow is the highest number a result of a hall has had so far, in SQL for a query of
+// halls h: every batch carried out there later gets a higher one.
+const batchSeqNow = `GREATEST(h.batches_removed, (SELECT max(b.seq) FROM hall_spot_batches b WHERE b.hall_id = h.id))`
+
 // checkBatchEpoch refuses a named batch from before the epoch of its user in this hall was last
 // raised. Every plan carries the epoch and every name of a batch begins with it, so whatever was
 // named before is refused, however late it arrives. A cancellation (SettleSpotBatch) raises it
@@ -132,11 +136,16 @@ func RetireSpotBatches(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 			return err
 		}
 		// A name without an epoch (from before there was one) is not accepted any more at all.
-		tag, err := tx.Exec(ctx, `DELETE FROM hall_spot_batches b USING halls h
+		// The hall remembers how far its results are gone (SettleSpotBatch).
+		return tx.QueryRow(ctx, `WITH gone AS (
+			DELETE FROM hall_spot_batches b USING halls h
 			 WHERE h.id = ANY($1) AND h.id = b.hall_id AND b.created_at < now() - `+spotBatchRetention+`
-			   AND CASE WHEN b.op ~ '^[0-9]{1,18}-' THEN split_part(b.op, '-', 1)::bigint < h.batch_epoch ELSE true END`, halls)
-		removed = tag.RowsAffected()
-		return err
+			   AND CASE WHEN b.op ~ '^[0-9]{1,18}-' THEN split_part(b.op, '-', 1)::bigint < h.batch_epoch ELSE true END
+			RETURNING b.hall_id, b.seq),
+		 noted AS (
+			UPDATE halls h SET batches_removed = GREATEST(h.batches_removed, g.seq)
+			  FROM (SELECT hall_id, max(seq) AS seq FROM gone GROUP BY hall_id) g WHERE h.id = g.hall_id)
+		 SELECT count(*) FROM gone`, halls).Scan(&removed)
 	})
 	return removed, err
 }
@@ -197,11 +206,9 @@ var errOtherUser = &spotConflict{status: http.StatusConflict, code: "other_user"
 // be final, and there is none. One that is
 // running holds the hall lock and is waited for. Asked again, the answer is the same as long as
 // the result is kept (RetireSpotBatches), and the epoch is not raised again: a name with an
-// older one is refused already. unknown=true with it: a result by that name may have been
-// removed since. RetireSpotBatches does so only below the hall's own epoch and past
-// spotBatchRetention, so a batch sent within that time and without a result was not carried
-// out. The client says how old it can be: sent_after is the time of this server it had heard
-// (batch_time of the plan) when it sent the batch. Only this server's clock counts for that.
+// older one is refused already. unknown=true with it: the result may have been removed since.
+// after_seq is the number the client had heard (batch_seq of the plan) when it sent the batch, so
+// a result of that has a higher one. If none that high was removed, there never was one.
 func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 	hallID, ok := pathID(r)
 	op := r.PathValue("op")
@@ -216,8 +223,8 @@ func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		UserID    int64 `json:"user_id"`
-		SentAfter int64 `json:"sent_after"`
+		UserID   int64 `json:"user_id"`
+		AfterSeq int64 `json:"after_seq"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -246,9 +253,7 @@ func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 		} else if err != nil {
 			return err
 		}
-		// The clock, not now(): the clean-up may have run while this waited for the hall.
-		if err := tx.QueryRow(ctx, `SELECT batch_epoch > $2 AND $3 < (extract(epoch FROM clock_timestamp() - `+spotBatchRetention+`) * 1000000)::bigint
-			  FROM halls WHERE id=$1`, hallID, epoch, req.SentAfter).Scan(&unknown); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT batches_removed > $2 FROM halls WHERE id=$1`, hallID, req.AfterSeq).Scan(&unknown); err != nil {
 			return err
 		}
 		return tx.QueryRow(ctx, sql, hallID, userID).Scan(&epoch)

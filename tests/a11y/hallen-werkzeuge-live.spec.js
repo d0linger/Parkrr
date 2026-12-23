@@ -202,8 +202,8 @@ async function loseToOlder(page, state) {
 const reopen = async (page, id) => { await page.evaluate(() => { location.hash = '#/dashboard'; }); await expect(page.locator('.hv')).toHaveCount(0); await openHall(page, id); };
 const says = (page, text) => expect(page.locator('#toast')).toContainText(text, { timeout: 15000 }); // eine Meldung mit „Rückgängig“ davor steht 7 s
 
-// Der Aufräumer hat alte Ergebnisse entfernt. Ergebnisse der letzten 90 Tage bleiben dabei: fehlt
-// eines von heute, kam die Anfrage nicht an. War sie älter, weiß es niemand mehr.
+// Der Aufräumer hat alte Ergebnisse entfernt. Die Seite nennt die Nummer aus dem Plan, vor der sie
+// ihre Anfrage geschickt hat: ist bis dahin nichts entfernt, kam sie nicht an. Sonst weiß es niemand.
 for (const old of [false, true]) {
   test('the server has removed old results: ' + (old ? 'of an old step nobody can tell' : 'a step of today can be taken back again'), async ({ page, context }) => {
     await withHall(page, context, [[1, 1], [7, 1]], async ({ hall, where }) => {
@@ -216,16 +216,15 @@ for (const old of [false, true]) {
       });
       await page.route('**/halls/*/plan', async (route) => {
         const res = await route.fetch(), body = await res.json();
-        if (old) body.batch_time -= 91 * 86400e6;
-        await route.fulfill({ response: res, json: body });
+        expect(typeof body.batch_seq).toBe('number');
+        await route.fulfill({ response: res, json: { ...body, batch_seq: 41 } });
       });
       await page.route('**/spots/batches/**', (route) => {
-        const unknown = route.request().postDataJSON().sent_after < (Date.now() - 90 * 86400000) * 1000;
+        // Wie der Server: entfernt sind die Ergebnisse bis zu dieser Nummer.
+        const unknown = route.request().postDataJSON().after_seq < (old ? 42 : 41);
         return route.fulfill({ json: { done: false, unknown, batch_epoch: 1 } });
       });
       await openHall(page, hall.id);
-      // Die Seite nennt die Zeit des Servers aus dem Plan, nicht die eigene: die geht hier falsch.
-      await page.evaluate((off) => { const now = Date.now; Date.now = () => now() + off; }, (old ? 200 : -200) * 86400000);
       const start = await where(), moved = await nudgeBoth(page, where);
       lose = true;
       await page.locator('.hv-unarrange').click();
