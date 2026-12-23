@@ -265,7 +265,9 @@ export function parseHall(data, { catFoot } = {}) {
 // footprint drawn: a spot sized by its vehicle changes when that is collected, which does not
 // move its version. Without a known version the entry goes out blank, so the server refuses
 // instead of skipping it.
-export const seenSpots = (m) => m.spots.map((s) => ({ id: s.id, version: s.version || '', x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot || 0 }));
+// who: also who stands there and what decides whether rearrange() leaves them (onPlace, loose).
+export const seenSpots = (m, who = false) => m.spots.map((s) => ({ id: s.id, version: s.version || '', x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot || 0,
+    ...(who ? { occupant: { vehicle_id: s.vehId || 0, needs_power: !!s.needsPower, away: !!s.away, held: !!s.held, closed: !!s.closed } } : {}) }));
 
 // Extent of everything drawn, in metres.
 export function layoutBounds(m) {

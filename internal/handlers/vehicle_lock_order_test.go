@@ -327,9 +327,6 @@ func TestRemoveRefusedOnceAway(t *testing.T) {
 		name   string
 		remove func(spot, vid int64, present bool) *httptest.ResponseRecorder
 	}{
-		{"delete", func(spot, vid int64, present bool) *httptest.ResponseRecorder {
-			return callJSONRaw(h, h.DeleteSpot, http.MethodDelete, "/api/spots/x?vehicle_id="+idStr(vid)+"&expect_away="+strconv.FormatBool(!present), idStr(spot), "")
-		}},
 		{"batch", func(spot, vid int64, present bool) *httptest.ResponseRecorder {
 			return batchPut(t, h, hallID, map[string]any{"remove": []map[string]any{{"id": spot, "vehicle_id": vid, "expect_away": !present}}})
 		}},
@@ -554,9 +551,6 @@ func TestRemoveRefusedOnceClosed(t *testing.T) {
 	hallID := testHall(t, h, garage, "Geschlossen", `{}`)
 	y := 0
 	for name, remove := range map[string]func(spot, vid int64, placeable bool) *httptest.ResponseRecorder{
-		"delete": func(spot, vid int64, placeable bool) *httptest.ResponseRecorder {
-			return callJSONRaw(h, h.DeleteSpot, http.MethodDelete, "/api/spots/x?vehicle_id="+idStr(vid)+"&expect_placeable="+strconv.FormatBool(placeable), idStr(spot), "")
-		},
 		"batch": func(spot, vid int64, placeable bool) *httptest.ResponseRecorder {
 			return batchPut(t, h, hallID, map[string]any{"remove": []map[string]any{{"id": spot, "vehicle_id": vid, "expect_placeable": placeable}}})
 		},
@@ -616,6 +610,12 @@ func TestVehicleEditsFromThePlanKeepOtherChanges(t *testing.T) {
 	planner(false, "PKW")
 	put(h.UpdateVehiclePlanner, `{"needs_power":true}`, http.StatusNoContent)
 	planner(true, "PKW")
+	put(h.UpdateVehiclePlanner, `{"needs_power":false,"partial":true}`, http.StatusNoContent)
+	planner(false, "PKW")
+	put(h.UpdateVehiclePlanner, `{"needs_power":true}`, http.StatusNoContent)
+	put(h.UpdateVehiclePlanner, `{"planner_symbol":"Motorrad","partial":true}`, http.StatusNoContent)
+	planner(true, "Motorrad")
+	put(h.UpdateVehiclePlanner, `{"partial":true}`, http.StatusBadRequest)
 	put(h.UpdateVehiclePlanner, `{"planner_symbol":null}`, http.StatusNoContent)
 	planner(true, "")
 	put(h.UpdateVehiclePlanner, `{}`, http.StatusBadRequest)
@@ -633,6 +633,75 @@ func TestVehicleEditsFromThePlanKeepOtherChanges(t *testing.T) {
 		t.Errorf("height %v, weight %v (%v), want 3 and 1", height, weight, err)
 	}
 	put(h.SetVehicleDimensions, `{"length_m":5,"width_m":2,"height_m":3,"weight_t":2,"expect_dims":{"length_m":5,"width_m":2,"height_m":3,"weight_t":1}}`, http.StatusOK)
+}
+
+// Who stays where they are when the hall is rearranged depends on more than the positions: who
+// needs power in a power area, is "kurz weg", kept for or collected. The client names what the
+// plan told it (seenSpots in plan-core.js), and none of that changes the version of a spot.
+func TestRearrangeRefusedOnceSomeoneMayStay(t *testing.T) {
+	h := testHandler(t)
+	hallID, spots := mkHallWithSpots(t, h, 3)
+	_, vid, _ := seasonFixture(t, h, "")
+	_, other, _ := seasonFixture(t, h, "")
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := h.Pool.Exec(t.Context(), sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`UPDATE vehicles SET spot_id=$2 WHERE id=$1`, vid, spots[0])
+	see := func() (seen []map[string]any) {
+		t.Helper()
+		rec := callJSONRaw(h, h.GetHallPlan, http.MethodGet, "/", idStr(hallID), "")
+		var plan struct {
+			Spots []models.Spot `json:"spots"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &plan); err != nil || len(plan.Spots) != len(spots) {
+			t.Fatalf("plan: %d %s (%v)", rec.Code, rec.Body.String(), err)
+		}
+		for _, s := range plan.Spots {
+			who := map[string]any{"vehicle_id": 0, "needs_power": s.NeedsPower, "away": s.Away, "held": s.Held, "closed": s.VehicleClosed}
+			if s.VehicleID != nil {
+				who["vehicle_id"] = *s.VehicleID
+			}
+			seen = append(seen, map[string]any{"id": s.ID, "version": s.UpdatedAt, "occupant": who})
+		}
+		return seen
+	}
+	x := 60
+	write := func(seen []map[string]any) *httptest.ResponseRecorder {
+		x += 3
+		return batchPut(t, h, hallID, map[string]any{"spots_seen": seen,
+			"spots": []map[string]any{{"id": spots[2], "geometry": map[string]any{"x": x, "y": 1, "w": 2, "h": 2}}}})
+	}
+	for _, c := range []struct{ name, sql string }{
+		{"needs power", `UPDATE vehicles SET needs_power=true WHERE id=$1`},
+		{"kurz weg", `INSERT INTO vehicle_pauses (vehicle_id, start_date) VALUES ($1, CURRENT_DATE)`},
+		{"kept for the return", `UPDATE vehicle_pauses SET prev_spot_id=(SELECT spot_id FROM vehicles WHERE id=$1) WHERE vehicle_id=$1`},
+		{"back", `UPDATE vehicle_pauses SET ended=true, until=CURRENT_DATE WHERE vehicle_id=$1`},
+		{"collected", `UPDATE vehicles SET status='collected' WHERE id=$1`},
+		{"archived", `UPDATE vehicles SET archived=true WHERE id=$1`},
+		{"off its spot", `UPDATE vehicles SET spot_id=NULL WHERE id=$1`},
+	} {
+		before := see()
+		exec(c.sql, vid)
+		if c.name != "archived" { // closed already once collected
+			wantConflict(t, c.name, write(before), "spots_changed")
+		}
+		if rec := write(see()); rec.Code != http.StatusOK {
+			t.Errorf("%s, as seen: %d %s", c.name, rec.Code, rec.Body.String())
+		}
+	}
+	before := see()
+	exec(`UPDATE vehicles SET spot_id=$2 WHERE id=$1`, other, spots[1])
+	wantConflict(t, "someone on an empty spot", write(before), "spots_changed")
+	// Who names no occupant is not held to one: placements and layouts rest on positions only.
+	for _, s := range before {
+		delete(s, "occupant")
+	}
+	if rec := write(before); rec.Code != http.StatusOK {
+		t.Errorf("no occupant named: %d %s", rec.Code, rec.Body.String())
+	}
 }
 
 // A spot written without the hall's lock while the spots seen are compared: the write waits for

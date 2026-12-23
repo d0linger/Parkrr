@@ -287,8 +287,42 @@ test('overview: every hall row carries its floor plan with the placed vehicles',
   await expect(mini.locator('.plan-mini-free')).toHaveCount(1);
   await expect(mini.locator('.is-own')).toHaveCount(0);
   await expect(row.locator('.bar-val')).toHaveText('20 %');
-  expect(requests.filter(r => r.path === '/occupancy')).toHaveLength(1);
+  // Einmal ohne die Flächen für die Seite, einmal mit ihnen für die Balken.
+  expect(requests.filter(r => r.path === '/occupancy')).toHaveLength(2);
   noWrites(requests);
+});
+
+test('overview: the page does not wait for the areas; they follow in their rows, or can be asked for again', async ({ page }) => {
+  let release, fail = false;
+  const gate = new Promise(resolve => { release = resolve; });
+  const { halls: [hall] } = occupancyWithPlan, bare = { ...hall, used_m2: 25.4, park_m2: undefined, pct: undefined };
+  const undrawn = { ...bare, hall_id: 2, name: 'Halle Süd', placed: 0, geometry: {}, spots: [] };
+  await open(page, 'dashboard', { '/occupancy': async route => {
+    const areas = !new URL(route.request().url()).searchParams.has('area');
+    if (areas) await gate;
+    if (areas && fail) { fail = false; return route.fulfill({ status: 503, contentType: 'application/json', body: '{}' }); }
+    return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ...occupancyWithPlan, halls: [areas ? hall : bare, undrawn] }) });
+  } });
+  // Alles andere steht schon da, auch was unter der Belegung kommt.
+  await expect(page.getByRole('heading', { name: 'Export (CSV)' })).toBeVisible();
+  const row = page.locator('.dash-occrow').first(), other = page.locator('.dash-occrow').nth(1), val = row.locator('.bar-val');
+  await expect(row).toHaveAccessibleName(/2 Gefährte, Fläche wird berechnet$/);
+  await expect(val).toHaveText('…');
+  await expect(other).toHaveAccessibleName(/leer, Grundriss noch nicht gezeichnet$/);
+  await expect(other.locator('.bar-val')).toHaveText('leer');
+  await row.focus();
+  fail = true;
+  release();
+  await expect(row).toHaveAccessibleName(/2 Gefährte, Fläche nicht geladen$/);
+  await expect(val).toHaveText('2');
+  await expect(row).toBeFocused();
+  await expect(page.locator('.dash-occ [role="status"]')).toContainText('Die Flächen konnten nicht geladen werden.');
+  await page.locator('.occ-retry').click();
+  await expect(row).toHaveAccessibleName(/20 % belegt, 25 m² von 126 m², 2 Gefährte$/);
+  await expect(val).toHaveText('20 %');
+  await expect(row.locator('.dash-bar-fill')).toHaveCount(1);
+  await expect(page.locator('.occ-retry')).toHaveCount(0);
+  await expect(row).toBeFocused();
 });
 
 test('overview: a hall the planner never opened shows no invented floor plan', async ({ page }) => {

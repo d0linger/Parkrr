@@ -2286,7 +2286,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
         // These independent reads share one network round trip, instead of five.
         const [ov, occ, overdue, ending, portalRequests, readiness, incomplete, waitlist, service, pauses] = await Promise.all([
             api.get('/overview' + (dashYear ? '?year=' + dashYear : '')),
-            optional('/occupancy', 'Belegung', null),
+            // Ohne die Flächen: die rechnet der Server je Halle, und die Übersicht wartet nicht darauf.
+            optional('/occupancy?area=0', 'Belegung', null),
             optional('/invoices/overdue', 'Überfällige Rechnungen', []),
             optional('/vehicles/ending-soon?days=30', 'Auslaufende Verträge', []),
             canManage() ? optional('/portal-requests', 'Kundenwünsche', []) : Promise.resolve([]),
@@ -2513,22 +2514,48 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             const halls = occ.halls || [];
             if (halls.length) occCard.append(el('p', { class: 'occ-cap' }, 'Je Halle · Fläche belegt'));
             const m2 = (v) => Math.round(v).toLocaleString('de-DE') + ' m²';
-            halls.forEach((hh) => {
-                const n = hh.placed || 0, pct = hh.pct, count = n ? n + (n === 1 ? ' Gefährt' : ' Gefährte') : 'leer';
-                const drawn = hh.geometry && ((hh.geometry.floor || []).length >= 3 || hh.geometry.Wm != null || hh.geometry.Hm != null);
-                // Without a percentage: everything is blocked, no figure can be given, or there is no layout yet.
-                const why = hh.park_m2 != null ? 'keine nutzbare Fläche' : drawn ? 'Fläche nicht berechenbar' : 'Grundriss noch nicht gezeichnet';
-                const detail = pct != null ? pct + ' % belegt, ' + m2(hh.used_m2) + ' von ' + m2(hh.park_m2) + ', ' + count : count + ', ' + why;
+            const isDrawn = (hh) => !!hh.geometry && ((hh.geometry.floor || []).length >= 3 || hh.geometry.Wm != null || hh.geometry.Hm != null);
+            // Je Zeile, was sie zeigt. area: 'asked' solange der Server rechnet, 'known', 'failed'.
+            const occRows = halls.map((hh) => {
                 const mini = planMini(hh.geometry, hh.spots, { width: 72, height: 44, cls: 'occ-mini' });
-                occCard.append(el('button', { class: 'status-row dash-occrow dash-occrow-btn' + (mini ? ' has-mini' : ''), type: 'button',
-                    'aria-label': hh.name + ' (' + hh.garage_name + ') im Planer öffnen, ' + detail,
+                const bar = el('span', { class: 'dash-bar' }), val = el('span', { class: 'bar-val' });
+                const row = el('button', { class: 'status-row dash-occrow dash-occrow-btn' + (mini ? ' has-mini' : ''), type: 'button',
                     onclick: () => navigate('hall/' + hh.hall_id) }, mini,
                     el('span', { class: 'status-name' },
                         el('span', { class: 'occ-hallnm' }, esc(hh.name)),
-                        el('span', { class: 'muted occ-garnm' }, esc(hh.garage_name))),
-                    el('span', { class: 'dash-bar', title: detail }, pct ? el('span', { class: 'dash-bar-fill', style: 'width:' + Math.min(100, pct) + '%' }) : null),
-                    el('span', { class: 'bar-val' + (pct || n ? '' : ' muted') }, pct != null ? pct + ' %' : (n ? String(n) : 'leer'))));
+                        el('span', { class: 'muted occ-garnm' }, esc(hh.garage_name))), bar, val);
+                const show = (area, at = hh) => {
+                    const n = at.placed || 0, pct = area === 'known' ? at.pct : null, count = n ? n + (n === 1 ? ' Gefährt' : ' Gefährte') : 'leer';
+                    // Without a percentage: everything is blocked, there is no layout yet, the figure is
+                    // on its way or did not come, or none can be given.
+                    const why = area === 'known' && at.park_m2 != null ? 'keine nutzbare Fläche' : !isDrawn(at) ? 'Grundriss noch nicht gezeichnet'
+                        : area === 'asked' ? 'Fläche wird berechnet' : area === 'failed' ? 'Fläche nicht geladen' : 'Fläche nicht berechenbar';
+                    const detail = pct != null ? pct + ' % belegt, ' + m2(at.used_m2) + ' von ' + m2(at.park_m2) + ', ' + count : count + ', ' + why;
+                    row.setAttribute('aria-label', hh.name + ' (' + hh.garage_name + ') im Planer öffnen, ' + detail);
+                    bar.title = detail;
+                    bar.replaceChildren(...(pct ? [el('span', { class: 'dash-bar-fill', style: 'width:' + Math.min(100, pct) + '%' })] : []));
+                    val.className = 'bar-val' + (pct || n ? '' : ' muted');
+                    val.textContent = pct != null ? pct + ' %' : area === 'asked' && isDrawn(at) ? '…' : n ? String(n) : 'leer';
+                };
+                show('asked');
+                occCard.append(row);
+                return { id: hh.hall_id, row, show };
             });
+            // Die Flächen kommen nach und ändern nur ihre Zeilen; der Fokus bleibt, wo er ist.
+            const loadAreas = async () => {
+                const got = await api.get('/occupancy').catch(() => null), at = new Map(((got && got.halls) || []).map((hh) => [hh.hall_id, hh]));
+                occRows.forEach((r) => (at.has(r.id) ? r.show('known', at.get(r.id)) : r.show('failed')));
+                if (got) return;
+                const note = el('p', { class: 'occ-cap', role: 'status' }, 'Die Flächen konnten nicht geladen werden. ',
+                    el('button', { class: 'linkbtn occ-retry', type: 'button', onclick: () => {
+                        occRows.forEach((r) => r.show('asked'));
+                        occRows[0].row.focus();
+                        note.remove();
+                        loadAreas();
+                    } }, 'Erneut versuchen'));
+                occCard.append(note);
+            };
+            if (halls.length) loadAreas();
             grid.append(occCard);
         }
 

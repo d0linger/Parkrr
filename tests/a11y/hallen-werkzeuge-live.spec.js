@@ -3,6 +3,7 @@
 // Bauplan hinterlegen, Export, Icons, Strom, Auslastung in der Übersicht.
 const { test, expect } = require('@playwright/test');
 const fs = require('node:fs');
+const { randomInt } = require('node:crypto');
 
 test.use({ serviceWorkers: 'block' });
 test.beforeEach(async ({ page }) => { await page.setViewportSize({ width: 1440, height: 900 }); await page.emulateMedia({ reducedMotion: 'reduce' }); });
@@ -24,7 +25,7 @@ async function withHall(page, context, places, fn) {
     return text ? JSON.parse(text) : null;
   };
   // Nur Ziffern: „w2ki“ hinten träfe auch die Suche nach dem Gefährt „W2 “.
-  const tag = Date.now() + '-' + String(Math.random()).slice(2, 7), made = [];
+  const tag = Date.now() + '-' + randomInt(10000, 100000), made = [];
   try {
     const person = await call('POST', '/persons', { first_name: 'Werkzeug', last_name: 'Live-' + tag }); made.push('/persons/' + person.id);
     const category = await call('POST', '/categories', { name: 'Werkzeug-' + tag, default_monthly_cost: 20, default_yearly_cost: 200 }); made.unshift('/categories/' + category.id);
@@ -722,7 +723,7 @@ test('a vehicle that went away after the plan was loaded is not moved, neither f
     // Neu anordnen.
     let pause = await leave();
     await arrange();
-    await expect(toast).toContainText(away + '. Es wurde nichts geändert');
+    await expect(toast).toContainText('Der Plan war nicht mehr aktuell. Es wurde nichts geändert');
     expect(await where()).toEqual(before);
     await back(pause);
     await openHall(page, hall.id); await page.reload();
@@ -774,7 +775,14 @@ test('rearranging is refused once anything else changed in the hall', async ({ p
     await call('POST', '/halls/' + hall.id + '/placements', { vehicle_id: vehicles[2].id, geometry: { x: 14, y: 9, w: 5, h: 2, rot: 0 } });
     const before = await where();
     await page.locator('#confirm-ok').click();
-    await expect(toast).toContainText('In der Halle wurde inzwischen etwas umgestellt. Es wurde nichts geändert – Plan neu geladen');
+    await expect(toast).toContainText('Der Plan war nicht mehr aktuell. Es wurde nichts geändert – Plan neu geladen');
+    expect(await where()).toEqual(before);
+    // Auch wer jetzt Strom braucht und deshalb stehen bliebe, wird nicht umgestellt.
+    await page.locator('.hv-arrange').click();
+    await expect(page.locator('#confirm')).toContainText('behält jedes einen Weg');
+    await call('PUT', '/vehicles/' + vehicles[0].id + '/planner', { needs_power: true }, [200, 204]);
+    await page.locator('#confirm-ok').click();
+    await expect(toast).toContainText('Der Plan war nicht mehr aktuell. Es wurde nichts geändert – Plan neu geladen');
     expect(await where()).toEqual(before);
     await page.locator('.hv-arrange').click();
     await page.locator('#confirm-ok').click();

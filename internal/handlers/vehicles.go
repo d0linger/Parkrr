@@ -713,6 +713,10 @@ type vehiclePlannerRequest struct {
 	NeedsPower *bool `json:"needs_power"`
 	// PlannerSymbol is a string, or null for the symbol of the category.
 	PlannerSymbol json.RawMessage `json:"planner_symbol"`
+	// Partial says that what is left out is to stay. That is so without it as well. It is for a
+	// server of an older version, which takes a field left out for "no": that one does not know
+	// this one and refuses the request instead of clearing the other attribute.
+	Partial bool `json:"partial"`
 }
 
 // UpdateVehiclePlanner edits ONLY the Garagenplaner display attributes (Ladebedarf +

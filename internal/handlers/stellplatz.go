@@ -720,6 +720,14 @@ func (h *Handler) DeleteHall(w http.ResponseWriter, r *http.Request) {
 
 // --- Spots ---
 
+// spotAwaySQL: the vehicle v is "kurz weg". spotHeldSQL: an unended pause will bring its vehicle
+// back to the spot s. The server refuses to delete such a spot, so a planner keeps it fixed
+// instead of planning its removal. The plan shows both, and spotsSeenConflict compares them.
+const (
+	spotAwaySQL = `EXISTS (SELECT 1 FROM vehicle_pauses pz WHERE pz.vehicle_id = v.id AND NOT pz.ended AND pz.start_date <= CURRENT_DATE)`
+	spotHeldSQL = `EXISTS (SELECT 1 FROM vehicle_pauses pz WHERE pz.prev_spot_id = s.id AND NOT pz.ended)`
+)
+
 // spotsOfHall loads a hall's spots with the Gefährt (if any) currently on each.
 func spotsOfHall(ctx context.Context, q dbQuerier, hallID int64) ([]models.Spot, error) {
 	rows, err := q.Query(ctx,
@@ -738,15 +746,13 @@ func spotsOfHall(ctx context.Context, q dbQuerier, hallID int64) ([]models.Spot,
 		        COALESCE(v.needs_power, false),
 		        v.planner_symbol,
 		        (SELECT vp.id FROM vehicle_photos vp WHERE vp.vehicle_id = v.id AND vp.handover_id IS NULL ORDER BY vp.sort_order, vp.created_at DESC, vp.id LIMIT 1),
-		        EXISTS (SELECT 1 FROM vehicle_pauses pz WHERE pz.vehicle_id = v.id AND NOT pz.ended AND pz.start_date <= CURRENT_DATE),
+		        `+spotAwaySQL+`,
 		        -- Hallenansicht: Kennzeichen für die Suche, Status und Vertragsende für
 		        -- "Abholung in N Tagen", die laufende Ruhezeit für "Wieder da". Keine Beträge.
 		        COALESCE(v.license_plate, ''), COALESCE(v.status, ''),
 		        to_char(v.start_date, 'YYYY-MM-DD'), to_char(v.end_date, 'YYYY-MM-DD'),
 		        (SELECT pz.id FROM vehicle_pauses pz WHERE pz.vehicle_id = v.id AND NOT pz.ended AND pz.start_date <= CURRENT_DATE ORDER BY pz.start_date DESC, pz.id DESC LIMIT 1),
-		        -- Held: an unended pause will bring its vehicle back here. The server refuses to
-		        -- delete such a spot, so a planner keeps it fixed instead of planning its removal.
-		        EXISTS (SELECT 1 FROM vehicle_pauses pz WHERE pz.prev_spot_id = s.id AND NOT pz.ended),
+		        `+spotHeldSQL+`,
 		        COALESCE(v.archived, false)
 		   FROM spots s
 		   LEFT JOIN vehicles   v   ON v.spot_id = s.id
@@ -1068,9 +1074,7 @@ func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 // spotDeleteExpect is what a client believes about the spot it deletes, from the
 // query of DELETE /api/spots/{id}: expect_version (the spot's version as the
 // plan or a move gave it) and vehicle_id or expect_empty=1 (who stands on it).
-// expect_away=0 or 1 says whether its vehicle is "kurz weg" as far as the client
-// knows, the spot kept for its return. expect_placeable=1 says the vehicle could be
-// placed again, which an Undo offered for the removal rests on.
+// Away and Placeable come with a batch only (spotBatchRemove).
 // Undo of a placement sends them, so it does not take away a placement another
 // operator has moved or re-assigned since. hall_rev is the layout revision of the
 // spot's hall the client decided against: the previous planner's auto-arrange
@@ -1115,26 +1119,16 @@ func parseSpotDeleteExpect(q url.Values) (e spotDeleteExpect, ok bool) {
 		}
 		e.HallRev = &rev
 	}
-	if q.Has("expect_away") {
-		v, err := strconv.ParseBool(q.Get("expect_away"))
+	if q.Has("expect_empty") {
+		empty, err := strconv.ParseBool(q.Get("expect_empty"))
 		if err != nil {
 			return e, false
 		}
-		e.Away = &v
-	}
-	for key, to := range map[string]*bool{"expect_empty": &e.Empty, "expect_placeable": &e.Placeable} {
-		if !q.Has(key) {
-			continue
-		}
-		v, err := strconv.ParseBool(q.Get(key))
-		if err != nil {
+		e.Empty = empty
+		// expect_empty=0 alone states nothing to check.
+		if !e.any() {
 			return e, false
 		}
-		*to = v
-	}
-	// expect_empty=0 or expect_placeable=0 alone states nothing to check.
-	if (q.Has("expect_empty") || q.Has("expect_placeable")) && !e.any() {
-		return e, false
 	}
 	return e, true
 }

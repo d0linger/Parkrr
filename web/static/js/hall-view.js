@@ -36,10 +36,13 @@ const CONFLICT = {
     away: 'Ein Gefährt ist inzwischen kurz weg, sein Platz ist gehalten',
     back: 'Das Gefährt ist inzwischen wieder da',
     resized: 'Das Gefährt wurde inzwischen neu vermessen',
-    spots_changed: 'In der Halle wurde inzwischen etwas umgestellt',
+    spots_changed: 'Der Plan war nicht mehr aktuell',
     cancelled: 'Der Plan war nicht mehr aktuell',
     other_user: 'In diesem Browser ist inzwischen ein anderes Konto angemeldet',
 };
+const OLDER = 'Auf dem Server läuft inzwischen eine andere Version, bitte die Seite neu laden';
+// A server of an older version refuses what it does not know (400). The plan just loaded tells.
+const refusedText = (err, older) => (older && err && err.status === 400 ? OLDER : (err && err.message) || 'Das hat nicht geklappt');
 const conflictText = (err) => (err && err.status === 409 && err.data && CONFLICT[err.data.code]) || null;
 
 // What an error says about the write: no answer at all (a gateway's 502 to 504 is none either,
@@ -250,6 +253,10 @@ export function mountHallView(page, ctx) {
                 // Said after the reload, so the sentence is true: a failed reload leaves the old plan up.
                 const fresh = await refresh({ quiet: true });
                 if (alive) toast((conflictText(err) || err.message || 'Inzwischen geändert') + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
+            }
+            else if (err && err.status === 400) {
+                await refresh({ quiet: true });
+                toast(refusedText(err, older), 'error');
             }
             else {
                 toast((err && err.message) || 'Das hat nicht geklappt', 'error');
@@ -516,7 +523,7 @@ export function mountHallView(page, ctx) {
                 const want = c.checked;
                 lendFocus(detail); c.disabled = true;
                 // The saved value goes into the plan at once: the reload after it may fail.
-                await act(async () => { const res = await api.put('/vehicles/' + s.vehId + '/planner', { needs_power: want }); s.needsPower = want; return res; });
+                await act(async () => { const res = await api.put('/vehicles/' + s.vehId + '/planner', { needs_power: want, partial: true }); s.needsPower = want; return res; });
                 if (alive) paint();
             }); return c; })(), ' braucht Strom'));
             const more = el('div', { class: 'hv-acts hv-acts-quiet' });
@@ -839,29 +846,27 @@ export function mountHallView(page, ctx) {
             const wasAway = new Map(undo.map((u) => [u.id, fresh && vehOf(u.id) ? vehOf(u.id).away : undefined]));
             tab = 'plan'; paintTabs(); paintList();
             if (stopped) toast(stopped + '. ' + made.length + ' von ' + n + (n === 1 ? ' Gefährt' : ' Gefährten') + ' eingestellt' + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
-            if (failed) toast(failed + (failed === 1 ? ' Gefährt konnte' : ' Gefährte konnten') + ' nicht gespeichert werden', 'error');
-            const cannot = (k) => k + (k === 1 ? ' Gefährt konnte' : ' Gefährte konnten') + ' nicht zurückgenommen werden';
+            const cannot = (k, what) => k + (k === 1 ? ' Gefährt konnte' : ' Gefährte konnten') + ' nicht ' + what + ' werden' + (older ? '. ' + OLDER : '');
+            if (failed) toast(cannot(failed, 'gespeichert'), 'error');
             const done = made.length + (made.length === 1 ? ' Gefährt eingestellt' : ' Gefährte eingestellt')
                 + (!skipped ? '' : undo.length ? '. ' + skipped + ' davon ' + (skipped === 1 ? 'lässt' : 'lassen') + ' sich nicht zurücknehmen' : '. Zurücknehmen ist hier nicht möglich');
             if (undo.length) app.toastAction(done, 'Rückgängig', async () => {
-                let kept = skipped;
-                // Deletes without an answer, or answered "no such spot": the server may have carried
-                // them out, or the vehicle was moved to another hall and its spot here went with it.
-                const open = [];
+                // Refused, or without an answer (open): the server may have carried it out then.
+                const failed = [];
                 for (const u of undo) {
                     // The app's toast outlives the view and cannot be taken down from here: once
                     // the hall is left, its Undo does nothing, and a running one starts no further delete.
                     if (!alive) return;
                     try { await delSpot(u.id, u.version, u.v.id, wasAway.get(u.id)); }
-                    catch (err) { if (unclear(err) || err.status === 404) open.push(u); else kept++; }
+                    catch (err) { failed.push({ u, open: unclear(err) }); }
                 }
-                // The reload tells what became of those: taken back is only a vehicle whose spot is
-                // gone and which is unplaced again. Anything else stays open.
+                // The reload tells what became of those: a vehicle whose spot is gone and which is
+                // unplaced again is taken back, by whomever. Any other was kept, or stays open.
                 const now = await refresh({ quiet: true });
                 if (!alive) return;
                 const back = (u) => now && !vehOf(u.id) && unplaced.some((v) => v.id === u.v.id);
-                const unsure = open.filter((u) => !back(u)).length;
-                if (kept) toast(cannot(kept), 'error');
+                const left = failed.filter((x) => !back(x.u)), unsure = left.filter((x) => x.open).length, kept = skipped + left.length - unsure;
+                if (kept) toast(cannot(kept, 'zurückgenommen'), 'error');
                 if (unsure) toast(unsure === 1 ? 'Bei 1 Gefährt ist offen, ob es zurückgenommen wurde – bitte im Plan prüfen' : 'Bei ' + unsure + ' Gefährten ist offen, ob sie zurückgenommen wurden – bitte im Plan prüfen', 'error');
             }, 9000);
             else if (made.length) toast(done, skipped ? '' : 'success');
@@ -1002,7 +1007,7 @@ export function mountHallView(page, ctx) {
         const fresh = await refresh({ quiet: true });
         if (alive) {
             const none = noAnswer(err) ? 'Keine Antwort vom Server. ' : 'Der Server meldet einen Fehler. ';
-            const why = was ? none + 'Es wurde nichts geändert' : !lost ? (conflictText(err) || (older && 'Auf dem Server läuft inzwischen eine andere Version, bitte die Seite neu laden') || (err.status === 409 ? 'Der Plan wurde inzwischen geändert' : err.message) || 'Das hat nicht geklappt') + '. Es wurde nichts geändert'
+            const why = was ? none + 'Es wurde nichts geändert' : !lost ? (conflictText(err) || (older && OLDER) || (err.status === 409 ? 'Der Plan wurde inzwischen geändert' : err.message) || 'Das hat nicht geklappt') + '. Es wurde nichts geändert'
                 : none + 'Ob die Änderung gespeichert ist, zeigt der Plan';
             toast(why + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
         }
@@ -1075,7 +1080,7 @@ export function mountHallView(page, ctx) {
         if (!PG || busyAll || mode) return;
         setBusy(true);
         try {
-            const rev = m.rev, seen = seenSpots(m), res = rearrange(PG, m, wallsC), { moved, removed } = res;
+            const rev = m.rev, seen = seenSpots(m, true), res = rearrange(PG, m, wallsC), { moved, removed } = res;
             if (!moved.length && !removed.length) { toast('Es gibt nichts umzustellen.', ''); return; }
             if (moved.length + removed.length > MAX_BATCH) { toast('Das sind zu viele Gefährte für ein Anordnen (höchstens ' + MAX_BATCH + ').', 'error'); return; }
             const msg = count(moved.length) + (moved.length === 1 ? ' bekommt' : ' bekommen') + ' einen neuen Platz'
@@ -1152,17 +1157,15 @@ export function mountHallView(page, ctx) {
     const placeable = (s) => (s.vehId && !s.closed ? { expect_placeable: true } : {});
     // The spot as this view shows it: what a move or a removal is decided on.
     const held = (s) => ({ expect_version: s.version || undefined, ...occupant(s), ...awayOf(s) });
-    // A delete names the stand of the spot it means (its version, where known, and its occupant):
+    // A removal names the stand of the spot it means (its version, where known, and its occupant):
     // a spot someone else moved or assigned since is refused, not taken out of the plan.
     // away: whether its vehicle is "kurz weg" as the plan shows it, where that is known.
     // closed: that it cannot be placed again.
+    // As a batch of one, not as a DELETE with these in the address: a server of an older version
+    // passes over a condition in an address it does not know, and refuses one in a body.
     function delSpot(id, version, vehId, away, closed = false) {
-        const p = new URLSearchParams();
-        if (vehId && !closed) p.set('expect_placeable', '1');
-        if (vehId && away != null) p.set('expect_away', away ? '1' : '0');
-        if (version) p.set('expect_version', version);
-        if (vehId) p.set('vehicle_id', String(vehId)); else p.set('expect_empty', '1');
-        return api.del('/spots/' + id + '?' + p);
+        const s = { vehId, away, closed };
+        return api.put('/halls/' + hallId + '/spots/geometry', { remove: [{ id, expect_version: version || undefined, ...occupant(s), ...(away == null ? {} : awayOf(s)), ...placeable(s) }] });
     }
     // Binds putting a vehicle back to its removal: the spot it was taken from and the size it
     // had. Placed elsewhere or measured anew since, the server refuses.
@@ -1193,8 +1196,8 @@ export function mountHallView(page, ctx) {
         const ver = s.version, rev = m.rev, lay = m;
         // Why a write failed, in German; a refusal reloads the plan first, so the sentence is true.
         const reason = async (err) => {
-            if (!(err && err.status === 409)) return (err && err.message) || 'Das hat nicht geklappt';
-            const fresh = await refresh({ quiet: true });
+            const fresh = err && [400, 409].includes(err.status) && await refresh({ quiet: true });
+            if (!(err && err.status === 409)) return refusedText(err, older);
             return (conflictText(err) || err.message || 'Inzwischen geändert') + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden');
         };
         await app.formModal({

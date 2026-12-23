@@ -36,10 +36,11 @@ function world() {
   w.json = json;
   w.overrides = {
     '/garages/1/halls': [{ id: 1, garage_id: 1, name: 'Halle Nord', sort_order: 0, rev: 3 }, { id: 2, garage_id: 1, name: 'Halle Süd', sort_order: 1, rev: 0 }],
+    // w.older: eine ältere Version nennt keine batch_epoch.
     // w.hold: die Antwort trägt den Stand von jetzt, kommt aber erst an, wenn das Versprechen eingelöst ist.
     '/halls/1/plan': async (route) => {
       if (w.failPlan) return route.abort();
-      const body = JSON.stringify({ hall: w.hall, garage_name: 'Demo-Garage', spots: w.spots });
+      const body = JSON.stringify({ hall: w.hall, garage_name: 'Demo-Garage', spots: w.spots, ...(w.older ? {} : { batch_epoch: 1 }) });
       if (w.hold) { w.held++; await w.hold; await route.fulfill({ status: 200, contentType: 'application/json', body }); w.heldDone++; return; }
       return route.fulfill({ status: 200, contentType: 'application/json', body });
     },
@@ -56,7 +57,17 @@ function world() {
       const id = w.nextSpot++; w.spots.push(spot(id, v.id, v.label, 0, 0, { geometry: b.geometry, vehicle_type: v.type, length_m: v.length_m, width_m: v.width_m }));
       return json(route, 201, { id, label: v.label + ' #' + v.id, hall_id: 1, version: V0 });
     },
-    '/spots/11': (route) => { w.writes.push([route.request().method(), 11]); if (route.request().method() === 'DELETE') { const s = w.spots.find((x) => x.id === 11); w.spots = w.spots.filter((x) => x !== s); w.unplaced.push({ id: 1, label: 'Demo Hobby', type: 'Wohnwagen', person_name: 'Demo Person 1', length_m: 6, width_m: 2.2 }); } return json(route, 200, { status: 'ok' }); },
+    '/spots/11': (route) => { w.writes.push([route.request().method(), 11]); return json(route, 200, { status: 'ok' }); },
+    // Entfernen, wie der Server es prüft: Stand und Gefährt müssen die genannten sein.
+    '/halls/1/spots/geometry': (route) => {
+      const [{ id, ...said }] = route.request().postDataJSON().remove, s = w.spots.find((x) => x.id === id);
+      w.writes.push(['remove', id, said]);
+      if (!s || (said.expect_version && said.expect_version !== s.updated_at) || (said.vehicle_id && said.vehicle_id !== s.vehicle_id))
+        return json(route, 409, { error: 'the spot was changed in the meantime', code: 'changed', id });
+      w.spots = w.spots.filter((x) => x !== s);
+      if (s.vehicle_id) w.unplaced.push({ id: s.vehicle_id, label: s.vehicle_label, type: s.vehicle_type, person_name: s.person_name, length_m: s.length_m, width_m: s.width_m });
+      return json(route, 200, { updated: 0, removed: 1, placed: [], versions: {} });
+    },
   };
   return w;
 }
@@ -563,7 +574,7 @@ async function openDims(page, w, { dims, spotPut }) {
 const V1 = '2026-12-10T12:00:02.25Z';
 test('power: the saved need stays when the reload after it fails, and can be changed again', async ({ page }) => {
   const w = world(), sent = [];
-  w.overrides['/vehicles/1/planner'] = (route) => { const b = route.request().postDataJSON(); expect(Object.keys(b), 'nur was geändert wird, nicht das Symbol von früher').toEqual(['needs_power']); sent.push(b.needs_power); w.failPlan = true; return w.json(route, 200, {}); };
+  w.overrides['/vehicles/1/planner'] = (route) => { const b = route.request().postDataJSON(); expect(Object.keys(b), 'nur was geändert wird, nicht das Symbol von früher').toEqual(['needs_power', 'partial']); sent.push(b.needs_power); w.failPlan = true; return w.json(route, 200, {}); };
   await open(page, w);
   await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
   const box = page.locator('.hv-power input');
@@ -1326,18 +1337,6 @@ test('move: no undo when a wall was published where the vehicle stood', async ({
   await expect(page.locator('.toast button', { hasText: 'Rückgängig' })).toHaveCount(0);
 });
 
-// Löschen mit Bedingung, wie der Server es prüft: Stand und Gefährt müssen die genannten sein.
-function conditionalDelete(w, id) {
-  w.overrides['/spots/' + id] = (route) => {
-    const q = new URL(route.request().url()).searchParams, s = w.spots.find((x) => x.id === id);
-    w.writes.push([route.request().method(), id, Object.fromEntries(q)]);
-    if (!s) return w.json(route, 404, { error: 'spot not found' });
-    if ((q.has('expect_version') && q.get('expect_version') !== s.updated_at) || (q.has('vehicle_id') && Number(q.get('vehicle_id')) !== s.vehicle_id))
-      return w.json(route, 409, { error: 'the spot was changed in the meantime', code: 'changed' });
-    w.spots = w.spots.filter((x) => x !== s);
-    return w.json(route, 200, { status: 'deleted' });
-  };
-}
 const extra = (id, label) => ({ id, label, type: 'PKW', person_id: id, person_name: 'Demo Person ' + id, length_m: 4, width_m: 1.6, needs_power: false, end_date: null });
 async function runAll(page, n) {
   await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
@@ -1349,7 +1348,6 @@ async function runAll(page, n) {
 
 test('remove: the delete names the stand and the vehicle; a spot changed since stays', async ({ page }) => {
   const w = world();
-  conditionalDelete(w, 11);
   await open(page, w);
   await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
   // Jemand anderes setzt das Gefährt um, bevor hier gedrückt wird.
@@ -1357,26 +1355,64 @@ test('remove: the delete names the stand and the vehicle; a spot changed since s
   w.spots[0].updated_at = '2026-12-10T11:59:00.654321Z';
   await page.locator('.hv-act-remove').click();
   await expect(page.locator('.toast')).toContainText('Der Stellplatz wurde inzwischen geändert – Plan neu geladen');
-  expect(w.writes).toEqual([['DELETE', 11, { expect_placeable: '1', expect_away: '0', expect_version: V0, vehicle_id: '1' }]]);
+  expect(w.writes).toEqual([['remove', 11, { expect_placeable: true, expect_away: false, expect_version: V0, vehicle_id: 1 }]]);
   await expect(page.locator('.pl-veh[data-spot="11"]')).toHaveAttribute('transform', 'translate(15 2.1) rotate(0)');
   await expect(page.locator('.toast button', { hasText: 'Rückgängig' })).toHaveCount(0);
+});
+
+// Der Server wurde auf eine ältere Version zurückgestellt, die Seite ist noch die neue. Er lehnt
+// ab, was er nicht kennt, statt es zu übergehen: keine Bedingung und kein Symbol gehen verloren.
+test('a server of an older version refuses what it does not know, and the page says so', async ({ page }) => {
+  const w = world(), toast = page.locator('#toast'), sent = [];
+  w.unplaced.push(extra(4, 'Demo MG'));
+  const refuse = (route) => { sent.push(route.request().postDataJSON()); return w.json(route, 400, { error: 'invalid request body' }); };
+  const place = w.overrides['/halls/1/placements'];
+  w.overrides['/halls/1/placements'] = (route) => (w.older ? refuse(route) : place(route));
+  w.overrides['/halls/1/spots/geometry'] = w.overrides['/vehicles/1/planner'] = w.overrides['/vehicles/1/dimensions'] = refuse;
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-power input').click();
+  await expect(toast).toContainText('invalid request body');
+  w.older = true; sent.length = 0;
+  await page.locator('.hv-power input').click();
+  await expect(toast).toContainText('Auf dem Server läuft inzwischen eine andere Version, bitte die Seite neu laden');
+  await expect(page.locator('.hv-power input')).not.toBeChecked();
+  await page.locator('.hv-act-remove').click();
+  await expect.poll(() => sent.length).toBe(2);
+  expect(sent).toEqual([{ needs_power: true, partial: true }, { remove: [{ id: 11, expect_version: V0, vehicle_id: 1, expect_away: false, expect_placeable: true }] }]);
+  await expect(page.locator('.pl-veh[data-spot="11"]')).toHaveCount(1);
+  const says = 'Auf dem Server läuft inzwischen eine andere Version, bitte die Seite neu laden';
+  await page.locator('.hv-acts button', { hasText: 'Maße' }).click();
+  await page.fill('#f_height_m', '2.4');
+  await page.locator('#modal-submit').click();
+  await expect(page.locator('dialog[open]').first()).toContainText(says);
+  await page.keyboard.press('Escape');
+  await page.locator('#confirm-ok').click();
+  await runAll(page, 2);
+  await expect(toast).toContainText('2 Gefährte konnten nicht gespeichert werden. ' + says);
+  // Eingestellt, solange der Server noch der neue war, und erst danach zurückgenommen.
+  w.older = false;
+  await page.reload();
+  await runAll(page, 2);
+  await expect(toast).toContainText('2 Gefährte eingestellt');
+  w.older = true;
+  await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
+  await expect(toast).toContainText('2 Gefährte konnten nicht zurückgenommen werden. ' + says);
 });
 
 test('remove: an empty spot is deleted on the condition that it is still empty', async ({ page }) => {
   const w = world();
   w.spots[0] = spot(11, null, 'Lager', 1, 1, { label: 'Lager', vehicle_label: null, person_id: null, person_name: null });
-  conditionalDelete(w, 11);
   await open(page, w);
   await page.locator('.hv-row', { hasText: 'Lager' }).click();
   await page.locator('.hv-act-remove').click();
   await expect(page.locator('.pl-veh')).toHaveCount(1);
-  expect(w.writes).toEqual([['DELETE', 11, { expect_version: V0, expect_empty: '1' }]]);
+  expect(w.writes).toEqual([['remove', 11, { expect_version: V0, expect_empty: true }]]);
 });
 
 test('place all: undo leaves a vehicle that someone moved since, takes the others back and says so', async ({ page }) => {
   const w = world();
   w.unplaced.push(extra(4, 'Demo MG'));
-  conditionalDelete(w, 20); conditionalDelete(w, 21);
   await open(page, w);
   await runAll(page, 2);
   await expect(page.locator('.pl-veh')).toHaveCount(4);
@@ -1388,7 +1424,7 @@ test('place all: undo leaves a vehicle that someone moved since, takes the other
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
   await expect(page.locator('.toast')).toContainText('1 Gefährt konnte nicht zurückgenommen werden');
   // Der Stand ist der aus der Antwort auf das Einstellen.
-  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 20, { expect_placeable: '1', expect_away: '0', expect_version: V0, vehicle_id: '3' }], ['DELETE', 21, { expect_placeable: '1', expect_away: '0', expect_version: V0, vehicle_id: '4' }]]);
+  expect(w.writes.filter((x) => x[0] === 'remove')).toEqual([['remove', 20, { expect_placeable: true, expect_away: false, expect_version: V0, vehicle_id: 3 }], ['remove', 21, { expect_placeable: true, expect_away: false, expect_version: V0, vehicle_id: 4 }]]);
   await expect(page.locator('.pl-veh')).toHaveCount(3);
   await expect(page.locator('.pl-veh[data-spot="21"]')).toHaveCount(1);
 });
@@ -1396,7 +1432,6 @@ test('place all: undo leaves a vehicle that someone moved since, takes the other
 test('place all: undo sends the version of the placement answer, also when the plan could not be reloaded', async ({ page }) => {
   const w = world();
   w.unplaced.push(extra(4, 'Demo MG'));
-  conditionalDelete(w, 20); conditionalDelete(w, 21);
   const place = w.overrides['/halls/1/placements'];
   // Nach dem Einstellen lädt der Plan nicht: die Ansicht kennt die neuen Plätze nur aus den Antworten.
   w.overrides['/halls/1/placements'] = (route) => { w.failPlan = true; return place(route); };
@@ -1416,14 +1451,13 @@ test('place all: undo sends the version of the placement answer, also when the p
   w.failPlan = false;
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
   await expect(page.locator('.toast')).toContainText('1 Gefährt konnte nicht zurückgenommen werden');
-  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 20, { expect_placeable: '1', expect_version: V0, vehicle_id: '3' }], ['DELETE', 21, { expect_placeable: '1', expect_version: V0, vehicle_id: '4' }]]);
+  expect(w.writes.filter((x) => x[0] === 'remove')).toEqual([['remove', 20, { expect_placeable: true, expect_version: V0, vehicle_id: 3 }], ['remove', 21, { expect_placeable: true, expect_version: V0, vehicle_id: 4 }]]);
   expect(w.spots.map((x) => x.id)).toEqual([11, 12, 21]);
 });
 
 test('place all: placements whose answer names no version are not deleted, and the message says so', async ({ page }) => {
   const w = world();
   w.unplaced.push(extra(4, 'Demo MG'));
-  conditionalDelete(w, 20); conditionalDelete(w, 21);
   // Ein Server, der den Stand noch nicht nennt.
   w.overrides['/halls/1/placements'] = (route) => {
     const b = route.request().postDataJSON(); w.writes.push(['place', b]);
@@ -1442,7 +1476,6 @@ test('place all: placements whose answer names no version are not deleted, and t
 test('place all: with only some versions known, undo takes those back and counts the rest as kept', async ({ page }) => {
   const w = world();
   w.unplaced.push(extra(4, 'Demo MG'));
-  conditionalDelete(w, 20); conditionalDelete(w, 21);
   const place = w.overrides['/halls/1/placements'];
   let n = 0;
   w.overrides['/halls/1/placements'] = async (route) => {
@@ -1457,7 +1490,7 @@ test('place all: with only some versions known, undo takes those back and counts
   await expect(page.locator('.toast')).toContainText('2 Gefährte eingestellt. 1 davon lässt sich nicht zurücknehmen');
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
   await expect(page.locator('.toast')).toContainText('1 Gefährt konnte nicht zurückgenommen werden');
-  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 20, { expect_placeable: '1', expect_away: '0', expect_version: V0, vehicle_id: '3' }]]);
+  expect(w.writes.filter((x) => x[0] === 'remove')).toEqual([['remove', 20, { expect_placeable: true, expect_away: false, expect_version: V0, vehicle_id: 3 }]]);
   await expect(page.locator('.pl-veh[data-spot="21"]')).toHaveCount(1);
 });
 
@@ -1499,7 +1532,6 @@ test('place all: an answer of yes that arrives after the hall was left writes no
 test('place all: a vehicle moved while the run was still going is refused on undo and stays', async ({ page }) => {
   const w = world();
   w.unplaced.push(extra(4, 'Demo MG'));
-  conditionalDelete(w, 20); conditionalDelete(w, 21);
   const place = w.overrides['/halls/1/placements'];
   let n = 0;
   w.overrides['/halls/1/placements'] = (route) => {
@@ -1514,32 +1546,34 @@ test('place all: a vehicle moved while the run was still going is refused on und
   await expect(page.locator('.toast')).toContainText('1 Gefährt konnte nicht zurückgenommen werden');
   // Der neue Stand aus dem Plan würde die Bedingung erfüllen; genannt wird der aus der Antwort,
   // und den lehnt der Server ab.
-  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([['DELETE', 20, { expect_placeable: '1', expect_away: '0', expect_version: V0, vehicle_id: '3' }], ['DELETE', 21, { expect_placeable: '1', expect_away: '0', expect_version: V0, vehicle_id: '4' }]]);
+  expect(w.writes.filter((x) => x[0] === 'remove')).toEqual([['remove', 20, { expect_placeable: true, expect_away: false, expect_version: V0, vehicle_id: 3 }], ['remove', 21, { expect_placeable: true, expect_away: false, expect_version: V0, vehicle_id: 4 }]]);
   await expect(page.locator('.pl-veh')).toHaveCount(3);
   await expect(page.locator('.pl-veh[data-spot="20"]')).toHaveCount(1);
 });
 
 // Zurückgenommen heißt: der Platz ist weg UND das Gefährt steht wieder unter „Nicht platziert“.
-// Ein Löschen ohne Antwort und eines mit 404 gehen beide durch diese Prüfung.
-const OPEN1 = 'Bei 1 Gefährt ist offen, ob es zurückgenommen wurde – bitte im Plan prüfen';
+// Ein Entfernen ohne Antwort und ein abgelehntes gehen beide durch diese Prüfung; offen ist
+// danach nur, was ohne Antwort blieb.
+const OPEN1 = 'Bei 1 Gefährt ist offen, ob es zurückgenommen wurde – bitte im Plan prüfen', KEPT1 = '1 Gefährt konnte nicht zurückgenommen werden';
 for (const [what, status, gone, free, reloads, text, left] of [
   ['without an answer, spot gone and vehicle unplaced again: taken back', 0, true, true, true, null, 2],
   ['without an answer, the reload fails too: open', 0, true, true, false, OPEN1, 4],
   ['without an answer, spot gone but the vehicle stands in another hall: open', 0, true, false, true, OPEN1, 2],
   ['without an answer, the spot still stands: open, the delete may yet arrive', 0, false, false, true, OPEN1, 3],
-  ['answered 404, the vehicle unplaced again: taken back', 404, true, true, true, null, 2],
-  ['answered 404, the vehicle stands in another hall: open', 404, true, false, true, OPEN1, 2],
+  ['refused, someone else took the vehicle off the plan: taken back', 409, true, true, true, null, 2],
+  ['refused, the vehicle stands in another hall: kept', 409, true, false, true, KEPT1, 2],
 ]) {
   test('place all: an undo delete ' + what, async ({ page }) => {
     const w = world();
     w.unplaced.push(extra(4, 'Demo MG'));
-    conditionalDelete(w, 20); conditionalDelete(w, 21);
-    w.overrides['/spots/21'] = (route) => {
+    const remove = w.overrides['/halls/1/spots/geometry'];
+    w.overrides['/halls/1/spots/geometry'] = (route) => {
+      if (route.request().postDataJSON().remove[0].id !== 21) return remove(route);
       w.writes.push(['lost']);
       if (gone) w.spots = w.spots.filter((x) => x.id !== 21);
       if (free) w.unplaced.push(extra(4, 'Demo MG'));
       w.failPlan = !reloads;
-      return status ? w.json(route, status, { error: 'spot not found' }) : route.abort();
+      return status ? w.json(route, status, { error: 'the spot is gone', code: 'changed', id: 21 }) : route.abort();
     };
     await open(page, w);
     await runAll(page, 2);
@@ -1549,12 +1583,13 @@ for (const [what, status, gone, free, reloads, text, left] of [
     await expect(page.locator('.pl-veh')).toHaveCount(left);
     if (text) await expect(page.locator('.toast')).toContainText(text);
     else {
-      // Nichts zu melden: die Ansicht zeigt das Gefährt wieder unter „Nicht platziert“.
-      await expect(page.locator('.hv-tab', { hasText: 'Nicht platziert' })).toContainText('1');
+      // Nichts zu melden: die Ansicht zeigt beide wieder unter „Nicht platziert“.
+      await expect(page.locator('.hv-tab', { hasText: 'Nicht platziert' })).toContainText('2');
       await page.evaluate(() => new Promise((r) => setTimeout(r, 300)));
       await expect(page.locator('.toast').filter({ hasText: 'offen, ob' })).toHaveCount(0);
     }
-    await expect(page.locator('.toast').filter({ hasText: 'nicht zurückgenommen' })).toHaveCount(0);
+    if (text !== KEPT1) await expect(page.locator('.toast').filter({ hasText: 'nicht zurückgenommen' })).toHaveCount(0);
+    if (text !== OPEN1) await expect(page.locator('.toast').filter({ hasText: 'offen, ob' })).toHaveCount(0);
   });
 }
 
@@ -1582,7 +1617,6 @@ test('place all: leaving the hall during the run starts no further placement', a
 test('place all: undo pressed after the hall was left deletes nothing', async ({ page }) => {
   const w = world();
   w.unplaced.push(extra(4, 'Demo MG'));
-  conditionalDelete(w, 20); conditionalDelete(w, 21);
   await open(page, w);
   await runAll(page, 2);
   await expect(page.locator('.toast')).toContainText('2 Gefährte eingestellt');
@@ -1591,18 +1625,17 @@ test('place all: undo pressed after the hall was left deletes nothing', async ({
   // Der Hinweis gehört der App und steht noch da.
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
   await page.evaluate(() => new Promise((r) => setTimeout(r, 200)));
-  expect(w.writes.filter((x) => x[0] === 'DELETE')).toEqual([]);
+  expect(w.writes.filter((x) => x[0] === 'remove')).toEqual([]);
   expect(w.spots.map((x) => x.id)).toEqual([11, 12, 20, 21]);
 });
 
 test('place all: leaving the hall during undo starts no further delete', async ({ page }) => {
   const w = world();
   w.unplaced.push(extra(4, 'Demo MG'));
-  conditionalDelete(w, 20); conditionalDelete(w, 21);
-  const del = w.overrides['/spots/20'];
+  const del = w.overrides['/halls/1/spots/geometry'];
   let go; const wait = new Promise((r) => { go = r; });
   let n = 0;
-  w.overrides['/spots/20'] = async (route) => { n++; await wait; return del(route); };
+  w.overrides['/halls/1/spots/geometry'] = async (route) => { n++; await wait; return del(route); };
   await open(page, w);
   await runAll(page, 2);
   await expect(page.locator('.pl-veh')).toHaveCount(4);
@@ -1611,16 +1644,15 @@ test('place all: leaving the hall during undo starts no further delete', async (
   await page.evaluate(() => { location.hash = '#/persons'; });
   await expect(page.locator('.hv')).toHaveCount(0);
   go();
-  await expect.poll(() => w.writes.filter((x) => x[0] === 'DELETE').length).toBe(1);
+  await expect.poll(() => w.writes.filter((x) => x[0] === 'remove').length).toBe(1);
   await page.evaluate(() => new Promise((r) => setTimeout(r, 200)));
-  expect(w.writes.filter((x) => x[0] === 'DELETE').map((x) => x[1])).toEqual([20]);
+  expect(w.writes.filter((x) => x[0] === 'remove').map((x) => x[1])).toEqual([20]);
   expect(w.spots.map((x) => x.id)).toEqual([11, 12, 21]);
 });
 
 for (const [how, says, answer] of [['whose answer is lost', 'Keine Verbindung zum Server', (route) => route.abort()], ['stored before an error of the server', 'Der Server meldet einen Fehler', (route, w) => w.json(route, 500, { error: 'could not place vehicle' })]]) test('place all: a placement ' + how + ' stops the run and is never undo\'s to delete', async ({ page }) => {
   const w = world();
   w.unplaced.push(extra(4, 'Demo MG'), extra(5, 'Demo Mini'));
-  conditionalDelete(w, 20); conditionalDelete(w, 21);
   const place = w.overrides['/halls/1/placements'];
   let n = 0;
   w.overrides['/halls/1/placements'] = (route) => {
@@ -1640,7 +1672,7 @@ for (const [how, says, answer] of [['whose answer is lost', 'Keine Verbindung zu
   // Der Plan zeigt das zweite Gefährt genau dort; wer es hingestellt hat, ist nicht zu sagen.
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
   await expect(page.locator('.pl-veh')).toHaveCount(3);
-  expect(w.writes.filter((x) => x[0] === 'DELETE').map((x) => x[1])).toEqual([20]);
+  expect(w.writes.filter((x) => x[0] === 'remove').map((x) => x[1])).toEqual([20]);
   await expect(page.locator('.pl-veh[data-spot="21"]')).toHaveCount(1);
 });
 

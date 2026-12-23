@@ -870,6 +870,19 @@ type seenSpot struct {
 	W       *float64  `json:"w"`
 	H       *float64  `json:"h"`
 	Rot     *float64  `json:"rot"`
+	// Occupant, when present, is who stands there and what decides whether they stay when
+	// the hall is rearranged. None of it changes the version of the spot.
+	Occupant *spotOccupant `json:"occupant"`
+}
+
+// spotOccupant is what a rearrangement (rearrange in plan-core.js) reads of a spot besides its
+// position, as spotsOfHall delivers it. VehicleID is 0 on an empty spot.
+type spotOccupant struct {
+	VehicleID  int64 `json:"vehicle_id"`
+	NeedsPower bool  `json:"needs_power"`
+	Away       bool  `json:"away"`
+	Held       bool  `json:"held"`
+	Closed     bool  `json:"closed"`
 }
 
 // maxSeenSpots bounds spots_seen. No hall holds anywhere near this many spots; a
@@ -916,11 +929,11 @@ func lockHallSpotsShared(ctx context.Context, tx pgx.Tx, hallID int64) error {
 }
 
 // spotsSeenConflict refuses unless the hall holds exactly the spots the client saw, each with
-// the same last write and, where the client sent it, the same footprint. nil when it does or
+// the same last write and, where the client sent them, the same footprint and occupant. nil when it does or
 // the client named none. The caller holds the hall lock, which keeps out placing and moving;
 // the spots are locked here as well, against the writes that do not take the hall. So what was
-// compared still stands when the caller commits. A write of a vehicle alone is not kept out: it
-// does not look at the plan, so it may as well come right after.
+// compared still stands when the caller commits. A write of a vehicle or a pause alone is not
+// kept out: it does not look at the plan, so it may as well come right after.
 func spotsSeenConflict(ctx context.Context, tx pgx.Tx, hallID int64, seen *[]seenSpot) (*spotConflict, error) {
 	if seen == nil {
 		return nil, nil
@@ -935,7 +948,9 @@ func spotsSeenConflict(ctx context.Context, tx pgx.Tx, hallID int64, seen *[]see
 	rows, err := tx.Query(ctx,
 		`SELECT s.id, s.updated_at, s.geometry,
 		        COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m),
-		        COALESCE(cat.name, '')
+		        COALESCE(cat.name, ''),
+		        COALESCE(v.id, 0), COALESCE(v.needs_power, false), `+spotAwaySQL+`, `+spotHeldSQL+`,
+		        COALESCE(v.archived, false), COALESCE(v.status, '')
 		   FROM spots s
 		   LEFT JOIN vehicles   v   ON v.spot_id = s.id
 		   LEFT JOIN categories cat ON cat.id = v.category_id
@@ -950,12 +965,17 @@ func spotsSeenConflict(ctx context.Context, tx pgx.Tx, hallID int64, seen *[]see
 		var version time.Time
 		var geom []byte
 		var length, width *float64
-		var typ string
-		if err := rows.Scan(&id, &version, &geom, &length, &width, &typ); err != nil {
+		var typ, status string
+		var archived bool
+		var now spotOccupant
+		if err := rows.Scan(&id, &version, &geom, &length, &width, &typ,
+			&now.VehicleID, &now.NeedsPower, &now.Away, &now.Held, &archived, &status); err != nil {
 			return nil, err
 		}
+		now.Closed = now.VehicleID != 0 && (archived || !placeableStatus(status))
 		n++
-		if v, ok := want[id]; !ok || !v.Version.Equal(version) || !v.sameFootprint(spotFootprintOf(geom, length, width, typ)) {
+		if v, ok := want[id]; !ok || !v.Version.Equal(version) || !v.sameFootprint(spotFootprintOf(geom, length, width, typ)) ||
+			(v.Occupant != nil && *v.Occupant != now) {
 			same = false
 		}
 	}
