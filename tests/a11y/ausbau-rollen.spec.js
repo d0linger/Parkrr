@@ -86,5 +86,6 @@ test('Hallendienst: Hallenansicht platziert Gefährte, den Grundriss gibt es nic
   await expect(page.locator('.hv-mode-ok')).toBeVisible();
   // Auch die Adresse des Editors führt zur Hallenansicht.
   await open(page, 'hall/1?grundriss=1');
+  await expect(page.locator('.hv')).toBeVisible();
   await expect(page.locator('.he')).toHaveCount(0);
 });

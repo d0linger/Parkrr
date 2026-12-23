@@ -1056,9 +1056,13 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 		c.write(w)
 		return
 	}
+	// geometry.park is the previous planner's: it stored that without a new revision, nothing
+	// reads it any more, and what is stored stays. A draft carries the value it was made on, an
+	// older one or none, so publishing takes the one that is stored now, or its absence.
 	var newGeom []byte
 	if err := tx.QueryRow(ctx,
-		`UPDATE halls SET geometry=$1::jsonb, rev=rev+1, updated_at=now(),
+		`UPDATE halls SET geometry=($1::jsonb - 'park') || CASE WHEN geometry ? 'park' THEN jsonb_build_object('park', geometry->'park') ELSE '{}' END,
+		        rev=rev+1, updated_at=now(),
 		        draft_geometry=NULL, draft_by=NULL, draft_by_name='', draft_at=NULL, draft_base_rev=NULL
 		  WHERE id=$2 RETURNING geometry`, geom, id).Scan(&newGeom); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not apply draft")

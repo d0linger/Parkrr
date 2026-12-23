@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -427,6 +428,35 @@ func draftAt(t *testing.T, h *Handler, id string) string {
 		t.Fatalf("draft.at missing: %s", w.Body.String())
 	}
 	return res.Draft.At
+}
+
+// Die nutzbare Fläche (geometry.park) hat der frühere Planer eingetragen, ohne den Zähler zu
+// erhöhen. Sie bleibt, wie sie gespeichert ist: Übernehmen schreibt weder den älteren Stand
+// eines Entwurfs zurück, noch trägt es eine ein, wo keine steht.
+func TestApplyHallDraftKeepsParkArea(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	garage, _ := testGarage(t, h)
+	for name, c := range map[string]struct {
+		stored string
+		want   string
+	}{"Zahl": {`{"Wm":10,"park":80}`, "80"}, "Text": {`{"Wm":10,"park":"alt"}`, `"alt"`}, "ohne": {`{"Wm":10}`, ""}} {
+		hall := testHall(t, h, garage, "Fläche "+name, c.stored)
+		for rev, draft := range []string{`{"Wm":11}`, `{"Wm":12,"park":5}`} {
+			body := fmt.Sprintf(`{"geometry":%s,"rev":%d}`, draft, rev)
+			if w := callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/api/halls/x/draft/apply", strconv.FormatInt(hall, 10), body); w.Code != http.StatusOK {
+				t.Fatalf("%s: apply %s: %d %s", name, draft, w.Code, w.Body.String())
+			}
+			var wm int
+			var park string
+			if err := h.Pool.QueryRow(ctx, `SELECT (geometry->>'Wm')::int, COALESCE((geometry->'park')::text, '') FROM halls WHERE id=$1`, hall).Scan(&wm, &park); err != nil {
+				t.Fatal(err)
+			}
+			if wm != 11+rev || park != c.want {
+				t.Errorf("%s: after %s: Wm %d, park %q; want %d and %q", name, draft, wm, park, 11+rev, c.want)
+			}
+		}
+	}
 }
 
 // Zwei Bediener mit demselben Plan: der zweite, der dieselbe Fläche belegen will,

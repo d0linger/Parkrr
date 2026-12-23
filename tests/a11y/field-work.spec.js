@@ -340,6 +340,32 @@ test('Hallenansicht: ein Übergabeprotokoll geht nicht mehr auf, wenn die Auswah
   await expect(page.locator('#modal .ho-for')).toContainText(selected.label);
 });
 
+test('Hallenansicht: ein Übergabeprotokoll geht nicht mehr auf, wenn auf dem Platz inzwischen ein anderes Gefährt steht', async ({ page }) => {
+  let release, asked = 0, other = false;
+  const held = new Promise(resolve => { release = resolve; });
+  await mockUI(page, { role: 'admin', overrides });
+  await page.route('**/api/vehicles/*/handovers', async route => { asked++; await held; return route.fallback(); });
+  await page.route('**/api/halls/1/plan', async route => {
+    if (!other) return route.fallback();
+    const plan = overrides['/halls/1/plan'];
+    return json({ ...plan, spots: plan.spots.map(s => (s.vehicle_id ? { ...s, vehicle_id: s.vehicle_id + 700, vehicle_label: 'Anderes Gefährt' } : s)) })(route);
+  });
+  await open(page, 'hall/1');
+  const handover = page.locator('.hv-detail').getByRole('button', { name: 'Übergabe', exact: true });
+  await page.locator('.hv-list .hv-row').first().click();
+  await handover.click();
+  await expect.poll(() => asked).toBe(1);
+  other = true;
+  await page.evaluate(() => { window.dispatchEvent(new Event('online')); });
+  await expect(page.locator('.hv-detail h3')).toHaveText('Anderes Gefährt'); // derselbe Platz, noch ausgewählt
+  const last = page.waitForResponse(r => /\/handovers$/.test(new URL(r.url()).pathname)).then(r => r.finished());
+  release();
+  await last;
+  await page.waitForLoadState('networkidle');
+  await page.waitForTimeout(300);
+  await expect(page.locator('#modal')).toBeHidden();
+});
+
 test('Übergabeprotokoll: lässt sich das Gefährt nicht laden, geht kein Formular auf', async ({ page }) => {
   const v = overrides['/vehicles'][0];
   await mockUI(page, { role: 'hallendienst', overrides: { ...overrides,

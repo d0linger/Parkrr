@@ -209,6 +209,36 @@ func TestSetVehicleDimensionsFootprintUsesCategoryDefaults(t *testing.T) {
 	}
 }
 
+// The answer names the sizes that count from here on, the category's for one left empty. With
+// them the next write passes expect_dims, without the plan being loaded in between.
+func TestSetVehicleDimensionsAnswersWhatCounts(t *testing.T) {
+	h := testHandler(t)
+	_, _, vid := dimsSpot(t, h)
+	var cat int64
+	if err := h.Pool.QueryRow(t.Context(), `INSERT INTO categories (name, default_length_m, default_width_m, default_height_m, default_weight_t) VALUES ('Vorgabe-'||clock_timestamp()::text, 6, 2.2, 2.8, 1.5) RETURNING id`).Scan(&cat); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Pool.Exec(t.Context(), `UPDATE vehicles SET category_id=$1, spot_id=NULL WHERE id=$2`, cat, vid); err != nil {
+		t.Fatal(err)
+	}
+	put := func(body string) string {
+		t.Helper()
+		w := callJSONRaw(h, h.SetVehicleDimensions, http.MethodPut, "/api/vehicles/x/dimensions", idStr(vid), body)
+		var res struct {
+			Dims json.RawMessage `json:"dims"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", body, w.Code, w.Body.String())
+		}
+		return string(res.Dims)
+	}
+	dims := put(`{"length_m":5.5,"width_m":null,"height_m":null,"weight_t":2}`)
+	if want := `{"length_m":5.5,"width_m":2.2,"height_m":2.8,"weight_t":2}`; dims != want {
+		t.Errorf("answered %s, want %s", dims, want)
+	}
+	put(`{"length_m":5.6,"width_m":2.2,"height_m":2.8,"weight_t":2,"expect_dims":` + dims + `}`)
+}
+
 // A dimensions-only write never moves a plan footprint: a spot without a size of
 // its own keeps the size it was drawn with, stored now, instead of following the
 // vehicle's new length into its neighbor unchecked.

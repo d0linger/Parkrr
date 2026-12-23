@@ -1756,6 +1756,9 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 	// spotVersion is the new version of the spot the vehicle stands on, when its
 	// footprint changed: the writer's next conditional write of that spot needs it.
 	var spotVersion *time.Time
+	// now is what counts from here on, for one left empty the category's: the writer's next
+	// ExpectDims.
+	var now vehicleDims
 	// spotAudit is the footprint write, audited after the commit like UpdateSpot's.
 	var spotAudit *struct {
 		id     int64
@@ -1874,13 +1877,16 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 			`WITH prev AS (
 			   SELECT v.id, v.spot_id, v.length_m, v.width_m, v.height_m, v.weight_t,
 			          COALESCE(v.length_m, cat.default_length_m) AS l, COALESCE(v.width_m, cat.default_width_m) AS w,
-			          COALESCE(v.height_m, cat.default_height_m) AS h, COALESCE(v.weight_t, cat.default_weight_t) AS t
+			          COALESCE(v.height_m, cat.default_height_m) AS h, COALESCE(v.weight_t, cat.default_weight_t) AS t,
+			          cat.default_length_m AS dl, cat.default_width_m AS dw, cat.default_height_m AS dh, cat.default_weight_t AS dt
 			     FROM vehicles v LEFT JOIN categories cat ON cat.id = v.category_id
 			    WHERE v.id=$5 FOR UPDATE OF v)
 			 UPDATE vehicles v SET length_m=$1, width_m=$2, height_m=$3, weight_t=$4, updated_at=now()
 			 FROM prev WHERE v.id=prev.id
-			 RETURNING prev.spot_id, prev.length_m, prev.width_m, prev.height_m, prev.weight_t, prev.l, prev.w, prev.h, prev.t`,
-			req.LengthM, req.WidthM, req.HeightM, req.WeightT, id).Scan(&pSpot, &pL, &pW, &pH, &pT, &sawL, &sawW, &sawH, &sawT)
+			 RETURNING prev.spot_id, prev.length_m, prev.width_m, prev.height_m, prev.weight_t, prev.l, prev.w, prev.h, prev.t,
+			           COALESCE(v.length_m, prev.dl), COALESCE(v.width_m, prev.dw), COALESCE(v.height_m, prev.dh), COALESCE(v.weight_t, prev.dt)`,
+			req.LengthM, req.WidthM, req.HeightM, req.WeightT, id).Scan(&pSpot, &pL, &pW, &pH, &pT, &sawL, &sawW, &sawH, &sawT,
+			&now.LengthM, &now.WidthM, &now.HeightM, &now.WeightT)
 		if err != nil {
 			return err
 		}
@@ -1922,11 +1928,11 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 		h.auditChange(r, "update", "spot", spotAudit.id, "updated spot "+spotAudit.label, diffFields(
 			map[string]any{"geometry": geomBefore}, map[string]any{"geometry": geomAfter}))
 	}
+	res := map[string]any{"status": "ok", "dims": now}
 	if spotVersion != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "spot_version": *spotVersion})
-		return
+		res["spot_version"] = *spotVersion
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	writeJSON(w, http.StatusOK, res)
 }
 
 // BatchUpdateSpotGeometry schreibt die Geometrie VIELER Stellplätze einer Halle in

@@ -930,11 +930,11 @@ Not taken over: wall templates (copying a hall covers whole layouts), the wall m
 Everything above that describes the previous planner, the alternate view or the switch between the two is history.
 
 - `#/hall/{id}` always opens the hall view. A saved link with `?ansicht=alt` or `?ansicht=neu` opens it too, and the choice a browser kept is ignored.
-- Removed with it: `buildGP` and its helpers in `app.js`, the `gp-*` styles and `--gp*` tokens, `PUT /halls/{id}/park-area` and the `/wall-templates` endpoints. Nothing reads `geometry.park` any more; layouts that carry it stay as they are.
+- Removed with it: `buildGP` and its helpers in `app.js`, the `gp-*` styles and `--gp*` tokens, `PUT /halls/{id}/park-area` and the `/wall-templates` endpoints. Nothing reads `geometry.park` any more; what is stored stays, also when a draft with an older value is published.
 - The `wall_templates` table and its rows stay in the database. Dropping stored data is a decision of its own.
 - The spot endpoints (create, update, link, delete) stay. So does `PUT /halls/{id}`, the previous planner's layout save (with `spots` and `shift`): nothing in the app calls it any more, layouts are published through the draft. Taking it out, with the tests that stand on it, is a step of its own.
 - `geometry.js` stays: suggestions, the way out, rearranging and DXF use it.
-- Two things only the previous planner still offered to the hall service moved along: sizes of a vehicle not placed yet ("Maße" while placing it; the suggestions then use the new size) and the symbol per vehicle (in the detail, next to "braucht Strom"). `PUT /vehicles/{id}/planner` now changes only what it is sent, so choosing a symbol cannot put back the need for power as it was before someone else changed it.
+- Two things only the previous planner still offered to the hall service moved along: sizes of a vehicle not placed yet ("Maße" while placing it; the suggestions then use the new size, and the answer names the sizes that count, the category's for one left empty) and the symbol per vehicle (in the detail, next to "braucht Strom"). `PUT /vehicles/{id}/planner` now changes only what it is sent, so choosing a symbol cannot put back the need for power as it was before someone else changed it.
 - `geometry.js` lost what only the previous planner used: the area per room and its own reading of numbers.
-- The handover form opens from the hall view only while the vehicle it was asked for is still selected.
+- The handover form opens from the hall view only while the vehicle it was asked for is still selected. If the plan, loaded again meanwhile, shows another vehicle on that spot, it does not open.
 - The browser tests of the previous planner are gone; those of behaviour that lives on run against the hall view.

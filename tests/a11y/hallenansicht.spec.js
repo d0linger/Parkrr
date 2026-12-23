@@ -959,6 +959,38 @@ test('Maße before placing: a size left empty gives the default of the category'
   await expect(page.locator('.hv-d-title p')).toHaveText('5,5 × 2,0 m');
 });
 
+// Höhe und Gewicht ändern den Vorschlag nicht, das nächste Formular geht aber von ihnen aus.
+for (const named of [true, false]) {
+  test('Maße before placing: a height left empty can be changed again, ' + (named ? 'the answer names the default' : 'the list names the default'), async ({ page }) => {
+    const w = world(), sent = [], basis = { height_m: 2.8, weight_t: 1.5 };
+    Object.assign(w.unplaced[0], { height_m: 3, weight_t: 2 });
+    w.overrides['/vehicles/3/dimensions'] = (route) => {
+      const b = route.request().postDataJSON(); sent.push(b);
+      Object.assign(w.unplaced[0], { height_m: b.height_m || basis.height_m, weight_t: b.weight_t || basis.weight_t });
+      if (named) w.failPlan = true;
+      const { length_m, width_m, height_m, weight_t } = w.unplaced[0];
+      return w.json(route, 200, named ? { status: 'ok', dims: { length_m, width_m, height_m, weight_t } } : { status: 'ok' });
+    };
+    await open(page, w);
+    await page.getByRole('tab', { name: /^Nicht platziert/ }).click();
+    await page.locator('.hv-row', { hasText: 'Demo Käfer' }).click();
+    await page.locator('.hv-mode-size').click();
+    await page.fill('#f_height_m', ''); await page.fill('#f_weight_t', '');
+    const listed = named ? null : page.waitForResponse((r) => r.url().endsWith('/vehicles/unassigned')).then((r) => r.finished());
+    await page.locator('#modal-submit').click();
+    await expect(page.locator('#modal')).toBeHidden();
+    if (named) await expect(page.locator('.hv-offline')).toBeVisible();
+    await listed;
+    await page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
+    await page.locator('.hv-mode-size').click();
+    await expect(page.locator('#f_height_m')).toHaveValue('2.8');
+    await expect(page.locator('#f_weight_t')).toHaveValue('1.5');
+    await page.fill('#f_height_m', '2.9');
+    await page.locator('#modal-submit').click();
+    await expect.poll(() => sent.map((b) => [b.height_m, b.expect_dims.height_m, b.expect_dims.weight_t])).toEqual([[null, 3, 2], [2.9, 2.8, 1.5]]);
+  });
+}
+
 test('symbol per vehicle: chosen in the detail, together with the need for power', async ({ page }) => {
   const w = world(), sent = [];
   w.overrides['/planner-icons'] = [{ id: 7, name: 'Oldtimer' }];

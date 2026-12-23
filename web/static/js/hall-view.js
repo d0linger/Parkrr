@@ -669,9 +669,12 @@ export function mountHallView(page, ctx) {
         if (dims) again({ ...v, ...dims });
         const placing = mode;
         // The list, once loaded again, names the default of the category for a size left empty,
-        // and a size that was stored although the form got no answer and was closed.
+        // and a size that was stored although the form got no answer and was closed. All four
+        // count: the form opened next names them as what it started from.
         const now = await latest && alive && mode === placing && unplaced.find((x) => x.id === v.id);
-        if (now && (now.length_m !== placing.veh.length_m || now.width_m !== placing.veh.width_m)) again(now);
+        if (!now) return;
+        if (now.length_m !== placing.veh.length_m || now.width_m !== placing.veh.width_m) again(now);
+        else placing.veh = now;
     }
     // 0 = stays long, 1 = is collected soon: early pick-ups go near the gate.
     function urgencyOf(end) { const d = dueDays(end ? String(end).slice(0, 10) : null); return d == null || !Number.isFinite(d) ? 0 : Math.max(0, Math.min(1, 1 - (d - 30) / 150)); }
@@ -1237,10 +1240,13 @@ export function mountHallView(page, ctx) {
         else toast('Stellplatz entfernt', 'success');
     }
     // The form loads first: it opens only while the same vehicle is still selected.
+    // The form opens only over the vehicle it is for. The spot alone does not say that: a plan
+    // loaded meanwhile may show another vehicle on it, and it stays selected.
     async function handover(s, button) {
         if (button.getAttribute('aria-busy') === 'true') return;
         button.setAttribute('aria-busy', 'true');
-        try { await app.handoverForm(s.vehId, { person_id: s.personId }, { rerender: false, still: () => alive && sel === s.id }); }
+        const still = () => alive && sel === s.id && (vehOf(sel) || {}).vehId === s.vehId;
+        try { await app.handoverForm(s.vehId, { person_id: s.personId }, { rerender: false, still }); }
         finally { button.removeAttribute('aria-busy'); }
         refresh({ quiet: true });
     }
@@ -1283,7 +1289,8 @@ export function mountHallView(page, ctx) {
                     if (!fit.ok) throw new Error('Die neue Größe passt hier nicht (' + fit.text + '). Nichts gespeichert – bitte ' + s.label + ' zuerst an eine Stelle mit genug Platz umsetzen.');
                     Object.assign(req, { spot_geometry: g, hall_rev: rev });
                 }
-                try { await api.put('/vehicles/' + s.vehId + '/dimensions', req); saved = body; }
+                // The answer names what counts now, the category's default for a size left empty.
+                try { const res = await api.put('/vehicles/' + s.vehId + '/dimensions', req); saved = { ...body, ...(res && res.dims) }; }
                 catch (err) { throw new Error(await reason(err)); }
             },
         });
