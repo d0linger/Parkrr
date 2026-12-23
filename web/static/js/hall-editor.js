@@ -1218,16 +1218,13 @@ export function mountHallEditor(page, ctx) {
             return;
         }
         loadErr = '';
-        // The questions below may have to wait for one still open: not asked any more once the
-        // editor was left.
-        const here = () => alive;
         if (mode) { Object.assign(m, parseLayout(JSON.parse(liveGeom))); sel = null; chain = null; preview = null; take = false; seenAt = null; dirty = false; hasDraft = false; savedAt = null; locked = false; lockErr = null; stale = false; }
         if (draft && draft.geometry) {
             const info = draft.draft || {}, mine = ctx.user && info.by_id === ctx.user.id;
             seenAt = info.at || null;
             if (!mine) {
                 const since = info.at ? new Date(info.at).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' }) : '';
-                const yes = await app.confirmDialog('Entwurf von ' + (info.by_name || 'jemand anderem') + ' übernehmen?', (mode === 'changed' ? 'Der Entwurf wurde inzwischen geändert. ' : '') + (info.by_name || 'Jemand') + ' arbeitet an einem Entwurf dieses Grundrisses' + (since ? ' (zuletzt ' + since + ')' : '') + '. Wenn du ihn übernimmst, kann die andere Person ihn nicht mehr speichern.', 'Entwurf übernehmen', { valid: here });
+                const yes = await app.confirmDialog('Entwurf von ' + (info.by_name || 'jemand anderem') + ' übernehmen?', (mode === 'changed' ? 'Der Entwurf wurde inzwischen geändert. ' : '') + (info.by_name || 'Jemand') + ' arbeitet an einem Entwurf dieses Grundrisses' + (since ? ' (zuletzt ' + since + ')' : '') + '. Wenn du ihn übernimmst, kann die andere Person ihn nicht mehr speichern.', 'Entwurf übernehmen');
                 if (!alive) return;
                 if (!yes) { app.openView(hallId); return; }
                 // The takeover names the draft that was shown; the server refuses it if
@@ -1236,7 +1233,7 @@ export function mountHallEditor(page, ctx) {
             }
             let use = true;
             if (info.base_rev !== liveRev) {
-                use = await app.confirmDialog('Grundriss inzwischen geändert', 'Der gültige Grundriss wurde geändert, nachdem dieser Entwurf begonnen wurde. Arbeitest du am Entwurf weiter, ersetzt er beim Übernehmen auch diese Änderung. Sonst wird der Entwurf verworfen und du beginnst mit dem gültigen Stand.', 'Am Entwurf weiterarbeiten', { valid: here });
+                use = await app.confirmDialog('Grundriss inzwischen geändert', 'Der gültige Grundriss wurde geändert, nachdem dieser Entwurf begonnen wurde. Arbeitest du am Entwurf weiter, ersetzt er beim Übernehmen auch diese Änderung. Sonst wird der Entwurf verworfen und du beginnst mit dem gültigen Stand.', 'Am Entwurf weiterarbeiten');
                 if (!alive) return;
                 // A foreign draft cannot be deleted; the first save takes it over instead.
                 if (!use && mine) {
@@ -1282,7 +1279,7 @@ export function mountHallEditor(page, ctx) {
                     const pick = await askNewer(stored, kept.rev !== liveRev);
                     if (!alive) return;
                     yes = pick === 'mine'; drop = pick !== null;
-                } else yes = await app.confirmDialog('Nicht gespeicherte Änderung wiederherstellen?', 'Als du den Editor zuletzt verlassen hast, ließ sich die letzte Änderung nicht speichern. Sie ist in diesem Fenster noch vorhanden und wird jetzt erneut gespeichert. Sonst geht sie verloren.' + (kept.rev !== liveRev ? ' Der gültige Grundriss wurde seither geändert; beim Übernehmen ersetzt der Entwurf auch diese Änderung.' : ''), 'Wiederherstellen', { tone: 'neutral', valid: here });
+                } else yes = await app.confirmDialog('Nicht gespeicherte Änderung wiederherstellen?', 'Als du den Editor zuletzt verlassen hast, ließ sich die letzte Änderung nicht speichern. Sie ist in diesem Fenster noch vorhanden und wird jetzt erneut gespeichert. Sonst geht sie verloren.' + (kept.rev !== liveRev ? ' Der gültige Grundriss wurde seither geändert; beim Übernehmen ersetzt der Entwurf auch diese Änderung.' : ''), 'Wiederherstellen', { tone: 'neutral' });
                 if (!alive) return;
                 if (yes) { restore(kept.snap); hist.push(snapshot()); hpos = 1; opClash = opClashes(); dirty = true; }
             }

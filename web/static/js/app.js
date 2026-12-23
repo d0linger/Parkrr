@@ -396,14 +396,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     $('#toast').addEventListener('focusin', pauseToast);
     $('#toast').addEventListener('focusout', () => setTimeout(resumeToast, 0));
     // Strg+Z / ⌘Z nimmt die letzte Änderung zurück, solange ihr Hinweis sichtbar ist.
-    // Nicht in Eingabefeldern (dort gehört Strg+Z dem Text) und nicht im Grundriss-Editor,
-    // der ein eigenes Rückgängig führt.
+    // Nicht in Eingabefeldern (dort gehört Strg+Z dem Text), nicht hinter einem offenen Dialog
+    // (dort ist auch der Knopf im Hinweis nicht erreichbar) und nicht im Grundriss-Editor, der
+    // ein eigenes Rückgängig führt.
     document.addEventListener('keydown', (e) => {
         if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== 'z') return;
         const it = toastCur;
         if (!it || !it.undo || !it.action) return;
         if (e.target && e.target.closest && e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
-        if (document.querySelector('#page .he')) return;
+        if (modalIsOpen() || document.querySelector('#page .he')) return;
         e.preventDefault();
         it.action(); hideToast();
     });
@@ -446,9 +447,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // valid (in den Optionen): wird unmittelbar vor dem Öffnen gefragt. Musste die
     // Rückfrage warten und gilt inzwischen nicht mehr (die Ansicht, zu der sie gehört,
     // wurde ersetzt), erscheint sie nicht und gilt als abgelehnt.
+    // Für jede gilt: Sie gehört zu der Seite, auf der sie gestellt wurde. Wer die verlässt (etwa
+    // mit „Zurück“), lehnt sie ab, ob sie schon offen ist oder noch wartet (leaveQuestions).
+    let leftPages = 0, declineOpen = null;
+    function leaveQuestions() { leftPages++; if (declineOpen) declineOpen(); }
     function confirmDialog(...args) {
-        const valid = args[3] && args[3].valid;
-        const open = () => (valid && !valid() ? false : confirmNow(...args));
+        const valid = args[3] && args[3].valid, page = leftPages;
+        const open = () => (page !== leftPages || (valid && !valid()) ? false : confirmNow(...args));
         const mine = confirmTail ? confirmTail.then(open) : Promise.resolve(open());
         confirmTail = mine;
         mine.then(() => { if (confirmTail === mine) confirmTail = null; });
@@ -476,12 +481,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 cancel.removeEventListener('click', onCancel);
                 dlg.removeEventListener('close', onClosed);
                 if (settled) return;
-                settled = true;
+                settled = true; declineOpen = null;
                 resolve(v); // resolve before close so the close-event's done(false) is a no-op
                 dlg.close();
             };
             const onOk = () => done(true); const onCancel = () => done(false);
             ok.addEventListener('click', onOk); cancel.addEventListener('click', onCancel);
+            declineOpen = onCancel;
             // Backdrop click / Escape close the dialog without a button — treat as
             // cancel and detach the listeners so they never accumulate on the shared
             // #confirm buttons (otherwise a re-opened confirm could fire a previously
@@ -7135,7 +7141,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // Ansicht neu laden, dann bewusst neu öffnen.
         if (fresh && fresh.person_id && vehicle && vehicle.person_id && fresh.person_id !== vehicle.person_id) {
             await confirmDialog('Gefährt gehört inzwischen einer anderen Person',
-                'Die Ansicht ist nicht mehr aktuell' + (fresh.person_name ? ': das Gefährt ist jetzt „' + fresh.person_name + '“ zugeordnet' : '')
+                'Die Ansicht ist nicht mehr aktuell' + (fresh.person_name ? ': ' + (fresh.label ? '„' + fresh.label + '“' : 'das Gefährt') + ' ist jetzt „' + fresh.person_name + '“ zugeordnet' : '')
                 + '. Bitte die Ansicht neu laden und das Übergabeprotokoll danach erneut öffnen.',
                 'Verstanden', { tone: 'neutral', single: true, valid: here });
             // Neu aufgebaut wird nur die Ansicht, aus der geöffnet wurde, und nur, wenn sie
@@ -10520,7 +10526,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 if (!guard || guard()) e.currentTarget.close();
             });
         }
-        window.addEventListener('hashchange', () => { if (state.user) render(); });
+        window.addEventListener('hashchange', () => { leaveQuestions(); if (state.user) render(); });
     }
 
     // PWA install prompt: offer installation when the browser allows it.

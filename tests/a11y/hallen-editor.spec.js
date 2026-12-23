@@ -482,30 +482,38 @@ test('a draft of another user is taken over only on request; a foreign draft dec
   expect(requests.filter((r) => r.method !== 'GET')).toEqual([]);
 });
 
+// Ein Formular aus der Hallenansicht ist noch offen (mit „Vor“ zum Editor). Seine Rückfrage
+// kommt zuerst, die des Editors wartet.
 for (const left of [false, true]) {
-  test('a question that has to wait for another one is ' + (left ? 'not asked once the editor was left' : 'asked after it'), async ({ page }) => {
-    const w = world(), confirm = page.locator('#confirm'), go = (to) => page.evaluate((h) => { location.hash = h; }, to);
+  test('a question that has to wait for another one is ' + (left ? 'not asked once the page was left' : 'asked after it'), async ({ page }) => {
+    const w = world(), confirm = page.locator('#confirm'), go = (to) => page.evaluate((h) => { location.hash = h; }, to), beat = () => page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
     await open(page, w);
     await ready(page);
-    await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
-    await saved(page);
-    await page.locator('.he-discard').click();
-    await expect(confirm).toContainText('Entwurf verwerfen?');
-    // Mit „Zurück“ und „Vor“ des Browsers: die offene Rückfrage bleibt dabei stehen.
     await go('#/hall/1');
-    await expect(page.locator('.hv')).toHaveCount(1);
+    await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+    await page.locator('.hv-acts button', { hasText: 'Maße' }).click();
+    await page.locator('#f_height_m').pressSequentially('3');
     heldBy(w, 77, 'anna', '2026-12-18T09:00:00Z');
+    const hold = gate(); w.holdGet = hold.p;
     const read = page.waitForResponse((r) => r.request().method() === 'GET' && /\/halls\/1\/draft$/.test(new URL(r.url()).pathname)).then((r) => r.finished());
     await go('#/hall/1?grundriss=1');
-    await read;
-    await page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
-    await expect(confirm).toContainText('Entwurf verwerfen?');
-    if (left) { await go('#/dashboard'); await expect(page.locator('.he')).toHaveCount(0); }
-    await page.locator('#confirm-cancel').click();
-    if (!left) { await expect(confirm).toContainText('Entwurf von anna übernehmen?'); return; }
-    await page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
+    await expect(page.locator('.he')).toHaveCount(1);
+    await page.keyboard.press('Escape');
+    await expect(confirm).toContainText('Eingaben verwerfen?');
+    hold.open(); await read; await beat();
+    await expect(confirm).toContainText('Eingaben verwerfen?');
+    if (!left) {
+      await page.locator('#confirm-cancel').click();
+      await expect(confirm).toContainText('Entwurf von anna übernehmen?');
+      return;
+    }
+    // Wer die Seite verlässt, lehnt beide ab: die offene geht zu, die wartende kommt nicht mehr.
+    await go('#/dashboard');
+    await expect(page.locator('.he')).toHaveCount(0);
+    await beat();
     await expect(confirm).toBeHidden();
-    expect(new URL(page.url()).hash).toBe('#/dashboard');
+    await expect(page.locator('#modal')).toBeVisible(); // verworfen wurde nichts
+    await expect(page.locator('#f_height_m')).toHaveValue(/3$/);
   });
 }
 
@@ -771,6 +779,22 @@ test('reloading a changed draft stays closed when the live layout cannot be read
   await page.locator('.he-reload').click();
   await ready(page);
   await expect(page.locator('.pl-zone')).toHaveCount(1);
+});
+
+// „Nein“ verwirft hier den eigenen Entwurf. Verlassen lehnt zwar ab, darf ihn aber nicht verwerfen.
+test('leaving the page while an outdated draft is asked about keeps the draft', async ({ page }) => {
+  const draftGeom = { Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 4.2, load: 5, excl: [] };
+  const w = world({ draft: { geometry: draftGeom, draft: { by_id: 1, by_name: 'Demo', at: '2026-12-09T08:00:00Z', base_rev: 2 }, rev: 3 } });
+  await open(page, w);
+  const confirm = page.locator('#confirm');
+  await expect(confirm).toContainText('Grundriss inzwischen geändert');
+  await page.evaluate(() => { location.hash = '#/dashboard'; });
+  await expect(page.locator('.he')).toHaveCount(0);
+  await expect(confirm).toBeHidden();
+  await page.evaluate(() => new Promise((r) => setTimeout(r, 200)));
+  expect(w.dels).toEqual([]);
+  await page.evaluate(() => { location.hash = '#/hall/1?grundriss=1'; });
+  await expect(confirm).toContainText('Grundriss inzwischen geändert');
 });
 
 test('declining an outdated draft that cannot be discarded keeps the editor closed and offers to try again', async ({ page }) => {

@@ -927,6 +927,14 @@ test('Strg+Z takes the last step back while its notice offers it', async ({ page
   await page.locator('.hv-act-remove').click();
   await expect(page.locator('.toast')).toContainText('aus dem Plan genommen');
   w.writes.length = 0;
+  // Hinter einem offenen Dialog nicht: dort ist auch der Knopf im Hinweis nicht erreichbar.
+  await page.keyboard.press('?');
+  await expect(page.locator('#modal')).toBeVisible();
+  await page.keyboard.press('Control+z');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#modal')).toBeHidden();
+  await expect(page.locator('.toast')).toContainText('aus dem Plan genommen');
+  expect(w.writes).toEqual([]);
   await page.keyboard.press('Control+z');
   await expect.poll(() => w.writes.map((x) => [x[0], x[1].vehicle_id])).toEqual([['place', 1]]);
 });

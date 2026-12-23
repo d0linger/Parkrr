@@ -110,6 +110,27 @@ test('Person löschen ohne Vorschau: die Rückfrage sagt, dass die Liste ungepr�
   await page.locator('#confirm-cancel').click();
 });
 
+test('Eine offene Rückfrage geht mit der Seite: „Zurück“ lehnt sie ab', async ({ page }) => {
+  const deleted = [];
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, '/vehicles/1/delete-check': { deletable: true } } });
+  page.on('request', r => { if (r.method() === 'DELETE') deleted.push(r.url()); });
+  await open(page, 'persons/1');
+  await page.evaluate(() => { location.hash = '#/vehicles'; });
+  const ask = page.locator('#page').getByRole('button', { name: overrides['/vehicles'][0].label + ' löschen', exact: true }), confirm = page.locator('#confirm'), title = page.locator('#confirm-title');
+  await ask.click();
+  await expect(title).toHaveText('Gefährt löschen?');
+  await page.goBack();
+  await expect(page).toHaveURL(/#\/persons\/1$/);
+  await expect(confirm).toBeHidden();
+  // Zurück auf der Seite geht die nächste ganz normal auf und nimmt die Antwort an.
+  await page.goForward();
+  await ask.click();
+  await expect(title).toHaveText('Gefährt löschen?');
+  expect(deleted).toEqual([]);
+  await page.locator('#confirm-ok').click();
+  await expect(page.locator('#toast')).toContainText('Rückgängig');
+});
+
 test('Eine verspätete Löschvorschau beantwortet nicht die Rückfrage zum Formular', async ({ page }) => {
   let release;
   const held = new Promise(resolve => { release = resolve; });
@@ -275,7 +296,7 @@ test('Übergabeprotokoll: zeigt die Ansicht noch die alte Person, wird nicht sti
   await open(page, 'vehicles');
   await page.getByRole('button', { name: 'Übergabeprotokoll für ' + v.label, exact: true }).click();
   await expect(page.locator('#confirm-title')).toHaveText('Gefährt gehört inzwischen einer anderen Person');
-  await expect(page.locator('#confirm-body')).toContainText('Neue Halterin');
+  await expect(page.locator('#confirm-body')).toContainText('„' + v.label + '“ ist jetzt „Neue Halterin“ zugeordnet');
   await page.locator('#confirm-ok').click();
   await expect(page.locator('#confirm')).toBeHidden();
   await expect(page.locator('#modal')).toBeHidden();
