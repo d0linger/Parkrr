@@ -450,8 +450,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Für jede gilt: Sie gehört zu der Seite, auf der sie gestellt wurde. Wer die verlässt (etwa
     // mit „Zurück“ oder weil die Sitzung endet), lehnt sie ab, ob sie schon offen ist oder noch
     // wartet (leaveQuestions).
-    let leftPages = 0, declineOpen = null;
-    function leaveQuestions() { leftPages++; if (declineOpen) declineOpen(); }
+    let leftPages = 0;
+    const openQuestions = new Set(); // je offener Rückfrage, womit sie abgelehnt wird
+    function leaveQuestions() { leftPages++; for (const decline of [...openQuestions]) decline(); }
     function confirmDialog(...args) {
         const valid = args[3] && args[3].valid, page = leftPages;
         const open = () => (!state.user || page !== leftPages || (valid && !valid()) ? false : confirmNow(...args));
@@ -482,13 +483,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 cancel.removeEventListener('click', onCancel);
                 dlg.removeEventListener('close', onClosed);
                 if (settled) return;
-                settled = true; declineOpen = null;
+                settled = true; openQuestions.delete(onCancel);
                 resolve(v); // resolve before close so the close-event's done(false) is a no-op
                 dlg.close();
             };
             const onOk = () => done(true); const onCancel = () => done(false);
             ok.addEventListener('click', onOk); cancel.addEventListener('click', onCancel);
-            declineOpen = onCancel;
+            openQuestions.add(onCancel);
             // Backdrop click / Escape close the dialog without a button — treat as
             // cancel and detach the listeners so they never accumulate on the shared
             // #confirm buttons (otherwise a re-opened confirm could fire a previously
@@ -6095,7 +6096,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const g = (one, many) => (count === 1 ? one : many);
         return new Promise((resolve) => {
             let done = false;
-            const finish = (v) => { if (!done) { done = true; resolve(v); } };
+            const leave = () => dlg.close(); // sie geht mit der Seite wie jede Rückfrage
+            const finish = (v) => { if (!done) { done = true; openQuestions.delete(leave); resolve(v); } };
             const dlg = contentModal('Pauschale löschen?', (body, close) => {
                 body.append(el('p', { class: 'danger-note' }, icon('alert', 16),
                     el('span', {}, `Der Pauschaleintrag wird entfernt. ${count} ${g('Gefährt ist', 'Gefährte sind')} zugeordnet.`)));
@@ -6106,6 +6108,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 body.append(keep, del);
             }, { closeLabel: 'Abbrechen' });
             dlg.addEventListener('close', () => finish(null), { once: true });
+            openQuestions.add(leave);
         });
     }
     // Unified Pauschale dialog: edit the agreement terms AND manage its

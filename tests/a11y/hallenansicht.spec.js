@@ -1123,6 +1123,32 @@ test('placing: the suggestions follow the plan loaded again, the position chosen
   await expect(page.locator('.hv-mode-ok')).toBeEnabled();
 });
 
+// Zwischen Drücken und Loslassen kommt der Plan neu, und mit ihm die Liste der Vorschläge.
+for (const [i, stays] of [[1, true], [0, false]]) {
+  test('placing: pressed while the plan is loaded again, ' + (stays ? 'the suggestion under the finger is taken' : 'a suggestion taken by then does not pass the press on to another'), async ({ page }) => {
+    const w = world();
+    await open(page, w);
+    await page.getByRole('tab', { name: /^Nicht platziert/ }).click();
+    await page.locator('.hv-row', { hasText: 'Demo Käfer' }).click();
+    // Weg vom ersten Vorschlag: dort läge sonst das Gefährt selbst unter dem Finger.
+    await page.locator('.hv-sugg-btn').nth(2).click();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const pressed = page.locator('.pl-sugg').nth(i), want = await pressed.getAttribute('transform'), box = await pressed.locator('rect').boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    w.spots.push(spot(13, 9, 'Demo Neu', 9.5, 8.4)); // auf Platz A2, dem ersten Vorschlag
+    await reloaded(page);
+    await expect(page.locator('.hv-sugg-btn', { hasText: 'Platz A2' })).toHaveCount(0);
+    await page.mouse.up();
+    if (stays) await expect(page.locator('.pl-ghost')).toHaveAttribute('transform', want);
+    else {
+      const at = await page.locator('.pl-ghost').first().boundingBox();
+      expect(Math.hypot(at.x + at.width / 2 - box.x - box.width / 2, at.y + at.height / 2 - box.y - box.height / 2)).toBeLessThan(box.height);
+      await expect(page.locator('.hv-mode-ok')).toBeDisabled();
+    }
+  });
+}
+
 test('placing: measured by somebody else meanwhile, it goes on with the new size about the same centre', async ({ page }) => {
   const w = world(), size = page.locator('.hv-d-title p');
   await open(page, w);

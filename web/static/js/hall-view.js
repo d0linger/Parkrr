@@ -149,7 +149,7 @@ export function mountHallView(page, ctx) {
         tap(ev, w, on) {
             if (mode) {
                 const sg = on.closest('[data-sugg]');
-                if (sg) { setCand(mode.sugg[Number(sg.dataset.sugg)]); return; }
+                if (sg) { setCand(mode.sugg.find((s) => suggName(s) === sg.dataset.sugg)); return; }
                 if (on.closest('[data-ghost],[data-rot]')) return;
                 setCand(snapCand({ ...mode.cand, x: w.x - mode.cand.w / 2, y: w.y - mode.cand.h / 2 }));
                 return;
@@ -745,14 +745,17 @@ export function mountHallView(page, ctx) {
         const t = svgEl('title'); t.textContent = 'Drehen (15°-Schritte, frei mit Alt)'; g.append(t);
         return g;
     }
+    // A suggestion on the plan goes by where it is, not by its number: the plan may be loaded
+    // again between press and release, and the list with it (bindPointer: aim).
+    const suggName = (sg) => [sg.x, sg.y, sg.rot || 0].join(' ');
     function renderMode() {
         R.overlay.replaceChildren();
         if (!mode) { const s = canAct && sel ? vehOf(sel) : null; if (s) R.overlay.append(knob(s)); return; }
         mode.sugg.forEach((sg, i) => {
             const c = centre({ ...mode.cand, x: sg.x, y: sg.y });
-            const g = svgEl('g', { class: 'pl-sugg', 'data-sugg': i, transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (sg.rot || 0) + ')' },
+            const g = svgEl('g', { class: 'pl-sugg', 'data-sugg': suggName(sg), transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (sg.rot || 0) + ')' },
                 svgEl('rect', { x: -mode.cand.w / 2, y: -mode.cand.h / 2, width: mode.cand.w, height: mode.cand.h, rx: 0.2 }));
-            const t = svgEl('text', { x: c.x, y: c.y + 0.28, class: 'pl-sugg-n', 'text-anchor': 'middle', 'font-size': 0.8, 'data-sugg': i });
+            const t = svgEl('text', { x: c.x, y: c.y + 0.28, class: 'pl-sugg-n', 'text-anchor': 'middle', 'font-size': 0.8, 'data-sugg': suggName(sg) });
             t.textContent = String(i + 1);
             R.overlay.append(g, t);
         });

@@ -133,6 +133,27 @@ test('Eine offene Rückfrage geht mit der Seite: „Zurück“ lehnt sie ab', as
   await expect(page.locator('#toast')).toContainText('Rückgängig');
 });
 
+test('Auch die Rückfrage zu einer Pauschale mit Gefährten geht mit der Seite', async ({ page }) => {
+  const deleted = [], stats = overrides['/persons/1/stats'];
+  const flat = { id: 5, person_id: 1, amount: 100, period: 'monthly', start_date: '2026-01-01', end_date: null, vehicle_ids: [1], accrued: 100, paid: 0 };
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, '/persons/1/stats': { ...stats, agreements: [flat] } } });
+  page.on('request', r => { if (r.method() === 'DELETE') deleted.push(new URL(r.url()).pathname + new URL(r.url()).search); });
+  await open(page, 'vehicles');
+  await page.evaluate(() => { location.hash = '#/persons/1'; });
+  const ask = page.getByRole('button', { name: /^Pauschale ab .+ löschen$/ }), modal = page.locator('#modal');
+  await ask.click();
+  await expect(page.locator('#modal-title')).toHaveText('Pauschale löschen?');
+  await page.goBack();
+  await expect(page).toHaveURL(/#\/vehicles$/);
+  await expect(modal).toBeHidden();
+  expect(deleted).toEqual([]);
+  // Zurück auf der Seite geht sie ganz normal auf und nimmt die Antwort an.
+  await page.goForward();
+  await ask.click();
+  await modal.getByRole('button', { name: /^Nur Pauschale löschen/ }).click();
+  await expect.poll(() => deleted).toEqual(['/api/agreements/5']);
+});
+
 test('Rückfragen gehen mit der Sitzung: über der Anmeldung steht keine, auch keine, die noch wartete', async ({ page }) => {
   let release;
   const held = new Promise(resolve => { release = resolve; });
