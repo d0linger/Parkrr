@@ -474,7 +474,7 @@ func (h *Handler) reconcileSchemaAfterRestore(ctx context.Context) error {
 	// Backups intentionally omit session data, and older archives may still
 	// contain it. Purge after every restore so logout/password revocation can
 	// never be rolled back by restoring an earlier database snapshot.
-	if _, err := h.Pool.Exec(ctx, `DELETE FROM sessions`); err != nil {
+	if err := h.EndSessionsAfterRestore(ctx); err != nil {
 		return fmt.Errorf("purge restored sessions: %w", err)
 	}
 	// The restored data may carry period settlements as off-book flags only (an older

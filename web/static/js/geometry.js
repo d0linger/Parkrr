@@ -97,7 +97,9 @@
 
     // Sample an arc/circle (degrees, CCW, DXF y-up convention) into a polyline of ~6° steps.
     function arcPts(cx, cy, r, a0, a1) {
-        let s = a0, e = a1; if (e <= s) e += 360; const pts = [];
+        // Within one turn: a stored angle may be any number, and past 2^53 adding 6 to it
+        // changes nothing, so the loop would never end.
+        let s = a0 % 360, e = a1 % 360; if (e <= s) e += 360; const pts = [];
         for (let a = s; a < e - 1e-6; a += 6) { const t = a * Math.PI / 180; pts.push([cx + r * Math.cos(t), cy + r * Math.sin(t)]); }
         const te = e * Math.PI / 180; pts.push([cx + r * Math.cos(te), cy + r * Math.sin(te)]);
         return pts;

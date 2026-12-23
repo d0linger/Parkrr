@@ -126,6 +126,13 @@ export function polyArea(pts) { let a = 0; for (let i = 0, j = pts.length - 1; i
 let uidSeq = 0;
 export const newId = (prefix = 'z') => prefix + Date.now().toString(36) + (uidSeq++).toString(36) + Math.random().toString(36).slice(2, 5);
 
+// The building plan under the layout, its place in numbers: what is drawn, dragged and saved
+// is the same. One that names no size lies over the whole hall.
+function parseUnderlay(p, Wm, Hm) {
+    if (!p || typeof p !== 'object') return null;
+    const size = (v, d) => { const n = num(v, d); return n > 0 ? n : d; };
+    return { ...p, x: num(p.x, 0), y: num(p.y, 0), w: size(p.w, Wm), h: size(p.h, Hm), opacity: num(p.opacity, 0.55) };
+}
 function parseWalls(w) {
     // To the centimetre, as layoutOut saves them: what is checked is what gets published.
     const nodes = Array.isArray(w && w.nodes) ? w.nodes.map((n) => ({ x: r2(num(n.x, 0)), y: r2(num(n.y, 0)) })) : [];
@@ -174,7 +181,7 @@ export function parseLayout(geometry) {
             if (!ZONES[e.kind] && WALLS[e.kind]) z.src = { kind: e.kind, label: typeof e.label === 'string' && e.label ? e.label : WALLS[e.kind].label };
             return z;
         }),
-        underlay: geo.plan && typeof geo.plan === 'object' ? geo.plan : null,
+        underlay: parseUnderlay(geo.plan, Wm, Hm),
         settings: {
             buffer: !!set.buffer, bufferM: Math.max(0, Math.min(5, num(set.bufferM, 1))),
             allowBlocking: !!set.allowBlocking,
@@ -243,11 +250,24 @@ export function parseHall(data, { catFoot } = {}) {
             plate: s.license_plate || '', vehStatus: s.vehicle_status || '', startDate: s.start_date || null, endDate: s.end_date || null,
             personId: s.person_id || null, personName: s.person_name || '',
             L: s.length_m, W: s.width_m, H: s.height_m, t: s.weight_t,
-            needsPower: !!s.needs_power, away: !!s.away, pauseId: s.pause_id || null, symbol: s.planner_symbol || null, photoId: s.photo_id || null,
+            needsPower: !!s.needs_power, away: !!s.away,
+            // A running pause brings its vehicle back to this spot: the server neither removes nor frees it.
+            held: !!s.held,
+            // Archived, collected or cancelled: taken off the plan it could not be placed again.
+            closed: !!s.vehicle_closed, pauseId: s.pause_id || null, symbol: s.planner_symbol || null, photoId: s.photo_id || null,
         };
     });
     return m;
 }
+
+// The spots a check or an arrangement rests on, for the server to compare under its lock
+// (spots_seen): it refuses once one was placed, moved or removed since. Each with the
+// footprint drawn: a spot sized by its vehicle changes when that is collected, which does not
+// move its version. Without a known version the entry goes out blank, so the server refuses
+// instead of skipping it.
+// who: also who stands there and what decides whether rearrange() leaves them (onPlace, loose).
+export const seenSpots = (m, who = false) => m.spots.map((s) => ({ id: s.id, version: s.version || '', x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot || 0,
+    ...(who ? { occupant: { vehicle_id: s.vehId || 0, needs_power: !!s.needsPower, away: !!s.away, held: !!s.held, closed: !!s.closed } } : {}) }));
 
 // Extent of everything drawn, in metres.
 export function layoutBounds(m) {
@@ -681,6 +701,44 @@ export function checkPlacement(m, cand, selfId = null, walls = null) {
     return { ok: true };
 }
 
+// Whether `cand` runs into the spot `s`, with the minimum distance as checkPlacement keeps it.
+export function meetsSpot(m, cand, s) {
+    const b = m.settings.buffer && !cand.noBuf && !s.noBuf ? m.settings.bufferM / 2 : 0;
+    return quadsOverlap(b ? quad(grow(cand, b)) : quad(cand), b ? quad(grow(s, b)) : quad(s));
+}
+// The spot an unplaced vehicle stood on last (or, for one stored again for a new season, its
+// predecessor), when it is in this hall, still there and empty: { spot, x, y, w, h, rot } with
+// the vehicle's footprint centred on it, or null when it does not stand there validly. A spot
+// a pause keeps for its vehicle is not offered.
+export function previousPlace(m, v, L, W, walls = null) {
+    if (!v || !v.prev_spot_id || Number(v.prev_hall_id) !== Number(m.id)) return null;
+    const s = m.spots.find((x) => x.id === v.prev_spot_id);
+    if (!s || s.vehId || s.held) return null;
+    const c = centre(s), g = { x: r2(c.x - L / 2), y: r2(c.y - W / 2), w: L, h: W, rot: s.rot || 0 };
+    return checkPlacement(m, { ...g, noBuf: s.noBuf }, s.id, walls).ok ? { spot: s, ...g } : null;
+}
+
+// Several vehicles moved together by dx/dy, each checked where it ends up, against the walls,
+// the areas and all others (the ones moved along included). Like checkPlacement; the text
+// names the vehicle that does not fit.
+export function checkGroup(m, items, dx, dy, walls = null) {
+    const to = new Map(items.map((s) => [s.id, { ...s, x: r2(s.x + dx), y: r2(s.y + dy) }]));
+    const after = { ...m, spots: m.spots.map((s) => to.get(s.id) || s) };
+    for (const s of to.values()) { const c = checkPlacement(after, s, s.id, walls); if (!c.ok) return { ...c, text: s.label + ' ' + c.text }; }
+    return { ok: true, after, moved: [...to.values()] };
+}
+// The upright box around several footprints.
+export function boxAround(items) {
+    const q = items.flatMap((s) => quad(s)), xs = q.map((p) => p[0]), ys = q.map((p) => p[1]), x = Math.min(...xs), y = Math.min(...ys);
+    return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y, rot: 0 };
+}
+// The vehicles a selection frame touches; the frame runs between two corners. A spot nobody
+// stands on is no vehicle.
+export function spotsInFrame(m, a, b) {
+    const f = quad({ x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y), rot: 0 });
+    return m.spots.filter((s) => s.vehId && quadsOverlap(quad(s), f));
+}
+
 // ---------- places ----------
 // A Stellplatz zone with a name is a place. The vehicle whose centre lies in it
 // occupies it; a vehicle outside every place is placed but "ohne Platz".
@@ -838,12 +896,194 @@ export function suggest(m, L, W, { limit = 4, needsPower = false, selfId = null,
     return out.slice(0, limit);
 }
 
-// Occupied share of the usable floor, as the old planner counts it.
+// ---------- packing several vehicles ----------
+// Finds places for `items` ({ key, w, h, noBuf }) in a hall where only the vehicles of
+// `m.spots` stand: free numbered places first, then the packer of geometry.js on the open
+// floor. Nobody is put where they cannot drive out, and nobody who can leave is shut in;
+// a numbered place is taken under the same rule. Returns the items that found one, as
+// { it, g } with g the footprint. `pad`: the distance the packer keeps to everything.
+export function packVehicles(PG, m, walls, items, pad) {
+    const cx = exitContext(PG, m, walls), sim = { ...m, spots: m.spots.slice() }, plan = [];
+    const without = (s) => sim.spots.filter((o) => o !== s);
+    const free = cx.on ? sim.spots.filter((s) => canExit(cx, s, without(s))) : [];
+    const wayOut = (g) => !cx.on || (canExit(cx, g, sim.spots) && free.every((s) => canExit(cx, s, without(s).concat([g]))));
+    const take = (it, g) => { const s = { id: 'new' + it.key, label: it.label || '', ...g, noBuf: !!it.noBuf }; plan.push({ it, g }); sim.spots.push(s); if (cx.on) free.push(s); };
+    const ok = (it, g) => checkPlacement(sim, { ...g, noBuf: !!it.noBuf }, null, walls).ok;
+    let rest = items.slice();
+    for (const p of places(m).list) {
+        if (p.spots.length) continue;
+        const at = (it) => { const f = fitInZone(p.zone, it.w, it.h); return { fits: f.fits, g: { x: f.x, y: f.y, w: r2(f.w), h: r2(f.h), rot: f.rot } }; };
+        const i = rest.findIndex((it) => { const a = at(it); return a.fits && ok(it, a.g) && wayOut(a.g); });
+        if (i >= 0) { const it = rest.splice(i, 1)[0]; take(it, at(it).g); }
+    }
+    if (rest.length) {
+        const grown = (s) => ({ x: s.x - pad, y: s.y - pad, w: s.w + 2 * pad, h: s.h + 2 * pad, rot: s.rot || 0 });
+        const hard = routeBlocks(m, walls).concat(m.zones.filter((z) => zoneDef(z.kind).blocking && !zoneDef(z.kind).solid).map(footRect), sim.spots.map(grown));
+        // A vehicle that cannot leave as it stands (behind a wall, parked in by hand) must not
+        // veto every new place: it only stays in the way. The others must keep their way out.
+        const stuck = cx.on ? sim.spots.filter((s) => !free.includes(s)) : [];
+        const res = PG.packRects(rest.map((it) => ({ id: it.key, w: it.w, h: it.h })), hard, cx.bounds, m.floor,
+            { margin: pad, gap: pad, gates: cx.targets, routeObstacles: cx.blocks.concat(stuck.map(footRect)), allowBlocking: !cx.on, driveways: m.zones.filter((z) => z.kind === 'lane').map(footRect), preplaced: (cx.on ? free : sim.spots).map(footRect) });
+        const by = new Map(res.placements.map((p) => [p.id, p]));
+        for (const it of rest) {
+            const p = by.get(it.key);
+            if (!p || !p.ok) continue;
+            const g = { x: r2(p.x), y: r2(p.y), w: r2(it.w), h: r2(it.h), rot: Math.round(p.rot || 0) };
+            if (ok(it, g)) take(it, g);
+        }
+    }
+    return { plan, exits: cx.on, wayOut, ok, take };
+}
+
+// A new arrangement of the vehicles already in the hall. What stays where it is: a vehicle
+// that stands properly on its numbered place or, needing power, in a power area, one that is away or whose spot a pause holds,
+// a spot without a vehicle, and one whose vehicle could not be placed again (closed).
+// Returns
+//   moved [{ s, g }], removed [s] (no place found), kept (vehicles that stay), exits, undoable:
+//   whether the old positions could be put back (not when two of them overlap).
+export function rearrange(PG, m, walls) {
+    const onPlace = (s) => (placeOf(m, s) || (s.needsPower && inPower(m, s))) && checkPlacement(m, s, s.id, walls).ok;
+    const loose = m.spots.filter((s) => s.vehId && !s.held && !s.away && !s.closed && !onPlace(s));
+    const base = { ...m, spots: m.spots.filter((s) => !loose.includes(s)) };
+    const items = loose.map((s) => ({ key: s.id, w: s.w, h: s.h, noBuf: s.noBuf, label: s.label, s }));
+    let best = null;
+    // Without a set distance: roomy first, tighter only when that leaves someone out.
+    for (const pad of m.settings.buffer ? [m.settings.bufferM] : [0.3, 0.15, 0.05]) {
+        const res = packVehicles(PG, base, walls, items, pad);
+        // Someone the packer found nothing for stays where they stand, if that still works.
+        const got = new Set(res.plan.map((p) => p.it));
+        for (const it of items) {
+            if (got.has(it)) continue;
+            const g = { x: it.s.x, y: it.s.y, w: it.s.w, h: it.s.h, rot: it.s.rot || 0 };
+            if (res.ok(it, g) && res.wayOut(g)) { res.take(it, g); got.add(it); }
+        }
+        if (!best || res.plan.length > best.plan.length) best = res;
+        if (best.plan.length === items.length) break;
+    }
+    const by = new Map(best.plan.map((p) => [p.it.s, p.g])), moved = [], removed = [];
+    let kept = m.spots.filter((s) => s.vehId).length - loose.length;
+    for (const s of loose) {
+        const g = by.get(s);
+        if (!g) removed.push(s);
+        else if (Math.abs(g.x - s.x) < 0.01 && Math.abs(g.y - s.y) < 0.01 && Math.abs(g.rot - (s.rot || 0)) < 0.5) kept++;
+        else moved.push({ s, g });
+    }
+    const changed = moved.map((x) => x.s).concat(removed);
+    const undoable = changed.every((s) => m.spots.every((o) => o === s || !PG.serverOverlap(s, o)));
+    return { moved, removed, kept, exits: best.exits, undoable };
+}
+
+// The part of a polygon on one side of a line (f >= 0). Its area stays right for a
+// bent outline too: pieces that fall apart are joined by a side of no area.
+function halfPlane(poly, f, work = null) {
+    if (work) work.n += poly.length;
+    const out = [];
+    for (let j = 0; j < poly.length; j++) {
+        const p = poly[j], q = poly[(j + 1) % poly.length], fp = f(p), fq = f(q);
+        if (fp >= 0) out.push(p);
+        if ((fp > 0 && fq < 0) || (fp < 0 && fq > 0)) { const t = fp / (fp - fq); out.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]); }
+    }
+    return out;
+}
+// Per side of a convex outline with the corners in the order of quad(): >= 0 inside.
+const inward = (poly) => poly.map((a, i) => { const b = poly[(i + 1) % poly.length]; return (p) => (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]); });
+// The floor area the blocks cover: only what lies on the floor, and an area under two
+// blocks once.
+// null past BLOCK_LIMIT blocks or WORK_LIMIT pieces and corners looked at: every pair
+// is compared, blocks lying on each other fall into many pieces, and each piece is cut out of
+// the whole outline. No stored layout may stall the plan; a rougher sum would be a wrong figure.
+const BLOCK_LIMIT = 200, WORK_LIMIT = 2000000;
+function boxed(q) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const [x, y] of q) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+    return { q, x0, y0, x1, y1 };
+}
+const apart = (a, b) => a.x0 >= b.x1 || a.x1 <= b.x0 || a.y0 >= b.y1 || a.y1 <= b.y0;
+export function coveredArea(floor, blocks) {
+    if (blocks.length > BLOCK_LIMIT) return null;
+    const quads = blocks.map((b) => boxed(quad(b)));
+    const work = { n: 0 };
+    let sum = 0;
+    for (const [i, z] of quads.entries()) {
+        let parts = [z];
+        for (let n = 0; n < i && parts.length; n++) {
+            const o = quads[n];
+            if (apart(o, z)) continue;
+            const next = [];
+            for (const piece of parts) {
+                work.n++;
+                if (apart(o, piece)) { next.push(piece); continue; }
+                let part = piece.q;
+                // What lies outside `o`, side by side: past its first side, then past the second of the rest …
+                for (const f of inward(o.q)) {
+                    const past = halfPlane(part, (p) => -f(p), work);
+                    if (past.length >= 3 && polyArea(past) > 1e-9) next.push(boxed(past));
+                    part = halfPlane(part, f, work);
+                    if (part.length < 3) break;
+                }
+                if (work.n > WORK_LIMIT) return null;
+            }
+            parts = next;
+        }
+        for (const { q: part } of parts) {
+            sum += polyArea(inward(part).reduce((f, side) => halfPlane(f, side, work), floor));
+            if (work.n > WORK_LIMIT) return null;
+        }
+    }
+    return sum;
+}
+
+// Below this a hall counts as one without usable floor (blocked), and past this (or below 0) no
+// share is given.
+const MIN_NET = 0.3, MAX_PCT = 1e6;
+// Occupied share of the usable floor: the floor without the areas nothing may stand in.
+// The overview shows it as well. net and pct are null where no figure can be given.
 export function occupancy(m) {
     const floorArea = polyArea(m.floor);
-    const blocked = m.zones.filter((z) => zoneDef(z.kind).blocking).reduce((a, z) => a + z.w * z.h, 0);
-    const used = m.spots.reduce((a, s) => a + s.w * s.h, 0), net = Math.max(0, floorArea - blocked);
-    return { floorArea, net, used, pct: net > 0 ? Math.round(used / net * 100) : null };
+    const covered = coveredArea(m.floor, m.zones.filter((z) => zoneDef(z.kind).blocking));
+    const used = m.spots.reduce((a, s) => a + s.w * s.h, 0), free = Math.max(0, floorArea - covered);
+    const net = covered === null || !Number.isFinite(free) ? null : free;
+    const pct = net >= MIN_NET ? Math.round(used / net * 100) : NaN;
+    return { floorArea, net, used, blocked: net !== null && net < MIN_NET, pct: pct >= 0 && pct <= MAX_PCT ? pct : null };
+}
+
+// ---------- keyboard focus over a redraw ----------
+// Redrawing a box takes away the control that has the focus. Who works with the keyboard gets
+// it back: on the control that stands for the old one (the same vehicle, else the same name),
+// or, where that one is gone, on the nearest of its kind (data-focus). One that is disabled
+// just now gets it when it is drawn enabled again. A control used with the pointer does
+// not: there the shortcuts of the page are to work again after a change, as they always did.
+// Except a text field nothing was typed into yet: whoever just clicked into it wants to type.
+let byPointer = false, viaKeys = false, edited = false, owed = null;
+if (typeof document !== 'undefined') {
+    document.addEventListener('pointerdown', () => { byPointer = true; viaKeys = false; owed = null; }, true);
+    document.addEventListener('keydown', () => { byPointer = false; }, true);
+    document.addEventListener('focusin', () => { viaKeys = !byPointer; edited = false; }, true);
+    document.addEventListener('input', () => { edited = true; }, true);
+}
+const isText = (n) => n.matches('input[type="number"], input[type="text"]');
+const controls = (box) => [...box.querySelectorAll('button, input, select, a[href]')];
+const controlKey = (n) => (n.dataset.spot ? 'spot ' + n.dataset.spot : n.dataset.veh ? 'veh ' + n.dataset.veh : n.dataset.key ? 'key ' + n.dataset.key
+    : n.type + ' ' + (n.getAttribute('aria-label') || (n.closest('label') || n).textContent));
+function focusIn(box) {
+    const had = document.activeElement, all = controls(box);
+    if (!all.includes(had) || !(viaKeys || (isText(had) && !edited))) return null;
+    return { box, key: controlKey(had), kind: had.dataset.focus, nth: all.filter((n) => n.dataset.focus === had.dataset.focus).indexOf(had), tabbed: viaKeys && !edited };
+}
+// Before the focused control of the box is disabled: the next redraw gives the focus back.
+export function lendFocus(box) { owed = focusIn(box) || owed; }
+export function keepFocus(box, draw) {
+    const idle = !document.activeElement || document.activeElement === document.body;
+    const old = focusIn(box) || (idle && owed && owed.box === box ? owed : null);
+    draw();
+    if (!old || box.contains(document.activeElement)) return;
+    const now = controls(box), kin = old.kind ? now.filter((n) => n.dataset.focus === old.kind) : [];
+    const next = now.find((n) => controlKey(n) === old.key) || kin[Math.min(old.nth, kin.length - 1)];
+    owed = next && next.disabled ? old : null;
+    if (!next || next.disabled) return;
+    next.focus({ preventScroll: true });
+    // A number or name just reached with Tab is selected, as the browser does it.
+    if (old.tabbed && isText(next)) next.select();
 }
 
 // ---------- camera ----------
@@ -893,8 +1133,8 @@ export class Camera {
 
 // Pointer handling for a plan surface. One finger or the mouse on free floor
 // pans; two fingers pinch and pan; the wheel zooms at the cursor. `hooks`:
-//   tap(ev, world)            a press that did not move
-//   dragStart(ev, world)      return { move(ev, world), end(ev, world), cancel() } to take the drag,
+//   tap(ev, world, on)        a press that did not move; on: the element pressed (aim)
+//   dragStart(ev, world, on)  return { move(ev, world), end(ev, world), cancel() } to take the drag,
 //                             or nothing to pan the view
 //   hover(ev, world)          pointer move without a button (mouse only)
 export function bindPointer(svg, cam, hooks = {}) {
@@ -902,6 +1142,17 @@ export function bindPointer(svg, cam, hooks = {}) {
     let drag = null, pinch = null, start = null, moved = false, panning = false;
     const local = (e) => { const r = svg.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
     const world = (e) => { const p = local(e); return cam.toWorld(p.x, p.y); };
+    // What was pressed, as it is drawn now. The plan may have been drawn anew since: a field that
+    // loses the focus by this press reports its change then, or the plan was loaded again. It is
+    // the one with the same names (data-…), wherever it is by now: what lies at the point of the
+    // press may be something else. What had no name, or is gone, is the plan itself.
+    const named = (n) => JSON.stringify({ ...n.dataset });
+    const aim = (e) => {
+        let n = e.target;
+        if (svg.contains(n)) return n;
+        while (n && !Object.keys(n.dataset || {}).length) n = n.parentNode;
+        return (n && [...svg.querySelectorAll(n.tagName)].find((o) => named(o) === named(n))) || svg;
+    };
     const pinchNow = () => { const [a, b] = [...pts.values()]; return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }; };
     const down = (e) => {
         if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
@@ -931,7 +1182,7 @@ export function bindPointer(svg, cam, hooks = {}) {
         if (!moved) {
             if (Math.hypot(p.x - start.x, p.y - start.y) < (e.pointerType === 'mouse' ? 4 : 8)) return;
             moved = true;
-            drag = hooks.dragStart ? hooks.dragStart(start.e, start.w) || null : null;
+            drag = hooks.dragStart ? hooks.dragStart(start.e, start.w, aim(start.e)) || null : null;
             if (!drag) { panning = true; svg.classList.add('is-panning'); }
         }
         if (drag) drag.move(e, world(e));
@@ -956,7 +1207,7 @@ export function bindPointer(svg, cam, hooks = {}) {
         if (drag) { if (cancelled && drag.cancel) drag.cancel(); else drag.end(e, world(e)); }
         // The press, not the release: with the pointer captured the release always
         // targets the <svg>, and the press is what the user aimed at.
-        else if (!moved && !cancelled && hooks.tap) hooks.tap(start.e, start.w);
+        else if (!moved && !cancelled && hooks.tap) hooks.tap(start.e, start.w, aim(start.e));
         svg.classList.remove('is-panning');
         drag = null; start = null; panning = false;
     };
@@ -973,7 +1224,16 @@ export function bindPointer(svg, cam, hooks = {}) {
     svg.addEventListener('pointercancel', up);
     svg.addEventListener('wheel', wheel, { passive: false });
     svg.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefault(); });
-    return { cancelDrag() { if (drag && drag.cancel) drag.cancel(); drag = null; start = null; } };
+    return {
+        // Ends whatever a press has begun; the pointer does nothing more until the next one.
+        // Whether that was a drag.
+        cancelDrag() {
+            const held = !!drag;
+            if (drag && drag.cancel) drag.cancel();
+            drag = null; start = null; panning = false; svg.classList.remove('is-panning');
+            return held;
+        },
+    };
 }
 
 // ---------- renderer ----------
@@ -985,9 +1245,65 @@ export const svgEl = (tag, attrs = {}, ...kids) => {
 };
 const ptsAttr = (q) => q.map(([x, y]) => r2(x) + ',' + r2(y)).join(' ');
 
+// What a stretch of wall (wallBodies) looks like, for the plan on screen and for the
+// export: the pieces of wall between its openings, and its joints.
+export function wallPieces(w) {
+    const P = (u, s) => [w.ax + (w.bx - w.ax) * u + w.nx * w.h * s, w.ay + (w.by - w.ay) * u + w.ny * w.h * s];
+    const out = [], clamp = (u) => Math.max(0, Math.min(1, u));
+    const piece = (u0, u1) => { if (u1 - u0 >= 1e-4) out.push([P(u0, 1), P(u1, 1), P(u1, -1), P(u0, -1)]); };
+    let t = 0;
+    for (const sp of w.spans) { piece(t, clamp(sp.lo)); t = Math.max(t, clamp(sp.hi)); }
+    piece(t, 1);
+    return out.concat(w.caps);
+}
+// An opening as lines [p, q, role] (role: jamb, leaf, slat or none), the way a door
+// swings, and its axis. An opening across a split point is drawn on the stretch each of
+// its points lies on: `same` are the stretches of its wall.
+export function openingShape(w, sp, same) {
+    const P = (u, s) => {
+        const t = w.t0 + u * (w.t1 - w.t0), o = same.find((b) => t >= b.t0 - 1e-9 && t <= b.t1 + 1e-9) || w, v = (t - o.t0) / ((o.t1 - o.t0) || 1);
+        return [o.ax + (o.bx - o.ax) * v + o.nx * o.h * s, o.ay + (o.by - o.ay) * v + o.ny * o.h * s];
+    };
+    const o = sp.op, A = P(sp.lo, 0), B = P(sp.hi, 0), wd = Math.hypot(B[0] - A[0], B[1] - A[1]);
+    const lines = [[P(sp.lo, 1), P(sp.lo, -1), 'jamb'], [P(sp.hi, 1), P(sp.hi, -1), 'jamb']];
+    let swing = null;
+    if (o.kind === 'window') lines.push([P(sp.lo, 0.4), P(sp.hi, 0.4), ''], [P(sp.lo, -0.4), P(sp.hi, -0.4), '']);
+    else if (o.kind === 'door') {
+        const side = o.side || 1, hinge = o.hinge ? B : A, jamb = o.hinge ? A : B;
+        const leaf = [hinge[0] + w.nx * side * wd, hinge[1] + w.ny * side * wd];
+        lines.push([hinge, leaf, 'leaf']);
+        const a0 = Math.atan2(leaf[1] - hinge[1], leaf[0] - hinge[0]); let da = Math.atan2(jamb[1] - hinge[1], jamb[0] - hinge[0]) - a0;
+        while (da > Math.PI) da -= 2 * Math.PI; while (da < -Math.PI) da += 2 * Math.PI;
+        swing = [leaf];
+        for (let s = 1; s <= 10; s++) { const a = a0 + da * s / 10; swing.push([hinge[0] + Math.cos(a) * wd, hinge[1] + Math.sin(a) * wd]); }
+    } else {
+        lines.push([P(sp.lo, 1), P(sp.hi, 1), ''], [P(sp.lo, -1), P(sp.hi, -1), '']);
+        const n = Math.max(2, Math.round(wd / 0.35));
+        for (let s = 1; s < n; s++) { const u = sp.lo + (sp.hi - sp.lo) * s / n; lines.push([P(u, 1), P(u, -1), 'slat']); }
+    }
+    return { axis: [A, B], lines, swing };
+}
+
+// A drawing kept as an underlay: { pl: [[[x, y], …], …], minX, minY, dw, dh } in its own
+// units, y upwards. Worked out once per drawing; moving or scaling it does not touch it.
+const dxfPaths = new WeakMap();
+function underlayPath(dxf) {
+    let d = dxfPaths.get(dxf);
+    if (d == null) {
+        const mx = num(dxf.minX, 0), my = num(dxf.minY, 0);
+        d = (Array.isArray(dxf.pl) ? dxf.pl : []).filter((l) => Array.isArray(l) && l.length > 1)
+            .map((l) => 'M' + l.map((p) => r2(num(p && p[0], 0) - mx) + ' ' + r2(num(p && p[1], 0) - my)).join('L')).join('');
+        dxfPaths.set(dxf, d);
+    }
+    return d;
+}
+// The hall's building plan, where there is one to show.
+export const hasUnderlay = (m) => !!(m.underlay && (m.underlay.href || (m.underlay.dxf && Array.isArray(m.underlay.dxf.pl) && m.underlay.dxf.pl.length)));
+
 // Draws a model into an <svg>. The world group is scaled by the camera; labels sit
 // in an unscaled group and keep a constant size. opts:
-//   vehIcon(spot) -> image URL or null      labelMode() -> 'name' | 'place' | 'none'
+//   vehIcon(spot) -> image URL or null      vehPhoto(spot) -> photo URL or null, shown instead
+//   labelMode() -> 'name' | 'place' | 'none'
 //   editor: true  draws wall nodes and dimension labels
 let rendererSeq = 0;
 export function createRenderer(svg, cam, opts = {}) {
@@ -1002,7 +1318,7 @@ export function createRenderer(svg, cam, opts = {}) {
     world.append(gUnder, gFloor, gZones, gWalls, gVeh, gOver);
     const labels = svgEl('g', { class: 'pl-labels' });
     svg.replaceChildren(defs, world, labels);
-    let model = null, labelItems = [], state = { sel: null, hi: null, dim: null, overlay: 'belegung', dueIds: null };
+    let model = null, labelItems = [], state = { sel: null, group: null, hi: null, dim: null, overlay: 'belegung', dueIds: null };
     const sync = () => {
         world.setAttribute('transform', 'matrix(' + cam.k + ' 0 0 ' + cam.k + ' ' + cam.tx + ' ' + cam.ty + ')');
         svg.style.setProperty('--pl-k', cam.k);
@@ -1014,13 +1330,22 @@ export function createRenderer(svg, cam, opts = {}) {
         gFloor.replaceChildren();
         const b = layoutBounds({ ...model, spots: [] }), mg = 60;
         gFloor.append(svgEl('rect', { x: Math.floor(b.x0 - mg), y: Math.floor(b.y0 - mg), width: Math.ceil(b.w + 2 * mg), height: Math.ceil(b.h + 2 * mg), fill: 'url(#' + uid + 'g)', class: 'pl-grid' }));
-        gFloor.append(svgEl('polygon', { points: ptsAttr(model.floor), class: 'pl-floor' }));
+        gFloor.append(svgEl('polygon', { points: ptsAttr(model.floor), class: 'pl-floor' + (gUnder.firstChild ? ' is-clear' : '') }));
     }
+    // The picture or drawing itself is built once and then only placed: it can be some
+    // 200 KB, and it is placed again with every step of a drag.
+    let underNode = null, underSrc = null;
     function drawUnderlay() {
-        gUnder.replaceChildren();
-        const u = model.underlay;
-        if (!u || u.hidden || !opts.editor) return;
-        if (u.href) gUnder.append(svgEl('image', { href: u.href, x: num(u.x, 0), y: num(u.y, 0), width: num(u.w, model.Wm), height: num(u.h, model.Hm), opacity: num(u.opacity, 0.55), preserveAspectRatio: 'none' }));
+        const u = model.underlay, src = u && !u.hidden && opts.editor && hasUnderlay(model) ? u.href || u.dxf : null;
+        if (!src) { gUnder.replaceChildren(); underNode = underSrc = null; return; }
+        if (src !== underSrc) {
+            underNode = u.href ? svgEl('image', { href: u.href, preserveAspectRatio: 'none' }) : svgEl('path', { d: underlayPath(u.dxf), class: 'pl-dxf' });
+            underSrc = src;
+            gUnder.replaceChildren(underNode);
+        }
+        const { x, y, w, h } = u;
+        const at = u.href ? { x, y, width: w, height: h } : { transform: 'translate(' + x + ' ' + (y + h) + ') scale(' + w / (num(u.dxf.dw, 1) || 1) + ' ' + -h / (num(u.dxf.dh, 1) || 1) + ')' };
+        Object.entries({ ...at, opacity: u.opacity }).forEach(([k, v]) => underNode.setAttribute(k, v));
     }
     function zoneNode(z) {
         const c = centre(z), def = zoneDef(z.kind);
@@ -1035,53 +1360,41 @@ export function createRenderer(svg, cam, opts = {}) {
         const bodies = wallBodies(model), byEdge = new Map();
         for (const b of bodies) { if (!byEdge.has(b.i)) byEdge.set(b.i, []); byEdge.get(b.i).push(b); }
         for (const w of bodies) {
-            const P = (u, s) => [w.ax + (w.bx - w.ax) * u + w.nx * w.h * s, w.ay + (w.by - w.ay) * u + w.ny * w.h * s];
-            const poly = (pts) => gWalls.append(svgEl('polygon', { points: ptsAttr(pts), class: 'pl-wall pl-w-' + w.edge.kind, 'data-edge': w.i }));
-            const piece = (u0, u1) => { if (u1 - u0 >= 1e-4) poly([P(u0, 1), P(u1, 1), P(u1, -1), P(u0, -1)]); };
-            const clamp = (u) => Math.max(0, Math.min(1, u));
-            let t = 0;
-            for (const sp of w.spans) { piece(t, clamp(sp.lo)); t = Math.max(t, clamp(sp.hi)); }
-            piece(t, 1);
-            w.caps.forEach(poly);
-            // An opening across a split point is drawn on the stretch each of its points lies on.
-            const same = byEdge.get(w.i);
-            const PO = (u, s) => {
-                const t = w.t0 + u * (w.t1 - w.t0), o = same.find((b) => t >= b.t0 - 1e-9 && t <= b.t1 + 1e-9) || w, v = (t - o.t0) / ((o.t1 - o.t0) || 1);
-                return [o.ax + (o.bx - o.ax) * v + o.nx * o.h * s, o.ay + (o.by - o.ay) * v + o.ny * o.h * s];
-            };
-            w.spans.forEach((sp) => { if (sp.own) gWalls.append(openingNode(w, sp, PO)); });
+            wallPieces(w).forEach((pts) => gWalls.append(svgEl('polygon', { points: ptsAttr(pts), class: 'pl-wall pl-w-' + w.edge.kind, 'data-edge': w.i })));
+            w.spans.forEach((sp) => { if (sp.own) gWalls.append(openingNode(w, sp, openingShape(w, sp, byEdge.get(w.i)))); });
         }
         if (opts.editor) model.walls.nodes.forEach((n, i) => gWalls.append(svgEl('circle', { cx: n.x, cy: n.y, r: 0.14, class: 'pl-node', 'data-node': i })));
     }
-    function openingNode(w, sp, P) {
-        const o = sp.op, g = svgEl('g', { class: 'pl-open pl-o-' + o.kind, 'data-edge': w.i, 'data-op': sp.oi });
-        const A = P(sp.lo, 0), B = P(sp.hi, 0), wd = Math.hypot(B[0] - A[0], B[1] - A[1]);
-        const line = (p, q, cls) => g.append(svgEl('line', { x1: p[0], y1: p[1], x2: q[0], y2: q[1], class: cls || '' }));
+    function openingNode(w, sp, shape) {
+        const g = svgEl('g', { class: 'pl-open pl-o-' + sp.op.kind, 'data-edge': w.i, 'data-op': sp.oi }), [A, B] = shape.axis;
         // invisible wide line so a thin opening is easy to hit
         g.append(svgEl('line', { x1: A[0], y1: A[1], x2: B[0], y2: B[1], class: 'pl-open-hit', 'stroke-width': Math.max(w.h * 2, 0.5) }));
-        line(P(sp.lo, 1), P(sp.lo, -1), 'pl-open-jamb'); line(P(sp.hi, 1), P(sp.hi, -1), 'pl-open-jamb');
-        if (o.kind === 'window') { line(P(sp.lo, 0.4), P(sp.hi, 0.4)); line(P(sp.lo, -0.4), P(sp.hi, -0.4)); }
-        else if (o.kind === 'door') {
-            const side = o.side || 1, hinge = o.hinge ? B : A, jamb = o.hinge ? A : B;
-            const leaf = [hinge[0] + w.nx * side * wd, hinge[1] + w.ny * side * wd];
-            line(hinge, leaf, 'pl-open-leaf');
-            const a0 = Math.atan2(leaf[1] - hinge[1], leaf[0] - hinge[0]); let da = Math.atan2(jamb[1] - hinge[1], jamb[0] - hinge[0]) - a0;
-            while (da > Math.PI) da -= 2 * Math.PI; while (da < -Math.PI) da += 2 * Math.PI;
-            let d = 'M' + leaf[0] + ' ' + leaf[1];
-            for (let s = 1; s <= 10; s++) { const a = a0 + da * s / 10; d += 'L' + (hinge[0] + Math.cos(a) * wd) + ' ' + (hinge[1] + Math.sin(a) * wd); }
-            g.append(svgEl('path', { d, class: 'pl-open-swing' }));
-        } else {
-            line(P(sp.lo, 1), P(sp.hi, 1)); line(P(sp.lo, -1), P(sp.hi, -1));
-            const n = Math.max(2, Math.round(wd / 0.35));
-            for (let s = 1; s < n; s++) { const u = sp.lo + (sp.hi - sp.lo) * s / n; line(P(u, 1), P(u, -1), 'pl-open-slat'); }
-        }
+        shape.lines.forEach(([p, q, role]) => g.append(svgEl('line', { x1: p[0], y1: p[1], x2: q[0], y2: q[1], class: role ? 'pl-open-' + role : '' })));
+        if (shape.swing) g.append(svgEl('path', { d: 'M' + shape.swing.map((p) => p[0] + ' ' + p[1]).join('L'), class: 'pl-open-swing' }));
         return g;
+    }
+    const isSel = (s) => s.id === state.sel || !!(state.group && state.group.has(s.id));
+    // Photos are not cached by the browser (no-store), and vehicles are drawn anew with every
+    // selection: each photo keeps its one element.
+    const photos = new Map();
+    function photoNode(s, src, failed) {
+        let img = photos.get(src);
+        if (!img) {
+            img = svgEl('image', { href: src, preserveAspectRatio: 'xMidYMid slice', class: 'pl-veh-photo' });
+            photos.set(src, img);
+            img.addEventListener('error', () => { img.dataset.failed = '1'; if (model) drawVehicles(); });
+        }
+        if (img.dataset.failed) return failed();
+        // Never upside down, whichever way the vehicle faces.
+        const turn = (((s.rot || 0) % 360) + 360) % 360, e = 0.07;
+        Object.entries({ x: -s.w / 2 + e, y: -s.h / 2 + e, width: Math.max(0.1, s.w - 2 * e), height: Math.max(0.1, s.h - 2 * e), transform: turn > 90 && turn <= 270 ? 'rotate(180)' : '' }).forEach(([k, v]) => img.setAttribute(k, v));
+        return img;
     }
     function vehNode(s) {
         const c = centre(s);
         const cls = ['pl-veh', 'st-' + s.status];
         if (s.away) cls.push('is-away');
-        if (s.id === state.sel) cls.push('is-sel');
+        if (isSel(s)) cls.push('is-sel');
         if (state.hi && state.hi.has(s.id)) cls.push('is-hit');
         if (state.hi && !state.hi.has(s.id)) cls.push('is-dim');
         if (!heightOK(model, s) || !weightOK(model, s) || (opts.warn && opts.warn(s))) cls.push('is-warn');
@@ -1089,13 +1402,16 @@ export function createRenderer(svg, cam, opts = {}) {
         if (state.overlay === 'abholung') cls.push(state.dueIds && state.dueIds.has(s.vehId) ? 'ov-due' : 'ov-off');
         const g = svgEl('g', { class: cls.join(' '), 'data-spot': s.id, transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (s.rot || 0) + ')' });
         g.append(svgEl('rect', { x: -s.w / 2, y: -s.h / 2, width: s.w, height: s.h, rx: Math.min(0.25, s.h / 4), class: 'pl-veh-body' }));
-        const icon = opts.vehIcon ? opts.vehIcon(s) : null;
-        if (icon) {
+        const symbol = () => {
+            const icon = opts.vehIcon ? opts.vehIcon(s) : null;
+            if (!icon) return null;
             // The symbols are drawn upright (front at the top); a footprint lies along x.
             const img = svgEl('image', { href: icon, x: -s.h / 2 + 0.06, y: -s.w / 2 + 0.06, width: Math.max(0.1, s.h - 0.12), height: Math.max(0.1, s.w - 0.12), transform: 'rotate(-90)', preserveAspectRatio: 'xMidYMid meet', class: 'pl-veh-icon' });
             img.addEventListener('error', () => img.remove());
-            g.append(img);
-        }
+            return img;
+        };
+        const photo = opts.vehPhoto ? opts.vehPhoto(s) : null, picture = photo ? photoNode(s, photo, symbol) : symbol();
+        if (picture) g.append(picture);
         if (s.needsPower) g.append(svgEl('circle', { cx: s.w / 2 - 0.3, cy: -s.h / 2 + 0.3, r: 0.17, class: 'pl-veh-power' }));
         return g;
     }
@@ -1120,7 +1436,7 @@ export function createRenderer(svg, cam, opts = {}) {
         const mode = opts.labelMode ? opts.labelMode() : 'name';
         if (mode !== 'none') for (const s of model.spots) {
             const c = centre(s);
-            add(c.x, c.y, s.label, 'pl-lab-veh' + (s.id === state.sel ? ' is-sel' : '') + (state.hi && !state.hi.has(s.id) ? ' is-dim' : ''), { w: Math.max(s.w, s.h) * (Math.abs(((s.rot || 0) % 180) - 90) < 45 ? s.h / Math.max(s.w, s.h) : s.w / Math.max(s.w, s.h)), min: 46, veh: true }).dataset.spot = s.id;
+            add(c.x, c.y, s.label, 'pl-lab-veh' + (isSel(s) ? ' is-sel' : '') + (state.hi && !state.hi.has(s.id) ? ' is-dim' : ''), { w: Math.max(s.w, s.h) * (Math.abs(((s.rot || 0) % 180) - 90) < 45 ? s.h / Math.max(s.w, s.h) : s.w / Math.max(s.w, s.h)), min: 46, veh: true }).dataset.spot = s.id;
         }
         // One length per drawn wall, at its middle, on the stretch that holds it.
         if (opts.editor) for (const w of wallBodies(model)) {

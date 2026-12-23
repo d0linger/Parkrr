@@ -5,10 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"testing"
+	"time"
+
+	"github.com/preining/parkrr/internal/auth"
+	"github.com/preining/parkrr/internal/models"
 )
 
 // mkHallWithSpots legt Garage + Halle + n Plätze an und räumt alles wieder ab.
@@ -42,15 +47,60 @@ func mkHallWithSpots(t *testing.T, h *Handler, n int) (hallID int64, spotIDs []i
 	return hallID, spotIDs
 }
 
-func batchPut(t *testing.T, h *Handler, hallID int64, body any) *httptest.ResponseRecorder {
+// as: who sends it, from their own page (user_id, for a named one); nobody signed in without.
+func batchPut(t *testing.T, h *Handler, hallID int64, body any, as ...*models.User) *httptest.ResponseRecorder {
 	t.Helper()
+	if m, ok := body.(map[string]any); ok && len(as) > 0 && m["op"] != nil && m["user_id"] == nil {
+		m = maps.Clone(m)
+		m["user_id"] = as[0].ID
+		body = m
+	}
 	b, _ := json.Marshal(body)
 	req := httptest.NewRequest(http.MethodPut, "/api/halls/"+strconv.FormatInt(hallID, 10)+"/spots/geometry", bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
 	req.SetPathValue("id", strconv.FormatInt(hallID, 10))
 	rec := httptest.NewRecorder()
-	h.BatchUpdateSpotGeometry(rec, req)
+	h.BatchUpdateSpotGeometry(rec, signedIn(req, as))
 	return rec
+}
+
+func signedIn(r *http.Request, as []*models.User) *http.Request {
+	if len(as) == 0 {
+		return r
+	}
+	return r.WithContext(auth.ContextWithUser(r.Context(), as[0]))
+}
+
+// mkHallUser is a user of the role Hallendienst, for the length of the test. What the server
+// keeps per user must not stand in the way of removing them.
+func mkHallUser(t *testing.T, h *Handler, name string) *models.User {
+	t.Helper()
+	u := &models.User{Username: fmt.Sprintf("%s-%d-Integration", name, time.Now().UnixNano()), Role: models.RoleHall}
+	if err := h.Pool.QueryRow(t.Context(), `INSERT INTO users (username, password_hash, role) VALUES ($1,'x',$2) RETURNING id`, u.Username, u.Role).Scan(&u.ID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := h.Pool.Exec(context.Background(), `DELETE FROM users WHERE id=$1`, u.ID); err != nil {
+			t.Errorf("removing the user: %v", err)
+		}
+	})
+	return u
+}
+
+// settleBatch asks what became of a named batch of that user.
+func settleBatch(h *Handler, hallID int64, op string, as ...*models.User) *httptest.ResponseRecorder {
+	body := "{}"
+	if len(as) > 0 {
+		body = fmt.Sprintf(`{"user_id":%d}`, as[0].ID)
+	}
+	return settleBatchBody(h, hallID, op, body, as...)
+}
+
+func settleBatchBody(h *Handler, hallID int64, op, body string, as ...*models.User) *httptest.ResponseRecorder {
+	return callJSONRaw(h, func(w http.ResponseWriter, r *http.Request) {
+		r.SetPathValue("op", op)
+		h.SettleSpotBatch(w, signedIn(r, as))
+	}, http.MethodPost, "/", idStr(hallID), body)
 }
 
 // Der Batch schreibt alle Geometrien in einer Transaktion (Hundert 74).

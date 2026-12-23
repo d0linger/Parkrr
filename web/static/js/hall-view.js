@@ -6,15 +6,20 @@
 // screen always shows what the server holds.
 
 import {
-    parseHall, layoutBounds, checkPlacement, wallBodies, places, placeOf, fitInZone, suggest, occupancy,
+    parseHall, layoutBounds, checkPlacement, wallBodies, places, placeOf, fitInZone, suggest, meetsSpot, previousPlace, occupancy,
     inPower, hasPowerZones, heightOK, weightOK, centre, pointInBlock, quad, Camera, bindPointer, createRenderer, svgEl, r2, fmtM, STATUS,
-    exitContext, canExit, routeBlocks, magnet, placeId,
+    exitContext, canExit, magnet, placeId, packVehicles, rearrange, checkGroup, boxAround, spotsInFrame, keepFocus, lendFocus, seenSpots,
 } from './plan-core.js';
-// Sets window.PG: packing, way-out check and scored suggestions, shared with the previous planner.
+import { openExport } from './plan-export.js';
+// Sets window.PG: packing, way-out check and scored suggestions.
 import './geometry.js';
 
-// What survives a rebuild of the route (the app re-renders after its own dialogs).
+// What survives a rebuild of the route (the app re-renders after its own dialogs), per
+// user and hall: signing out keeps the page, and the next user starts with nothing of it.
 const memo = new Map();
+// How vehicles are drawn on the plan, kept per browser. The previous planner's key is read on.
+const SHOW = { symbol: 'Symbol', foto: 'Foto', rect: 'Rechteck' };
+const storedShow = () => { try { const v = localStorage.getItem('parkrr-plan-show') || localStorage.getItem('gp.render'); return SHOW[v] ? v : 'symbol'; } catch (e) { return 'symbol'; } };
 // A placement on its way into another hall: set here, consumed by the next mount.
 let incoming = null;
 
@@ -28,18 +33,47 @@ const CONFLICT = {
     changed: 'Der Stellplatz wurde inzwischen geändert',
     layout_changed: 'Der Grundriss wurde inzwischen geändert',
     already_placed: 'Dieses Gefährt steht inzwischen schon im Plan',
+    away: 'Ein Gefährt ist inzwischen kurz weg, sein Platz ist gehalten',
+    back: 'Das Gefährt ist inzwischen wieder da',
+    resized: 'Das Gefährt wurde inzwischen neu vermessen',
+    spots_changed: 'Der Plan war nicht mehr aktuell',
+    cancelled: 'Der Plan war nicht mehr aktuell',
+    other_user: 'In diesem Browser ist inzwischen ein anderes Konto angemeldet',
 };
+const OLDER = 'Auf dem Server läuft inzwischen eine andere Version, bitte die Seite neu laden';
+// A server of an older version refuses what it does not know (400). The plan just loaded tells.
+const refusedText = (err, older) => (older && err && err.status === 400 ? OLDER : (err && err.message) || 'Das hat nicht geklappt');
 const conflictText = (err) => (err && err.status === 409 && err.data && CONFLICT[err.data.code]) || null;
+
+// What an error says about the write: no answer at all (a gateway's 502 to 504 is none either,
+// nor a 404 or 405 without the JSON the server gives its own), or one of the server itself, which can come after everything was stored. Either way only the
+// server knows what became of it.
+const noAnswer = (err) => !err || !err.status || [502, 503, 504].includes(err.status) || ([404, 405].includes(err.status) && !(err.data && err.data.error));
+const unclear = (err) => noAnswer(err) || err.status >= 500;
 
 export function mountHallView(page, ctx) {
     const { app, hallId } = ctx;
     const { el, api, toast } = app;
     const canAct = app.canHall(), canEdit = app.canManage();
-    const mem = memo.get(hallId) || {};
+    const memKey = app.userId + ':' + hallId, mem = memo.get(memKey) || {};
     let m = null, unplaced = [], halls = ctx.halls || [];
     let sel = mem.sel || null, mode = null, q = '', tab = mem.tab || 'plan', overlay = mem.overlay || 'belegung';
     let conflicts = new Map(), placeHi = null, stale = null, alive = true, firstFit = true, wallsC = null, busyAll = false;
     let loadSeq = 0, latest = null;
+    // The batch_epoch of this user in the hall as last heard: a request of an older one is
+    // refused, because one of theirs was cancelled since (settle, also in another window) or old
+    // results were cleared away. A plan asked for before the newest such answer may have an
+    // older one, so that does not lower it; one asked for after it is the truth.
+    // Without one the server is of an older version, which takes no named requests (older).
+    // batchSeq: the highest number of a result there, as heard with this epoch. The two belong
+    // together: after a restore the epoch is a higher one, but the numbers begin lower again.
+    let epoch = 0, answers = 0, older = false, batchSeq = 0;
+    const hear = (e = 0, n = 0) => { if (e >= epoch) { batchSeq = e > epoch ? n : Math.max(batchSeq, n); epoch = e; } };
+    let silent = 'Keine Antwort vom Server'; // why askBatch had no answer the last time
+    const heard = (res) => { if (res && res.batch_epoch != null) { answers++; hear(res.batch_epoch, res.batch_seq); } return res; };
+    // Several vehicles selected together (spot ids). While it is filled, sel is empty.
+    // picking: a plain press adds and takes out, as with Shift.
+    let group = [], picking = false, show = storedShow();
 
     // ---------- skeleton ----------
     page.innerHTML = '';
@@ -64,6 +98,9 @@ export function mountHallView(page, ctx) {
     const offline = el('div', { class: 'hv-offline', role: 'alert' });
     offline.hidden = true;
     const overlaySeg = el('div', { class: 'hv-overlay', role: 'group', 'aria-label': 'Einfärbung' });
+    const showPick = el('select', { class: 'hv-show', 'aria-label': 'Darstellung der Gefährte', title: 'Darstellung der Gefährte' },
+        ...Object.entries(SHOW).map(([k, lab]) => { const o = el('option', { value: k }, lab); o.selected = k === show; return o; }));
+    showPick.addEventListener('change', () => { show = showPick.value; try { localStorage.setItem('parkrr-plan-show', show); } catch (e) { /* storage blocked */ } R.redrawVehicles(); });
     const zoomLabel = el('span', { class: 'hv-zoom-pct', 'aria-live': 'off' }, '100 %');
     const zoomBox = el('div', { class: 'hv-zoom', role: 'group', 'aria-label': 'Zoom' },
         el('button', { type: 'button', class: 'hv-ibtn', 'aria-label': 'Verkleinern', onclick: () => cam.zoomAt(cam.vw / 2, cam.vh / 2, 1 / 1.3) }, '−'),
@@ -72,7 +109,7 @@ export function mountHallView(page, ctx) {
         el('button', { type: 'button', class: 'hv-ibtn hv-fit', 'aria-label': 'Ganze Halle zeigen', title: 'Ganze Halle zeigen', onclick: () => fit() }, '⤢'));
     const legend = el('div', { class: 'hv-legend' });
     const stats = el('div', { class: 'hv-stats', 'aria-label': 'Flächen dieser Halle' });
-    const stage = el('div', { class: 'hv-stage' }, svg, el('div', { class: 'hv-tools' }, overlaySeg, zoomBox), el('div', { class: 'hv-foot' }, legend, stats), banner, offline);
+    const stage = el('div', { class: 'hv-stage' }, svg, el('div', { class: 'hv-tools' }, overlaySeg, showPick, zoomBox), el('div', { class: 'hv-foot' }, legend, stats), banner, offline);
     const detail = el('aside', { class: 'hv-detail', 'aria-label': 'Auswahl' });
     detail.hidden = true;
     root.append(head, paneSwitch, el('div', { class: 'hv-body' }, side, stage, detail));
@@ -81,7 +118,8 @@ export function mountHallView(page, ctx) {
     // ---------- plan surface ----------
     const cam = new Camera();
     const R = createRenderer(svg, cam, {
-        vehIcon: (s) => app.vehIcon(s),
+        vehIcon: (s) => (show === 'rect' ? null : app.vehIcon(s)),
+        vehPhoto: (s) => (show === 'foto' && s.photoId ? '/api/photos/' + s.photoId : null),
         labelMode: () => 'name',
         warn: (s) => conflicts.has(s.id),
     });
@@ -107,23 +145,25 @@ export function mountHallView(page, ctx) {
     ro.observe(svg);
 
     const pointer = bindPointer(svg, cam, {
-        tap(ev, w) {
+        tap(ev, w, on) {
             if (mode) {
-                const sg = ev.target.closest && ev.target.closest('[data-sugg]');
+                const sg = on.closest('[data-sugg]');
                 if (sg) { setCand(mode.sugg[Number(sg.dataset.sugg)]); return; }
-                if (ev.target.closest && ev.target.closest('[data-ghost],[data-rot]')) return;
+                if (on.closest('[data-ghost],[data-rot]')) return;
                 setCand(snapCand({ ...mode.cand, x: w.x - mode.cand.w / 2, y: w.y - mode.cand.h / 2 }));
                 return;
             }
-            if (ev.target.closest && ev.target.closest('[data-rot]')) return;
-            const hit = R.hit(ev.target);
+            if (on.closest('[data-rot]')) return;
+            const hit = R.hit(on), adds = canAct && (picking || ev.shiftKey || ev.ctrlKey || ev.metaKey);
+            if (adds) { if (hit.spot) toggleGroup(hit.spot.id); return; }
             if (hit.spot) select(hit.spot.id);
             else if (hit.zone && hit.zone.kind === 'stell' && hit.zone.name) showPlace(hit.zone.name);
             else { placeHi = null; select(null); }
         },
-        dragStart(ev, w) {
+        dragStart(ev, w, on) {
             if (!canAct) return null;
-            if (ev.target.closest && ev.target.closest('[data-rot]')) {
+            if (ev.shiftKey && !mode) return frame(w);
+            if (on.closest('[data-rot]')) {
                 // The handle turns the vehicle about its centre: 15° steps, free with Alt.
                 if (!mode) { const s = vehOf(sel); if (!s) return null; startMove(s, true); }
                 const c = centre(mode.cand);
@@ -137,11 +177,13 @@ export function mountHallView(page, ctx) {
                     end: done, cancel: done,
                 };
             }
-            const onGhost = mode && ev.target.closest && ev.target.closest('[data-ghost]');
+            const onGhost = mode && on.closest('[data-ghost]');
             if (!mode) {
-                const hit = R.hit(ev.target);
-                if (!hit.spot || hit.spot.id !== sel) return null;
-                startMove(hit.spot, true);
+                const hit = R.hit(on);
+                if (hit.spot && group.includes(hit.spot.id)) startGroupMove();
+                else if (!hit.spot || hit.spot.id !== sel) return null;
+                else startMove(hit.spot, true);
+                if (!mode) return null; // a group while another change is being saved
             } else if (!onGhost) return null;
             const off = { x: w.x - mode.cand.x, y: w.y - mode.cand.y };
             return {
@@ -155,11 +197,16 @@ export function mountHallView(page, ctx) {
     // ---------- data ----------
     const put = (parent, ...kids) => parent.append(...kids.filter((k) => k != null && k !== false));
     const vehOf = (id) => (m ? m.spots.find((s) => s.id === id) : null);
+    const isVeh = (id) => { const s = vehOf(id); return !!(s && s.vehId); };
     const dueDays = (d) => (d ? Math.round((new Date(d + 'T00:00:00') - new Date(app.today() + 'T00:00:00')) / DAY) : null);
     const isDue = (s) => { const d = dueDays(s.endDate); return d != null && d <= 14 && s.vehStatus !== 'collected'; };
 
-    function apply(data, free) {
+    // asked: the answers heard when this plan was asked for.
+    function apply(data, free, asked) {
         m = parseHall(data, { catFoot: app.catFoot });
+        older = data.batch_epoch == null;
+        if (asked === answers) epoch = -1;
+        hear(data.batch_epoch, data.batch_seq);
         unplaced = free || [];
         const walls = wallBodies(m);
         wallsC = walls;
@@ -167,6 +214,7 @@ export function mountHallView(page, ctx) {
         conflicts = new Map();
         for (const s of m.spots) { const c = checkPlacement(m, s, s.id, walls); if (!c.ok) conflicts.set(s.id, c.text); }
         if (sel && !vehOf(sel)) sel = null;
+        group = group.filter(isVeh);
         stale = null;
         R.draw(m);
         paint();
@@ -176,11 +224,13 @@ export function mountHallView(page, ctx) {
     // gets the outcome of the newest instead.
     function refresh(opts) { const seq = ++loadSeq, p = load(seq, opts); latest = p; return p; }
     async function load(seq, { quiet = false } = {}) {
+        const asked = answers;
         try {
             const [data, free] = await Promise.all([api.get('/halls/' + hallId + '/plan'), api.get('/vehicles/unassigned')]);
             if (!alive) return false;
             if (seq !== loadSeq) return latest;
-            apply(data, free);
+            apply(data, free, asked);
+            settle();
             return true;
         } catch (err) {
             if (!alive) return false;
@@ -208,7 +258,14 @@ export function mountHallView(page, ctx) {
                 const fresh = await refresh({ quiet: true });
                 if (alive) toast((conflictText(err) || err.message || 'Inzwischen geändert') + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
             }
-            else toast(err.message || 'Das hat nicht geklappt', 'error');
+            else if (err && err.status === 400) {
+                await refresh({ quiet: true });
+                toast(refusedText(err, older), 'error');
+            }
+            else {
+                toast((err && err.message) || 'Das hat nicht geklappt', 'error');
+                if (unclear(err)) refresh({ quiet: true });
+            }
             return false;
         }
     }
@@ -219,7 +276,7 @@ export function mountHallView(page, ctx) {
         eyebrow.textContent = m.garageName || 'Garage';
         title.textContent = m.name;
         const occ = occupancy(m), pl = places(m);
-        const parts = [m.spots.length + (m.spots.length === 1 ? ' Gefährt' : ' Gefährte')];
+        const parts = [count(m.spots.filter((s) => s.vehId).length)];
         if (pl.total) parts.push((pl.total - pl.occupied) + ' von ' + pl.total + ' Plätzen frei');
         else if (occ.pct != null) parts.push(occ.pct + ' % der Fläche belegt');
         if (conflicts.size) parts.push(conflicts.size + (conflicts.size === 1 ? ' Konflikt' : ' Konflikte'));
@@ -227,9 +284,9 @@ export function mountHallView(page, ctx) {
         const fx = m.floor.map((p) => p[0]), fy = m.floor.map((p) => p[1]);
         const stat = (k, val) => el('span', { class: 'hv-stat' }, el('b', {}, val), ' ' + k);
         stats.replaceChildren(
-            stat('frei', Math.round(Math.max(0, occ.net - occ.used)) + ' m²'),
+            stat('frei', occ.net == null ? '–' : Math.round(Math.max(0, occ.net - occ.used)) + ' m²'),
             stat('belegt' + (occ.pct != null ? ' · ' + occ.pct + ' %' : ''), Math.round(occ.used) + ' m²'),
-            stat('ausgenommen', Math.round(occ.floorArea - occ.net) + ' m²'),
+            stat('ausgenommen', occ.net == null ? '–' : Math.round(occ.floorArea - occ.net) + ' m²'),
             stat('Halle', fmtM(Math.max(...fx) - Math.min(...fx)) + ' × ' + fmtM(Math.max(...fy) - Math.min(...fy)) + ' m'),
             stat('Torhöhe', fmtM(m.tor) + ' m'));
         hallPick.hidden = halls.length < 2;
@@ -248,6 +305,8 @@ export function mountHallView(page, ctx) {
             if (m.foreign) { b.disabled = true; b.title = 'Der Grundriss muss zuerst im Editor übernommen werden'; }
             headActions.append(b);
         }
+        headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-export', title: 'Hallenplan als Bild, PDF oder CAD-Datei speichern', onclick: () => openExport({ m, app, root, date: app.fmtDate(app.today()) }) }, 'Exportieren'));
+        if (canEdit) headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-icons', title: 'Eigene Draufsicht-Symbole für Gefährte verwalten', onclick: async () => { await app.iconsDialog(); if (alive) refresh({ quiet: true }); } }, 'Icons'));
         headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-classic', title: 'Zur bisherigen Planer-Ansicht wechseln', onclick: () => app.openClassic(hallId) }, 'Bisherige Ansicht'));
     }
     function paintPanes() {
@@ -281,26 +340,35 @@ export function mountHallView(page, ctx) {
     function paintPlanState() {
         const h = hits();
         const hi = placeHi ? new Set(places(m).list.filter((p) => p.name === placeHi).flatMap((p) => p.spots.map((s) => s.id))) : h;
-        R.setState({ sel, hi: mode ? null : (placeHi ? null : hi), overlay, dueIds: new Set(m.spots.filter(isDue).map((s) => s.vehId)) });
+        R.setState({ sel, group: new Set(group), hi: mode ? null : (placeHi ? null : hi), overlay, dueIds: new Set(m.spots.filter(isDue).map((s) => s.vehId)) });
         svg.querySelectorAll('.pl-zone.is-hit').forEach((n) => n.classList.remove('is-hit'));
         if (placeHi) { const z = m.zones.find((x) => x.name === placeHi && x.kind === 'stell'); if (z) { const n = svg.querySelector('[data-zone="' + z.id + '"]'); if (n) n.classList.add('is-hit'); } }
         renderMode();
     }
-    function paintTabs() {
+    function paintTabs() { keepFocus(tabs, drawTabs); }
+    function drawTabs() {
         const pl = places(m);
         const T = [['plan', 'Im Plan', m.spots.length], ['frei', 'Nicht platziert', unplaced.length]];
         if (pl.total) T.push(['plaetze', 'Plätze', pl.total - pl.occupied + ' frei']);
         if (!T.some((x) => x[0] === tab)) tab = 'plan';
-        tabs.replaceChildren(...T.map(([k, lab, n]) => el('button', { type: 'button', role: 'tab', class: 'hv-tab' + (tab === k ? ' on' : ''), 'aria-selected': String(tab === k), onclick: () => { tab = k; mem.tab = k; paintTabs(); paintList(); } },
+        tabs.replaceChildren(...T.map(([k, lab, n]) => el('button', { type: 'button', role: 'tab', 'data-key': k, class: 'hv-tab' + (tab === k ? ' on' : ''), 'aria-selected': String(tab === k), onclick: () => { tab = k; mem.tab = k; paintTabs(); paintList(); } },
             lab, el('span', { class: 'hv-tab-n' }, String(n)))));
     }
     const vehThumb = (v) => { const src = app.vehIcon(v); const i = el('span', { class: 'hv-thumb', 'aria-hidden': 'true' }); if (src) { const img = el('img', { src, alt: '', loading: 'lazy' }); img.addEventListener('error', () => img.remove()); i.append(img); } return i; };
-    function paintList() {
+    function paintList() { keepFocus(list, drawList); }
+    function drawList() {
         const t = q.trim().toLowerCase();
         list.replaceChildren();
         const empty = (text) => list.append(el('p', { class: 'hv-empty' }, text));
         if (tab === 'plan') {
             const h = hits();
+            if (canAct && !t && (lastArranged() || m.spots.filter((s) => s.vehId).length > 1)) {
+                const arr = el('button', { type: 'button', class: 'btn btn-sm hv-arrange', 'data-focus': 'tools', title: 'Sucht für die Gefährte im Plan eine neue, platzsparende Anordnung. Wer auf einem nummerierten Platz oder bei Bedarf im Strombereich steht oder kurz weg ist, bleibt.', onclick: rearrangeAll }, 'Neu anordnen');
+                const last = lastArranged(), back = last ? el('button', { type: 'button', class: 'btn btn-sm btn-ghost hv-unarrange', 'data-focus': 'tools', title: 'Stellt alle Gefährte dorthin zurück, wo sie vorher standen', onclick: () => undoArrange() }, last.what + ' rückgängig') : null;
+                const many = el('button', { type: 'button', class: 'btn btn-sm hv-many' + (picking ? ' on' : ''), 'data-focus': 'tools', 'aria-pressed': String(picking), title: 'Mehrere Gefährte gemeinsam verschieben oder aus dem Plan nehmen. Am PC geht auch Umschalt + Klick oder ein Rahmen mit Umschalt + Ziehen.', onclick: () => { if (picking) select(null); else { picking = true; if (isVeh(sel)) group = [sel]; sel = null; placeHi = null; } paintDetail(); paintPlanState(); paintList(); } }, picking ? 'Auswahl beenden' : 'Mehrere wählen');
+                arr.disabled = many.disabled = busyAll; if (back) back.disabled = busyAll;
+                put(list, el('div', { class: 'hv-acts hv-arr' }, arr, many, back));
+            }
             let rows = m.spots.filter((s) => !h || h.has(s.id));
             if (overlay === 'abholung') rows = rows.slice().sort((a, b) => (a.endDate || '9999').localeCompare(b.endDate || '9999'));
             else rows = rows.slice().sort((a, b) => a.label.localeCompare(b.label, 'de', { numeric: true }));
@@ -313,7 +381,9 @@ export function mountHallView(page, ctx) {
                 if (conflicts.has(s.id)) badges.push(el('span', { class: 'hv-chip hv-chip-bad' }, 'Konflikt'));
                 if (overlay === 'strom' && s.needsPower) badges.push(el('span', { class: 'hv-chip ' + (inPower(m, s) || !hasPowerZones(m) ? 'hv-chip-ok' : 'hv-chip-bad') }, 'Strom'));
                 if (overlay === 'abholung' && s.endDate) badges.push(el('span', { class: 'hv-chip ' + (d != null && d <= 14 ? 'hv-chip-warn' : '') }, d != null && d < 0 ? 'überfällig' : app.fmtDate(s.endDate)));
-                list.append(el('button', { type: 'button', class: 'hv-row' + (s.id === sel ? ' on' : ''), 'data-spot': String(s.id), onclick: () => select(s.id, true) },
+                const chosen = group.includes(s.id);
+                list.append(el('button', { type: 'button', class: 'hv-row' + (s.id === sel || chosen ? ' on' : ''), 'data-spot': String(s.id), 'aria-pressed': picking || group.length ? String(chosen) : null,
+                    onclick: (e) => (canAct && (picking || e.shiftKey || e.ctrlKey || e.metaKey) ? toggleGroup(s.id) : select(s.id, true)) },
                     vehThumb(s), el('span', { class: 'hv-row-main' }, el('strong', {}, s.label), el('span', { class: 'hv-row-sub' }, [s.personName, s.plate && s.plate !== s.label ? s.plate : ''].filter(Boolean).join(' · ') || s.type || ' ')),
                     el('span', { class: 'hv-row-badges' }, ...badges)));
             }
@@ -347,8 +417,10 @@ export function mountHallView(page, ctx) {
     // ---------- selection and detail ----------
     function select(id, fromList = false) {
         if (mode) return;
+        const many = dropGroup();
         sel = id; mem.sel = id; placeHi = null;
         paintDetail(); paintPlanState();
+        if (many) paintList();
         list.querySelectorAll('.hv-row.on').forEach((n) => n.classList.remove('on'));
         const row = id && list.querySelector('[data-spot="' + id + '"]');
         if (row) { row.classList.add('on'); if (!fromList) row.scrollIntoView({ block: 'nearest' }); }
@@ -362,20 +434,54 @@ export function mountHallView(page, ctx) {
         name = placeId(name);
         const z = name && m.zones.find((x) => x.kind === 'stell' && x.name === name);
         if (!z) return false;
-        sel = null; mem.sel = null; placeHi = name;
+        dropGroup(); sel = null; mem.sel = null; placeHi = name;
         paintDetail(); paintPlanState(); paintList();
         if (fromList && isNarrow()) setPane('plan');
         requestAnimationFrame(() => cam.reveal(spotBox(z), pad()));
         return true;
     }
+    function dropGroup() { const had = picking || group.length > 0; group = []; picking = false; return had; }
+    // One more or one less; with Shift the vehicle selected so far is the first of them.
+    function toggleGroup(id) {
+        if (mode || busyAll) return;
+        if (!isVeh(id)) { toast('Auf diesem Platz steht kein Gefährt. Er lässt sich nur einzeln wählen.', ''); return; }
+        if (!group.length && sel && sel !== id && isVeh(sel)) group = [sel];
+        group = group.includes(id) ? group.filter((x) => x !== id) : group.concat(id);
+        chose();
+    }
+    function chose() {
+        if (!picking && group.length < 2) { select(group[0] || null); return; }
+        sel = null; mem.sel = null; placeHi = null;
+        paintDetail(); paintPlanState(); paintList();
+    }
+    // The selection frame drawn with Shift; what it touches joins the selection.
+    function frame(from) {
+        const box = svgEl('rect', { class: 'pl-frame' });
+        const drawTo = (to) => { Object.entries({ x: Math.min(from.x, to.x), y: Math.min(from.y, to.y), width: Math.abs(to.x - from.x), height: Math.abs(to.y - from.y) }).forEach(([k, v]) => box.setAttribute(k, v)); if (!box.isConnected) R.overlay.append(box); };
+        return {
+            move(e2, w2) { drawTo(w2); },
+            end(e2, w2) {
+                box.remove();
+                if (mode || busyAll) return;
+                const hit = spotsInFrame(m, from, w2).map((s) => s.id);
+                if (!hit.length) return;
+                group = [...new Set((group.length ? group : isVeh(sel) ? [sel] : []).concat(hit))];
+                chose();
+            },
+            cancel() { box.remove(); },
+        };
+    }
     const btn = (label, fn, cls = '') => el('button', { type: 'button', class: 'btn btn-sm ' + cls, onclick: fn }, label);
     const fact = (k, v, cls = '') => el('div', { class: 'hv-fact ' + cls }, el('dt', {}, k), el('dd', {}, v));
-    function paintDetail() {
+    function paintDetail() { keepFocus(detail, drawDetail); }
+    function drawDetail() {
         detail.replaceChildren();
         if (mode) { detail.hidden = false; paintModePanel(); }
         else if (placeHi) paintPlaceDetail();
+        else if (picking || group.length) paintGroupDetail();
         else paintVehDetail();
         root.classList.toggle('has-detail', !detail.hidden);
+        root.classList.toggle('has-group', !mode && !placeHi && (picking || group.length > 0));
     }
     function paintVehDetail() {
         const s = sel && vehOf(sel);
@@ -392,7 +498,7 @@ export function mountHallView(page, ctx) {
             el('div', { class: 'hv-d-head' },
                 vehThumb(s),
                 el('div', { class: 'hv-d-title' }, el('h3', {}, s.label), el('p', {}, [s.type, s.plate && s.plate !== s.label ? s.plate : ''].filter(Boolean).join(' · ') || ' ')),
-                el('button', { type: 'button', class: 'hv-ibtn hv-d-close', 'aria-label': 'Auswahl schließen', onclick: () => select(null) }, '×')),
+                el('button', { type: 'button', class: 'hv-ibtn hv-d-close', 'data-focus': 'pick', 'aria-label': 'Auswahl schließen', onclick: () => select(null) }, '×')),
             warns.length ? el('ul', { class: 'hv-warns' }, ...warns.map((w) => el('li', {}, w))) : null,
             el('dl', { class: 'hv-facts' },
                 fact('Platz', pz ? pz.name : (places(m).total ? 'ohne Platznummer' : 'frei gestellt')),
@@ -417,11 +523,31 @@ export function mountHallView(page, ctx) {
             Object.entries(STATUS).forEach(([k, lab]) => seg.append(el('button', { type: 'button', class: 'hv-seg-btn' + (s.status === k ? ' on' : ''), 'aria-pressed': String(s.status === k), onclick: () => (s.status === k ? null : saveSpot(s, { status: k })) }, lab)));
             detail.append(el('div', { class: 'hv-d-sec' }, el('span', { class: 'hv-d-lab' }, 'Stellplatz'), seg));
             if (m.settings.buffer) detail.append(el('label', { class: 'hv-check' }, (() => { const c = el('input', { type: 'checkbox' }); c.checked = !!s.noBuf; c.addEventListener('change', () => saveSpot(s, { noBuf: c.checked })); return c; })(), ' ohne Abstand zu den Nachbarn'));
+            if (s.vehId) detail.append(el('label', { class: 'hv-check hv-power' }, (() => { const c = el('input', { type: 'checkbox' }); c.checked = s.needsPower; c.addEventListener('change', async () => {
+                const want = c.checked;
+                lendFocus(detail); c.disabled = true;
+                // The saved value goes into the plan at once: the reload after it may fail.
+                await act(async () => { const res = await api.put('/vehicles/' + s.vehId + '/planner', { needs_power: want, partial: true }); s.needsPower = want; return res; });
+                if (alive) paint();
+            }); return c; })(), ' braucht Strom'));
             const more = el('div', { class: 'hv-acts hv-acts-quiet' });
             if (halls.length > 1) more.append(btn('In andere Halle', () => toOtherHall(s), 'btn-ghost'));
             more.append(btn('Aus dem Plan nehmen', () => removeSpot(s), 'btn-ghost hv-act-remove'));
             detail.append(more);
         }
+    }
+    function paintGroupDetail() {
+        const items = group.map(vehOf);
+        detail.hidden = false;
+        const acts = el('div', { class: 'hv-acts' },
+            btn('Gemeinsam verschieben', startGroupMove, 'btn-primary hv-group-move'), btn('Aus dem Plan nehmen', removeGroup, 'hv-group-remove'));
+        acts.querySelectorAll('button').forEach((b) => { b.disabled = busyAll || !items.length; });
+        put(detail,
+            el('div', { class: 'hv-d-head' },
+                el('div', { class: 'hv-d-title' }, el('h3', { role: 'status' }, items.length ? count(items.length) + ' ausgewählt' : 'Mehrere auswählen'), el('p', {}, 'Antippen nimmt ein Gefährt dazu oder heraus.')),
+                el('button', { type: 'button', class: 'hv-ibtn hv-d-close', 'data-focus': 'pick', 'aria-label': 'Auswahl aufheben', onclick: () => select(null) }, '×')),
+            items.length ? el('ul', { class: 'hv-group' }, ...items.map((s) => el('li', {}, el('span', {}, s.label), el('button', { type: 'button', class: 'hv-ibtn', 'data-focus': 'pick', 'aria-label': s.label + ' aus der Auswahl nehmen', onclick: () => toggleGroup(s.id) }, '×')))) : null,
+            acts);
     }
     function paintPlaceDetail() {
         const p = places(m).list.find((x) => x.name === placeHi);
@@ -453,24 +579,46 @@ export function mountHallView(page, ctx) {
     }
 
     // ---------- modes: einstellen, umsetzen, aus anderer Halle ----------
+    // The size a position is worked out for, for the server to compare: measured anew since,
+    // the vehicle would stand on a spot of its former size.
+    const sizeOf = (v) => ({ length_m: v.length_m, width_m: v.width_m });
     const footOf = (v) => { const f = app.catFoot(v.type); return { w: v.length_m || f[0], h: v.width_m || f[1] }; };
+    // The vehicle's previous spot, still there and empty as the plan stands now. A position on
+    // it takes the spot over instead of running into it.
+    const prevSpot = () => (mode && mode.prevId ? m.spots.find((s) => s.id === mode.prevId && !s.vehId && !s.held) || null : null);
+    function spotUnder(c) { const s = prevSpot(); return s && meetsSpot(m, { ...c, noBuf: s.noBuf }, s) ? s : null; }
+    function selfOf(c) { const s = mode.selfId == null ? spotUnder(c) : null; return s ? s.id : mode.selfId; }
+    // For several at once the candidate is the box around them; m without them is what it meets.
+    const shiftOf = (c) => ({ dx: r2(c.x - mode.box.x), dy: r2(c.y - mode.box.y) });
+    const groupCheck = (c) => { const d = shiftOf(c); return checkGroup(m, mode.items, d.dx, d.dy, wallsC); };
     function snapCand(c) {
+        if (mode.type === 'group') {
+            const others = { ...m, spots: m.spots.filter((s) => !mode.ids.has(s.id)) }, d = magnet(others, c, null, wallsC, Math.max(0.15, Math.min(0.6, 14 / cam.k)));
+            const rnd = (n, o) => o + Math.round((n - o) * 20) / 20;
+            const tries = [[d.dx, d.dy], [d.dx, 0], [0, d.dy], [0, 0]].map(([dx, dy]) => ({ ...c, x: dx ? c.x + dx : rnd(c.x, mode.box.x), y: dy ? c.y + dy : rnd(c.y, mode.box.y) }));
+            return tries.find((t) => groupCheck(t).ok) || tries[3];
+        }
         // Flush to walls, areas and neighbours first; an axis that catches nothing lands on
         // a 5 cm raster. A catch that would make the position invalid is not taken.
         const reach = Math.max(0.15, Math.min(0.6, 14 / cam.k));
-        const d = magnet(m, c, mode.selfId, wallsC, reach), rnd = (n) => Math.round(n * 20) / 20;
+        const self = selfOf(c), d = magnet(m, c, self, wallsC, reach), rnd = (n) => Math.round(n * 20) / 20;
         const at = (dx, dy) => ({ ...c, x: dx ? c.x + dx : rnd(c.x), y: dy ? c.y + dy : rnd(c.y) });
         const tries = [[d.dx, d.dy], [d.dx, 0], [0, d.dy], [0, 0]].map(([dx, dy]) => at(dx, dy));
-        const out = tries.find((t) => checkPlacement(m, t, mode.selfId, wallsC).ok) || tries[0];
+        const out = tries.find((t) => checkPlacement(m, t, self, wallsC).ok) || tries[0];
         // A named place pulls the vehicle in when it fits: that is what the number is for.
         const cc = centre(out), z = m.zones.find((x) => x.kind === 'stell' && x.name && pointInBlock(cc.x, cc.y, x));
-        if (z) { const f = fitInZone(z, out.w, out.h); if (f.fits && places(m).list.find((p) => p.zone === z).spots.every((s) => s.id === mode.selfId)) return { ...out, x: f.x, y: f.y, rot: f.rot }; }
+        if (z) { const f = fitInZone(z, out.w, out.h); if (f.fits && places(m).list.find((p) => p.zone === z).spots.every((s) => s.id === self)) return { ...out, x: f.x, y: f.y, rot: f.rot }; }
         return out;
     }
     function enter(next) {
         mode = next;
         mode.cx = exitContext(window.PG, m, wallsC);
-        mode.sugg = suggest(m, mode.cand.w, mode.cand.h, { limit: 4, needsPower: mode.needsPower, selfId: mode.selfId, PG: window.PG, urgency: mode.urgency || 0 });
+        mode.sugg = mode.type === 'group' ? [] : suggest(m, mode.cand.w, mode.cand.h, { limit: 4, needsPower: mode.needsPower, selfId: mode.selfId, PG: window.PG, urgency: mode.urgency || 0 });
+        const prev = mode.veh ? previousPlace(m, mode.veh, mode.cand.w, mode.cand.h, wallsC) : null;
+        if (prev) {
+            mode.prevId = prev.spot.id;
+            mode.sugg = [{ x: prev.x, y: prev.y, w: prev.w, h: prev.h, rot: prev.rot, place: null, power: inPower(m, prev), prev: mode.veh.prev_from_copy ? 'Vorjahresplatz' : 'Bisheriger Platz' }].concat(mode.sugg.slice(0, 3));
+        }
         if (!mode.keep && mode.sugg.length) mode.cand = { ...mode.cand, ...pick(mode.sugg[0]) };
         root.classList.add('in-mode');
         if (isNarrow()) setPane('plan');
@@ -484,7 +632,7 @@ export function mountHallView(page, ctx) {
         let cand = { x: r2(c0.x - f.w / 2), y: r2(c0.y - f.h / 2), w: f.w, h: f.h, rot: 0 };
         let keep = false;
         if (place) { const z = fitInZone(place.zone, f.w, f.h); cand = { ...cand, x: z.x, y: z.y, rot: z.rot }; keep = true; }
-        sel = null; placeHi = null;
+        dropGroup(); sel = null; placeHi = null;
         enter({ type: 'place', title: v.label + ' einstellen', veh: v, cand, keep, selfId: null, needsPower: !!v.needs_power, urgency: urgencyOf(v.end_date), okLabel: 'Hier einstellen' });
     }
     // 0 = stays long, 1 = is collected soon: early pick-ups go near the gate.
@@ -492,24 +640,40 @@ export function mountHallView(page, ctx) {
     function startMove(s, dragging = false) {
         enter({ type: 'move', urgency: urgencyOf(s.endDate), title: s.label + ' umsetzen', spot: s, cand: { x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot, noBuf: s.noBuf }, keep: true, selfId: s.id, needsPower: s.needsPower, okLabel: 'Hier abstellen', dragging });
     }
+    function startGroupMove() {
+        const items = group.map(vehOf);
+        if (!items.length || busyAll || mode) return;
+        const box = boxAround(items);
+        enter({ type: 'group', title: count(items.length) + ' verschieben', items, rev: m.rev, ids: new Set(group), box, cand: { ...box }, keep: true, selfId: null, okLabel: 'Hier abstellen' });
+    }
     function setCand(c, light = false) {
         if (!mode) return;
-        mode.cand = { ...mode.cand, x: c.x, y: c.y, rot: c.rot == null ? mode.cand.rot : c.rot };
+        mode.cand = { ...mode.cand, x: c.x, y: c.y, rot: c.rot == null || mode.type === 'group' ? mode.cand.rot : c.rot };
         mode.touched = true; mode.light = light; mode.chk = null;
         renderMode();
-        if (!light) { paintModePanel(); cam.reveal(spotBox(mode.cand), pad()); }
+        if (!light) { keepFocus(detail, paintModePanel); cam.reveal(spotBox(mode.cand), pad()); }
     }
     function modeCheck() {
-        const c = checkPlacement(m, mode.cand, mode.selfId, wallsC);
+        if (mode.type === 'group') {
+            const c = groupCheck(mode.cand);
+            if (!c.ok || mode.light || !mode.cx || !mode.cx.on) return c;
+            // Who can leave now and could not afterwards, moved along or not.
+            const out = (all) => all.filter((s) => canExit(mode.cx, s, all.filter((o) => o !== s)));
+            if (!mode.free) mode.free = out(m.spots).map((s) => s.id);
+            const then = new Set(out(c.after.spots).map((s) => s.id)), shut = mode.free.filter((id) => !then.has(id));
+            return shut.length ? { ok: true, warn: (shut.length === 1 ? vehOf(shut[0]).label + ' wäre' : shut.length + ' Gefährte wären') + ' zugeparkt' } : { ok: true };
+        }
+        const under = mode.selfId == null ? spotUnder(mode.cand) : null, self = under ? under.id : mode.selfId;
+        const c = checkPlacement(m, under ? { ...mode.cand, noBuf: under.noBuf } : mode.cand, self, wallsC);
         if (!c.ok) return c;
         const pz = m.zones.find((z) => z.kind === 'stell' && z.name && pointInBlock(centre(mode.cand).x, centre(mode.cand).y, z));
         const res = { ok: true, place: pz ? pz.name : null, power: inPower(m, mode.cand) };
         // Way out: allowed either way, but said. Skipped while the pointer is still dragging.
         if (!mode.light && mode.cx && mode.cx.on) {
-            const others = m.spots.filter((s) => s.id !== mode.selfId), without = (s) => others.filter((o) => o !== s);
+            const others = m.spots.filter((s) => s.id !== self), without = (s) => others.filter((o) => o !== s);
             if (!canExit(mode.cx, mode.cand, others)) res.warn = 'von hier führt kein Weg zur Fahrstraße';
             else {
-                if (!mode.free) mode.free = others.filter((s) => canExit(mode.cx, s, without(s)));
+                if (!mode.free || mode.freeOf !== self) { mode.free = others.filter((s) => canExit(mode.cx, s, without(s))); mode.freeOf = self; }
                 const shut = mode.free.filter((s) => !canExit(mode.cx, s, without(s).concat([mode.cand])));
                 if (shut.length) res.warn = (shut.length === 1 ? shut[0].label + ' wäre' : shut.length + ' Gefährte wären') + ' zugeparkt';
             }
@@ -539,7 +703,10 @@ export function mountHallView(page, ctx) {
         });
         const chk = mode.chk || (mode.chk = modeCheck()), c = centre(mode.cand);
         const tone = chk.ok ? (chk.warn ? 'warn' : 'ok') : 'bad';
-        R.overlay.append(svgEl('g', { class: 'pl-ghost ' + tone, 'data-ghost': 1, transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (mode.cand.rot || 0) + ')' },
+        if (mode.type === 'group') {
+            const d = shiftOf(mode.cand);
+            mode.items.forEach((s) => { const k = centre(s); R.overlay.append(svgEl('g', { class: 'pl-ghost ' + tone, 'data-ghost': 1, transform: 'translate(' + (k.x + d.dx) + ' ' + (k.y + d.dy) + ') rotate(' + (s.rot || 0) + ')' }, svgEl('rect', { x: -s.w / 2, y: -s.h / 2, width: s.w, height: s.h, rx: 0.2 }))); });
+        } else R.overlay.append(svgEl('g', { class: 'pl-ghost ' + tone, 'data-ghost': 1, transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (mode.cand.rot || 0) + ')' },
             svgEl('rect', { x: -mode.cand.w / 2, y: -mode.cand.h / 2, width: mode.cand.w, height: mode.cand.h, rx: 0.2 }),
             svgEl('path', { d: 'M' + (-mode.cand.w / 2 + 0.15) + ' 0l0.35 -0.3v0.6z', class: 'pl-ghost-front' })), knob(mode.cand));
         banner.hidden = false;
@@ -555,8 +722,8 @@ export function mountHallView(page, ctx) {
         detail.replaceChildren();
         detail.hidden = false;
         const sugg = el('div', { class: 'hv-sugg' });
-        if (mode.sugg.length) mode.sugg.forEach((sg, i) => sugg.append(el('button', { type: 'button', class: 'hv-sugg-btn', 'aria-label': 'Vorschlag ' + (i + 1) + (sg.place ? ', Platz ' + sg.place : '') + (sg.power ? ', mit Strom' : ''), onclick: () => setCand(pick(sg)) },
-            el('span', { class: 'hv-sugg-no' }, String(i + 1)), el('span', { class: 'hv-sugg-txt' }, sg.place ? 'Platz ' + sg.place : ((sg.reasons || []).filter((r) => r !== 'Strom').join(' · ') || 'Freie Fläche')), sg.power ? el('span', { class: 'hv-chip hv-chip-ok' }, 'Strom') : null)));
+        if (mode.sugg.length) mode.sugg.forEach((sg, i) => sugg.append(el('button', { type: 'button', class: 'hv-sugg-btn', 'aria-label': 'Vorschlag ' + (i + 1) + (sg.prev ? ', ' + sg.prev : '') + (sg.place ? ', Platz ' + sg.place : '') + (sg.power ? ', mit Strom' : ''), onclick: () => setCand(pick(sg)) },
+            el('span', { class: 'hv-sugg-no' }, String(i + 1)), el('span', { class: 'hv-sugg-txt' }, sg.prev ? sg.prev : sg.place ? 'Platz ' + sg.place : ((sg.reasons || []).filter((r) => r !== 'Strom').join(' · ') || 'Freie Fläche')), sg.power ? el('span', { class: 'hv-chip hv-chip-ok' }, 'Strom') : null)));
         else sugg.append(el('p', { class: 'hv-note' }, mode.cx && mode.cx.on ? 'Kein freier Vorschlag mit Weg zur Fahrstraße für diese Größe. Stelle auf dem Plan antippen.' : 'Kein freier Vorschlag für diese Größe. Stelle auf dem Plan antippen.'));
         detail.append(
             el('div', { class: 'hv-d-head' }, el('div', { class: 'hv-d-title' }, el('h3', {}, mode.title), el('p', {}, fmtM(mode.cand.w) + ' × ' + fmtM(mode.cand.h) + ' m' + (mode.from ? ' · aus ' + mode.from : '')))),
@@ -567,11 +734,18 @@ export function mountHallView(page, ctx) {
                 btn(mode.okLabel, confirmMode, 'btn-primary hv-mode-ok'),
                 btn('Drehen', () => setCand({ ...mode.cand, rot: ((mode.cand.rot || 0) + 90) % 360 }), 'hv-mode-rot'),
                 btn('Abbrechen', cancelMode, 'btn-ghost hv-mode-cancel')));
+        if (mode.type === 'group') {
+            detail.querySelectorAll('.hv-sugg,.hv-mode-rot').forEach((n) => n.remove());
+            [...detail.querySelectorAll('.hv-d-lab')].forEach((n) => n.remove());
+            detail.querySelector('.hv-d-title p').textContent = names(mode.items);
+            detail.querySelector('.hv-mode-hint').textContent = 'Die Gruppe auf dem Plan ziehen oder die Stelle antippen, an der ihre Mitte stehen soll. Die Abstände untereinander bleiben.';
+        }
         renderMode();
     }
     function cancelMode() { if (mode && mode.type === 'incoming') incoming = null; leave(); }
     async function confirmMode() {
         if (!mode || !modeCheck().ok) return;
+        if (mode.type === 'group') { confirmGroup(); return; }
         const md = mode, c = md.cand;
         const geom = { x: r2(c.x), y: r2(c.y), w: r2(c.w), h: r2(c.h), rot: Math.round(c.rot || 0) };
         // The layout the position was just checked against: the server refuses the write if this
@@ -579,12 +753,19 @@ export function mountHallView(page, ctx) {
         const rev = m.rev;
         // What a move rests on: the spot as it was when the move began (`md.spot` is not replaced
         // by a reload) and the vehicle standing on it, or that none does. Changed since, the server refuses.
-        const held = (s) => ({ expect_version: s.version || undefined, ...occupant(s) });
         // The plan the position was checked against, for the way back of a move.
         const lay = m, layWalls = wallsC;
-        if (md.type === 'place') {
+        // The previous spot under the position, read before leave() ends the mode.
+        const under = md.type === 'place' ? spotUnder(c) : null;
+        if (under) {
+            // Cut to the footprint and linked in one request: the server writes both or neither.
             leave();
-            const res = await act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: md.veh.id, geometry: { ...geom, status: 'busy' }, hall_rev: rev }), md.veh.label + ' steht im Plan');
+            const res = await act(() => api.put('/spots/' + under.id + '/vehicle', { vehicle_id: md.veh.id, geometry: { ...geom, status: 'busy', noBuf: under.noBuf || undefined }, hall_rev: rev, expect_version: under.version || undefined, expect_empty: true, expect_unplaced: true, expect_size: sizeOf(md.veh) }),
+                md.veh.label + (md.veh.prev_from_copy ? ' steht wieder auf dem Platz vom Vorjahr' : ' steht wieder auf dem bisherigen Platz'));
+            if (res) { tab = 'plan'; paintTabs(); paintList(); select(under.id); }
+        } else if (md.type === 'place') {
+            leave();
+            const res = await act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: md.veh.id, geometry: { ...geom, status: 'busy' }, hall_rev: rev, expect_size: sizeOf(md.veh) }), md.veh.label + ' steht im Plan');
             if (res && res.id) { tab = 'plan'; paintTabs(); paintList(); select(res.id); }
         } else if (md.type === 'move') {
             const s = md.spot, before = { x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot, status: s.status, noBuf: s.noBuf || undefined };
@@ -598,7 +779,7 @@ export function mountHallView(page, ctx) {
             // the plan may have been reloaded while the vehicle was being moved, with a wall where it
             // stood. Then there is no way back to offer.
             const mine = res && res.version != null ? { expect_version: res.version } : { expect: geom };
-            if (res && checkPlacement(lay, before, s.id, layWalls).ok) app.toastAction(s.label + ' umgesetzt', 'Rückgängig', () => act(() => api.post('/spots/' + s.id + '/move', { geometry: before, ...mine, ...occupant(s), hall_rev: rev })));
+            if (res && checkPlacement(lay, before, s.id, layWalls).ok) app.toastAction(s.label + ' umgesetzt', 'Rückgängig', () => act(() => api.post('/spots/' + s.id + '/move', { geometry: before, ...mine, ...occupant(s), ...stillThere(s), hall_rev: rev })));
             else if (res) toast(s.label + ' umgesetzt', 'success');
         } else {
             const s = md.spot;
@@ -609,56 +790,27 @@ export function mountHallView(page, ctx) {
     }
 
     // ---------- alle einstellen ----------
-    // Places every unplaced vehicle at once: free numbered places first, then the packer
-    // of the previous planner, which keeps a way out for every vehicle, the ones already
-    // standing included. A numbered place is taken under the same rule: not without a way
-    // out, and not if it shuts in a vehicle that can leave. Vehicles already on the plan
-    // are not moved.
+    // Places every unplaced vehicle at once (packVehicles: free numbered places first, a way
+    // out for everyone). Vehicles already on the plan are not moved.
+    // The buttons above the list and those of a chosen group wait while the plan is changed.
+    function setBusy(on) { busyAll = on; if (alive) { paintList(); if (!mode) paintDetail(); } }
     let asking = false; // the question of this run is the one open in the app's confirm dialog
     async function placeAll() {
         const PG = window.PG;
         if (!PG || busyAll || mode || !unplaced.length) return;
-        busyAll = true;
+        setBusy(true);
         try {
-            const walls = wallsC, cx = exitContext(PG, m, walls), pad = m.settings.buffer ? m.settings.bufferM : 0.3;
+            const walls = wallsC, pad = m.settings.buffer ? m.settings.bufferM : 0.3;
             // The layout this run is worked out for. The plan may be reloaded while the question
             // is open; the positions stay those of this revision, and the server refuses them
             // if the layout is another one by then.
-            const rev = m.rev;
-            const rect = (s) => ({ x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot || 0 });
-            const sim = { ...m, spots: m.spots.slice() }, plan = [];
-            const without = (s) => sim.spots.filter((o) => o !== s);
-            const free = cx.on ? sim.spots.filter((s) => canExit(cx, s, without(s))) : [];
-            const wayOut = (g) => !cx.on || (canExit(cx, g, sim.spots) && free.every((s) => canExit(cx, s, without(s).concat([g]))));
-            const take = (v, g) => { const s = { id: 'new' + v.id, label: v.label, ...g }; plan.push({ v, g }); sim.spots.push(s); if (cx.on) free.push(s); };
-            let rest = unplaced.map((v) => ({ v, f: footOf(v) }));
-            for (const p of places(m).list) {
-                if (p.spots.length) continue;
-                const i = rest.findIndex((it) => { const f = fitInZone(p.zone, it.f.w, it.f.h), g = { x: f.x, y: f.y, w: f.w, h: f.h, rot: f.rot }; return f.fits && checkPlacement(sim, g, null, walls).ok && wayOut(g); });
-                if (i < 0) continue;
-                const it = rest.splice(i, 1)[0], f = fitInZone(p.zone, it.f.w, it.f.h);
-                take(it.v, { x: f.x, y: f.y, w: r2(f.w), h: r2(f.h), rot: f.rot });
-            }
-            if (rest.length) {
-                const grown = (s) => ({ x: s.x - pad, y: s.y - pad, w: s.w + 2 * pad, h: s.h + 2 * pad, rot: s.rot || 0 });
-                const hard = routeBlocks(m, walls).concat(m.zones.filter((z) => z.kind === 'lane' || z.kind === 'maint' || z.kind === 'exit' || z.kind === 'gate' || z.kind === 'door' || z.kind === 'window').map(rect), sim.spots.map(grown));
-                // A vehicle that cannot leave as it stands (behind a wall, parked in by hand) must not
-                // veto every new place: it only stays in the way. The others must keep their way out.
-                const stuck = cx.on ? sim.spots.filter((s) => !free.includes(s)) : [];
-                const res = PG.packRects(rest.map((it) => ({ id: it.v.id, w: it.f.w, h: it.f.h })), hard, cx.bounds, m.floor,
-                    { margin: pad, gap: pad, gates: cx.targets, routeObstacles: cx.blocks.concat(stuck.map(rect)), allowBlocking: !cx.on, driveways: m.zones.filter((z) => z.kind === 'lane').map(rect), preplaced: (cx.on ? free : sim.spots).map(rect) });
-                const by = new Map(res.placements.map((p) => [p.id, p]));
-                for (const it of rest) {
-                    const p = by.get(it.v.id);
-                    if (!p || !p.ok) continue;
-                    const g = { x: r2(p.x), y: r2(p.y), w: r2(it.f.w), h: r2(it.f.h), rot: Math.round(p.rot || 0) };
-                    if (checkPlacement(sim, g, null, walls).ok) take(it.v, g);
-                }
-            }
-            if (!plan.length) { toast(cx.on ? 'Für kein Gefährt ist ein Platz mit Weg zur Fahrstraße frei.' : 'Für kein Gefährt ist ein Platz frei.', 'error'); return; }
+            const rev = m.rev, seen = seenSpots(m);
+            const res = packVehicles(PG, m, walls, unplaced.map((v) => ({ key: v.id, ...footOf(v), label: v.label, v })), pad);
+            const plan = res.plan.map(({ it, g }) => ({ v: it.v, g }));
+            if (!plan.length) { toast(res.exits ? 'Für kein Gefährt ist ein Platz mit Weg zur Fahrstraße frei.' : 'Für kein Gefährt ist ein Platz frei.', 'error'); return; }
             const all = unplaced.length, n = plan.length;
             const msg = (n === all ? (n === 1 ? 'Das Gefährt passt' : 'Alle ' + n + ' Gefährte passen') : n + ' von ' + all + ' Gefährten passen') + ' in die Halle.'
-                + (cx.on ? ' Jedes behält einen Weg zur Fahrstraße.' : ' Diese Halle hat keine Fahrstraße und kein Tor; ein Weg hinaus wird deshalb nicht geprüft.')
+                + (res.exits ? ' Jedes behält einen Weg zur Fahrstraße.' : ' Diese Halle hat keine Fahrstraße und kein Tor; ein Weg hinaus wird deshalb nicht geprüft.')
                 + ' Bereits platzierte Gefährte bleiben stehen.' + (n < all ? ' Die übrigen bleiben unter „Nicht platziert“.' : '');
             // The question belongs to this view: left while it waits in the queue, it does not open;
             // left while it is open, the cleanup closes it. Whatever it answers, a view that is
@@ -670,19 +822,22 @@ export function mountHallView(page, ctx) {
             const made = [];
             let failed = 0, stopped = null;
             for (const { v, g } of plan) {
+                // The way out holds for the hall as it was, with the ones this run has placed. One
+                // whose answer named no version cannot be told from someone else's.
+                const spots_seen = made.every((u) => u.version) ? [...seen, ...made.map((u) => ({ id: u.id, version: u.version }))] : undefined;
                 // Left in the middle of the run: the request under way may finish, no further one
                 // starts. What was placed shows in the plan when the hall is opened again.
                 if (!alive) return;
                 // The version in the answer names this very write; Undo deletes on that condition only.
-                try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' }, hall_rev: rev }); if (r && r.id) made.push({ id: r.id, v, version: r.version }); }
+                try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' }, hall_rev: rev, spots_seen, expect_size: sizeOf(v) }); if (r && r.id) made.push({ id: r.id, v, version: r.version }); }
                 catch (err) {
                     // Any conflict means the plan is no longer the one this run was worked out for:
                     // the rest of it is void. The code only chooses the words.
                     if (err && err.status === 409) { stopped = conflictText(err) || 'Der Plan wurde inzwischen geändert'; break; }
-                    // No answer at all: the server may have stored this placement all the same. The
+                    // No answer or an error of the server: it may have stored this placement all the same. The
                     // run stops here. Which write put a vehicle where the plan then shows it cannot
                     // be told, so it is not counted and never Undo's to delete.
-                    if (!err || !err.status) { stopped = 'Keine Verbindung zum Server. ' + v.label + ' ist vielleicht trotzdem gespeichert, bitte im Plan prüfen'; break; }
+                    if (unclear(err)) { stopped = (noAnswer(err) ? 'Keine Verbindung zum Server. ' : 'Der Server meldet einen Fehler. ') + v.label + ' ist vielleicht trotzdem gespeichert, bitte im Plan prüfen'; break; }
                     failed++;
                 }
             }
@@ -691,35 +846,299 @@ export function mountHallView(page, ctx) {
             // What Undo may take back: the placements whose answer named their version. A spot
             // someone changed since has another version by then, and the server refuses its delete.
             const undo = made.filter((u) => u.version), skipped = made.length - undo.length;
+            // Whether it was "kurz weg" as the run ended, where the plan just loaded tells.
+            const wasAway = new Map(undo.map((u) => [u.id, fresh && vehOf(u.id) ? vehOf(u.id).away : undefined]));
             tab = 'plan'; paintTabs(); paintList();
             if (stopped) toast(stopped + '. ' + made.length + ' von ' + n + (n === 1 ? ' Gefährt' : ' Gefährten') + ' eingestellt' + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
-            if (failed) toast(failed + (failed === 1 ? ' Gefährt konnte' : ' Gefährte konnten') + ' nicht gespeichert werden', 'error');
-            const cannot = (k) => k + (k === 1 ? ' Gefährt konnte' : ' Gefährte konnten') + ' nicht zurückgenommen werden';
+            const cannot = (k, what) => k + (k === 1 ? ' Gefährt konnte' : ' Gefährte konnten') + ' nicht ' + what + ' werden' + (older ? '. ' + OLDER : '');
+            if (failed) toast(cannot(failed, 'gespeichert'), 'error');
             const done = made.length + (made.length === 1 ? ' Gefährt eingestellt' : ' Gefährte eingestellt')
                 + (!skipped ? '' : undo.length ? '. ' + skipped + ' davon ' + (skipped === 1 ? 'lässt' : 'lassen') + ' sich nicht zurücknehmen' : '. Zurücknehmen ist hier nicht möglich');
             if (undo.length) app.toastAction(done, 'Rückgängig', async () => {
-                let kept = skipped;
-                // Deletes without an answer, or answered "no such spot": the server may have carried
-                // them out, or the vehicle was moved to another hall and its spot here went with it.
-                const open = [];
+                // Refused, or without an answer (open): the server may have carried it out then.
+                const failed = [];
                 for (const u of undo) {
                     // The app's toast outlives the view and cannot be taken down from here: once
                     // the hall is left, its Undo does nothing, and a running one starts no further delete.
                     if (!alive) return;
-                    try { await delSpot(u.id, u.version, u.v.id); }
-                    catch (err) { if (!err || !err.status || err.status === 404) open.push(u); else kept++; }
+                    try { await delSpot(u.id, u.version, u.v.id, wasAway.get(u.id)); }
+                    catch (err) { failed.push({ u, open: unclear(err) }); }
                 }
-                // The reload tells what became of those: taken back is only a vehicle whose spot is
-                // gone and which is unplaced again. Anything else stays open.
+                // The reload tells what became of those: a vehicle whose spot is gone and which is
+                // unplaced again is taken back, by whomever. Any other was kept, or stays open.
                 const now = await refresh({ quiet: true });
                 if (!alive) return;
                 const back = (u) => now && !vehOf(u.id) && unplaced.some((v) => v.id === u.v.id);
-                const unsure = open.filter((u) => !back(u)).length;
-                if (kept) toast(cannot(kept), 'error');
+                const left = failed.filter((x) => !back(x.u)), unsure = left.filter((x) => x.open).length, kept = skipped + left.length - unsure;
+                if (kept) toast(cannot(kept, 'zurückgenommen'), 'error');
                 if (unsure) toast(unsure === 1 ? 'Bei 1 Gefährt ist offen, ob es zurückgenommen wurde – bitte im Plan prüfen' : 'Bei ' + unsure + ' Gefährten ist offen, ob sie zurückgenommen wurden – bitte im Plan prüfen', 'error');
             }, 9000);
             else if (made.length) toast(done, skipped ? '' : 'success');
-        } finally { busyAll = false; }
+        } finally { setBusy(false); }
+    }
+
+    // ---------- neu anordnen ----------
+    // A new arrangement of the vehicles already on the plan (rearrange in plan-core.js). It
+    // goes out as one request, all or nothing, and so does taking it back. What the way back
+    // needs is kept until it is used or the page is closed for good (mem outlives a rebuild of
+    // the route): the server refuses it as soon as one of the vehicles was moved since, so an
+    // old one can do no harm.
+    const count = (n) => n + (n === 1 ? ' Gefährt' : ' Gefährte');
+    const names = (l) => l.slice(0, 6).map((s) => s.label).join(', ') + (l.length > 6 ? ' …' : '');
+    // The arrangements of this hall, oldest first, one record each, from before the request
+    // goes out. A view left meanwhile and the next one share the list, and every outcome
+    // concerns its own record only, once: a late one cannot take away the way back of a newer
+    // arrangement. state: 'sent'; 'lost' (no answer); 'done' (spots holds the way back). undo:
+    // the same for the request that takes it back. was: the version each moved or removed spot
+    // had before. An older one can be taken back once the newer one was (undone).
+    const arrangements = mem.arrangements = mem.arrangements || [];
+    // The name of a request begins with the epoch: made right before it is sent. The number of
+    // results last heard by then stays known (sentAfter), also to the next view: by that the
+    // server tells whether it may have removed the one of this request (askBatch).
+    const sentAfter = mem.sentAfter = mem.sentAfter || new Map();
+    const newOp = () => {
+        const op = epoch + '-' + Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+        sentAfter.set(op, batchSeq);
+        return op;
+    };
+    const lastArranged = () => { const r = arrangements[arrangements.length - 1]; return r && r.state === 'done' ? r : null; };
+    const dropArranged = (rec) => { const i = arrangements.indexOf(rec); if (i >= 0) arrangements.splice(i, 1); };
+    // Gone for good, and with it the older ones on the same spots, on theirs and so on: what
+    // they wrote was overwritten. The ones on other spots stay.
+    function dropWithOlder(i) {
+        const at = new Set(arrangements[i].was.keys());
+        const older = arrangements.slice(0, i).reverse().filter((o) => { const ids = [...o.was.keys()]; if (!ids.some((id) => at.has(id))) return true; ids.forEach((id) => at.add(id)); return false; }).reverse();
+        arrangements.splice(0, i + 1, ...older);
+    }
+    // Carried out: only a way back that names each write it takes back.
+    function settleArranged(rec, versions) {
+        const i = arrangements.indexOf(rec);
+        if (i < 0 || rec.state === 'done') return;
+        // An older one stays behind it and can be taken back after it (undone).
+        const whole = rec.undoable && rec.moved.every((x) => versions[x.id]);
+        if (!whole) dropWithOlder(i);
+        else Object.assign(rec, { state: 'done', spots: rec.moved.map((x) => ({ ...x, expect_version: versions[x.id] })) });
+    }
+    // Taken back, a spot stands where the older arrangement put it, but under a new version,
+    // and a vehicle put back on a new spot: the newest older way back that concerns it names
+    // these from now on, the ones before it the new spot. Each must have been followed directly
+    // by the next one on its spots, else something else came between: then it and the older
+    // ones on those spots cannot be taken back (dead). The ones on other spots stay as they are.
+    function undone(rec, { versions = {}, placed = [] }) {
+        const i = arrangements.indexOf(rec);
+        if (i < 0) return;
+        rec.undone = true;
+        const now = new Map(rec.spots.map((x) => [x.id, { id: x.id, version: versions[x.id] }]));
+        rec.place.forEach((p) => { const n = placed.find((x) => x.vehicle_id === p.vehicle_id); now.set(p.undo_of_spot, { id: n && n.id, version: n && n.version }); });
+        const before = new Map(rec.was), fresh = new Set(now.keys()), dead = new Set(), older = [];
+        for (const o of arrangements.slice(0, i).reverse()) {
+            const ids = [...o.was.keys()];
+            if (!ids.some((id) => before.has(id) || dead.has(id))) { older.unshift(o); continue; }
+            if (o.state !== 'done' || ids.some((id) => dead.has(id)) || !o.spots.every((x) => !before.has(x.id) || (before.get(x.id) === x.expect_version && (!fresh.has(x.id) || now.get(x.id).version)))) { ids.forEach((id) => dead.add(id)); continue; }
+            const was = new Map(o.was);
+            for (const x of o.spots) {
+                const id = x.id, n = now.get(id);
+                before.set(id, o.was.get(id));
+                if (!n) continue;
+                if (fresh.delete(id)) x.expect_version = n.version;
+                x.id = n.id; was.delete(id); was.set(n.id, o.was.get(id));
+            }
+            o.was = was;
+            older.unshift(o);
+        }
+        arrangements.splice(0, i + 1, ...older);
+    }
+    // The server refused to take rec back. Someone merely in the way or "kurz weg", another
+    // account signed in by now, or a failure: it can be tried again. A newer arrangement of the same spots came first: again after that one.
+    // Else what it wrote was changed since, for good, and the older ones on those spots go with
+    // it: theirs was overwritten before. After a new layout none of them can be taken back.
+    function refusedUndo(rec, code) {
+        const i = arrangements.indexOf(rec);
+        rec.undo = null;
+        if (i < 0 || ['occupied', 'away', 'error', 'other_user'].includes(code)) return;
+        if (code === 'layout_changed') arrangements.splice(0, i + 1);
+        else if (!arrangements.slice(i + 1).some((o) => [...o.was.keys()].some((id) => rec.was.has(id)))) dropWithOlder(i);
+    }
+    // Left while the request was under way: the view open by now is told.
+    const tellNext = () => { const cur = memo.get(memKey); if (cur && cur !== mem && cur.told) cur.told(); };
+    mem.told = () => { if (alive) refresh({ quiet: true }); };
+    // What became of a request, for good: { done, versions, placed }, or null without an answer
+    // to that either. Not done means never: the server refuses it should it still arrive.
+    // unknown: nobody can say any more. The server has removed old results since, or went back to
+    // a version without this question, or the hall is gone (gone). It names whose request it was: with another account signed in by
+    // now in this browser there is no answer either, until this one is back.
+    async function askBatch(op) {
+        silent = 'Keine Antwort vom Server';
+        try { return heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', { user_id: app.userId, after_seq: sentAfter.get(op) || 0 })); }
+        catch (err) { if (!err || ![404, 405].includes(err.status)) { silent = conflictText(err) || silent; return null; } }
+        // That says an older version, but also a proxy or a maintenance page in its place. The
+        // plan tells them apart: only the server has one, and an older one's has no batch_epoch.
+        try { const plan = await api.get('/halls/' + hallId + '/plan'); return plan && plan.hall && plan.batch_epoch == null ? { unknown: true } : null; }
+        catch (err) { return err && err.status === 404 && err.data && err.data.error ? { unknown: true, gone: true } : null; }
+    }
+    // Enters the answer. A cancelled undo can be tried again, under a new name (undoArrange).
+    // Unknown, neither it nor the older ones on its spots can be taken back: what stands there
+    // may be either.
+    function conclude(rec, op, res) {
+        if (res.unknown) {
+            const i = arrangements.indexOf(rec);
+            if (i < 0 || (rec.state === 'done' ? rec.undoOp : rec.op) !== op) return;
+            dropWithOlder(i);
+            if (alive) toast(res.gone ? 'Diese Halle gibt es nicht mehr.' : 'Ob ' + (rec.state === 'done' ? 'das Zurücknehmen' : 'die letzte Änderung') + ' gespeichert ist, lässt sich nicht mehr feststellen, bitte im Plan nachsehen. Zurücknehmen geht dafür nicht mehr.', 'error');
+        } else if (rec.op === op && rec.state !== 'done') { if (res.done) settleArranged(rec, res.versions || {}); else dropArranged(rec); }
+        else if (rec.undoOp === op) { if (res.done) undone(rec, res); else Object.assign(rec, { undo: null, undoOp: null }); }
+    }
+    // Settles the requests without an answer, at once if the server can be reached, else with
+    // the next plan that loads. all: also those a view left meanwhile still waits for; one that
+    // has not reached the server is cancelled by that. False when the server gave no answer.
+    const waits = (r, all) => (r.state !== 'done' ? all || r.state === 'lost' : r.undo && (all || r.undo === 'lost'));
+    async function settle(all = false) {
+        let done = false, r;
+        while ((r = arrangements.find((x) => waits(x, all)))) {
+            const op = r.state === 'done' ? r.undoOp : r.op, res = await askBatch(op);
+            if (!res) break;
+            done = done || res.done || res.unknown;
+            conclude(r, op, res);
+        }
+        if (alive) paintList();
+        // The plan on screen may have been read before that request was carried out.
+        if (done && alive) refresh({ quiet: true });
+        return !r;
+    }
+    const MAX_BATCH = 500; // the server takes no more entries in one request
+    // One request that changes many spots, then the truth from the server: after an unclear
+    // error it is asked whether the request was carried out.
+    // Returns { versions, placed }, { refused: code } or { lost: true }.
+    async function writeBatch(body) {
+        let err;
+        try { const res = await api.put('/halls/' + hallId + '/spots/geometry', { ...body, user_id: app.userId }); return { versions: (res && res.versions) || {}, placed: (res && res.placed) || [] }; }
+        catch (e) { err = e || {}; }
+        const lost = unclear(err), said = lost ? await askBatch(body.op) : null, was = said && !said.unknown ? said : null;
+        if (was && was.done) return { versions: was.versions || {}, placed: was.placed || [] };
+        const fresh = await refresh({ quiet: true });
+        if (alive) {
+            const none = noAnswer(err) ? 'Keine Antwort vom Server. ' : 'Der Server meldet einen Fehler. ';
+            const why = was ? none + 'Es wurde nichts geändert' : !lost ? (conflictText(err) || (older && OLDER) || (err.status === 409 ? 'Der Plan wurde inzwischen geändert' : err.message) || 'Das hat nicht geklappt') + '. Es wurde nichts geändert'
+                : none + 'Ob die Änderung gespeichert ist, zeigt der Plan';
+            toast(why + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
+        }
+        return was ? { refused: 'cancelled' } : lost ? { lost: true } : { refused: err.status === 409 ? (err.data && err.data.code) || 'conflict' : [400, 404].includes(err.status) ? 'gone' : 'error' };
+    }
+    // Moves and takes off in one request and keeps its way back under `what`. moved [{ s, g }],
+    // removed [s]; undoable as in rearrange; seen: the spots of the whole hall, where the
+    // others count as well (the way out of every vehicle). Returns the record when it was carried out.
+    async function writeArranged(what, rev, { moved, removed, undoable, seen }) {
+        const rec = { what, op: newOp(), undoOp: null, state: 'sent', rev, undoable,
+            was: new Map(moved.map((x) => x.s).concat(removed).map((s) => [s.id, s.version])),
+            moved: moved.map(({ s }) => ({ id: s.id, geometry: spotGeom(s), ...occupant(s), ...stillThere(s) })),
+            place: removed.map((s) => ({ vehicle_id: s.vehId, geometry: spotGeom(s), label: s.spotLabel || undefined, ...undoOf(s) })) };
+        arrangements.push(rec);
+        const out = await writeBatch({ op: rec.op, hall_rev: rev, spots_seen: seen,
+            spots: moved.map(({ s, g }) => ({ id: s.id, geometry: spotGeom(s, g), ...held(s) })),
+            remove: removed.map((s) => ({ id: s.id, ...held(s), ...placeable(s) })) });
+        if (out.versions) settleArranged(rec, out.versions);
+        else if (out.lost) { if (rec.state === 'sent') rec.state = 'lost'; settle(); }
+        else if (rec.state !== 'done') dropArranged(rec);
+        tellNext();
+        if (!out.versions) return null;
+        if (alive) await refresh({ quiet: true });
+        return rec;
+    }
+    // Whether the old positions could be put back: the server takes no overlap back in, nor a
+    // vehicle archived by now, and a spot without a vehicle cannot be placed again. By id: the plan may have been loaded
+    // again since the vehicles were chosen.
+    const canUndo = (changed, removed) => removed.every((s) => s.vehId && !s.closed) && changed.every((s) => m.spots.every((o) => o.id === s.id || !window.PG.serverOverlap(s, o)));
+    const undoToast = (text, rec) => (rec.state === 'done' ? app.toastAction(text, 'Rückgängig', () => undoArrange(rec), 7000) : toast(text, 'success'));
+    async function confirmGroup() {
+        const md = mode, d = shiftOf(md.cand);
+        if (!d.dx && !d.dy) { leave(); return; }
+        if (md.items.length > MAX_BATCH) { toast('Das sind zu viele Gefährte auf einmal (höchstens ' + MAX_BATCH + ').', 'error'); return; }
+        const moved = md.items.map((s) => ({ s, g: { x: r2(s.x + d.dx), y: r2(s.y + d.dy) } })), rev = m.rev;
+        // Under a layout loaded during the move the old positions must still be free of walls
+        // and areas. Under the one they stood in they may be taken back as they were.
+        const bare = { ...m, spots: [] }, undoable = canUndo(md.items, []) && (m.rev === md.rev || md.items.every((s) => checkPlacement(bare, s, s.id, wallsC).ok));
+        busyAll = true; leave(); paintList();
+        try {
+            const rec = await writeArranged('Verschieben', rev, { moved, removed: [], undoable });
+            if (rec && alive) undoToast(count(moved.length) + ' verschoben', rec);
+        } finally { setBusy(false); }
+    }
+    async function removeGroup() {
+        // A spot held for a vehicle that is "kurz weg" stays, whether the vehicle still counts as
+        // standing on it (away) or gave it up and returns to it (held, a server rule too).
+        const waited = (s) => s.held || s.away, items = group.map(vehOf), removed = items.filter((s) => !waited(s)), kept = items.filter(waited);
+        if (busyAll || mode || !items.length) return;
+        if (!removed.length) { toast('Diese Plätze sind für Gefährte gehalten, die nur kurz weg sind.', 'error'); return; }
+        if (removed.length > MAX_BATCH) { toast('Das sind zu viele Gefährte auf einmal (höchstens ' + MAX_BATCH + ').', 'error'); return; }
+        setBusy(true);
+        try {
+            const rev = m.rev, undoable = canUndo(removed, removed);
+            const off = removed.filter((s) => !s.closed), closed = removed.filter((s) => s.closed);
+            const msg = [off.length ? names(off) + (off.length === 1 ? ' kommt' : ' kommen') + ' unter „Nicht platziert“.' : '',
+                closed.length ? names(closed) + (closed.length === 1 ? ' ist archiviert und kann' : ' sind archiviert und können') + ' danach nicht wieder eingestellt werden.' : ''].filter(Boolean).join(' ')
+                + (kept.length ? ' ' + names(kept) + (kept.length === 1 ? ' bleibt' : ' bleiben') + ' stehen: der Platz ist gehalten.' : '')
+                + (undoable ? ' Du kannst das danach zurücknehmen.' : ' Achtung: Das lässt sich nicht zurücknehmen.');
+            let ok = false;
+            try { ok = await app.confirmDialog(count(removed.length) + ' aus dem Plan nehmen', msg, 'Aus dem Plan nehmen', { valid: () => (asking = alive), tone: undoable ? 'neutral' : 'danger' }); }
+            finally { asking = false; }
+            if (!ok || !alive) return;
+            const rec = await writeArranged('Entfernen', rev, { moved: [], removed, undoable });
+            if (rec && alive) undoToast(count(removed.length) + ' aus dem Plan genommen', rec);
+        } finally { setBusy(false); }
+    }
+    async function rearrangeAll() {
+        const PG = window.PG;
+        if (!PG || busyAll || mode) return;
+        setBusy(true);
+        try {
+            const rev = m.rev, seen = seenSpots(m, true), res = rearrange(PG, m, wallsC), { moved, removed } = res;
+            if (!moved.length && !removed.length) { toast('Es gibt nichts umzustellen.', ''); return; }
+            if (moved.length + removed.length > MAX_BATCH) { toast('Das sind zu viele Gefährte für ein Anordnen (höchstens ' + MAX_BATCH + ').', 'error'); return; }
+            const msg = count(moved.length) + (moved.length === 1 ? ' bekommt' : ' bekommen') + ' einen neuen Platz'
+                + (res.kept ? ', ' + res.kept + (res.kept === 1 ? ' bleibt' : ' bleiben') + ' stehen' : '') + '.'
+                + (removed.length ? ' Keinen Platz ' + (removed.length === 1 ? 'findet ' : 'finden ') + names(removed) + '; ' + (removed.length === 1 ? 'es kommt' : 'sie kommen') + ' unter „Nicht platziert“.' : '')
+                + (res.exits ? ' Beim Umstellen behält jedes einen Weg zur Fahrstraße.' : ' Diese Halle hat keine Fahrstraße und kein Tor; ein Weg hinaus wird deshalb nicht geprüft.')
+                + (res.undoable ? ' Du kannst die Anordnung danach zurücknehmen.' : ' Achtung: Das lässt sich nicht zurücknehmen, weil sich jetzt Gefährte überschneiden.');
+            let ok = false;
+            try { ok = await app.confirmDialog('Gefährte neu anordnen', msg, 'Neu anordnen', { valid: () => (asking = alive), tone: res.undoable && !removed.length ? 'neutral' : 'danger' }); }
+            finally { asking = false; }
+            if (!ok || !alive) return;
+            if (!await writeArranged('Anordnung', rev, { ...res, seen }) || !alive) return;
+            const done = count(moved.length) + ' umgestellt' + (removed.length ? ' · ' + removed.length + ' unter „Nicht platziert“' : '');
+            toast(done, 'success');
+        } finally { setBusy(false); }
+    }
+    async function undoArrange(only = null) {
+        const u = lastArranged();
+        if (!u || busyAll || !alive || (only && only !== u)) return;
+        if (mode) { toast('Erst das Umsetzen abschließen oder abbrechen.', ''); return; }
+        setBusy(true);
+        try {
+            // What became of every request before this one has to be known: it decides which
+            // older ones can still be taken back after it, and with which versions.
+            if (arrangements.some((x) => waits(x, true))) {
+                if (!await settle(true)) { toast(silent + '. Es wurde nichts geändert.', 'error'); return; }
+                if (!alive) return;
+                if (lastArranged() !== u) {
+                    if (u.undone) toast(u.what + ' zurückgenommen', 'success');
+                    else { await refresh({ quiet: true }); if (alive) toast('Inzwischen hat sich etwas geändert. Bitte den Plan ansehen.', ''); }
+                    return;
+                }
+            }
+            const op = u.undoOp = newOp();
+            u.undo = 'sent';
+            const out = await writeBatch({ op, undo_of: u.op, hall_rev: u.rev, spots: u.spots, place: u.place });
+            // A view opened meanwhile may have settled it already.
+            if (out.versions) undone(u, out);
+            else if (u.undoOp !== op) { /* settled */ }
+            else if (out.lost) { u.undo = 'lost'; settle(); }
+            else if (out.refused === 'cancelled') conclude(u, op, { done: false });
+            else refusedUndo(u, out.refused);
+            tellNext();
+            if (!out.versions || !alive) return;
+            await refresh({ quiet: true });
+            if (alive) toast(u.what + ' zurückgenommen', 'success');
+        } finally { setBusy(false); }
     }
 
     // ---------- actions ----------
@@ -739,19 +1158,43 @@ export function mountHallView(page, ctx) {
     // Who stands on a spot as this view believes: the vehicle, or expressly nobody. A write that
     // names neither would skip the server's check of the occupant.
     const occupant = (s) => (s.vehId ? { vehicle_id: s.vehId } : { expect_empty: true });
-    // A delete names the stand of the spot it means (its version, where known, and its occupant):
+    // Whether its vehicle is "kurz weg" as this view knows it. Gone since, its spot is kept where
+    // it is for the return; back since, the vehicle stands on it. The server refuses both.
+    const awayOf = (s) => (s.vehId ? { expect_away: !!s.away } : {});
+    // For a way back: away or not is as good if the vehicle was away before.
+    const stillThere = (s) => (s.away ? {} : awayOf(s));
+    // A removal of a vehicle that could be placed again, as its question or its way back says.
+    // Archived or collected since, the server refuses, and the reloaded plan asks accordingly.
+    const placeable = (s) => (s.vehId && !s.closed ? { expect_placeable: true } : {});
+    // The spot as this view shows it: what a move or a removal is decided on.
+    const held = (s) => ({ expect_version: s.version || undefined, ...occupant(s), ...awayOf(s) });
+    // A removal names the stand of the spot it means (its version, where known, and its occupant):
     // a spot someone else moved or assigned since is refused, not taken out of the plan.
-    function delSpot(id, version, vehId) {
-        const p = new URLSearchParams();
-        if (version) p.set('expect_version', version);
-        if (vehId) p.set('vehicle_id', String(vehId)); else p.set('expect_empty', '1');
-        return api.del('/spots/' + id + '?' + p);
+    // away: whether its vehicle is "kurz weg" as the plan shows it, where that is known.
+    // closed: that it cannot be placed again.
+    // As a batch of one, not as a DELETE with these in the address: a server of an older version
+    // passes over a condition in an address it does not know, and refuses one in a body.
+    function delSpot(id, version, vehId, away, closed = false) {
+        const s = { vehId, away, closed };
+        return api.put('/halls/' + hallId + '/spots/geometry', { remove: [{ id, expect_version: version || undefined, ...occupant(s), ...(away == null ? {} : awayOf(s)), ...placeable(s) }] });
     }
+    // Binds putting a vehicle back to its removal: the spot it was taken from and the size it
+    // had. Placed elsewhere or measured anew since, the server refuses.
+    const undoOf = (s) => ({ undo_of_spot: s.id, expect_size: { length_m: s.L, width_m: s.W } });
     async function removeSpot(s) {
         const geom = spotGeom(s), rev = m.rev;
-        const ok = await act(() => delSpot(s.id, s.version, s.vehId));
+        if (s.held) { toast('Dieser Platz ist für ein Gefährt gehalten, das nur kurz weg ist.', 'error'); return; }
+        if (s.closed || s.away) {
+            const why = s.closed ? ' ist archiviert und kann danach nicht wieder eingestellt werden.' : ' ist nur kurz weg, der Platz ist dafür gehalten. Danach ist er frei, und bei der Rückkehr braucht das Gefährt einen neuen.';
+            let ok = false;
+            try { ok = await app.confirmDialog('Aus dem Plan nehmen', s.label + why, 'Aus dem Plan nehmen', { valid: () => (asking = alive), tone: s.closed ? 'danger' : 'neutral' }); }
+            finally { asking = false; }
+            if (!ok || !alive) return;
+        }
+        const ok = await act(() => delSpot(s.id, s.version, s.vehId, !!s.away, !!s.closed));
         if (!ok) return;
-        if (s.vehId) app.toastAction(s.label + ' aus dem Plan genommen', 'Rückgängig', () => act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: s.vehId, geometry: geom, hall_rev: rev, undo_of_spot: s.id })), 7000);
+        if (s.closed) toast(s.label + ' aus dem Plan genommen', 'success');
+        else if (s.vehId) app.toastAction(s.label + ' aus dem Plan genommen', 'Rückgängig', () => act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: s.vehId, geometry: geom, hall_rev: rev, ...undoOf(s) })), 7000);
         else toast('Stellplatz entfernt', 'success');
     }
     async function handover(s) { await app.handoverForm(s.vehId, { person_id: s.personId }, { rerender: false }); refresh({ quiet: true }); }
@@ -764,8 +1207,8 @@ export function mountHallView(page, ctx) {
         const ver = s.version, rev = m.rev, lay = m;
         // Why a write failed, in German; a refusal reloads the plan first, so the sentence is true.
         const reason = async (err) => {
-            if (!(err && err.status === 409)) return (err && err.message) || 'Das hat nicht geklappt';
-            const fresh = await refresh({ quiet: true });
+            const fresh = err && [400, 409].includes(err.status) && await refresh({ quiet: true });
+            if (!(err && err.status === 409)) return refusedText(err, older);
             return (conflictText(err) || err.message || 'Inzwischen geändert') + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden');
         };
         await app.formModal({
@@ -785,7 +1228,7 @@ export function mountHallView(page, ctx) {
                 // stays open; the vehicle is moved first.
                 const L = body.length_m && r2(body.length_m), W = body.width_m && r2(body.width_m);
                 const resized = L && W && ver && (L !== s.L || W !== s.W);
-                const req = { ...body, expect_spot_version: ver || undefined };
+                const req = { ...body, expect_spot_version: ver || undefined, expect_dims: { ...sizeOf({ length_m: s.L, width_m: s.W }), height_m: s.H, weight_t: s.t } };
                 if (resized) {
                     const c = centre(s), g = spotGeom(s, { x: r2(c.x - L / 2), y: r2(c.y - W / 2), w: L, h: W });
                     const fit = checkPlacement(lay, g, s.id);
@@ -807,7 +1250,7 @@ export function mountHallView(page, ctx) {
             save: async (d) => { target = Number(d.hall); },
         });
         if (!target) return;
-        incoming = { spotId: s.id, from: m.name, target, s: { ...s } };
+        incoming = { by: app.userId, spotId: s.id, from: m.name, target, s: { ...s } };
         app.navigate('hall/' + target + '?ansicht=neu');
     }
     async function hallSettings() {
@@ -911,12 +1354,13 @@ export function mountHallView(page, ctx) {
     const onKey = (e) => {
         if (!root.isConnected) return;
         const typing = /^(INPUT|TEXTAREA|SELECT)$/.test((e.target && e.target.tagName) || '') || document.querySelector('dialog[open]');
-        if (e.key === 'Escape' && !document.querySelector('dialog[open]')) { if (mode) cancelMode(); else if (sel || placeHi) { placeHi = null; select(null); paintList(); } else if (e.target === search) { search.value = ''; q = ''; paint(); } return; }
+        if (e.key === 'Escape' && !document.querySelector('dialog[open]')) { if (mode) cancelMode(); else if (sel || placeHi || picking || group.length) { placeHi = null; select(null); paintList(); } else if (e.target === search) { search.value = ''; q = ''; paint(); } return; }
         if (typing) return;
         if (e.key === '/') { e.preventDefault(); if (isNarrow()) setPane('list'); search.focus(); }
         else if (e.key === '+' || e.key === '=') cam.zoomAt(cam.vw / 2, cam.vh / 2, 1.3);
         else if (e.key === '-') cam.zoomAt(cam.vw / 2, cam.vh / 2, 1 / 1.3);
         else if (e.key === '0') fit();
+        else if (!mode && group.length && e.key === 'Delete') { e.preventDefault(); removeGroup(); }
         else if (mode && (e.key === 'r' || e.key === 'R')) setCand({ ...mode.cand, rot: ((mode.cand.rot || 0) + (e.shiftKey ? 15 : 90)) % 360 });
         // Enter on a button or link belongs to that control ("Abbrechen" must cancel).
         else if (mode && e.key === 'Enter') { if (!(e.target && e.target.closest && e.target.closest('button, a[href], summary, [role="button"], [contenteditable]'))) confirmMode(); }
@@ -929,13 +1373,14 @@ export function mountHallView(page, ctx) {
     window.addEventListener('online', onOnline);
     // A question of "Alle platzieren" still open is closed with the view, which answers it with no.
     const closeAsk = () => { const c = asking && document.getElementById('confirm'); if (c && c.open) c.close(); };
-    app.setCleanup(() => { alive = false; closeAsk(); if (stopScan) stopScan(); ro.disconnect(); document.removeEventListener('keydown', onKey); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('online', onOnline); memo.set(hallId, { ...mem, sel, tab, overlay, pane: root.dataset.pane }); });
-    memo.set(hallId, mem);
+    app.setCleanup(() => { alive = false; closeAsk(); if (stopScan) stopScan(); ro.disconnect(); document.removeEventListener('keydown', onKey); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('online', onOnline); memo.set(memKey, { ...mem, sel, tab, overlay, pane: root.dataset.pane }); });
+    memo.set(memKey, mem);
 
     // ---------- start ----------
     apply(ctx.data, ctx.unplaced);
+    settle();
     const start = ctx.start || {};
-    if (incoming && incoming.target === hallId && canAct) {
+    if (incoming && incoming.by === app.userId && incoming.target === hallId && canAct) {
         const s = incoming.s;
         enter({ type: 'incoming', title: s.label + ' hierher umsetzen', spot: s, spotId: incoming.spotId, from: incoming.from, cand: { x: 1, y: 1, w: s.w, h: s.h, rot: 0, noBuf: s.noBuf }, keep: false, selfId: null, needsPower: s.needsPower, okLabel: 'Hier abstellen' });
     } else {

@@ -97,8 +97,9 @@ Die bisherige einfache Jahreshochrechnung heißt **Lineare Hochrechnung**.
 - **Hallenminiaturen:** Die Belegung zeigt je Halle ihren Grundriss mit den
   platzierten Gefährten (leere Plätze gestrichelt). Gefährt-Zeilen im Register und
   der Standort-Knopf der Gefährtkarten zeigen die Halle mit dem eigenen Platz
-  hervorgehoben; die Gefährtseite zeigt ihn größer. Eine Halle, die noch nie im
-  Planer offen war, hat keinen Grundriss und deshalb keine Miniatur. Auf
+  hervorgehoben; die Gefährtseite zeigt ihn größer. Eine neue Halle beginnt als Rechteck
+  von 14 × 9 m; Miniatur und Auslastung gelten dafür, bis der Grundriss gezeichnet
+  ist. Auf
   „Stellplätze“ und auf der Seite eines Standorts steht jede Halle ebenso als
   Grundriss.
 - **Tarife:** Jeder Tarif nennt neben seinen Standardmaßen, wie viele Gefährte
@@ -190,11 +191,21 @@ Der Weg ist: `dev` → Pull Request → `main` → Deploy (main ist Produktion).
    automatisch und sind per Checksumme gegen nachträgliche Veränderung gesichert
    — eine veränderte, bereits angewandte Migration stoppt den Start absichtlich.
 3. Die Anwendung meldet neuen Code den offenen Browsern selbst („Neue Version
-   verfügbar → Neu laden").
+   verfügbar“). Danach alle Parkrr-Tabs schließen und Parkrr neu öffnen.
 
 Rollback: voriges Image-Tag deployen. Migrationen sind vorwärtsgerichtet — wenn
 eine neue Version Migrationen mitbrachte, ist der saubere Rückweg die
 Wiederherstellung des Backups von vor dem Update (deshalb Schritt 1).
+In jedem Fall danach offene Browser neu laden. Die Knöpfe „… rückgängig“ der
+Hallenansicht gibt es für frühere Schritte dann nicht mehr; von Hand lassen sich
+die Gefährte weiter umstellen.
+Baupläne beim Rollback: Ältere Versionen liefern den Bauplan einer Halle an jedes
+angemeldete Konto aus, auch an Hallendienst und Buchhaltung, nicht nur an
+Administrator und Bearbeiter. Soll ihn sonst niemand sehen, vor dem Rückweg in jeder
+betroffenen Halle den Bauplan im Grundriss-Editor entfernen und „Übernehmen“. Oder
+Parkrr stoppen, das Backup von vor dem Update wiederherstellen und die ältere Version
+erst danach starten; dabei geht verloren, was seit dem Update eingetragen wurde.
+Baupläne, die schon in diesem Backup sind, sehen dort wieder alle, wie vor dem Update.
 
 ## 4. Die Schalter, die Verhalten ändern (alle Default AUS)
 
@@ -440,7 +451,7 @@ unempfindlich — nachschärfen gehört zum Betrieb.
 | Backup-Kachel rot | Änderungsprotokoll → Aktion „Backup fehlgeschlagen": dort steht die Stufe (Dump, Prüfung, Upload) samt Fehler. |
 | Mail kommt nicht an | Audit-Log → „E-Mail-Versand": jeder Versuch mit SMTP-Diagnose. |
 | Rechnung oder Mahnung ging nicht automatisch raus | Mail-Automatik eingeschaltet (§10)? Für Rechnungen außerdem: Läuft der automatische Rechnungslauf (`PARKRR_AUTO_INVOICE_CRON`, §4)? Bei der Person „Nicht automatisch mahnen" gesetzt? Danach Audit-Log → „E-Mail-Versand". Eine Sendung mit „Zustellung unklar" wiederholt Parkrr absichtlich nicht von selbst, damit nichts doppelt ankommt; bei Bedarf von Hand erneut senden. |
-| Startseite zeigt bei einer Halle keine Prozent | Die Halle war seit dem Update nicht im Planer offen. Einmal als Bearbeiter öffnen; der Planer trägt die nutzbare Fläche nach. |
+| Startseite zeigt bei einer Halle keine Prozent | Der Text daneben nennt den Grund: Der Grundriss ist noch nicht gezeichnet, er lässt keine nutzbare Fläche übrig, oder sie lässt sich nicht berechnen (mehr als 200 Sperrflächen oder unmögliche Maße). Im Grundriss-Editor beheben. |
 | Ruhezeit lässt sich nicht eintragen (409) | Der Monat ist schon abgerechnet; die Meldung nennt den frühesten möglichen Tag. Eine Korrektur geht über Storno und Gutschrift. |
 | Hallendienst sieht keine Beträge | Gewollt (§10, Rollen). |
 
@@ -462,7 +473,7 @@ Rolle):
 
 - **Buchhaltung** liest alles, dazu Steuerbereich und Exporte, und schreibt sonst
   nichts. Gedacht für Steuerberatung oder Buchhaltung.
-- **Hallendienst** platziert Gefährte im Planer, macht Übergaben und Fotos,
+- **Hallendienst** platziert Gefährte in der Hallenansicht, macht Übergaben und Fotos,
   erledigt Serviceaufgaben, gibt Schlüssel aus und tippt bei Rückkehr aus einer
   Ruhezeit „Ist zurück“. Beträge sieht er nirgends; der Server schwärzt sie und
   lehnt Geld-Seiten ab. Seine Startseite ist „Heute in der Halle“. Den Grundriss
@@ -473,25 +484,27 @@ Rolle getestet.
 
 ### Halle und Betrieb
 
-- **Flächenauslastung:** Startseite, Planer-Kopfzeile und Kennzahlen zeigen
-  dieselbe Zahl, belegte m² geteilt durch die nutzbare Fläche (ohne Wände,
-  Fahrstraßen und Sperrflächen). Die Fläche rechnet der Planer und speichert sie
-  mit dem Grundriss. Eine Halle aus der Zeit davor trägt sie beim ersten Öffnen
-  durch einen Bearbeiter nach; bis dahin zeigt die Startseite nur die Zahl der
-  Gefährte.
-- **Platz vorschlagen** (Planer, beim bereiten Gefährt): drei gültige Plätze,
+- **Flächenauslastung:** Startseite und Hallenansicht zeigen dieselbe Zahl, belegte
+  m² (alle Plätze im Plan, auch leere) geteilt durch die nutzbare Fläche (Hallenfläche
+  ohne Fahrstraßen und Sperrflächen). Sie wird jedes Mal aus dem gespeicherten Grundriss gerechnet. Ohne
+  Grundriss zeigt die Startseite nur die Zahl der Gefährte. Der bisherige Planer
+  rechnet etwas anders und kann leicht abweichen.
+- **Platz vorschlagen** (Hallenansicht, beim Einstellen): bis zu vier gültige Stellen,
   bewertet nach Strom, Abholtermin und dichtem Packen. Steht der Platz vom
   letzten Mal noch leer in der Halle, kommt er zuerst; beim Saisonwechsel ist das
-  der Platz des Vorjahres. Die Vorschläge erscheinen von selbst, sobald ein
-  Gefährt bereitsteht; der Knopf rechnet sie neu, etwa nach einem Umstellen.
+  der Platz des Vorjahres. Die Vorschläge erscheinen von selbst. Im bisherigen Planer
+  sind es bis zu drei; dort rechnet ein Knopf sie neu, etwa nach einem Umstellen.
 - **Zustandsfotos** gehören zur Übergabe, mit festen Ansichten und einer
   Schadenliste (siehe §6).
-- **Serviceaufgaben** (Menü): fällig nach Intervall, je Gefährt, Tarif oder für
-  alle mit Ladebedarf. „Erledigt“ kann eine Leistung als Zusatzkosten buchen.
+- **Serviceaufgaben** (Menü): fällig nach Intervall, je Gefährt, Tarif, für alle
+  eingelagerten oder alle mit Ladebedarf. „Erledigt“ hakt nur ab; „Erledigt + Betrag“
+  bucht die Leistung zusätzlich als Zusatzkosten (nur Administrator und Bearbeiter).
 - **Schlüsselbuch** (Menü): Schlüssel, Handsender und Karten mit Ausgabe und
-  Rückgabe. Es speichert nie einen Code. Eine Person mit offenem Zugangsmittel
+  Rückgabe. Bei Codes nur die Bezeichnung eintragen („Tor Nord“), nie den Code selbst.
+  Eine Person mit offenem Zugangsmittel
   lässt sich nicht löschen.
-- **Wochenliste** (Kalender) und **Etikettenbogen** (je Halle) als PDF.
+- **Wochenliste** (Kalender, „Woche als PDF“) und **Etikettenbogen** (Seite der Garage,
+  je Halle „Etiketten“) als Seite zum Ausdrucken.
 - **Kalender-Abo** (Einstellungen): Abholungen und Einlagerungen im eigenen
   Kalender, ohne Namen und Beträge. Die Adresse ist ein Geheimnis wie ein
   Portal-Link; gespeichert wird nur ihr Hash, widerrufen geht jederzeit.
@@ -567,12 +580,11 @@ Alles ist freiwillig; was du nicht nutzt, bleibt einfach aus.
 1. Update eingespielt (§3), Backup-Kachel grün.
 2. Bei Bedarf Konten für Buchhaltung und Hallendienst anlegen und mit dem
    Hallendienst-Konto einmal ausprobieren.
-3. Jede Halle einmal als Bearbeiter im Planer öffnen (Flächenauslastung).
-4. Serviceaufgaben anlegen, Schlüsselbuch füllen.
-5. Einen Kontoauszug einlesen und die Vorschläge prüfen.
-6. Wertsicherung: VPI-Werte eintragen und die Vorschau ansehen, noch nichts
+3. Serviceaufgaben anlegen, Schlüsselbuch füllen.
+4. Einen Kontoauszug einlesen und die Vorschläge prüfen.
+5. Wertsicherung: VPI-Werte eintragen und die Vorschau ansehen, noch nichts
    anpassen.
-7. Ab und zu Audit-Log → „E-Mail-Versand“ ansehen: Nichts darf hängen bleiben.
+6. Ab und zu Audit-Log → „E-Mail-Versand“ ansehen: Nichts darf hängen bleiben.
 
 **Schritt 2, nach etwa zwei Wochen** (SMTP eingerichtet, Verkäufer-Pflichtangaben
 vollständig; für den Rechnungsversand außerdem der automatische Rechnungslauf,
@@ -599,33 +611,82 @@ zurückwechselt:
 - **Einstellen:** Reiter „Nicht platziert“, Gefährt antippen. Der Plan zeigt bis zu
   vier freie Stellen; eine antippen oder selbst auf den Plan tippen, dann „Hier
   einstellen“. Rot heißt: hier geht es nicht, der Grund steht dabei.
+  Ist der letzte Platz des Gefährts noch leer im Plan dieser Halle, etwa nach einer
+  Abholung, und passt es dorthin, steht er als „Bisheriger Platz“ oben, nach „Erneut
+  einstellen“ als „Vorjahresplatz“. Nach „Aus dem Plan nehmen“ gibt es ihn nicht mehr.
 - **Umsetzen:** Gefährt antippen, „Umsetzen“. Gespeichert wird erst mit „Hier
-  abstellen“; danach gibt es einige Sekunden „Rückgängig“.
+  abstellen“; danach gibt es einige Sekunden „Rückgängig“, außer die alte Stelle war
+  ungültig.
+- **Darstellung:** oben im Plan „Symbol“, „Foto“ oder „Rechteck“ wählen. „Foto“ zeigt
+  das erste Foto des Gefährts, ohne Foto bleibt das Symbol. Der Browser merkt sich die Wahl.
+- **Mehrere gemeinsam:** „Mehrere wählen“ über der Liste, dann Gefährte in der Liste
+  oder im Plan antippen. Am PC geht auch Umschalt + Klick oder ein Rahmen mit
+  Umschalt + Ziehen. „Gemeinsam verschieben“ hält die Abstände untereinander,
+  „Aus dem Plan nehmen“ stellt alle unter „Nicht platziert“ (nach einer Rückfrage);
+  Plätze von Gefährten, die gerade „Kurz weg“ sind, lässt es dabei stehen.
+  Gespeichert wird alles oder nichts. Der Knopf „… rückgängig“ über der Liste nimmt den
+  letzten gemeinsamen Schritt zurück, danach den davor. Das geht, solange niemand die
+  Gefährte oder ihre Plätze geändert hat (umgestellt, neu vermessen, Status, „ohne
+  Abstand zu den Nachbarn“) und niemand den Grundriss oder den „Abstand“ der Halle. Ist
+  eines der verschobenen Gefährte kurz weg und sein Platz reserviert, geht es erst
+  wieder, wenn es zurück ist; wurde der Platz dabei freigegeben, geht es nicht mehr.
+  Haben sich Gefährte vorher überschnitten, gibt es kein Rückgängig.
+- **Plätze bei „Kurz weg“:** Bleibt der Platz reserviert, steht das Gefährt weiter im
+  Plan. Einzeln angetippt lässt es sich nach einer Rückfrage aus dem Plan nehmen; bei
+  der Rückkehr braucht es dann einen neuen Platz. Wurde der Platz bei „Kurz weg“
+  freigegeben, bleibt er als leerer Platz im Plan, weiter mit dem Namen des Gefährts. Er
+  zählt als belegt, und ein anderes Gefährt lässt sich dort nicht einstellen. Umsetzen
+  lässt er sich; entfernen erst, wenn das Gefährt zurück oder „Doch abgeholt“ ist.
+- **Leere Plätze:** Nach einer Abholung bleibt der Platz leer im Plan stehen und zählt
+  weiter als belegt. Antippen und „Aus dem Plan nehmen“ macht die Stelle für andere frei;
+  den „Bisherigen Platz“ gibt es für das Gefährt dann nicht mehr.
 - **Drehen und Einrasten:** das gewählte Gefährt direkt ziehen; es rastet bündig an
   Wänden, Flächen und Nachbarn ein (mit Mindestabstand, wenn er eingeschaltet ist).
   Der runde Griff dreht es in 15°-Schritten, mit Alt frei; „Drehen“ dreht um 90°.
 - **Weg zur Fahrstraße:** Vorschläge nennen nur Stellen, von denen ein Weg zur
-  Fahrstraße oder zum Tor führt und die niemanden zuparken. Von Hand geht jede freie
-  Stelle; fehlt der Weg oder wird jemand zugeparkt, steht das als Warnung dabei.
+  Fahrstraße, zu einem Tor, einer Tür oder einem Notausgang führt und die niemanden
+  zuparken. Hat die Halle nichts davon, wird der Weg nicht geprüft. Von Hand geht jede
+  freie Stelle; fehlt der Weg oder wird jemand zugeparkt, steht das als Warnung dabei.
+  Ausnahme: „Bisheriger Platz“ und „Vorjahresplatz“ werden auch ohne Weg
+  vorgeschlagen, dann mit dieser Warnung.
 - **Alle automatisch einstellen** (Reiter „Nicht platziert“, ab zwei Gefährten):
-  füllt zuerst freie nummerierte Plätze, ordnet den Rest so an, dass jedes Gefährt
-  einen Weg zur Fahrstraße behält. Bereits platzierte bleiben stehen. Mit „Rückgängig“.
-- **Zahlen:** unten rechts im Plan freie, belegte und ausgenommene Fläche,
-  Hallenmaße und Torhöhe.
-- **Einfärbung:** „Strom“ zeigt, wer Strom braucht und ohne steht; „Abholung“, wessen
-  Mietende in 14 Tagen liegt oder überfällig ist.
+  füllt zuerst freie nummerierte Plätze, ordnet den Rest so an, dass jedes eingestellte
+  Gefährt einen Weg hinaus behält. Wer keinen Platz findet, bleibt unter „Nicht
+  platziert“; bereits platzierte bleiben stehen. Danach gibt es einige Sekunden
+  „Rückgängig“.
+- **Zahlen:** unten rechts im Plan (nicht am Telefon) freie, belegte und ausgenommene
+  Fläche, Hallenmaße und Torhöhe.
+- **Einfärbung:** „Strom“ zeigt, wer Strom braucht und außerhalb des Strombereichs
+  steht (wenn die Halle einen hat); „Abholung“, wessen Mietende in den nächsten 14 Tagen
+  liegt oder überfällig ist.
 - **Nummerierte Plätze:** im Grundriss-Editor mit dem Werkzeug „Plätze“ (P) ein
-  Rechteck aufziehen und Anzahl und Nummern wählen. Danach zeigt die Halle, wie viele
-  Plätze frei sind, und schlägt freie Plätze zuerst vor. „Platzschild“ druckt ein
-  Schild mit QR-Code.
+  Rechteck aufziehen und Anzahl und Nummern wählen. Nach „Übernehmen“ zeigt die Halle,
+  wie viele Plätze frei sind, und schlägt passende freie Plätze zuerst vor (bei
+  Strombedarf zuerst Stellen mit Strom). „Platzschild“ druckt ein Schild mit QR-Code.
 - **Grundriss bearbeiten:** nur Administrator und Bearbeiter, ab 1024 Pixel Breite.
   Der Editor arbeitet an einem **Entwurf**; der gültige Grundriss ändert sich erst mit
   „Übernehmen“. Der Entwurf speichert sich selbst und bleibt nach dem Schließen
   erhalten.
-- **Scannen:** liest Etiketten und Platzschilder in Chrome und Edge. Wo der Browser
-  das nicht kann (iPhone), öffnet die Kamera-App dieselben Codes.
+- **Scannen:** liest Etiketten und Platzschilder in Chrome und Edge auf Android und am
+  Mac. Wo der Browser das nicht kann (Windows, iPhone), öffnet die Kamera-App des
+  Telefons dieselben Codes.
+- **Neu anordnen:** ordnet die Gefährte im Plan platzsparend neu. Stehen bleiben, was
+  richtig auf einem nummerierten Platz steht, Gefährte mit Strombedarf im Strombereich,
+  archivierte Gefährte und wer kurz weg ist. Die Rückfrage nennt vorher, wie viele umziehen und wer keinen
+  Platz findet. „Anordnung rückgängig“ stellt alles mit einem Tipp zurück, auch
+  herausgenommene Gefährte. Der Knopf bleibt, bis er benutzt oder die Seite neu geladen
+  wird. Hat inzwischen jemand ein betroffenes Gefährt, seinen Platz, den Grundriss oder
+  den „Abstand“ geändert, ändert er nichts, sagt das und verschwindet. Haben sich Gefährte vorher überschnitten, gibt es ihn nicht; die
+  Rückfrage weist darauf hin.
+- **Exportieren:** Hallenplan als PNG, PDF, SVG oder DXF.
+- **Icons:** eigene Draufsicht-Bilder für Gefährte (nur Administrator und Bearbeiter,
+  nicht am Telefon).
+- **Bauplan** (Grundriss-Editor, Taste U): Bild oder DXF hinter den Grundriss legen,
+  verschieben, auf Maß ziehen, Deckkraft wählen. In der Hallenansicht ist er nicht zu
+  sehen, nur im Editor und im bisherigen Planer.
+- **Halle duplizieren:** auf der Seite der Garage „Duplizieren“. Die neue Halle bekommt
+  den ganzen gültigen Grundriss mit Flächen und Plätzen, aber keine Gefährte; ein
+  offener Entwurf wird nicht kopiert.
 
-Nicht in der neuen Ansicht, weiterhin im bisherigen Planer: Bauplan hinterlegen (Bild,
-DXF), automatisch anordnen, Vorlagen, Export als SVG oder DXF. Nach einer Änderung im
-neuen Editor die Halle einmal als Bearbeiter im bisherigen Planer öffnen, damit die
-Flächenauslastung der Startseite neu gerechnet wird.
+Nur im bisherigen Planer: Vorlagen und Material für Wände, die Fläche je Raum und
+„Zuparken erlaubt“.

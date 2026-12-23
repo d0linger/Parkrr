@@ -3,11 +3,11 @@ package handlers
 import (
 	"context"
 	"encoding/json"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -60,71 +60,74 @@ func TestCatFootMatchesPlanner(t *testing.T) {
 			t.Errorf("catFoot(%q) = %v, want %v", typ, got, want)
 		}
 	}
-	// num() aus app.js: Zahl gilt, null zählt als 0, fehlend oder Text nimmt den Ersatz.
-	l, w := 6.0, 2.4
-	for _, c := range []struct {
-		gw, gh string
-		want   float64
-	}{{"4", "2", 8}, {"", "", 14.4}, {"null", "2", 0}, {`"x"`, "2", 12}} {
-		var gw, gh []byte
-		if c.gw != "" {
-			gw = []byte(c.gw)
-		}
-		if c.gh != "" {
-			gh = []byte(c.gh)
-		}
-		if got := spotFootprint(gw, gh, &l, &w, "Wohnmobil"); math.Abs(got-c.want) > 1e-9 {
-			t.Errorf("spotFootprint(%s, %s) = %v, want %v", c.gw, c.gh, got, c.want)
-		}
-	}
 }
 
-// O1: Auslastung = belegte m² aller Plätze / nutzbare Fläche aus dem Planer.
-func TestOccupancyAreaPercent(t *testing.T) {
+// O1: Die Auslastung rechnet die Übersicht selbst (occupancy in plan-core.js). Der Server gibt
+// ihr dafür alles so, wie es gespeichert ist: eine null zählt dort anders als ein fehlender Wert.
+func TestOccupancyGivesWhatTheAreaNeeds(t *testing.T) {
 	h := testHandler(t)
 	ctx := context.Background()
 	_, vid, _ := seasonFixture(t, h, "")
 	garage, _ := testGarage(t, h)
-	full := testHall(t, h, garage, "Fläche", `{"floor":[[0,0],[10,0],[10,8],[0,8]],"park":50}`)
-	open := testHall(t, h, garage, "Ohne Fläche", `{"floor":[[0,0],[6,0],[6,6],[0,6]]}`)
-	s1 := testSpot(t, h, full, "A-01", `{"x":1,"y":1,"w":4,"h":2,"rot":0}`)
-	testSpot(t, h, full, "A-02", `{}`)                           // leer, ohne Maße: PKW 4,5 × 1,9
-	testSpot(t, h, full, "A-03", `{"x":1,"y":5,"w":3,"h":null}`) // null zählt wie im Planer als 0
-	testSpot(t, h, open, "B-01", `{"x":1,"y":1,"w":2,"h":2}`)
+	full := testHall(t, h, garage, "Fläche", `{"floor":[[0,0],[10,0],[10,8],[0,8]],"plan":{"href":"x"},"walls":{"nodes":[]},"excl":[{"kind":"lane","x":0,"y":3,"w":10,"h":null}]}`)
+	open := testHall(t, h, garage, "Ohne Grundriss", `{}`)
+	odd := testHall(t, h, garage, "Alt", `[]`)
+	huge := testHall(t, h, garage, "Riesig", `{"Wm":1e200,"Hm":null}`)
+	s1 := testSpot(t, h, full, "A-01", `{"x":1,"y":1,"w":4,"h":2,"rot":0,"status":"busy"}`)
+	testSpot(t, h, full, "A-02", `{}`)
+	testSpot(t, h, full, "A-03", `{"x":1,"y":5,"w":3,"h":null}`)
 	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET spot_id = $2 WHERE id = $1`, vid, s1); err != nil {
 		t.Fatal(err)
 	}
-	read := func() map[int64]hallOccupancy {
+	if err := h.RecordOccupancySnapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	w := callJSON(h, h.Occupancy, http.MethodGet, "/api/occupancy", "", nil)
+	var resp occupancyResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || w.Code != http.StatusOK {
+		t.Fatalf("occupancy: %d %s (%v)", w.Code, w.Body.String(), err)
+	}
+	if len(resp.Trend) == 0 {
+		t.Error("the trend is empty although a snapshot exists")
+	}
+	same := func(what string, got json.RawMessage, want string) {
 		t.Helper()
-		w := callJSON(h, h.Occupancy, http.MethodGet, "/api/occupancy", "", nil)
-		if w.Code != http.StatusOK {
-			t.Fatalf("occupancy: %d %s", w.Code, w.Body.String())
+		var a, b any
+		if json.Unmarshal(got, &a) != nil || json.Unmarshal([]byte(want), &b) != nil || !reflect.DeepEqual(a, b) {
+			t.Errorf("%s: %s, want %s", what, got, want)
 		}
-		var resp occupancyResponse
-		_ = json.Unmarshal(w.Body.Bytes(), &resp)
-		out := map[int64]hallOccupancy{}
-		for _, ho := range resp.Halls {
-			out[ho.HallID] = ho
-		}
-		return out
 	}
-	got := read()
-	if f := got[full]; f.UsedM2 != 16.55 || f.Pct == nil || *f.Pct != 33 || f.Placed != 1 {
-		t.Fatalf("Halle mit Fläche: %+v (pct %v), want 16,55 m², 33 %%, 1 platziert", f, f.Pct)
+	got := map[int64]hallOccupancy{}
+	for _, ho := range resp.Halls {
+		got[ho.HallID] = ho
 	}
-	if o := got[open]; o.UsedM2 != 4 || o.Pct != nil || o.ParkM2 != nil {
-		t.Fatalf("Halle ohne Fläche: %+v, want 4 m² und keine Prozentzahl", o)
+	f := got[full]
+	if f.Placed != 1 || len(f.Spots) != 3 {
+		t.Fatalf("hall: %+v", f)
 	}
+	same("outline", f.Geometry, `{"floor":[[0,0],[10,0],[10,8],[0,8]]}`)
+	same("areas", f.Excl, `[{"kind":"lane","x":0,"y":3,"w":10,"h":null}]`)
+	same("spot", f.Spots[0].Geometry, `{"x":1,"y":1,"w":4,"h":2,"rot":0}`)
+	same("spot without a size", f.Spots[1].Geometry, `{}`)
+	same("spot with a null", f.Spots[2].Geometry, `{"x":1,"y":5,"w":3,"h":null}`)
+	for _, id := range []int64{open, odd} {
+		same("no layout", got[id].Geometry, `{}`)
+		same("no areas", got[id].Excl, `[]`)
+	}
+	same("odd sizes", got[huge].Geometry, `{"Wm":1e200,"Hm":null}`)
+}
 
-	// Der Planer meldet die Fläche nach; nur geometry.park ändert sich.
+// PUT /api/halls/{id}/park-area schreibt nur geometry.park und prüft den Wert.
+func TestSetHallParkArea(t *testing.T) {
+	h := testHandler(t)
+	ctx := context.Background()
+	garage, _ := testGarage(t, h)
+	open := testHall(t, h, garage, "Parkfläche", `{"floor":[[0,0],[6,0],[6,6],[0,6]]}`)
 	set := func(id int64, body string) *httptest.ResponseRecorder {
 		return callJSONRaw(h, h.SetHallParkArea, http.MethodPut, "/api/halls/x/park-area", strconv.FormatInt(id, 10), body)
 	}
 	if w := set(open, `{"park_m2":20}`); w.Code != http.StatusOK {
 		t.Fatalf("park-area: %d %s", w.Code, w.Body.String())
-	}
-	if o := read()[open]; o.Pct == nil || *o.Pct != 20 {
-		t.Fatalf("nach dem Nachtragen: %+v", o)
 	}
 	var floorLen int
 	if err := h.Pool.QueryRow(ctx, `SELECT jsonb_array_length(geometry->'floor') FROM halls WHERE id = $1`, open).Scan(&floorLen); err != nil || floorLen != 4 {

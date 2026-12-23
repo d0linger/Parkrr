@@ -691,6 +691,13 @@ func (h *Handler) saveAgreement(r *http.Request, id, personID int64, a models.Fl
 	for _, c := range created {
 		a.VehicleIDs = append(a.VehicleIDs, c.id)
 	}
+	edited := make([]int64, 0, len(edits))
+	for _, ev := range edits {
+		edited = append(edited, ev.ID)
+	}
+	if err := lockVehiclesTx(ctx, tx, edited); err != nil {
+		return err
+	}
 	// Apply edits to already-bound vehicles (type/label/plate). Scoped to the
 	// person, so a foreign id is silently ignored. A bad Tarif fails the tx.
 	for _, ev := range edits {
@@ -1660,8 +1667,8 @@ func (h *Handler) ArchiveSettledExpiredVehicles(ctx context.Context, personID in
 	// the candidate list would then name a vehicle this entry did not touch.
 	if len(toWake) > 0 {
 		woke, err := archiveVehiclesTx(ctx, h.Pool,
-			`UPDATE vehicles SET archived=false, updated_at=now()
-			  WHERE id = ANY($1) AND archived=true RETURNING id`, toWake)
+			`WITH due AS (SELECT id FROM vehicles WHERE id = ANY($1) AND archived ORDER BY id FOR NO KEY UPDATE)
+			 UPDATE vehicles v SET archived=false, updated_at=now() FROM due WHERE v.id=due.id RETURNING v.id`, toWake)
 		if err != nil {
 			return 0, err
 		}
@@ -1678,8 +1685,8 @@ func (h *Handler) ArchiveSettledExpiredVehicles(ctx context.Context, personID in
 		return 0, nil
 	}
 	archived2, err := archiveVehiclesTx(ctx, h.Pool,
-		`UPDATE vehicles SET archived=true, updated_at=now()
-		  WHERE id = ANY($1) AND archived=false RETURNING id`, toArchive)
+		`WITH due AS (SELECT id FROM vehicles WHERE id = ANY($1) AND NOT archived ORDER BY id FOR NO KEY UPDATE)
+		 UPDATE vehicles v SET archived=true, updated_at=now() FROM due WHERE v.id=due.id RETURNING v.id`, toArchive)
 	if err != nil {
 		return 0, err
 	}
@@ -1694,7 +1701,8 @@ func (h *Handler) ArchiveSettledExpiredVehicles(ctx context.Context, personID in
 }
 
 // archiveVehiclesTx runs an archive/un-archive UPDATE and returns the ids it really
-// changed, so the audit entry names exactly those rows.
+// changed, so the audit entry names exactly those rows. Its statements lock the vehicles
+// in id order before they write (see lockVehiclesTx).
 func archiveVehiclesTx(ctx context.Context, q interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }, sql string, ids []int64) ([]int64, error) {

@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"math"
@@ -13,11 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Hallen-Auslastung als Fläche (Ausbauplan O1, Entscheidung vom 22.10.2026): belegte m²
-// geteilt durch die nutzbare Fläche, dieselbe Zahl wie im Planer. Die nutzbare Fläche
-// rechnet nur der Planer (Wände, Räume, Fahrstraßen); er legt sie als geometry.park in
-// den Grundriss. Der Server zählt nur die belegten m² und teilt — eine zweite
-// Flächenrechnung, die vom Planer abweichen könnte, gibt es so nicht.
+// Zahlen und Standardmaße aus einem gespeicherten Grundriss, so gelesen wie im Browser.
 
 // catKeyRules ist catKey aus app.js (gleiche Reihenfolge, gleiche Muster).
 var catKeyRules = []struct {
@@ -86,61 +81,6 @@ func jsNum(raw []byte, fallback float64) float64 {
 		}
 	}
 	return v
-}
-
-// spotFootprint ist die Fläche, die der Planer für einen Platz zeichnet: Breite und
-// Tiefe aus der Platzgeometrie, sonst die Maße des Gefährts, sonst der Typ-Standard
-// (P.spots in app.js: num(g.w, s.length_m || catFoot(type)[0])).
-func spotFootprint(geomW, geomH []byte, length, width *float64, typ string) float64 {
-	foot := catFoot(typ)
-	lw, ww := foot[0], foot[1]
-	if length != nil && *length != 0 {
-		lw = *length
-	}
-	if width != nil && *width != 0 {
-		ww = *width
-	}
-	return jsNum(geomW, lw) * jsNum(geomH, ww)
-}
-
-// hallUsedArea summiert die Platzflächen je Halle, wie der Planer sie als „Belegt“
-// zeigt: jeder Platz der Halle, auch einer, dessen Gefährt gerade fehlt.
-func hallUsedArea(ctx context.Context, q pgx.Tx) (map[int64]float64, error) {
-	rows, err := q.Query(ctx,
-		`SELECT s.hall_id, s.geometry->'w', s.geometry->'h',
-		        COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m),
-		        COALESCE(cat.name, '')
-		   FROM spots s
-		   LEFT JOIN vehicles   v   ON v.spot_id = s.id
-		   LEFT JOIN categories cat ON cat.id = v.category_id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[int64]float64{}
-	for rows.Next() {
-		var hall int64
-		var gw, gh []byte
-		var length, width *float64
-		var typ string
-		if err := rows.Scan(&hall, &gw, &gh, &length, &width, &typ); err != nil {
-			return nil, err
-		}
-		out[hall] += spotFootprint(gw, gh, length, width, typ)
-	}
-	return out, rows.Err()
-}
-
-// minParkArea: darunter gilt eine Fläche als nicht gezeichnet (enc.area > 0.3 im Planer).
-const minParkArea = 0.3
-
-// areaPct ist die Auslastung in ganzen Prozent, nil ohne nutzbare Fläche.
-func areaPct(used float64, park *float64) *int {
-	if park == nil || *park < minParkArea {
-		return nil
-	}
-	p := int(math.Round(used / *park * 100))
-	return &p
 }
 
 // SetHallParkArea: PUT /api/halls/{id}/park-area — der Planer meldet seine nutzbare

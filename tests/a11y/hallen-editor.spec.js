@@ -211,6 +211,77 @@ test('walls and openings: a rectangle hall, a wall by two clicks, a door in it, 
   expect(g.walls.edges[2].ops[0].kind).toBe('gate');
 });
 
+test('by keyboard: the panel keeps the focus after a change, and Tab after a number reaches the next field', async ({ page }) => {
+  const w = world();
+  w.hall.geometry.plan = { href: 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="8"/>'), x: 0, y: 0, w: 10, h: 8, opacity: 0.5 };
+  await open(page, w); await ready(page);
+  await page.keyboard.press('u');
+  const field = (label) => page.locator('.he-field', { hasText: label }).locator('input'), opacity = field('Deckkraft');
+  await opacity.focus();
+  await page.keyboard.press('ArrowRight'); await page.keyboard.press('ArrowRight');
+  await expect(opacity).toHaveValue('60');
+  await expect(opacity).toBeFocused();
+  const show = page.getByLabel('Im Editor zeigen');
+  await show.focus();
+  await page.keyboard.press('Space'); await page.keyboard.press('Space');
+  await expect(show).toBeChecked();
+  await expect(show).toBeFocused();
+  await field('Breite').focus();
+  await page.keyboard.press('ControlOrMeta+a'); await page.keyboard.type('12'); await page.keyboard.press('Tab');
+  await expect(field('Tiefe')).toBeFocused();
+  await page.keyboard.type('6'); await page.keyboard.press('Enter');
+  await expect(field('Tiefe')).toHaveValue('6');
+  await expect.poll(() => w.drafts.length && w.drafts[w.drafts.length - 1].geometry.plan).toMatchObject({ h: 6, opacity: 0.6 });
+});
+
+test('with the mouse: after a change in the panel the tool keys work again, and a button in it gets its click', async ({ page }) => {
+  const w = world();
+  await open(page, w); await ready(page);
+  const active = (key) => expect(page.locator('.he')).toHaveAttribute('data-tool', key);
+  await page.locator('[data-zone="za1"]').first().click();
+  const kind = page.locator('.he-field', { hasText: 'Art' }).locator('select');
+  await kind.click(); await page.keyboard.press('Escape');
+  await kind.selectOption('maint');
+  await expect(page.locator('.he-ihead h3')).toHaveText('Wartung');
+  await page.keyboard.press('w');
+  await active('wall');
+  await expect(page.locator('.he-ihead h3')).not.toHaveText('Wand');
+  await page.keyboard.press('v');
+  await page.locator('[data-zone="za1"]').first().click();
+  // Eine Zahl tippen und gleich „Duplizieren“ drücken: beides kommt an.
+  await page.locator('.he-field', { hasText: 'Breite' }).locator('input').click();
+  await page.keyboard.press('ControlOrMeta+a'); await page.keyboard.type('4');
+  await page.getByRole('button', { name: 'Duplizieren', exact: true }).click();
+  await expect.poll(() => w.drafts.length && w.drafts[w.drafts.length - 1].geometry.excl.filter((z) => z.kind === 'maint').map((z) => z.w)).toEqual([4, 4]);
+  // Von Zahl zu Zahl geklickt: das zweite Feld behält den Fokus, die Löschtaste löscht nicht die Fläche.
+  const size = (label) => page.locator('.he-field', { hasText: label }).locator('input');
+  await size('Breite').click(); await page.keyboard.press('ControlOrMeta+a'); await page.keyboard.type('5');
+  await size('Tiefe').click();
+  await expect(size('Tiefe')).toBeFocused();
+  await expect.poll(() => w.drafts[w.drafts.length - 1].geometry.excl.filter((z) => z.kind === 'maint').map((z) => z.w).sort()).toEqual([4, 5]);
+  await expect(size('Tiefe')).toBeFocused();
+  await page.keyboard.press('ControlOrMeta+a'); await page.keyboard.press('Backspace'); await page.keyboard.type('2'); await page.keyboard.press('Enter');
+  await expect.poll(() => w.drafts[w.drafts.length - 1].geometry.excl.filter((z) => z.kind === 'maint').map((z) => z.h).sort()).toEqual([2, 3.5]);
+  // Nach Enter im Feld gehört die nächste Taste wieder dem Plan.
+  await page.locator('.he-field', { hasText: 'Name' }).locator('input').click();
+  await page.keyboard.type('Grube'); await page.keyboard.press('Enter'); await expect(page.locator('.he-insp :focus, .he-field :focus')).toHaveCount(0);
+  await page.keyboard.press('z');
+  await active('zone');
+  await expect.poll(() => w.drafts[w.drafts.length - 1].geometry.excl.map((z) => z.name || '')).toContain('Grube');
+});
+
+test('wall length: two changes before the panel is drawn anew give the last number', async ({ page }) => {
+  const w = world();
+  await open(page, w); await ready(page);
+  await rectHall(page);
+  await page.keyboard.press('v');
+  await click(page, 12, 0);
+  const length = page.locator('.he-field', { hasText: 'Länge' }).locator('input');
+  await expect(length).toHaveValue('24');
+  await length.evaluate((n) => { for (const v of ['25', '26']) { n.value = v; n.dispatchEvent(new Event('change')); } });
+  await expect(length).toHaveValue('26');
+});
+
 test('apply names what breaks: a vehicle inside a new blocked area, and a stale revision is refused', async ({ page }) => {
   const w = world();
   w.applyStatus = 409;
@@ -1284,4 +1355,338 @@ test('a reader cannot open the editor', async ({ page }) => {
   const w = world();
   await open(page, w, { role: 'viewer' });
   await expect(page.locator('.he')).toHaveCount(0);
+});
+
+// Bauplan einlesen: das Lesen der Datei hält an, bis der Test es freigibt.
+const picture = (page, width) => page.evaluate((w) => { const c = document.createElement('canvas'); c.width = w; c.height = 20; return c.toDataURL('image/png').split(',')[1]; }, width);
+async function choosePlan(page, width) {
+  await page.evaluate(() => { window.readOn = null; });
+  await page.locator('.he-planfile').setInputFiles({ name: 'plan.png', mimeType: 'image/png', buffer: Buffer.from(await picture(page, width), 'base64') });
+}
+async function openForPlan(page, w) {
+  await page.addInitScript(() => { const read = FileReader.prototype.readAsDataURL; FileReader.prototype.readAsDataURL = function (file) { window.readOn = () => read.call(this, file); }; });
+  await open(page, w);
+  await loaded(page);
+  await page.keyboard.press('u');
+}
+const reading = (page) => expect.poll(() => page.evaluate(() => !!window.readOn)).toBe(true);
+
+test('building plan: a drag under way does not bring the old one back over the one just read', async ({ page }) => {
+  const w = world(), image = page.locator('.pl-under image');
+  await openForPlan(page, w);
+  await choosePlan(page, 40); await reading(page); await page.evaluate(() => window.readOn());
+  await expect(image).toHaveCount(1);
+  const first = await image.getAttribute('href');
+  await choosePlan(page, 60); await reading(page);
+  const box = await page.locator('.pl-ubox').boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await page.mouse.down(); await page.mouse.move(box.x + box.width / 2 + 40, box.y + box.height / 2, { steps: 3 });
+  await page.evaluate(() => window.readOn());
+  await expect(image).not.toHaveAttribute('href', first);
+  const second = await image.getAttribute('href');
+  await page.locator('.he svg').first().evaluate((n) => n.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 1, pointerType: 'mouse', bubbles: true })));
+  await page.mouse.up();
+  await expect(image).toHaveAttribute('href', second);
+  await expect.poll(() => w.drafts.length && w.drafts.at(-1).geometry.plan.href).toBe(second);
+});
+
+test('undo during a drag: calling the drag off afterwards does not bring the step back', async ({ page }) => {
+  const w = world(), image = page.locator('.pl-under image');
+  await openForPlan(page, w);
+  await choosePlan(page, 40); await reading(page); await page.evaluate(() => window.readOn());
+  await expect(image).toHaveCount(1);
+  const box = await page.locator('.pl-ubox').boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await page.mouse.down(); await page.mouse.move(box.x + box.width / 2 + 40, box.y + box.height / 2, { steps: 3 });
+  await page.keyboard.press('Control+z');
+  await expect(image).toHaveCount(0);
+  await page.locator('.he svg').first().evaluate((n) => n.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 1, pointerType: 'mouse', bubbles: true })));
+  await page.mouse.up();
+  await expect(image).toHaveCount(0);
+});
+
+test('building plan: read while someone else took the draft over, it is not reported as stored', async ({ page }) => {
+  const w = world(), image = page.locator('.pl-under image');
+  await openForPlan(page, w);
+  await choosePlan(page, 40); await reading(page); await page.evaluate(() => window.readOn());
+  await expect(image).toHaveCount(1);
+  await expect(page.locator('.he-status')).toHaveText(/Entwurf gespeichert/);
+  const first = await image.getAttribute('href');
+  // Eine Änderung steht noch aus, während die Datei gelesen wird; ihr Speichern trifft auf den neuen Halter.
+  w.draft.draft = { ...w.draft.draft, by_id: 2, by_name: 'Kollegin' };
+  await page.locator('.he-insp .he-field', { hasText: 'Breite' }).locator('input').fill('6'); await page.keyboard.press('Tab');
+  await choosePlan(page, 60); await reading(page);
+  await expect(page.locator('#toast')).toContainText('Ein anderer Benutzer hat den Entwurf übernommen');
+  await page.evaluate(() => window.readOn());
+  await expect(page.locator('#toast')).toContainText('Der Bauplan wurde nicht hinterlegt: ein anderer Benutzer', { timeout: 15000 });
+  await expect(image).toHaveAttribute('href', first);
+  // Danach wird gar nicht erst gelesen.
+  await choosePlan(page, 60);
+  await page.evaluate(() => new Promise((r) => setTimeout(r, 200)));
+  expect(await page.evaluate(() => window.readOn)).toBe(null);
+});
+
+// Ein laufendes Ziehen kennt Grundriss und Auswahl, wie sie beim Anfassen waren. Was sonst
+// etwas tut, bricht es deshalb zuerst ab; danach bewegt der Zeiger bis zum Loslassen nichts mehr.
+test.describe('a drag held while something else happens', () => {
+  const hold = async (page, a, b) => { const p = await at(page, ...a), q = await at(page, ...b); await page.mouse.move(p[0], p[1]); await page.mouse.down(); await page.mouse.move(q[0], q[1], { steps: 4 }); };
+  const goOn = async (page, b) => { const q = await at(page, ...b); await page.mouse.move(q[0], q[1], { steps: 4 }); await page.mouse.up(); };
+  const corners = (page) => page.locator('.pl-node').evaluateAll((l) => l.map((n) => [n.getAttribute('cx'), n.getAttribute('cy')]));
+  const errorsOf = (page) => { const errors = []; page.on('pageerror', (e) => errors.push(e.message)); return errors; };
+
+  test('Delete on a wall corner takes that corner away and moves no other', async ({ page }) => {
+    const w = world(), errors = errorsOf(page);
+    await open(page, w); await ready(page);
+    await rectHall(page); await saved(page);
+    await page.keyboard.press('v');
+    const before = await corners(page), n = w.drafts.length, [x, y] = before[0].map(Number);
+    expect(before).toHaveLength(4);
+    await hold(page, [x, y], [x + 2, y + 2]);
+    expect(await corners(page)).not.toEqual(before);
+    await page.keyboard.press('Delete');
+    await goOn(page, [x + 5, y + 4]);
+    expect(await corners(page)).toEqual(before.slice(1));
+    await expect.poll(() => w.drafts.length).toBe(n + 1);
+    expect(w.drafts[n].geometry.walls.nodes).toHaveLength(3);
+    expect(errors).toEqual([]);
+  });
+
+  test('Escape puts an area back, Delete removes it for good, a finger beside the plan ends the drag', async ({ page }) => {
+    const w = world(), errors = errorsOf(page), places = page.locator('.pl-lab-place');
+    const where = () => page.locator('[data-zone="za1"]').first().getAttribute('transform');
+    await open(page, w); await ready(page);
+    const before = await where();
+    await hold(page, [2.5, 9.5], [8, 6]);
+    expect(await where()).not.toBe(before);
+    // Die Taste bleibt etwas länger gedrückt: auch dann nur das Ziehen abbrechen.
+    await page.keyboard.down('Escape'); await page.keyboard.down('Escape'); await page.keyboard.up('Escape');
+    await goOn(page, [12, 5]);
+    expect(await where()).toBe(before);
+    await ready(page);
+    await expect(page.locator('.he-insp .he-ihead h3')).toHaveText('Stellplatz');
+    await hold(page, [2.5, 9.5], [8, 6]);
+    for (const type of ['pointerdown', 'pointerup']) await page.locator('.he-tools, .he-rail').first().dispatchEvent(type, { pointerId: 7, pointerType: 'touch' });
+    await goOn(page, [12, 5]);
+    expect(await where()).toBe(before);
+    await ready(page);
+    expect(w.drafts).toEqual([]);
+    await hold(page, [2.5, 9.5], [8, 6]);
+    await page.keyboard.press('Delete');
+    await expect(places).toHaveCount(0);
+    await page.locator('.he-svg').dispatchEvent('pointercancel', { pointerId: 1, pointerType: 'mouse' });
+    await goOn(page, [12, 5]);
+    await expect.poll(() => w.drafts.length).toBe(1);
+    expect(kinds(w.drafts[0])).toEqual([]);
+    await expect(places).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+
+  test('zooming by key goes on with the drag; undo while panning leaves no grabbing hand', async ({ page }) => {
+    const w = world();
+    await open(page, w); await ready(page);
+    await hold(page, [2.5, 9.5], [5.5, 9.5]);
+    await page.keyboard.press('Shift'); await page.keyboard.press('-');
+    await goOn(page, [8.5, 9.5]);
+    await expect.poll(() => w.drafts.length && w.drafts.at(-1).geometry.excl[0].x).toBeGreaterThan(6);
+    await hold(page, [15, 9], [16, 9]);
+    await expect(page.locator('.he-svg')).toHaveClass(/is-panning/);
+    await page.keyboard.press('Control+z');
+    await page.mouse.up();
+    await expect(page.locator('.he-svg')).not.toHaveClass(/is-panning/);
+  });
+
+  // Ein Finger hält die Fläche, die Maus bedient den Bereich daneben: das Ziehen ist abgebrochen,
+  // und die Bedienung gilt für die Fläche, wie sie davor war.
+  test('a control beside the plan works at the first press and on the area as it was', async ({ page }) => {
+    const w = world(), errors = errorsOf(page), cdp = await page.context().newCDPSession(page);
+    const finger = (type, p) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: p ? [{ x: p[0], y: p[1], id: 1 }] : [] });
+    const where = () => page.locator('[data-zone="za1"]').first().getAttribute('transform');
+    const holdByFinger = async () => {
+      const a = await at(page, 2.5, 9.5), b = await at(page, 8, 6), before = await where();
+      await finger('touchStart', a);
+      for (const k of [0.3, 0.7, 1]) await finger('touchMove', [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]);
+      await expect.poll(where).not.toBe(before);
+    };
+    const field = (name) => page.locator('.he-insp .he-field', { hasText: name }).locator('input');
+    const areas = () => (w.drafts.length ? w.drafts.at(-1).geometry.excl.map((e) => [e.x, e.y, e.w, e.h]) : null);
+    await open(page, w); await ready(page);
+    await page.locator('[data-zone="za1"]').first().click();
+    await holdByFinger();
+    await field('Breite').click();
+    await finger('touchEnd');
+    await expect(field('Breite')).toBeFocused();
+    await page.keyboard.press('Control+a'); await page.keyboard.type('5'); await page.keyboard.press('Tab');
+    await expect.poll(areas).toEqual([[1, 8, 5, 3.5]]);
+    await holdByFinger();
+    await page.getByRole('button', { name: 'Duplizieren' }).click();
+    await finger('touchEnd');
+    await expect.poll(areas).toEqual([[1, 8, 5, 3.5], [1.5, 8.5, 5, 3.5]]);
+    expect(errors).toEqual([]);
+  });
+
+  test('the panel shows what the drag has picked up, also while it is held', async ({ page }) => {
+    const w = world(), errors = errorsOf(page), number = page.locator('.he-insp .he-field', { hasText: 'Platznummer' }).locator('input');
+    w.hall.geometry.excl.push({ kind: 'stell', x: 10, y: 8, w: 3, h: 3.5, rot: 0, label: 'Stellplatz', zid: 'za2', name: 'A2' });
+    await open(page, w); await ready(page);
+    await page.locator('[data-zone="za1"]').first().click();
+    await expect(number).toHaveValue('A1');
+    await hold(page, [11.5, 9.5], [13, 7]);
+    await expect(number).toHaveValue('A2');
+    // Ein zweiter Finger auf einer Auswahlliste gibt ihr keinen Fokus; gezeichnet wird trotzdem.
+    await goOn(page, [11.5, 9.5]);
+    const width = page.locator('.he-insp .he-field', { hasText: 'Breite' }).locator('input');
+    await hold(page, [13, 11.5], [15, 11.5]);
+    await expect(width).toHaveValue('5');
+    for (const type of ['pointerdown', 'pointerup']) await page.locator('.he-insp select').dispatchEvent(type, { pointerId: 7, pointerType: 'touch' });
+    await expect(width).toHaveValue('3');
+    await goOn(page, [16, 11.5]);
+    await expect(width).toHaveValue('3');
+    await ready(page);
+    expect(errors).toEqual([]);
+  });
+
+  test('a number typed beside the plan counts before a finger on the plan picks something up', async ({ page }) => {
+    const w = world(), errors = errorsOf(page), cdp = await page.context().newCDPSession(page);
+    const finger = (type, p) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: p ? [{ x: p[0], y: p[1], id: 1 }] : [] });
+    const areas = () => (w.drafts.length ? w.drafts.at(-1).geometry.excl.map((e) => [e.x, e.y, e.w]) : null);
+    const type = async (v) => { await page.locator('.he-insp .he-field', { hasText: 'Breite' }).locator('input').click(); await page.keyboard.press('Control+a'); await page.keyboard.type(v); };
+    w.hall.geometry.excl.push({ kind: 'stell', x: 10, y: 8, w: 3, h: 3.5, rot: 0, label: 'Stellplatz', zid: 'za2', name: 'A2' });
+    await open(page, w); await ready(page);
+    await page.locator('[data-zone="za1"]').first().click();
+    await type('5');
+    const a = await at(page, 11.5, 9.5), b = await at(page, 13.5, 7.5);
+    await finger('touchStart', a);
+    for (const k of [0.5, 1]) await finger('touchMove', [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]);
+    await page.keyboard.press('Escape');
+    await finger('touchEnd');
+    await expect.poll(areas).toEqual([[1, 8, 5], [10, 8, 3]]);
+    // Ein bloßes Antippen ebenso.
+    await type('4');
+    await finger('touchStart', await at(page, 2.5, 9.5)); await finger('touchEnd');
+    await expect.poll(areas).toEqual([[1, 8, 5], [10, 8, 4]]);
+    expect(errors).toEqual([]);
+  });
+
+  test('a number typed, then straight on to the next area by mouse: the click selects it, the drag moves it', async ({ page }) => {
+    const w = world(), number = page.locator('.he-insp .he-field', { hasText: 'Platznummer' }).locator('input');
+    const areas = () => (w.drafts.length ? w.drafts.at(-1).geometry.excl.map((e) => [e.x, e.y, e.w]) : null);
+    const type = async (v) => { await page.locator('.he-insp .he-field', { hasText: 'Breite' }).locator('input').click(); await page.keyboard.press('Control+a'); await page.keyboard.type(v); };
+    w.hall.geometry.excl.push({ kind: 'stell', x: 10, y: 8, w: 3, h: 3.5, rot: 0, label: 'Stellplatz', zid: 'za2', name: 'A2' });
+    await open(page, w); await ready(page);
+    await page.locator('[data-zone="za1"]').first().click();
+    await type('5');
+    await click(page, 11.5, 9.5);
+    await expect(number).toHaveValue('A2');
+    await type('4');
+    await page.keyboard.down('Alt'); await drag(page, [3, 9.5], [3, 5.5]); await page.keyboard.up('Alt');
+    await expect(number).toHaveValue('A1');
+    await expect.poll(areas).toEqual([[1, 4, 5], [10, 8, 4]]);
+  });
+
+  // Die eingetippte Zahl verschiebt, woran gerade gezogen wird: gemeint bleibt, was gedrückt wurde.
+  test('a number typed, then straight on to a handle: the handle stays the one that was pressed', async ({ page }) => {
+    const w = world(), field = (name) => page.locator('.he-insp .he-field', { hasText: name }).locator('input');
+    const type = async (name, v) => { await field(name).click(); await page.keyboard.press('Control+a'); await page.keyboard.type(v); };
+    const area = () => { const e = w.drafts.length && w.drafts.at(-1).geometry.excl[0]; return e && [e.x, e.y, e.w, e.h]; };
+    await open(page, w); await ready(page);
+    await page.locator('[data-zone="za1"]').first().click();
+    await type('Breite', '5');
+    await drag(page, [4, 11.5], [7, 11]);
+    await expect.poll(area).toEqual([1, 8, 6, 3]);
+    await type('Breite', '2');
+    await drag(page, [7, 11], [5, 11]);
+    await expect.poll(area).toEqual([1, 8, 4, 3]);
+    // Freier Boden bleibt freier Boden, auch wenn dort jetzt die Fläche liegt.
+    await type('Breite', '9');
+    await click(page, 8, 9.5);
+    await expect(page.locator('.he-insp .he-ihead h3')).toHaveText('Halle');
+    await rectHall(page);
+    await page.keyboard.press('v');
+    const nodes = () => page.locator('.pl-node').evaluateAll((l) => l.map((n) => [Number(n.getAttribute('cx')), Number(n.getAttribute('cy'))]));
+    const start = await nodes(), [x, y] = start[2];
+    await click(page, x, y);
+    await expect(page.locator('.he-insp .he-ihead h3')).toHaveText('Wandpunkt');
+    await type('X', String(x - 2));
+    await page.keyboard.down('Alt'); await drag(page, [x, y], [x - 3, y - 1]); await page.keyboard.up('Alt');
+    const now = await nodes();
+    expect(now[2][0]).toBeCloseTo(x - 3, 1); expect(now[2][1]).toBeCloseTo(y - 1, 1);
+    expect([now[0], now[1], now[3]]).toEqual([start[0], start[1], start[3]]);
+  });
+
+  test('a redraw waiting for one finger comes with the next press on the plan', async ({ page }) => {
+    const w = world(), width = page.locator('.he-insp .he-field', { hasText: 'Breite' }).locator('input');
+    await open(page, w); await ready(page);
+    await page.locator('[data-zone="za1"]').first().click();
+    await hold(page, [4, 11.5], [6, 11.5]);
+    await expect(width).toHaveValue('5');
+    await page.locator('.he-insp button').first().dispatchEvent('pointerdown', { pointerId: 7, pointerType: 'touch' });
+    await page.mouse.up();
+    await expect(width).toHaveValue('5');
+    const p = await at(page, 15, 3); await page.mouse.move(p[0], p[1]); await page.mouse.down();
+    await expect(width).toHaveValue('3');
+    await page.mouse.up();
+  });
+
+  // Firefox meldet kein Verlassen, wenn das Feld mit dem Fokus entfernt wird: hier nachgestellt.
+  test('a list opened again stays open: no earlier redraw is left waiting', async ({ page }) => {
+    await page.addInitScript(() => { for (const t of ['blur', 'focusout']) window.addEventListener(t, (e) => { if (window.noBlur) e.stopImmediatePropagation(); }, true); });
+    const w = world(), kind = page.locator('.he-insp .he-field', { hasText: 'Art' }).locator('select');
+    await open(page, w); await ready(page);
+    await page.locator('[data-zone="za1"]').first().click();
+    await page.locator('.he-insp .he-field', { hasText: 'Breite' }).locator('input').click();
+    await page.keyboard.press('Control+a'); await page.keyboard.type('5');
+    const press = async () => { const r = await kind.boundingBox(); await page.mouse.move(r.x + 20, r.y + r.height / 2); await page.mouse.down(); await page.mouse.up(); };
+    await press();
+    await page.evaluate(() => { window.noBlur = true; });
+    await kind.selectOption('power');
+    await expect(page.locator('.he-insp .he-ihead h3')).toHaveText('Strom');
+    await page.evaluate(() => { window.noBlur = false; });
+    await kind.evaluate((n) => { n.dataset.same = '1'; });
+    await press();
+    await page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
+    await expect(kind).toHaveAttribute('data-same', '1');
+  });
+
+  test('Escape puts back a floor corner, an opening and the building plan', async ({ page }) => {
+    const w = world(), errors = errorsOf(page);
+    await openForPlan(page, w);
+    await choosePlan(page, 40); await reading(page); await page.evaluate(() => window.readOn());
+    await expect(page.locator('.pl-ubox')).toBeVisible();
+    // Was gezogen wird, wo es angefasst wird und woran man seine Lage erkennt.
+    const back = async (grab, by, where) => {
+      const box = await grab.boundingBox(), x = box.x + box.width / 2, y = box.y + box.height / 2, before = await where();
+      await page.mouse.move(x, y); await page.mouse.down(); await page.mouse.move(x + by[0], y + by[1], { steps: 4 });
+      expect(await where()).not.toEqual(before);
+      await page.keyboard.press('Escape');
+      expect(await where()).toEqual(before);
+      await page.mouse.move(x + 2 * by[0], y + 2 * by[1], { steps: 3 }); await page.mouse.up();
+      expect(await where()).toEqual(before);
+    };
+    const attrs = (sel, names) => () => page.locator(sel).evaluateAll((l, ns) => l.map((n) => ns.map((k) => n.getAttribute(k))), names);
+    const plan = attrs('.pl-ubox', ['x', 'y', 'width', 'height']);
+    await back(page.locator('.pl-ubox'), [40, 20], plan);
+    await back(page.locator('[data-uh="se"]'), [-60, -30], plan);
+    await page.keyboard.press('b');
+    await back(page.locator('.pl-fv').nth(2), [-50, -40], attrs('.pl-fv', ['x', 'y']));
+    await rectHall(page);
+    await page.keyboard.press('v');
+    await expect(page.locator('.pl-open')).toHaveCount(1); // das Tor
+    await back(page.locator('.pl-open'), [90, 60], () => page.locator('.pl-open').evaluate((n) => n.innerHTML));
+    expect(errors).toEqual([]);
+  });
+
+  // Aus Zeichenprogrammen gewohnt: Leertaste oder H (Ansicht) halten und mit der Maus schieben.
+  test('a key kept down from before does not stop the drag', async ({ page }) => {
+    const w = world();
+    await open(page, w); await ready(page);
+    const view = () => page.locator('.he-svg .pl-world').getAttribute('transform');
+    for (const key of [' ', 'h']) {
+      const before = await view(), a = await at(page, 15, 9);
+      await page.keyboard.down(key); await page.keyboard.down(key);
+      await page.mouse.move(a[0], a[1]); await page.mouse.down(); await page.mouse.move(a[0] + 30, a[1], { steps: 3 });
+      await page.keyboard.down(key);
+      const half = await view();
+      expect(half).not.toBe(before);
+      await page.mouse.move(a[0] + 60, a[1], { steps: 3 }); await page.mouse.up(); await page.keyboard.up(key);
+      expect(await view()).not.toBe(half);
+    }
+  });
 });

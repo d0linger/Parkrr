@@ -1,0 +1,19 @@
+[
+  {"name": "plain hall", "geometry": {"floor": [[0, 0], [10, 0], [10, 8], [0, 8]]}, "net": 80},
+  {"name": "lane across the hall", "geometry": {"floor": [[0, 0], [10, 0], [10, 8], [0, 8]], "excl": [{"kind": "lane", "x": 0, "y": 3, "w": 10, "h": 2, "rot": 0}]}, "net": 60},
+  {"name": "lane that reaches past the floor counts only on it", "geometry": {"floor": [[0, 0], [10, 0], [10, 8], [0, 8]], "excl": [{"kind": "lane", "x": -5, "y": 3, "w": 20, "h": 2}]}, "net": 60},
+  {"name": "two crossing lanes count their crossing once", "geometry": {"floor": [[0, 0], [10, 0], [10, 8], [0, 8]], "excl": [{"kind": "lane", "x": 0, "y": 3, "w": 10, "h": 2}, {"kind": "lane", "x": 4, "y": 0, "w": 2, "h": 8}]}, "net": 48},
+  {"name": "the same block twice counts once", "geometry": {"floor": [[0, 0], [10, 0], [10, 8], [0, 8]], "excl": [{"kind": "maint", "x": 1, "y": 1, "w": 3, "h": 2}, {"kind": "maint", "x": 1, "y": 1, "w": 3, "h": 2}]}, "net": 74},
+  {"name": "places and power are markings", "geometry": {"floor": [[0, 0], [10, 0], [10, 8], [0, 8]], "excl": [{"kind": "stell", "x": 1, "y": 1, "w": 3, "h": 2}, {"kind": "power", "x": 5, "y": 1, "w": 3, "h": 2}]}, "net": 80},
+  {"name": "turned block", "geometry": {"floor": [[0, 0], [10, 0], [10, 8], [0, 8]], "excl": [{"kind": "maint", "x": 2, "y": 3, "w": 4, "h": 2, "rot": 37}]}, "net": 72},
+  {"name": "block turned by 90 degrees at the edge: half of it on the floor", "geometry": {"floor": [[0, 0], [10, 0], [10, 8], [0, 8]], "excl": [{"kind": "exit", "x": -2, "y": 3, "w": 4, "h": 2, "rot": 90}]}, "net": 76},
+  {"name": "L-shaped floor, block over the missing corner", "geometry": {"floor": [[0, 0], [10, 0], [10, 4], [4, 4], [4, 8], [0, 8]], "excl": [{"kind": "lane", "x": 2, "y": 3, "w": 6, "h": 3}]}, "net": 46},
+  {"name": "U-shaped floor, lane across both arms", "geometry": {"floor": [[0, 0], [3, 0], [3, 6], [7, 6], [7, 0], [10, 0], [10, 8], [0, 8]], "excl": [{"kind": "lane", "x": 0, "y": 1, "w": 10, "h": 2}]}, "net": 44},
+  {"name": "floor drawn the other way round", "geometry": {"floor": [[0, 8], [10, 8], [10, 0], [0, 0]], "excl": [{"kind": "lane", "x": 0, "y": 3, "w": 10, "h": 2}]}, "net": 60},
+  {"name": "unknown and former wall kinds block", "geometry": {"floor": [[0, 0], [10, 0], [10, 8], [0, 8]], "excl": [{"kind": "wall_fire", "x": 1, "y": 1, "w": 2, "h": 1}, {"kind": "xyz", "x": 5, "y": 5, "w": 1, "h": 1}]}, "net": 77},
+  {"name": "numbers written as text, missing size", "geometry": {"floor": [["0", 0], [10, "0"], [10, 8], [0, 8]], "excl": [{"kind": "lane", "x": "0", "y": "3"}, null, "x"]}, "net": 79},
+  {"name": "a null size counts as 0 and is drawn as thin as can be", "geometry": {"floor": [[0, 0], [10, 0], [10, 8], [0, 8]], "excl": [{"kind": "lane", "x": 0, "y": 3, "w": 10, "h": null}]}, "net": 79.5},
+  {"name": "no outline, only the extent", "geometry": {"Wm": 12, "Hm": 5}, "net": 60},
+  {"name": "not drawn yet", "geometry": {}, "net": null},
+  {"name": "all floor blocked", "geometry": {"floor": [[0, 0], [4, 0], [4, 4], [0, 4]], "excl": [{"kind": "maint", "x": -1, "y": -1, "w": 9, "h": 9}]}, "net": 0}
+]

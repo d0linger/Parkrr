@@ -404,6 +404,7 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	// Batch: die Geometrie vieler Plätze EINER Halle in einer Transaktion — der
 	// Weg fürs Auto-Anordnen, damit ein Abbruch keine halbe Anordnung hinterlässt.
 	route("PUT /api/halls/{id}/spots/geometry", hall(hf(h.BatchUpdateSpotGeometry)))
+	route("POST /api/halls/{id}/spots/batches/{op}/settle", hall(hf(h.SettleSpotBatch)))
 	route("DELETE /api/spots/{id}", hall(hf(h.DeleteSpot)))
 	route("PUT /api/spots/{id}/vehicle", hall(hf(h.AssignSpotVehicle)))
 	route("DELETE /api/spots/{id}/vehicle", hall(hf(h.UnassignSpotVehicle)))
@@ -912,6 +913,11 @@ func StartExpiryCleanup(pool *pgxpool.Pool, authMgr *auth.Manager, stop <-chan s
 			if n := tag.RowsAffected(); n > 0 {
 				slog.Info("expiry cleanup: removed expired rows", "table", s.table, "rows", n)
 			}
+		}
+		if n, err := handlers.RetireSpotBatches(ctx, pool); err != nil {
+			slog.Warn("expiry cleanup failed", "table", "hall_spot_batches", "err", err)
+		} else if n > 0 {
+			slog.Info("expiry cleanup: removed expired rows", "table", "hall_spot_batches", "rows", n)
 		}
 	}
 	sweep() // einmal beim Start, damit ein lange nicht gelaufener Bestand nicht erst in einer Stunde schrumpft

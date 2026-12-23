@@ -707,9 +707,16 @@ func (h *Handler) UpdateVehicle(w http.ResponseWriter, r *http.Request) {
 	h.writeVehicle(w, r.Context(), id, http.StatusOK)
 }
 
+// vehiclePlannerRequest changes what it names. A field left out stays as it is: a client that
+// sends back what it once loaded would undo what someone else changed since.
 type vehiclePlannerRequest struct {
-	NeedsPower    bool    `json:"needs_power"`
-	PlannerSymbol *string `json:"planner_symbol"`
+	NeedsPower *bool `json:"needs_power"`
+	// PlannerSymbol is a string, or null for the symbol of the category.
+	PlannerSymbol json.RawMessage `json:"planner_symbol"`
+	// Partial says that what is left out is to stay. That is so without it as well. It is for a
+	// server of an older version, which takes a field left out for "no": that one does not know
+	// this one and refuses the request instead of clearing the other attribute.
+	Partial bool `json:"partial"`
 }
 
 // UpdateVehiclePlanner edits ONLY the Garagenplaner display attributes (Ladebedarf +
@@ -727,26 +734,39 @@ func (h *Handler) UpdateVehiclePlanner(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	sym, err := h.normPlannerSymbol(r.Context(), req.PlannerSymbol)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	withSymbol := len(req.PlannerSymbol) > 0
+	if req.NeedsPower == nil && !withSymbol {
+		writeError(w, http.StatusBadRequest, "needs_power or planner_symbol is required")
 		return
 	}
+	var sym *string
+	if withSymbol {
+		err := json.Unmarshal(req.PlannerSymbol, &sym)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		if sym, err = h.normPlannerSymbol(r.Context(), sym); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	ctx := r.Context()
-	err = pgx.BeginFunc(ctx, h.Pool, func(tx pgx.Tx) error {
-		var prevPower bool
-		var prevSymbol *string
+	err := pgx.BeginFunc(ctx, h.Pool, func(tx pgx.Tx) error {
+		var prevPower, power bool
+		var prevSymbol, symbol *string
 		err := tx.QueryRow(ctx,
-			`WITH prev AS (SELECT id, needs_power, planner_symbol FROM vehicles WHERE id=$3 AND NOT archived FOR UPDATE)
-			 UPDATE vehicles v SET needs_power=$1, planner_symbol=$2, updated_at=now()
-			 FROM prev WHERE v.id=prev.id RETURNING prev.needs_power, prev.planner_symbol`,
-			req.NeedsPower, sym, id).Scan(&prevPower, &prevSymbol)
+			`WITH prev AS (SELECT id, needs_power, planner_symbol FROM vehicles WHERE id=$4 AND NOT archived FOR UPDATE)
+			 UPDATE vehicles v SET needs_power=COALESCE($1, prev.needs_power),
+			        planner_symbol=CASE WHEN $3 THEN $2 ELSE prev.planner_symbol END, updated_at=now()
+			 FROM prev WHERE v.id=prev.id RETURNING prev.needs_power, prev.planner_symbol, v.needs_power, v.planner_symbol`,
+			req.NeedsPower, sym, withSymbol, id).Scan(&prevPower, &prevSymbol, &power, &symbol)
 		if err != nil {
 			return err
 		}
 		return h.auditChangeTx(ctx, tx, r, "update", "vehicle", id, "Planer-Attribute geändert", diffFields(
 			map[string]any{"needs_power": prevPower, "planner_symbol": prevSymbol},
-			map[string]any{"needs_power": req.NeedsPower, "planner_symbol": sym}))
+			map[string]any{"needs_power": power, "planner_symbol": symbol}))
 	})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusInternalServerError, "could not update vehicle")
@@ -1605,9 +1625,10 @@ func (h *Handler) archiveInvoiceSettledCollected(ctx context.Context, personID i
 		if err := lockInvoicePersonTx(ctx, tx, personID); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE vehicles v SET archived=true, updated_at=now()
+		_, err := tx.Exec(ctx, `WITH due AS (SELECT v.id FROM vehicles v
 		  WHERE v.person_id=$1 AND v.archived=false AND v.status='collected'
-		    AND (`+vehicleArchivePredicate+`)`, personID, businessDay(h.now()))
+		    AND (`+vehicleArchivePredicate+`) ORDER BY v.id FOR NO KEY UPDATE OF v)
+		  UPDATE vehicles v SET archived=true, updated_at=now() FROM due WHERE v.id=due.id`, personID, businessDay(h.now()))
 		return err
 	})
 	if err != nil {

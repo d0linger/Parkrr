@@ -6,9 +6,10 @@
 // Vehicles are shown for orientation and cannot be moved here.
 
 import {
-    parseHall, parseLayout, layoutOut, toSaved, layoutBounds, checkPlacement, wallBodies, wallOutline, places, centre, quad, pointInBlock, polyArea,
-    Camera, bindPointer, createRenderer, svgEl, r2, fmtM, newId, ZONES, WALLS, OPENINGS,
+    parseHall, parseLayout, layoutOut, toSaved, layoutBounds, checkPlacement, wallBodies, wallOutline, places, centre, quad, polyArea,
+    Camera, bindPointer, createRenderer, svgEl, r2, fmtM, newId, hasUnderlay, keepFocus, ZONES, WALLS, OPENINGS, seenSpots,
 } from './plan-core.js';
+import { readUnderlay, MAX_LAYOUT } from './plan-underlay.js';
 
 const TOOLS = [
     ['select', 'V', 'Auswählen', 'Anklicken wählt, Ziehen verschiebt. Umschalt + Ziehen auf freier Fläche wählt mehrere Flächen.'],
@@ -19,9 +20,11 @@ const TOOLS = [
     ['places', 'P', 'Plätze', 'Ein Rechteck aufziehen; danach Anzahl und Nummern wählen.'],
     ['measure', 'M', 'Messen', 'Zwei Punkte anklicken.'],
     ['floor', 'B', 'Boden', 'Eckpunkte ziehen. Ein Klick auf eine Kante fügt einen Eckpunkt ein.'],
+    ['plan', 'U', 'Bauplan', 'Bild oder DXF hinterlegen und passend schieben. Eine Ecke ziehen ändert die Größe, mit Alt auch das Seitenverhältnis.'],
 ];
 const ZONE_KINDS = ['stell', 'power', 'lane', 'maint', 'exit', 'column'];
 const MIN_WIDTH = 1024;
+const MAX_HIST = 12e6; // characters kept for undo
 // What an editor that was just left is still doing, per hall: its last save, or an
 // Apply or Discard under way. An editor opened right after it waits for that
 // before it reads the draft.
@@ -47,6 +50,7 @@ export function mountHallEditor(page, ctx) {
     const liveGeom = JSON.stringify(layoutOut(m));
     const liveRev = m.rev;
     let tool = 'select', sel = null, alive = true, ready = false;
+    let onTheWay = false; // a text field is reporting its change
     const opt = { wall: 'wall_ext', open: 'gate', zone: 'stell' };
     let hist = [], hpos = -1, dirty = false, saveTimer = null, savedAt = null, hasDraft = false, locked = false;
     // writing: the draft write in flight. busy: Apply or Discard is running, nothing
@@ -61,7 +65,7 @@ export function mountHallEditor(page, ctx) {
     // state (an old layout may bring some along).
     let writing = null, busy = false, take = false, seenAt = null, lockErr = null, opClash = 0;
     // checking: the read of the vehicle positions before the Apply review is under way.
-    let op = null, opEnd = null, discarding = false, stale = false, loadErr = '', loading = false, checking = false;
+    let op = null, opEnd = null, discarding = false, stale = false, loadErr = '', loading = false, checking = false, reading = false;
     let chain = null, hoverPt = null, preview = null, measure = null, guides = [];
     // How often this editor was already started over because the hall's revision
     // moved between the plan read and the draft read (see load).
@@ -170,10 +174,17 @@ export function mountHallEditor(page, ctx) {
     // ---------- history and draft ----------
     const snapshot = () => JSON.stringify(layoutOut(m));
     function restore(s) { const lay = parseLayout(JSON.parse(s)); Object.assign(m, lay); chain = null; preview = null; if (sel && sel.type === 'zones') { sel.ids = new Set([...sel.ids].filter(zoneById)); if (!sel.ids.size) sel = null; } else sel = null; }
+    // What a drag may move, as it is now: returns what puts it back. Into the same objects, unlike
+    // restore: the selection and the controls of the panel go on with them, and one of those may
+    // be what calls the drag off.
+    function keep() {
+        const all = [...m.zones, ...N(), ...E().flatMap((e) => e.ops), ...m.floor, ...(m.underlay ? [m.underlay] : [])].map((own) => [own, Array.isArray(own) ? [...own] : { ...own }]);
+        return () => { for (const [own, was] of all) Object.assign(own, was); };
+    }
     function commit() {
         // Inert covers pointer and focus; a change that still arrives (a field that
         // loses focus as the editor freezes) is taken back.
-        if (!ready || busy || stale) { if (hist.length) restore(hist[hpos]); redraw(); paintInsp(); return; }
+        if (!ready || busy || stale) { if (hist.length) restore(hist[hpos]); redraw(); paintInsp(true); return; }
         toSaved(m);
         const s = snapshot();
         if (s === hist[hpos]) { redraw(); return; }
@@ -181,18 +192,21 @@ export function mountHallEditor(page, ctx) {
         // shortened under them) is taken back as a whole.
         const clash = opClashes();
         if (clash > opClash) {
-            restore(hist[hpos]); redraw(); paintInsp();
+            restore(hist[hpos]); redraw(); paintInsp(true);
             toast('Öffnungen in einer Wand dürfen sich nicht überschneiden. Die Änderung wurde nicht übernommen.', 'error');
             return;
         }
         opClash = clash;
         hist = hist.slice(0, hpos + 1); hist.push(s);
-        if (hist.length > 120) hist.shift();
+        // A layout with a building plan takes some 200 KB per step.
+        let size = hist.reduce((n, h) => n + h.length, 0);
+        while (hist.length > 120 || (hist.length > 10 && size > MAX_HIST)) size -= hist.shift().length;
         hpos = hist.length - 1;
         touch(); redraw(); paintInsp();
     }
-    function undo() { if (busy || stale || hpos <= 0) return; hpos--; restore(hist[hpos]); opClash = opClashes(); touch(); redraw(); paintInsp(); }
-    function redo() { if (busy || stale || hpos >= hist.length - 1) return; hpos++; restore(hist[hpos]); opClash = opClashes(); touch(); redraw(); paintInsp(); }
+    // A drag still running is called off first: it would bring back the layout it began with.
+    function undo() { if (busy || stale || hpos <= 0) return; pointer.cancelDrag(); hpos--; restore(hist[hpos]); opClash = opClashes(); touch(); redraw(); paintInsp(); }
+    function redo() { if (busy || stale || hpos >= hist.length - 1) return; pointer.cancelDrag(); hpos++; restore(hist[hpos]); opClash = opClashes(); touch(); redraw(); paintInsp(); }
     function touch() { dirty = true; paintStatus(); schedule(1200); }
     // Autosave waits for a pause. While Apply or Discard run (busy) nothing is
     // scheduled: they decide themselves what is written and when.
@@ -250,6 +264,7 @@ export function mountHallEditor(page, ctx) {
         status.textContent = loadErr ? loadErr
             : stale ? 'Entwurf gesperrt: an anderer Stelle geändert'
                 : locked ? 'Entwurf gesperrt: von jemand anderem übernommen'
+                    : reading ? 'Bauplan wird gelesen …'
                     : writing ? 'Entwurf wird gespeichert …'
                         : dirty ? 'Entwurf nicht gespeichert'
                             : savedAt ? 'Entwurf gespeichert ' + savedAt.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) + ' Uhr'
@@ -259,7 +274,8 @@ export function mountHallEditor(page, ctx) {
         reloadBtn.textContent = stale && !loadErr ? 'Entwurf neu laden' : 'Erneut versuchen';
         const frozen = busy || stale;
         undoBtn.disabled = frozen || hpos <= 0; redoBtn.disabled = frozen || hpos >= hist.length - 1;
-        applyBtn.disabled = !ready || busy || locked || !changed();
+        // Not while a building plan is read: it would be missing in what is applied.
+        applyBtn.disabled = !ready || busy || locked || reading || !changed();
         // A stale draft is not written to at all, so it is not discarded from here either.
         discardBtn.disabled = !ready || frozen || (!hasDraft && !changed());
     }
@@ -293,6 +309,11 @@ export function mountHallEditor(page, ctx) {
             hg.append(svgEl('circle', { cx: 0, cy: -z.h / 2 - px(22), r: px(6), class: 'pl-handle pl-rot', 'data-h': 'rot' }));
             [['nw', -1, -1], ['ne', 1, -1], ['se', 1, 1], ['sw', -1, 1]].forEach(([k, sx, sy]) => hg.append(svgEl('rect', { x: sx * z.w / 2 - hs, y: sy * z.h / 2 - hs, width: 2 * hs, height: 2 * hs, class: 'pl-handle', 'data-h': k })));
             g.append(hg);
+        }
+        if (tool === 'plan' && planShown()) {
+            const u = m.underlay;
+            g.append(svgEl('rect', { x: u.x, y: u.y, width: u.w, height: u.h, class: 'pl-prev pl-ubox' }));
+            [['nw', 0, 0], ['ne', 1, 0], ['se', 1, 1], ['sw', 0, 1]].forEach(([k, fx, fy]) => g.append(svgEl('rect', { x: u.x + fx * u.w - hs, y: u.y + fy * u.h - hs, width: 2 * hs, height: 2 * hs, class: 'pl-handle', 'data-uh': k })));
         }
         guides.forEach((gl) => g.append(svgEl('line', { x1: gl[0], y1: gl[1], x2: gl[2], y2: gl[3], class: 'pl-guide' })));
         if (tool === 'wall' && chain != null && hoverPt && N()[chain]) {
@@ -467,11 +488,55 @@ export function mountHallEditor(page, ctx) {
         return { dx: bx ? bx.d : 0, dy: by ? by.d : 0 };
     }
 
+    // ---------- building plan ----------
+    const planShown = () => hasUnderlay(m) && !m.underlay.hidden;
+    const planInput = el('input', { type: 'file', class: 'he-planfile', accept: 'image/png,image/jpeg,image/webp,.dxf', 'aria-label': 'Bauplan-Datei' });
+    planInput.hidden = true;
+    root.append(planInput);
+    planInput.addEventListener('change', async () => {
+        const file = planInput.files && planInput.files[0];
+        if (!file || reading) return;
+        const refused = () => toast(locked && !stale ? 'Der Bauplan wurde nicht hinterlegt: ein anderer Benutzer hat den Entwurf übernommen.' : 'Der Bauplan wurde nicht hinterlegt. Bitte versuche es noch einmal.', 'error');
+        // The review shows what is about to be published: nothing is added behind it.
+        if (checking || busy || locked || document.querySelector('dialog[open]')) { planInput.value = ''; refused(); return; }
+        reading = true; paintInsp(); paintStatus();
+        try {
+            const b = layoutBounds({ ...m, spots: [], zones: [], walls: { nodes: [], edges: [] } });
+            const u = await readUnderlay(file, { x: b.x0, y: b.y0, w: b.w, h: b.h });
+            if (!alive) { toast('Der Bauplan wurde nicht hinterlegt, weil du den Editor vorher verlassen hast.', 'error'); return; }
+            if (!ready || busy || locked) { refused(); return; }
+            if (new TextEncoder().encode(JSON.stringify(layoutOut({ ...m, underlay: u }))).length > MAX_LAYOUT) throw new Error('Der Grundriss wird mit diesem Bauplan zu groß zum Speichern. Bitte einen kleineren verwenden.');
+            // A drag still running holds the plan as it was: called off later, it would bring that back.
+            pointer.cancelDrag();
+            m.underlay = u;
+            commit();
+            toast('Bauplan hinterlegt. Jetzt so ziehen, dass er zu den Wänden passt.', 'success');
+        } catch (err) { if (alive) toast((err && err.message) || 'Der Bauplan konnte nicht gelesen werden.', 'error'); }
+        // Emptied only now (some browsers drop the file with it), so that the same file can be chosen again.
+        finally { reading = false; planInput.value = ''; if (alive) { paintInsp(); paintStatus(); } }
+    });
+    function dragPlan(w, corner) {
+        const back = keep(), u = m.underlay, o = { x: u.x, y: u.y, w: u.w, h: u.h };
+        const place = !corner ? (e2, w2) => { u.x = r2(o.x + w2.x - w.x); u.y = r2(o.y + w2.y - w.y); }
+            : (e2, w2) => {
+                const sx = corner.includes('e') ? 1 : -1, sy = corner.includes('s') ? 1 : -1;
+                let nw = o.w + sx * (w2.x - w.x), nh = o.h + sy * (w2.y - w.y);
+                if (e2.altKey) { nw = Math.max(0.5, nw); nh = Math.max(0.5, nh); }
+                // In proportion: the corner stays on the diagonal, at the point nearest to the
+                // pointer. So a drag along one edge alone makes the plan larger and smaller too.
+                else { const k = Math.max((nw * o.w + nh * o.h) / (o.w * o.w + o.h * o.h), 0.5 / Math.min(o.w, o.h)); nw = o.w * k; nh = o.h * k; }
+                u.w = r2(nw); u.h = r2(nh);
+                // The corner across stays where it is.
+                u.x = r2(sx > 0 ? o.x : o.x + o.w - u.w); u.y = r2(sy > 0 ? o.y : o.y + o.h - u.h);
+            };
+        return { move(e2, w2) { place(e2, w2); redraw(); paintInsp(); }, end() { commit(); }, cancel() { back(); redraw(); paintInsp(); } };
+    }
+
     const pointer = bindPointer(svg, cam, {
         hover(ev, w) { if (tool === 'wall' || tool === 'measure') { hoverPt = w; drawOverlay(); } },
-        tap(ev, w) {
+        tap(ev, w, t) {
             if (!ready) return;
-            const t = ev.target, ds = (t && t.dataset) || {};
+            const ds = t.dataset || {};
             if (tool === 'wall') { addWallPoint(w, ev); return; }
             if (tool === 'measure') { const p = snapP(w, ev); measure = !measure || measure.b ? { a: p } : { ...measure, b: p }; drawOverlay(); return; }
             if (tool === 'open') { const h = R.hit(t); if (h.edge != null && h.op == null) addOpening(h.edge, w); else toast('Zum Einsetzen auf eine Wand klicken.', ''); return; }
@@ -492,11 +557,13 @@ export function mountHallEditor(page, ctx) {
             else sel = null;
             redraw(); paintInsp();
         },
-        dragStart(ev, w) {
+        // The panel shows at once what the drag has picked up: its controls act on the selection.
+        dragStart(ev, w, t) { const was = sel, drag = this.pick(ev, w, t); if (sel !== was) paintInsp(); return drag; },
+        pick(ev, w, t) {
             if (!ready) return null;
-            const t = ev.target, ds = (t && t.dataset) || {};
+            const ds = t.dataset || {};
             const done = () => { guides = []; preview = null; commit(); };
-            const undoDrag = (s) => () => { restore(s); guides = []; preview = null; redraw(); paintInsp(); };
+            const undoDrag = () => { const back = keep(); return () => { back(); guides = []; preview = null; redraw(); paintInsp(); }; };
             if (tool === 'zone' || tool === 'places') {
                 const a = snapP(w, ev);
                 return {
@@ -513,16 +580,17 @@ export function mountHallEditor(page, ctx) {
             }
             if (tool === 'floor') {
                 if (ds.fv == null) return null;
-                const i = Number(ds.fv), before = snapshot(); sel = { type: 'fv', i };
-                return { move(e2, w2) { const p = snapP(w2, e2), s = e2.altKey ? { dx: 0, dy: 0 } : smart({ x0: p.x, x1: p.x, cx: p.x, y0: p.y, y1: p.y, cy: p.y }, null); m.floor[i] = [r2(p.x + s.dx), r2(p.y + s.dy)]; redraw(); }, end: done, cancel: undoDrag(before) };
+                const i = Number(ds.fv), own = m.floor[i], cancel = undoDrag(); sel = { type: 'fv', i };
+                return { move(e2, w2) { const p = snapP(w2, e2), s = e2.altKey ? { dx: 0, dy: 0 } : smart({ x0: p.x, x1: p.x, cx: p.x, y0: p.y, y1: p.y, cy: p.y }, null); own[0] = r2(p.x + s.dx); own[1] = r2(p.y + s.dy); redraw(); }, end: done, cancel };
             }
+            if (tool === 'plan') return planShown() ? dragPlan(w, ds.uh) : null;
             if (tool !== 'select') return null;
-            const before = snapshot();
+            const cancel = undoDrag();
             if (ds.h) {
                 const z = selZones()[0];
                 if (!z) return null;
                 if (ds.h === 'rot') {
-                    return { move(e2, w2) { const c = centre(z); let a = Math.atan2(w2.y - c.y, w2.x - c.x) * 180 / Math.PI + 90; const st = e2.shiftKey ? 45 : (e2.altKey ? 1 : 5); a = Math.round(a / st) * st; z.rot = ((a % 360) + 360) % 360; redraw(); paintInsp(); }, end: done, cancel: undoDrag(before) };
+                    return { move(e2, w2) { const c = centre(z); let a = Math.atan2(w2.y - c.y, w2.x - c.x) * 180 / Math.PI + 90; const st = e2.shiftKey ? 45 : (e2.altKey ? 1 : 5); a = Math.round(a / st) * st; z.rot = ((a % 360) + 360) % 360; redraw(); paintInsp(); }, end: done, cancel };
                 }
                 const sx = ds.h.includes('e') ? 1 : -1, sy = ds.h.includes('s') ? 1 : -1, c0 = centre(z), rot = (z.rot || 0) * Math.PI / 180;
                 const fixed = { x: -sx * z.w / 2, y: -sy * z.h / 2 };
@@ -536,7 +604,7 @@ export function mountHallEditor(page, ctx) {
                         z.w = r2(nw); z.h = r2(nh); z.x = r2(cx - nw / 2); z.y = r2(cy - nh / 2);
                         redraw(); paintInsp();
                     },
-                    end: done, cancel: undoDrag(before),
+                    end: done, cancel,
                 };
             }
             const h = ds.node != null ? { node: Number(ds.node) } : R.hit(t);
@@ -551,22 +619,22 @@ export function mountHallEditor(page, ctx) {
                         start.forEach((s) => { s.z.x = r2(s.x + dx); s.z.y = r2(s.y + dy); });
                         redraw();
                     },
-                    end: done, cancel: undoDrag(before),
+                    end: done, cancel,
                 };
             }
             if (h.node != null) {
                 sel = { type: 'node', i: h.node };
-                return { move(e2, w2) { const p = snapP(w2, e2), s = e2.altKey ? { dx: 0, dy: 0 } : smart({ x0: p.x, x1: p.x, cx: p.x, y0: p.y, y1: p.y, cy: p.y }, null, h.node); moveNode(h.node, r2(p.x + s.dx), r2(p.y + s.dy)); redraw(); }, end() { mergeNode(h.node); done(); }, cancel: undoDrag(before) };
+                return { move(e2, w2) { const p = snapP(w2, e2), s = e2.altKey ? { dx: 0, dy: 0 } : smart({ x0: p.x, x1: p.x, cx: p.x, y0: p.y, y1: p.y, cy: p.y }, null, h.node); moveNode(h.node, r2(p.x + s.dx), r2(p.y + s.dy)); redraw(); }, end() { mergeNode(h.node); done(); }, cancel };
             }
             if (h.op != null) {
                 sel = { type: 'op', edge: h.edge, op: h.op };
                 const e = E()[h.edge], o = e.ops[h.op];
-                return { move(e2, w2) { const a = N()[e.a], b = N()[e.b], len = edgeLen(e), hp = o.w / len / 2; const tt = ((w2.x - a.x) * (b.x - a.x) + (w2.y - a.y) * (b.y - a.y)) / (len * len); const c = Math.max(hp, Math.min(1 - hp, Math.round(tt * len * 20) / 20 / len)); if (opFree(e, o, c)) o.c = c; redraw(); }, end: done, cancel: undoDrag(before) };
+                return { move(e2, w2) { const a = N()[e.a], b = N()[e.b], len = edgeLen(e), hp = o.w / len / 2; const tt = ((w2.x - a.x) * (b.x - a.x) + (w2.y - a.y) * (b.y - a.y)) / (len * len); const c = Math.max(hp, Math.min(1 - hp, Math.round(tt * len * 20) / 20 / len)); if (opFree(e, o, c)) o.c = c; redraw(); }, end: done, cancel };
             }
             if (h.edge != null) {
                 sel = { type: 'edge', i: h.edge };
                 const e = E()[h.edge], a0 = { ...N()[e.a] }, b0 = { ...N()[e.b] };
-                return { move(e2, w2) { const dx = snapV(w2.x - w.x, e2), dy = snapV(w2.y - w.y, e2); moveNode(e.a, r2(a0.x + dx), r2(a0.y + dy)); moveNode(e.b, r2(b0.x + dx), r2(b0.y + dy)); redraw(); }, end: done, cancel: undoDrag(before) };
+                return { move(e2, w2) { const dx = snapV(w2.x - w.x, e2), dy = snapV(w2.y - w.y, e2); moveNode(e.a, r2(a0.x + dx), r2(a0.y + dy)); moveNode(e.b, r2(b0.x + dx), r2(b0.y + dy)); redraw(); }, end: done, cancel };
             }
             if (ev.shiftKey) {
                 return {
@@ -589,6 +657,9 @@ export function mountHallEditor(page, ctx) {
 
     // ---------- inspector ----------
     const field = (label, control, unit) => el('label', { class: 'he-field' }, el('span', { class: 'he-flab' }, label), control, unit ? el('span', { class: 'he-unit' }, unit) : null);
+    // A text field reports its change while the focus is on its way to the next field. Drawn
+    // anew right then, the panel would lose that field; so it is drawn once the focus is there.
+    const inField = (fn) => { onTheWay = true; try { fn(); } finally { onTheWay = false; } };
     function numIn(value, onChange, { step = 0.1, min = null, max = null, digits = 2 } = {}) {
         const i = el('input', { type: 'number', class: 'he-num', step: String(step), inputmode: 'decimal' });
         const show = () => { i.value = String(Math.round(value * 10 ** digits) / 10 ** digits); };
@@ -596,7 +667,7 @@ export function mountHallEditor(page, ctx) {
         i.addEventListener('change', () => {
             const v = Number(String(i.value).replace(',', '.'));
             if (i.value === '' || !Number.isFinite(v) || (min != null && v < min) || (max != null && v > max)) { show(); return; }
-            onChange(v);
+            inField(() => onChange(v));
         });
         return i;
     }
@@ -607,21 +678,71 @@ export function mountHallEditor(page, ctx) {
     }
     const ibtn = (label, fn, cls = '') => el('button', { type: 'button', class: 'btn btn-sm ' + cls, onclick: fn }, label);
     const head = (title, sub) => el('div', { class: 'he-ihead' }, el('h3', {}, title), sub ? el('p', {}, sub) : null);
-    function paintInsp() {
+    // With the pointer on its way to a control of the panel, the draw waits for its release too:
+    // a button replaced between press and release gets no click. A select that has got the focus
+    // by then has its list open, so there it waits until the select is left; a choice made in it
+    // draws at once. due: a draw is waited for. Whatever draws the panel first settles that.
+    let pressed = null, due = false;
+    const drawLater = () => setTimeout(() => { if (alive && due) paintInsp(); });
+    const onPress = (e) => {
+        pressed = insp.contains(e.target) ? { id: e.pointerId, box: e.target.closest('select') } : null;
+        if (!svg.contains(e.target)) inField(() => pointer.cancelDrag());
+        // A finger does not take the focus from a field, so what was typed there would be lost
+        // with the panel. It counts from now on, before anything on the plan is picked up.
+        else if (insp.contains(document.activeElement)) document.activeElement.blur();
+        if (due && !pressed) drawLater(); // it was waiting for another finger
+    };
+    const onRelease = (e) => {
+        if (!pressed || pressed.id !== e.pointerId) return;
+        const open = pressed.box && document.activeElement === pressed.box;
+        pressed = null;
+        if (due && !open) drawLater();
+    };
+    insp.addEventListener('focusout', (e) => {
+        // The release of a press that opens a list does not always arrive.
+        if (pressed && pressed.box === e.target) pressed = null;
+        if (due && !pressed) drawLater();
+    });
+    document.addEventListener('pointerdown', onPress, true);
+    for (const t of ['pointerup', 'pointercancel']) document.addEventListener(t, onRelease, true);
+    function paintInsp(now = false) {
+        due = !now && onTheWay;
+        if (!due) { pressed = null; keepFocus(insp, drawInsp); } else if (!pressed) drawLater();
+    }
+    function drawInsp() {
         insp.replaceChildren();
         const add = (...k) => insp.append(...k.filter(Boolean));
         const zs = selZones();
-        if (zs.length === 1) {
+        if (tool === 'plan') {
+            const has = hasUnderlay(m), u = has ? m.underlay : null;
+            const load = ibtn(reading ? 'Wird gelesen …' : has ? 'Anderen Bauplan laden …' : 'Bild oder DXF laden …', () => planInput.click(), 'he-planload' + (has ? '' : ' btn-primary'));
+            load.disabled = reading;
+            add(head('Bauplan', has ? (u.href ? 'Bild' : 'DXF-Zeichnung') + ' unter dem Grundriss' : 'Noch keiner hinterlegt'));
+            if (has) {
+                const show = el('input', { type: 'checkbox' }); show.checked = !u.hidden;
+                show.addEventListener('change', () => { if (show.checked) delete u.hidden; else u.hidden = true; commit(); });
+                const op = el('input', { type: 'range', class: 'he-range', min: '10', max: '100', step: '5' }); op.value = String(Math.round(u.opacity * 100));
+                op.addEventListener('input', () => { u.opacity = Number(op.value) / 100; redraw(); });
+                op.addEventListener('change', () => commit());
+                const size = (key, other) => (v) => { const k = v / u[key]; u[key] = r2(v); u[other] = Math.max(0.1, r2(u[other] * k)); commit(); };
+                add(el('label', { class: 'hv-check' }, show, ' Im Editor zeigen'), field('Deckkraft', op),
+                    el('div', { class: 'he-grid2' },
+                        field('X', numIn(u.x, (v) => { u.x = r2(v); commit(); }), 'm'), field('Y', numIn(u.y, (v) => { u.y = r2(v); commit(); }), 'm'),
+                        field('Breite', numIn(u.w, size('w', 'h'), { min: 0.5, max: 2000 }), 'm'), field('Tiefe', numIn(u.h, size('h', 'w'), { min: 0.5, max: 2000 }), 'm')));
+            }
+            add(el('div', { class: 'he-acts' }, load, has ? ibtn('Entfernen', () => { m.underlay = null; commit(); }, 'he-del') : null),
+                el('p', { class: 'he-note' }, 'Der Bauplan hilft beim Nachzeichnen der Wände und ist nur hier im Editor zu sehen. Mit dem Werkzeug Messen (M) prüfst du eine bekannte Länge.'));
+        } else if (zs.length === 1) {
             const z = zs[0], isStell = z.kind === 'stell';
             const kinds = ZONE_KINDS.concat(ZONE_KINDS.includes(z.kind) ? [] : [z.kind]).map((k) => [k, ZONES[k].label]);
             const name = el('input', { type: 'text', class: 'he-text', maxlength: '40', value: z.name || '', placeholder: isStell ? 'z. B. A12' : 'optional' });
             const warn = el('p', { class: 'he-warn' });
             warn.hidden = true;
-            name.addEventListener('change', () => {
+            name.addEventListener('change', () => inField(() => {
                 const v = name.value.trim();
                 if (isStell && v && m.zones.some((o) => o !== z && o.kind === 'stell' && o.name === v)) { warn.textContent = 'Platz ' + v + ' gibt es schon.'; warn.hidden = false; name.value = z.name || ''; return; }
                 z.name = v; commit();
-            });
+            }));
             add(head(ZONES[z.kind].label, isStell ? (z.name ? 'Nummerierter Platz' : 'Stellfläche ohne Nummer') : (ZONES[z.kind].blocking ? 'Hier darf kein Gefährt stehen' : 'Markierung')),
                 field('Art', selIn(kinds, z.kind, (k) => { z.kind = k; commit(); })),
                 field(isStell ? 'Platznummer' : 'Name', name), warn,
@@ -647,7 +768,7 @@ export function mountHallEditor(page, ctx) {
             const e = E()[sel.i], len = edgeLen(e);
             add(head(WALLS[e.kind].label, fmtM(len, 2) + ' m lang'),
                 field('Art', selIn(Object.entries(WALLS).map(([k, d]) => [k, d.label]), e.kind, (k) => { e.kind = k; e.thick = WALLS[k].thick; commit(); })),
-                field('Länge', numIn(len, (v) => { const a = N()[e.a], b = N()[e.b], f = v / len; moveNode(e.b, r2(a.x + (b.x - a.x) * f), r2(a.y + (b.y - a.y) * f)); commit(); }, { min: 0.1 }), 'm'),
+                field('Länge', numIn(len, (v) => { const a = N()[e.a], b = N()[e.b], f = v / edgeLen(e); moveNode(e.b, r2(a.x + (b.x - a.x) * f), r2(a.y + (b.y - a.y) * f)); commit(); }, { min: 0.1 }), 'm'),
                 field('Stärke', numIn(e.thick, (v) => { e.thick = v; commit(); }, { step: 0.01, min: 0.03, max: 1.5, digits: 3 }), 'm'),
                 el('p', { class: 'he-note' }, e.ops.length ? e.ops.length + (e.ops.length === 1 ? ' Öffnung' : ' Öffnungen') + ' in dieser Wand.' : 'Mit dem Werkzeug Öffnung (T) Tor, Tür oder Fenster einsetzen.'),
                 el('div', { class: 'he-acts' }, ibtn('Löschen', removeSel, 'he-del')));
@@ -671,15 +792,13 @@ export function mountHallEditor(page, ctx) {
                 el('div', { class: 'he-acts' }, ibtn('Löschen', removeSel, 'he-del')));
         } else {
             const pl = places(m), area = polyArea(m.floor);
-            const u = m.underlay;
             add(head('Halle', fmtM(area, 0) + ' m² Boden · ' + pl.total + (pl.total === 1 ? ' Platz' : ' Plätze') + ' · ' + m.spots.length + (m.spots.length === 1 ? ' Gefährt' : ' Gefährte')),
                 field('Torhöhe', numIn(m.tor, (v) => { m.tor = v; commit(); }, { min: 0.5, max: 20 }), 'm'),
                 field('Bodenlast', numIn(m.load, (v) => { m.load = v; commit(); }, { min: 0.1, max: 100 }), 't'),
                 field('Wandmaß bezieht sich auf', selIn([['axis', 'Wandachse'], ['inner', 'Innenkante'], ['outer', 'Außenkante']], m.wallRef, (k) => { m.wallRef = k; commit(); })),
-                u && u.href ? el('label', { class: 'hv-check' }, (() => { const c = el('input', { type: 'checkbox' }); c.checked = !u.hidden; c.addEventListener('change', () => { if (c.checked) delete u.hidden; else u.hidden = true; commit(); }); return c; })(), ' Hinterlegten Bauplan zeigen') : null,
                 el('div', { class: 'he-acts' }, ibtn('Rechteck-Halle …', rectHall), ibtn('Boden an Wände anpassen', floorFromWalls)),
                 el('p', { class: 'he-note' }, 'Gefährte sind hier nur zur Orientierung zu sehen. Was du änderst, gilt erst nach „Übernehmen“.'),
-                el('p', { class: 'he-note' }, 'Einen Bauplan (Bild oder DXF) hinterlegst du weiterhin in der bisherigen Planer-Ansicht.'));
+                el('p', { class: 'he-note' }, 'Einen Bauplan (Bild oder DXF) zum Nachzeichnen hinterlegst du mit dem Werkzeug Bauplan (U).'));
         }
     }
     function duplicate() {
@@ -719,12 +838,8 @@ export function mountHallEditor(page, ctx) {
         notes.push('Plätze: ' + pb + ' → ' + pa + ' · Wände: ' + before.walls.edges.length + ' → ' + E().length + ' · Flächen: ' + before.zones.length + ' → ' + m.zones.length);
         notes.push('Boden: ' + fmtM(polyArea(before.floor), 0) + ' → ' + fmtM(polyArea(m.floor), 0) + ' m²');
         // The positions this review was made from; Apply names them, and the server
-        // refuses when a vehicle was placed or moved since. Without a known version
-        // the entry goes out blank, so the server refuses instead of skipping it.
-        // Each spot with the footprint the review drew: a spot sized by its vehicle changes when
-        // the vehicle leaves or is collected, which does not move its version.
-        const seen = m.spots.map((s) => ({ id: s.id, version: s.version || '', x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot || 0 }));
-        return { errors, warns, notes, seen };
+        // refuses when a vehicle was placed or moved since.
+        return { errors, warns, notes, seen: seenSpots(m) };
     }
     // Where the vehicles stand now. Placing or moving one does not advance the
     // layout revision, so the review before Apply reads them itself.
@@ -734,7 +849,7 @@ export function mountHallEditor(page, ctx) {
         return parseHall(now, { catFoot: app.catFoot }).spots;
     }
     async function applyDraft() {
-        if (checking || busy || !alive) return;
+        if (checking || busy || reading || !alive) return;
         checking = true;
         let spots = null;
         try { spots = await readSpots(); } catch (err) { /* said below */ }
@@ -977,6 +1092,18 @@ export function mountHallEditor(page, ctx) {
         if (!ready || busy || stale || !root.isConnected || document.querySelector('dialog[open]')) return;
         const typing = /^(INPUT|TEXTAREA|SELECT)$/.test((e.target && e.target.tagName) || '');
         const mod = e.ctrlKey || e.metaKey;
+        if (!typing && !mod) {
+            if (e.key === '0') { fit(); return; }
+            if (e.key === '+' || e.key === '=') { cam.zoomAt(cam.vw / 2, cam.vh / 2, 1.3); return; }
+            if (e.key === '-') { cam.zoomAt(cam.vw / 2, cam.vh / 2, 1 / 1.3); return; }
+        }
+        // A drag knows the layout as it was when it began. So any other key calls it off before it
+        // does its part (a second finger beside the plan as well: onPress);
+        // the keys that steer a drag do not. Escape does no more than that. Nor does a key kept
+        // down, be it from before (Space or H, as in drawing programs): it did its part already,
+        // only the arrows, undo and redo go on.
+        if (/^(Shift|Alt|AltGraph|Control|Meta|CapsLock)$/.test(e.key) || (e.repeat && !mod && !e.key.startsWith('Arrow'))) return;
+        if (pointer.cancelDrag() && e.key === 'Escape') return;
         if (mod && !typing && (e.key === 'z' || e.key === 'Z')) { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
         if (mod && !typing && (e.key === 'y' || e.key === 'Y')) { e.preventDefault(); redo(); return; }
         if (mod && !typing && (e.key === 'd' || e.key === 'D')) { e.preventDefault(); duplicate(); return; }
@@ -986,9 +1113,6 @@ export function mountHallEditor(page, ctx) {
         if (e.key === 'Escape') { if (chain != null) endChain(); else if (measure) { measure = null; drawOverlay(); } else if (sel) { sel = null; redraw(); paintInsp(); } else if (tool !== 'select') setTool('select'); return; }
         if (e.key === 'Enter' && chain != null) { endChain(); return; }
         if ((e.key === 'Delete' || e.key === 'Backspace') && sel) { e.preventDefault(); removeSel(); return; }
-        if (e.key === '0') { fit(); return; }
-        if (e.key === '+' || e.key === '=') { cam.zoomAt(cam.vw / 2, cam.vh / 2, 1.3); return; }
-        if (e.key === '-') { cam.zoomAt(cam.vw / 2, cam.vh / 2, 1 / 1.3); return; }
         if (e.key.startsWith('Arrow') && sel) {
             const st = e.shiftKey ? 0.5 : 0.1, d = { ArrowLeft: [-st, 0], ArrowRight: [st, 0], ArrowUp: [0, -st], ArrowDown: [0, st] }[e.key];
             if (sel.type === 'zones') selZones().forEach((z) => { z.x = r2(z.x + d[0]); z.y = r2(z.y + d[1]); });
@@ -999,12 +1123,14 @@ export function mountHallEditor(page, ctx) {
         }
     };
     document.addEventListener('keydown', onKey);
-    const onUnload = (e) => { if (dirty && !locked) { e.preventDefault(); e.returnValue = ''; } };
+    const onUnload = (e) => { if ((dirty && !locked) || reading) { e.preventDefault(); e.returnValue = ''; } };
     window.addEventListener('beforeunload', onUnload);
     function teardown() {
         if (!alive) return;
         alive = false; ro.disconnect(); pointer.cancelDrag();
         document.removeEventListener('keydown', onKey); window.removeEventListener('beforeunload', onUnload);
+        document.removeEventListener('pointerdown', onPress, true);
+        for (const t of ['pointerup', 'pointercancel']) document.removeEventListener(t, onRelease, true);
         clearTimeout(saveTimer); saveTimer = null;
         // Leaving with an unsaved change: one last save, so the draft is whole. It
         // queues behind a write in flight. Not during Apply or Discard, which end the

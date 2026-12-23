@@ -109,6 +109,7 @@ func (f footprint) brief() string {
 // lockHallPlacements takes the lock that serializes placing and moving in one
 // hall, so that the overlap test and the write see the same spots. NO KEY UPDATE:
 // inserting a spot (a foreign-key check on the hall row) is not held up by it.
+// The default sizes of the tariffs stand still with it (holdTariffs).
 // It returns the revision of the hall's layout, which cannot change while the
 // lock is held: every layout write updates the hall row. Reports false when the
 // hall does not exist.
@@ -117,7 +118,22 @@ func lockHallPlacements(ctx context.Context, tx pgx.Tx, hallID int64) (rev int, 
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, nil
 	}
+	if err == nil {
+		err = holdTariffs(ctx, tx)
+	}
 	return rev, err == nil, err
+}
+
+// holdTariffs keeps the default sizes of the tariffs there are as they are until the caller
+// commits. A vehicle or a spot without a size of its own takes them, so whatever compares a size
+// or looks for an overlap rests on them. All of them, in id order and before any vehicle, as the
+// indexation locks them; whoever changes a tariff never waits for a hall. SHARE: writers in
+// other halls do not wait for each other. A tariff added after this is not held, nor can it be:
+// the vehicle that was given it may be locked by then. Its size changed in that moment counts
+// like one changed right after the commit.
+func holdTariffs(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `SELECT 1 FROM categories ORDER BY id FOR SHARE`)
+	return err
 }
 
 // layoutMoved answers 409 layout_changed and reports true when the client
