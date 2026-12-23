@@ -61,10 +61,12 @@ func placeableConflict(archived bool, status string, spotID *int64) *spotConflic
 		return &spotConflict{status: http.StatusConflict, code: "not_eligible", msg: "a collected or canceled vehicle cannot be placed"}
 	}
 	if spotID != nil {
-		return &spotConflict{status: http.StatusConflict, code: "already_placed", msg: "this vehicle already stands on a spot"}
+		return errAlreadyPlaced
 	}
 	return nil
 }
+
+var errAlreadyPlaced = &spotConflict{status: http.StatusConflict, code: "already_placed", msg: "this vehicle already stands on a spot"}
 
 // removalUndo makes a placement the Undo of one removal. It is refused (409 "changed")
 // once the vehicle is no longer as that removal left it.

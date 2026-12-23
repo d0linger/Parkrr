@@ -1668,6 +1668,10 @@ type vehicleDimsRequest struct {
 	// answer's spot_version would otherwise pass the client's next spot write
 	// although it never saw the spot as it stands.
 	ExpectSpotVersion *time.Time `json:"expect_spot_version"`
+	// ExpectUnplaced: the client saw the vehicle stand nowhere, and measures it before it is
+	// placed. On a spot by now, the new size would leave that spot's footprint behind
+	// unnoticed (409 "already_placed").
+	ExpectUnplaced bool `json:"expect_unplaced"`
 	// SpotGeometry, when present, is the new geometry of the spot the vehicle
 	// stands on (its footprint following the new length and width). It is written
 	// in the same transaction as the dimensions, so both are stored or neither:
@@ -1779,6 +1783,9 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 		var l0, w0 *float64
 		if err := tx.QueryRow(ctx, `SELECT spot_id, length_m, width_m FROM vehicles WHERE id=$1`, id).Scan(&spotID, &l0, &w0); err != nil {
 			return err
+		}
+		if req.ExpectUnplaced && spotID != nil {
+			return errAlreadyPlaced
 		}
 		resized := !sameDim(l0, req.LengthM) || !sameDim(w0, req.WidthM)
 		if withSpot && spotID == nil {

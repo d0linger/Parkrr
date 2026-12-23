@@ -42,7 +42,8 @@ const CONFLICT = {
 };
 const OLDER = 'Auf dem Server läuft inzwischen eine andere Version, bitte die Seite neu laden';
 // A server of an older version refuses what it does not know (400). The plan just loaded tells.
-const refusedText = (err, older) => (older && err && err.status === 400 ? OLDER : (err && err.message) || 'Das hat nicht geklappt');
+// So does its answer when it cannot read the request at all: what this page sends is well-formed.
+const refusedText = (err, older) => (err && err.status === 400 && (older || err.message === 'invalid request body') ? OLDER : (err && err.message) || 'Das hat nicht geklappt');
 const conflictText = (err) => (err && err.status === 409 && err.data && CONFLICT[err.data.code]) || null;
 
 // What an error says about the write: no answer at all (a gateway's 502 to 504 is none either,
@@ -210,7 +211,11 @@ export function mountHallView(page, ctx) {
         unplaced = free || [];
         const walls = wallBodies(m);
         wallsC = walls;
-        if (mode) { mode.chk = null; mode.free = null; mode.cx = exitContext(window.PG, m, walls); }
+        // The vehicle being placed, as the list names it now.
+        const was = mode && mode.type === 'place' ? mode.veh : null, now = was && unplaced.find((v) => v.id === was.id);
+        const measured = now && (now.length_m !== was.length_m || now.width_m !== was.width_m);
+        if (now && !measured) Object.assign(mode, placing(now));
+        if (mode) { mode.chk = null; mode.free = null; mode.cx = exitContext(window.PG, m, walls); mode.sugg = suggestFor(mode); }
         conflicts = new Map();
         for (const s of m.spots) { const c = checkPlacement(m, s, s.id, walls); if (!c.ok) conflicts.set(s.id, c.text); }
         if (sel && !vehOf(sel)) sel = null;
@@ -218,6 +223,16 @@ export function mountHallView(page, ctx) {
         stale = null;
         R.draw(m);
         paint();
+        if (measured) startPlace(now, mode.numbered, mode.touched ? mode.cand : null);
+        else if (was && !now) placedElsewhere(was);
+    }
+    // Somebody else placed it meanwhile, or it was collected: there is nothing left to place.
+    // Standing in this hall, it is shown where it stands.
+    function placedElsewhere(v) {
+        leave();
+        const s = m.spots.find((x) => x.vehId === v.id);
+        if (s) { tab = 'plan'; paintTabs(); paintList(); select(s.id); }
+        toast(v.label + (s ? ' steht inzwischen schon im Plan' : ' kann nicht mehr eingestellt werden'), '');
     }
     // Only the newest reload counts: an older one that answers late (started before a
     // write, say) must neither put the old plan back nor report a failure. Its caller
@@ -630,15 +645,20 @@ export function mountHallView(page, ctx) {
         if (z) { const f = fitInZone(z, out.w, out.h); if (f.fits && places(m).list.find((p) => p.zone === z).spots.every((s) => s.id === self)) return { ...out, x: f.x, y: f.y, rot: f.rot }; }
         return out;
     }
+    // Where it could stand in the plan as it is now, the vehicle's previous spot first. Worked out
+    // again after every reload: what was free may be taken.
+    function suggestFor(md) {
+        if (md.type === 'group') return [];
+        const found = suggest(m, md.cand.w, md.cand.h, { limit: 4, needsPower: md.needsPower, selfId: md.selfId, PG: window.PG, urgency: md.urgency || 0 });
+        const prev = md.veh ? previousPlace(m, md.veh, md.cand.w, md.cand.h, wallsC) : null;
+        md.prevId = prev ? prev.spot.id : null;
+        if (!prev) return found;
+        return [{ x: prev.x, y: prev.y, w: prev.w, h: prev.h, rot: prev.rot, place: null, power: inPower(m, prev), prev: md.veh.prev_from_copy ? 'Vorjahresplatz' : 'Bisheriger Platz' }].concat(found.slice(0, 3));
+    }
     function enter(next) {
         mode = next;
         mode.cx = exitContext(window.PG, m, wallsC);
-        mode.sugg = mode.type === 'group' ? [] : suggest(m, mode.cand.w, mode.cand.h, { limit: 4, needsPower: mode.needsPower, selfId: mode.selfId, PG: window.PG, urgency: mode.urgency || 0 });
-        const prev = mode.veh ? previousPlace(m, mode.veh, mode.cand.w, mode.cand.h, wallsC) : null;
-        if (prev) {
-            mode.prevId = prev.spot.id;
-            mode.sugg = [{ x: prev.x, y: prev.y, w: prev.w, h: prev.h, rot: prev.rot, place: null, power: inPower(m, prev), prev: mode.veh.prev_from_copy ? 'Vorjahresplatz' : 'Bisheriger Platz' }].concat(mode.sugg.slice(0, 3));
-        }
+        mode.sugg = suggestFor(mode);
         if (!mode.keep && mode.sugg.length) mode.cand = { ...mode.cand, ...pick(mode.sugg[0]) };
         root.classList.add('in-mode');
         if (isNarrow()) setPane('plan');
@@ -647,6 +667,8 @@ export function mountHallView(page, ctx) {
     }
     const pick = (sg) => ({ x: sg.x, y: sg.y, rot: sg.rot });
     function leave() { mode = null; root.classList.remove('in-mode'); banner.hidden = true; pointer.cancelDrag(); paintDetail(); paintPlanState(); }
+    // What placing takes from the vehicle's entry in the list.
+    const placing = (v) => ({ title: v.label + ' einstellen', veh: v, needsPower: !!v.needs_power, urgency: urgencyOf(v.end_date) });
     // from: the position the user already chose for it; the new footprint keeps its centre.
     function startPlace(v, place = null, from = null) {
         const f = footOf(v), c0 = cam.toWorld(cam.vw / 2, cam.vh / 2);
@@ -655,26 +677,18 @@ export function mountHallView(page, ctx) {
         if (place) { const z = fitInZone(place.zone, f.w, f.h); cand = { ...cand, x: z.x, y: z.y, rot: z.rot }; keep = true; }
         if (from) { const c = centre(from); cand = { ...cand, x: r2(c.x - f.w / 2), y: r2(c.y - f.h / 2), rot: from.rot }; keep = true; }
         dropGroup(); sel = null; placeHi = null;
-        enter({ type: 'place', title: v.label + ' einstellen', veh: v, numbered: place, touched: !!from, cand, keep, selfId: null, needsPower: !!v.needs_power, urgency: urgencyOf(v.end_date), okLabel: 'Hier einstellen' });
+        enter({ type: 'place', ...placing(v), numbered: place, touched: !!from, cand, keep, selfId: null, okLabel: 'Hier einstellen' });
     }
     // Its size decides where a vehicle fits, so it can be entered before it is placed: the
     // suggestions are then worked out for the new size.
     async function sizeFirst() {
-        const at = mode, v = at.veh;
+        const v = mode.veh;
         const dims = await dimForm({ vehId: v.id, label: v.label, L: v.length_m, W: v.width_m, H: v.height_m, t: v.weight_t });
-        if (!alive || mode !== at) return;
-        const again = (x) => startPlace(x, at.numbered, mode.touched ? mode.cand : null);
         // The saved size counts from here on, not only after the reload (which may take long or
-        // fail): whatever is confirmed meanwhile stands with it.
-        if (dims) again({ ...v, ...dims });
-        const placing = mode;
-        // The list, once loaded again, names the default of the category for a size left empty,
-        // and a size that was stored although the form got no answer and was closed. All four
-        // count: the form opened next names them as what it started from.
-        const now = await latest && alive && mode === placing && unplaced.find((x) => x.id === v.id);
-        if (!now) return;
-        if (now.length_m !== placing.veh.length_m || now.width_m !== placing.veh.width_m) again(now);
-        else placing.veh = now;
+        // fail): whatever is confirmed meanwhile stands with it. What else the list names comes
+        // with the reload (apply): the category's default for a size left empty, and a size that
+        // was stored although the form got no answer and was closed.
+        if (dims && alive && mode && mode.type === 'place' && mode.veh.id === v.id) startPlace({ ...mode.veh, ...dims }, mode.numbered, mode.touched ? mode.cand : null);
     }
     // 0 = stays long, 1 = is collected soon: early pick-ups go near the gate.
     function urgencyOf(end) { const d = dueDays(end ? String(end).slice(0, 10) : null); return d == null || !Number.isFinite(d) ? 0 : Math.max(0, Math.min(1, 1 - (d - 30) / 150)); }
@@ -1263,7 +1277,8 @@ export function mountHallView(page, ctx) {
         const reason = async (err) => {
             const fresh = err && [400, 409].includes(err.status) && await refresh({ quiet: true });
             if (!(err && err.status === 409)) return refusedText(err, older);
-            return (conflictText(err) || err.message || 'Inzwischen geändert') + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden');
+            return (conflictText(err) || err.message || 'Inzwischen geändert') + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden')
+                + (err.data && err.data.code === 'already_placed' ? '. Bitte schließen und die Maße an seinem Platz ändern.' : '');
         };
         await app.formModal({
             title: 'Maße · ' + s.label, submitLabel: 'Speichern',
@@ -1282,7 +1297,9 @@ export function mountHallView(page, ctx) {
                 // stays open; the vehicle is moved first.
                 const L = body.length_m && r2(body.length_m), W = body.width_m && r2(body.width_m);
                 const resized = L && W && ver && (L !== s.L || W !== s.W);
-                const req = { ...body, expect_spot_version: ver || undefined, expect_dims: { ...sizeOf({ length_m: s.L, width_m: s.W }), height_m: s.H, weight_t: s.t } };
+                // Not placed yet, it has no spot to name: placed by somebody else since, its new size
+                // would leave the footprint behind, so the server refuses it (expect_unplaced).
+                const req = { ...body, expect_spot_version: ver || undefined, expect_unplaced: s.id == null || undefined, expect_dims: { ...sizeOf({ length_m: s.L, width_m: s.W }), height_m: s.H, weight_t: s.t } };
                 if (resized) {
                     const c = centre(s), g = spotGeom(s, { x: r2(c.x - L / 2), y: r2(c.y - W / 2), w: L, h: W });
                     const fit = checkPlacement(lay, g, s.id);

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // storedSpotSize reads a spot's stored geometry width and length ("w", "h").
@@ -237,6 +238,65 @@ func TestSetVehicleDimensionsAnswersWhatCounts(t *testing.T) {
 		t.Errorf("answered %s, want %s", dims, want)
 	}
 	put(`{"length_m":5.6,"width_m":2.2,"height_m":2.8,"weight_t":2,"expect_dims":` + dims + `}`)
+}
+
+// "Maße" while a vehicle is being placed: the client saw it stand nowhere. On a spot by now,
+// nothing is written; the footprint there was worked out for the size it had.
+func TestSetVehicleDimensionsExpectUnplaced(t *testing.T) {
+	h := testHandler(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	hall, spot, vid := dimsSpot(t, h) // 5 × 2, on the spot
+	const body = `{"length_m":8,"width_m":2,"expect_unplaced":true,"expect_dims":{"length_m":5,"width_m":2}}`
+	put := func() *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.SetVehicleDimensions, http.MethodPut, "/api/vehicles/x/dimensions", idStr(vid), body)
+	}
+	seen := planSpotVersion(t, h, hall, spot)
+	unchanged := func(what string) {
+		t.Helper()
+		if l := vehicleLength(t, h, vid); l != 5 {
+			t.Errorf("%s: length %v written", what, l)
+		}
+		if v := planSpotVersion(t, h, hall, spot); v != seen {
+			t.Errorf("%s: the spot's version moved from %s to %s", what, seen, v)
+		}
+	}
+	wantConflict(t, "placed before the request", put(), "already_placed")
+	unchanged("placed before the request")
+
+	// Placed between the request's first look at the vehicle and its lock.
+	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET spot_id=NULL WHERE id=$1`, vid); err != nil {
+		t.Fatal(err)
+	}
+	other, err := h.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Rollback(context.Background()) })
+	if _, err := other.Exec(ctx, `UPDATE vehicles SET spot_id=$1 WHERE id=$2`, spot, vid); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- put() }()
+	waitForLockWaiter(t, h, ctx)
+	if err := other.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case w := <-done:
+		wantConflict(t, "placed while the request ran", w, "already_placed")
+	case <-ctx.Done():
+		t.Fatal("the edit did not finish")
+	}
+	unchanged("placed while the request ran")
+
+	// Standing nowhere, it is measured.
+	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET spot_id=NULL WHERE id=$1`, vid); err != nil {
+		t.Fatal(err)
+	}
+	if w := put(); w.Code != http.StatusOK || vehicleLength(t, h, vid) != 8 {
+		t.Fatalf("unplaced: %d %s, length %v", w.Code, w.Body.String(), vehicleLength(t, h, vid))
+	}
 }
 
 // A dimensions-only write never moves a plan footprint: a spot without a size of

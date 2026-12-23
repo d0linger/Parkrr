@@ -454,7 +454,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     function leaveQuestions() { leftPages++; if (declineOpen) declineOpen(); }
     function confirmDialog(...args) {
         const valid = args[3] && args[3].valid, page = leftPages;
-        const open = () => (page !== leftPages || (valid && !valid()) ? false : confirmNow(...args));
+        const open = () => (!state.user || page !== leftPages || (valid && !valid()) ? false : confirmNow(...args));
         const mine = confirmTail ? confirmTail.then(open) : Promise.resolve(open());
         confirmTail = mine;
         mine.then(() => { if (confirmTail === mine) confirmTail = null; });
@@ -622,7 +622,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // save: optional async (data) => Promise. When given, formModal awaits it on
     // submit — showing a "Speichern…" busy button, keeping the modal open, and
     // surfacing a thrown error inline (with retry) instead of closing first.
+    // Über der Anmeldung öffnet sich nichts: ein Formular, dessen Daten erst nach dem Abmelden
+    // ankommen, gilt als abgebrochen (ebenso Rückfragen und contentModal). Sonst stünden dort
+    // Kundendaten der beendeten Sitzung.
     function formModal({ title, fields, submitLabel = 'Speichern', onRender = null, save = null, danger = null, guardDiscard = true }) {
+        if (!state.user) return Promise.resolve(null);
         return new Promise((resolve) => {
             const dlg = $('#modal');
             dlg.classList.remove('modal-booking');
@@ -952,6 +956,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // acknowledgement before one-time content (e.g. backup codes) disappears.
     function contentModal(title, buildBody, { closeLabel = 'Schließen', canClose = null, hideCancel = false } = {}) {
         const dlg = $('#modal');
+        if (!state.user) return dlg; // siehe formModal
         dlg.classList.remove('modal-booking');
         dlg.classList.remove('modal-wide');
         $('#modal-title').textContent = title;
@@ -5408,7 +5413,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         };
         dlg.append(body); document.body.append(dlg);
         dlg.addEventListener('close', () => dlg.remove());
-        await render(); dlg.showModal();
+        await render();
+        if (!state.user) { dlg.remove(); return; } // siehe formModal
+        dlg.showModal();
         await new Promise((res) => dlg.addEventListener('close', res, { once: true }));
     }
 
@@ -10249,7 +10256,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         }
     }
     function showLogin(logoutFailed = false) {
-        clearRouteLayout(); leaveQuestions();
+        // Die Ansicht gibt es nicht mehr: was für sie noch unterwegs ist (eine Löschvorschau, ein
+        // ladender Plan), öffnet und baut über der Anmeldung nichts mehr.
+        renderSeq++; clearRouteLayout(); leaveQuestions();
         $('#app-view').hidden = true;
         $('#login-view').hidden = false;
         paintLoginBays();

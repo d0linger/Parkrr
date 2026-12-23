@@ -156,6 +156,41 @@ test('Rückfragen gehen mit der Sitzung: über der Anmeldung steht keine, auch k
   await expect(page.locator('#confirm')).toBeHidden();
 });
 
+test('Eine Löschvorschau, die erst nach dem Ende der Sitzung ankommt, fragt nichts mehr', async ({ page }) => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; }), label = overrides['/vehicles'][0].label;
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, '/garages': json({ error: 'not authenticated' }, 401), '/halls': json({ error: 'not authenticated' }, 401),
+    '/vehicles/1/delete-check': async route => { await held; return json({ deletable: true })(route); } } });
+  await open(page, 'persons/1');
+  await page.locator('#page').getByRole('button', { name: label + ' löschen', exact: true }).click();
+  const checked = page.waitForResponse(r => /\/vehicles\/1\/delete-check$/.test(new URL(r.url()).pathname));
+  await page.locator('#page').getByRole('button', { name: 'Im Plan platzieren' }).first().click();
+  await expect(page.locator('#login-view')).toBeVisible();
+  release();
+  await (await checked).finished();
+  await page.evaluate(() => new Promise(r => setTimeout(r, 150)));
+  await expect(page.locator('#confirm')).toBeHidden();
+});
+
+// Ein Formular lädt oft erst etwas nach. Endet die Sitzung in dieser Zeit, läge es sonst mit den
+// Kundendaten der beendeten Sitzung über der Anmeldung.
+test('Ein Formular, dessen Daten erst nach dem Ende der Sitzung ankommen, öffnet sich nicht mehr', async ({ page }) => {
+  let release, asked = 0;
+  const held = new Promise(resolve => { release = resolve; });
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, '/garages': json({ error: 'not authenticated' }, 401), '/halls': json({ error: 'not authenticated' }, 401),
+    '/planner-icons': async route => { asked++; await held; return json([])(route); } } });
+  await open(page, 'persons/1');
+  await page.locator('#page').getByRole('button', { name: overrides['/vehicles'][0].label + ' bearbeiten', exact: true }).click();
+  await expect.poll(() => asked).toBe(1);
+  const loaded = page.waitForResponse(r => /\/planner-icons$/.test(new URL(r.url()).pathname));
+  await page.locator('#page').getByRole('button', { name: 'Im Plan platzieren' }).first().click();
+  await expect(page.locator('#login-view')).toBeVisible();
+  release();
+  await (await loaded).finished();
+  await page.evaluate(() => new Promise(r => setTimeout(r, 150)));
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+});
+
 test('Eine verspätete Löschvorschau beantwortet nicht die Rückfrage zum Formular', async ({ page }) => {
   let release;
   const held = new Promise(resolve => { release = resolve; });

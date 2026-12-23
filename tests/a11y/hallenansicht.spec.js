@@ -871,7 +871,7 @@ for (const role of ['admin', 'hallendienst']) {
     await page.fill('#f_length_m', '7.5'); await page.fill('#f_width_m', '2.4');
     await page.locator('#modal-submit').click();
     await expect(size).toHaveText('7,5 × 2,4 m');
-    expect(sent).toEqual([{ length_m: 7.5, width_m: 2.4, height_m: null, weight_t: null, expect_dims: { length_m: null, width_m: null } }]);
+    expect(sent).toEqual([{ length_m: 7.5, width_m: 2.4, height_m: null, weight_t: null, expect_unplaced: true, expect_dims: { length_m: null, width_m: null } }]);
     await page.locator('.hv-mode-ok').click();
     await expect.poll(() => w.writes.map((x) => [x[0], x[1].vehicle_id, x[1].geometry.w, x[1].geometry.h])).toEqual([['place', 3, 7.5, 2.4]]);
   });
@@ -992,6 +992,26 @@ test('a hall view that failed while opening is built again by „Erneut versuche
   await expect(page.locator('.route-error')).toHaveCount(0);
 });
 
+test('signed out while the plan is still loading: no hall view is built behind the sign-in page', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  await page.evaluate(() => { location.hash = '#/garages'; });
+  await expect(page.locator('.hv')).toHaveCount(0);
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+  w.hold = new Promise((r) => { w.release = r; }); w.held = 0; w.heldDone = 0;
+  await page.evaluate(() => { location.hash = '#/hall/1'; });
+  await expect.poll(() => w.held).toBe(1);
+  await page.locator('#menu-btn').click();
+  await page.locator('.menu-item', { hasText: 'Abmelden' }).click();
+  await expect(page.locator('#login-view')).toBeVisible();
+  const title = await page.title();
+  w.release();
+  await expect.poll(() => w.heldDone).toBe(1);
+  await page.evaluate(() => new Promise((r) => setTimeout(r, 150)));
+  await expect(page.locator('.hv')).toHaveCount(0);
+  expect(await page.title()).toBe(title);
+});
+
 test('while the search is open its keys do not reach the plan behind it', async ({ page }) => {
   const w = world();
   await open(page, w);
@@ -1055,6 +1075,92 @@ test('Maße before placing: a size left empty gives the default of the category'
   await page.locator('#modal-submit').click();
   await expect(page.locator('.hv-d-title p')).toHaveText('5,5 × 2,0 m');
 });
+
+test('Maße before placing: placed by somebody else meanwhile, nothing is saved and its spot is shown', async ({ page }) => {
+  const w = world(), sent = [];
+  w.overrides['/vehicles/3/dimensions'] = (route) => {
+    const b = route.request().postDataJSON(); sent.push(b);
+    if (sent.length > 1) return w.json(route, 200, { status: 'ok' });
+    w.unplaced = []; w.spots.push(spot(13, 3, 'Demo Käfer', 9.5, 8.4, { length_m: 4.2, width_m: 1.7, geometry: { x: 9.5, y: 8.4, w: 4.2, h: 1.7, rot: 0, status: 'busy' } }));
+    return w.json(route, 409, { error: 'this vehicle already stands on a spot', code: 'already_placed' });
+  };
+  await open(page, w);
+  await page.getByRole('tab', { name: /^Nicht platziert/ }).click();
+  await page.locator('.hv-row', { hasText: 'Demo Käfer' }).click();
+  await page.locator('.hv-mode-size').click();
+  await page.fill('#f_height_m', '1.6');
+  await page.locator('#modal-submit').click();
+  await expect(page.locator('#modal-form-error')).toHaveText('Dieses Gefährt steht inzwischen schon im Plan – Plan neu geladen. Bitte schließen und die Maße an seinem Platz ändern.');
+  await page.keyboard.press('Escape');
+  await page.locator('#confirm-ok').click();
+  // Nichts mehr zum Einstellen: gewählt ist es dort, wo es steht, und dort geht es weiter.
+  await expect(page.locator('.hv-mode-ok')).toHaveCount(0);
+  await expect(page.locator('.hv-detail h3')).toHaveText('Demo Käfer');
+  await page.locator('.hv-acts button', { hasText: 'Maße' }).click();
+  await page.fill('#f_height_m', '1.6');
+  await page.locator('#modal-submit').click();
+  await expect(page.locator('#modal')).toBeHidden();
+  expect(sent.map((b) => [b.expect_unplaced, b.expect_spot_version, b.height_m])).toEqual([[true, undefined, 1.6], [undefined, V0, 1.6]]);
+});
+
+// Der Plan wird im Hintergrund neu geladen, während ein Gefährt eingestellt wird.
+const reloaded = (page) => page.evaluate(() => { window.dispatchEvent(new Event('online')); });
+test('placing: the suggestions follow the plan loaded again, the position chosen stays', async ({ page }) => {
+  const w = world(), a2 = page.locator('.hv-sugg-btn', { hasText: 'Platz A2' });
+  await open(page, w);
+  await page.getByRole('tab', { name: /^Nicht platziert/ }).click();
+  await page.locator('.hv-row', { hasText: 'Demo Käfer' }).click();
+  await expect(a2).toHaveCount(1);
+  const ghost = () => page.locator('.pl-ghost').getAttribute('transform'), at = await ghost();
+  await expect(page.locator('.hv-mode-ok')).toBeEnabled();
+  w.spots.push(spot(13, 9, 'Demo Neu', 9.5, 8.4));
+  await reloaded(page);
+  await expect(a2).toHaveCount(0);
+  await expect(page.locator('.pl-sugg')).toHaveCount(await page.locator('.hv-sugg-btn').count());
+  expect(await ghost()).toBe(at);
+  await expect(page.locator('.hv-mode-ok')).toBeDisabled(); // dort steht jetzt das andere
+  await page.locator('.hv-sugg-btn').first().click();
+  await expect(page.locator('.hv-mode-ok')).toBeEnabled();
+});
+
+test('placing: measured by somebody else meanwhile, it goes on with the new size about the same centre', async ({ page }) => {
+  const w = world(), size = page.locator('.hv-d-title p');
+  await open(page, w);
+  await page.getByRole('tab', { name: /^Nicht platziert/ }).click();
+  await page.locator('.hv-row', { hasText: 'Demo Käfer' }).click();
+  await page.locator('.hv-mode-rot').click();
+  const ghost = () => page.locator('.pl-ghost').getAttribute('transform'), at = await ghost();
+  // Nur der Strombedarf: die Stelle und die Größe bleiben.
+  Object.assign(w.unplaced[0], { needs_power: true, height_m: 1.6 });
+  await reloaded(page);
+  await expect(page.locator('.hv-mode-why')).toContainText('Strom');
+  await expect(size).toHaveText('4,2 × 1,7 m');
+  expect(await ghost()).toBe(at);
+  Object.assign(w.unplaced[0], { length_m: 5, width_m: 2 });
+  await reloaded(page);
+  await expect(size).toHaveText('5,0 × 2,0 m');
+  expect(await ghost()).toBe(at);
+  await page.locator('.hv-mode-ok').click();
+  await expect.poll(() => w.writes.map((x) => [x[0], x[1].geometry.w, x[1].geometry.h, x[1].expect_size])).toEqual([['place', 5, 2, { length_m: 5, width_m: 2 }]]);
+});
+
+for (const here of [true, false]) {
+  test('placing ends when the vehicle ' + (here ? 'stands in this hall by now: it is shown there' : 'cannot be placed any more'), async ({ page }) => {
+    const w = world();
+    await open(page, w);
+    await page.getByRole('tab', { name: /^Nicht platziert/ }).click();
+    await page.locator('.hv-row', { hasText: 'Demo Käfer' }).click();
+    await expect(page.locator('.hv-mode-ok')).toBeVisible();
+    w.unplaced = [];
+    if (here) w.spots.push(spot(13, 3, 'Demo Käfer', 9.5, 8.4));
+    await reloaded(page);
+    await expect(page.locator('#toast')).toHaveText(here ? 'Demo Käfer steht inzwischen schon im Plan' : 'Demo Käfer kann nicht mehr eingestellt werden');
+    await expect(page.locator('.hv-mode-ok')).toHaveCount(0);
+    if (here) await expect(page.locator('.hv-detail h3')).toHaveText('Demo Käfer');
+    else await expect(page.locator('.hv-detail')).toBeHidden();
+    expect(w.writes).toEqual([]);
+  });
+}
 
 // Höhe und Gewicht ändern den Vorschlag nicht, das nächste Formular geht aber von ihnen aus.
 for (const named of [true, false]) {
@@ -1650,8 +1756,10 @@ test('a server of an older version refuses what it does not know, and the page s
   w.overrides['/halls/1/spots/geometry'] = w.overrides['/vehicles/1/planner'] = w.overrides['/vehicles/1/dimensions'] = refuse;
   await open(page, w);
   await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  // Auch eine, deren Plan sich nicht von dem der neuen unterscheidet.
   await page.locator('.hv-power input').click();
-  await expect(toast).toContainText('invalid request body');
+  await expect(toast).toContainText('Auf dem Server läuft inzwischen eine andere Version, bitte die Seite neu laden');
+  await toast.waitFor({ state: 'hidden' });
   w.older = true; sent.length = 0;
   await page.locator('.hv-power input').click();
   await expect(toast).toContainText('Auf dem Server läuft inzwischen eine andere Version, bitte die Seite neu laden');
