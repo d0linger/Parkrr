@@ -102,8 +102,7 @@ func checkBatchEpoch(ctx context.Context, tx pgx.Tx, hallID, userID, epoch int64
 }
 
 // spotBatchRetention is how long the result of a named batch is kept, in SQL: longer than a
-// client can sensibly wait for an answer, or a page stay open with an Undo in it. The page counts
-// on it (RESULTS_KEPT in hall-view.js).
+// client can sensibly wait for an answer, or a page stay open with an Undo in it.
 const spotBatchRetention = `interval '90 days'`
 
 // RetireSpotBatches removes the results past spotBatchRetention and returns how many. A result
@@ -199,9 +198,10 @@ var errOtherUser = &spotConflict{status: http.StatusConflict, code: "other_user"
 // running holds the hall lock and is waited for. Asked again, the answer is the same as long as
 // the result is kept (RetireSpotBatches), and the epoch is not raised again: a name with an
 // older one is refused already. unknown=true with it: a result by that name may have been
-// removed since (RetireSpotBatches does so only below the hall's own epoch), or be missing from
-// a restored backup. Whether the batch was carried out can then only be said by whoever knows
-// that it was sent within spotBatchRetention, as the page does (RESULTS_KEPT): it was not.
+// removed since. RetireSpotBatches does so only below the hall's own epoch and past
+// spotBatchRetention, so a batch sent within that time and without a result was not carried
+// out. The client says how old it can be: sent_after is the time of this server it had heard
+// (batch_time of the plan) when it sent the batch. Only this server's clock counts for that.
 func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 	hallID, ok := pathID(r)
 	op := r.PathValue("op")
@@ -216,7 +216,8 @@ func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		UserID int64 `json:"user_id"`
+		UserID    int64 `json:"user_id"`
+		SentAfter int64 `json:"sent_after"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -245,7 +246,9 @@ func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 		} else if err != nil {
 			return err
 		}
-		if err := tx.QueryRow(ctx, `SELECT batch_epoch > $2 FROM halls WHERE id=$1`, hallID, epoch).Scan(&unknown); err != nil {
+		// The clock, not now(): the clean-up may have run while this waited for the hall.
+		if err := tx.QueryRow(ctx, `SELECT batch_epoch > $2 AND $3 < (extract(epoch FROM clock_timestamp() - `+spotBatchRetention+`) * 1000000)::bigint
+			  FROM halls WHERE id=$1`, hallID, epoch, req.SentAfter).Scan(&unknown); err != nil {
 			return err
 		}
 		return tx.QueryRow(ctx, sql, hallID, userID).Scan(&epoch)

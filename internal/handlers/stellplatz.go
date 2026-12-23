@@ -805,7 +805,7 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 	var draftBy *int64
 	var draftAt *time.Time
 	var draftBase *int
-	var batchEpoch int64
+	var batchEpoch, batchTime int64
 	// The hall and its spots from one snapshot: read one after the other, a layout
 	// save with an origin shift committing in between would hand out the floor in
 	// one coordinate frame and the spots in the other, with their versions.
@@ -818,11 +818,11 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = tx.Rollback(ctx) }()
 	err = tx.QueryRow(ctx,
 		`SELECT h.id, h.garage_id, h.name, `+layoutForReader+`, h.sort_order, h.created_at, h.updated_at, g.name,
-		        h.rev, h.draft_geometry IS NOT NULL, h.draft_by, h.draft_by_name, h.draft_at, h.draft_base_rev, `+batchEpochFor("$3")+`
+		        h.rev, h.draft_geometry IS NOT NULL, h.draft_by, h.draft_by_name, h.draft_at, h.draft_base_rev, `+batchEpochFor("$3")+`, `+batchEpochClock+`
 		   FROM halls h JOIN garages g ON g.id = h.garage_id
 		  WHERE h.id=$1`, id, mayEditLayout(r), batchUserID(r),
 	).Scan(&hl.ID, &hl.GarageID, &hl.Name, &hl.Geometry, &hl.SortOrder, &hl.CreatedAt, &hl.UpdatedAt, &garageName,
-		&hl.Rev, &hasDraft, &draftBy, &draftName, &draftAt, &draftBase, &batchEpoch)
+		&hl.Rev, &hasDraft, &draftBy, &draftName, &draftAt, &draftBase, &batchEpoch, &batchTime)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "hall not found")
@@ -856,6 +856,7 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 		"garage_name": garageName,
 		"spots":       spots,
 		"batch_epoch": batchEpoch,
+		"batch_time":  batchTime, // SettleSpotBatch (sent_after)
 	})
 }
 

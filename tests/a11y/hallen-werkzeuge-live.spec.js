@@ -211,11 +211,21 @@ for (const old of [false, true]) {
       await page.route('**/spots/geometry', async (route) => {
         if (!lose) return route.fallback();
         lose = false;
-        if (old) { await route.fetch(); await page.evaluate(() => { const now = Date.now; Date.now = () => now() + 91 * 86400000; }); }
+        if (old) await route.fetch();
         await route.abort();
       });
-      await page.route('**/spots/batches/**', (route) => route.fulfill({ json: { done: false, unknown: true, batch_epoch: 1 } }));
+      await page.route('**/halls/*/plan', async (route) => {
+        const res = await route.fetch(), body = await res.json();
+        if (old) body.batch_time -= 91 * 86400e6;
+        await route.fulfill({ response: res, json: body });
+      });
+      await page.route('**/spots/batches/**', (route) => {
+        const unknown = route.request().postDataJSON().sent_after < (Date.now() - 90 * 86400000) * 1000;
+        return route.fulfill({ json: { done: false, unknown, batch_epoch: 1 } });
+      });
       await openHall(page, hall.id);
+      // Die Seite nennt die Zeit des Servers aus dem Plan, nicht die eigene: die geht hier falsch.
+      await page.evaluate((off) => { const now = Date.now; Date.now = () => now() + off; }, (old ? 200 : -200) * 86400000);
       const start = await where(), moved = await nudgeBoth(page, where);
       lose = true;
       await page.locator('.hv-unarrange').click();

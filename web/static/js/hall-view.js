@@ -65,7 +65,8 @@ export function mountHallView(page, ctx) {
     // results were cleared away. A plan asked for before the newest such answer may have an
     // older one, so that does not lower it; one asked for after it is the truth.
     // Without one the server is of an older version, which takes no named requests (older).
-    let epoch = 0, answers = 0, older = false;
+    // time: the server's, as the plan on screen says it.
+    let epoch = 0, answers = 0, older = false, time = 0;
     let silent = 'Keine Antwort vom Server'; // why askBatch had no answer the last time
     const heard = (res) => { if (res && res.batch_epoch != null) { answers++; epoch = Math.max(epoch, res.batch_epoch); } return res; };
     // Several vehicles selected together (spot ids). While it is filled, sel is empty.
@@ -202,6 +203,7 @@ export function mountHallView(page, ctx) {
     function apply(data, free, asked) {
         m = parseHall(data, { catFoot: app.catFoot });
         older = data.batch_epoch == null;
+        time = data.batch_time || 0;
         epoch = asked === answers ? data.batch_epoch || 0 : Math.max(epoch, data.batch_epoch || 0);
         unplaced = free || [];
         const walls = wallBodies(m);
@@ -888,17 +890,15 @@ export function mountHallView(page, ctx) {
     // the same for the request that takes it back. was: the version each moved or removed spot
     // had before. An older one can be taken back once the newer one was (undone).
     const arrangements = mem.arrangements = mem.arrangements || [];
-    // The name of a request begins with the epoch: made right before it is sent. When that was
-    // stays known (sentAt), also to the next view.
-    const sentAt = mem.sentAt = mem.sentAt || new Map();
+    // The name of a request begins with the epoch: made right before it is sent. The server's
+    // time last heard by then stays known (sentAfter), also to the next view: by that the server
+    // tells whether it may have removed the result (askBatch).
+    const sentAfter = mem.sentAfter = mem.sentAfter || new Map();
     const newOp = () => {
         const op = epoch + '-' + Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
-        sentAt.set(op, Date.now());
+        sentAfter.set(op, time);
         return op;
     };
-    // The server keeps results for 90 days (spotBatchRetention). It finds none for a request
-    // younger than that: then it was not carried out, whatever else was removed since.
-    const RESULTS_KEPT = 89 * 86400000;
     const lastArranged = () => { const r = arrangements[arrangements.length - 1]; return r && r.state === 'done' ? r : null; };
     const dropArranged = (rec) => { const i = arrangements.indexOf(rec); if (i >= 0) arrangements.splice(i, 1); };
     // Gone for good, and with it the older ones on the same spots, on theirs and so on: what
@@ -967,10 +967,8 @@ export function mountHallView(page, ctx) {
     // now in this browser there is no answer either, until this one is back.
     async function askBatch(op) {
         silent = 'Keine Antwort vom Server';
-        try {
-            const res = heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', { user_id: app.userId }));
-            return res.unknown && Date.now() - sentAt.get(op) < RESULTS_KEPT ? { ...res, unknown: false } : res;
-        } catch (err) { if (!err || ![404, 405].includes(err.status)) { silent = conflictText(err) || silent; return null; } }
+        try { return heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', { user_id: app.userId, sent_after: sentAfter.get(op) || 0 })); }
+        catch (err) { if (!err || ![404, 405].includes(err.status)) { silent = conflictText(err) || silent; return null; } }
         // That says an older version, but also a proxy or a maintenance page in its place. The
         // plan tells them apart: only the server has one, and an older one's has no batch_epoch.
         try { const plan = await api.get('/halls/' + hallId + '/plan'); return plan && plan.hall && plan.batch_epoch == null ? { unknown: true } : null; }

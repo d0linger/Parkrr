@@ -653,10 +653,26 @@ func TestSpotBatchResultsRetire(t *testing.T) {
 	wantConflict(t, "repeat of one named by the user's own epoch", repeat(), "cancelled")
 	// Asked about, nobody can say any more what became of it: not that it was not carried out.
 	// A name since then that never arrived is known not to have been.
-	for op, want := range map[string]string{mine: `"unknown":true`, spotOp(planEpoch(t, h, own.id, u), 5): `"unknown":false`} {
-		if rec := settleBatch(h, own.id, op, u); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"done":false`) || !strings.Contains(rec.Body.String(), want) {
-			t.Errorf("asked about %s: %d %s, want %s", op, rec.Code, rec.Body.String(), want)
+	// So is an older name that was sent within the 90 days: its result would still be there.
+	fresh := spotOp(planEpoch(t, h, own.id, u), 5)
+	for _, c := range []struct {
+		op      string
+		sent    time.Duration
+		unknown bool
+	}{{mine, 91 * 24 * time.Hour, true}, {mine, 89 * 24 * time.Hour, false}, {mine, 0, false}, {fresh, 91 * 24 * time.Hour, false}} {
+		rec := settleBatchBody(h, own.id, c.op, fmt.Sprintf(`{"user_id":%d,"sent_after":%d}`, u.ID, time.Now().Add(-c.sent).UnixMicro()), u)
+		if want := fmt.Sprintf(`"done":false,"unknown":%v`, c.unknown); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("%s, sent %v ago: %d %s, want %s", c.op, c.sent, rec.Code, rec.Body.String(), want)
 		}
+	}
+	if rec := settleBatch(h, own.id, mine, u); !strings.Contains(rec.Body.String(), `"unknown":true`) {
+		t.Errorf("without saying when it was sent: %d %s", rec.Code, rec.Body.String())
+	}
+	var plan struct {
+		Time int64 `json:"batch_time"`
+	}
+	if rec := callJSONRaw(h, func(w http.ResponseWriter, r *http.Request) { h.GetHallPlan(w, signedIn(r, []*models.User{u})) }, http.MethodGet, "/", idStr(own.id), ""); json.Unmarshal(rec.Body.Bytes(), &plan) != nil || time.Since(time.UnixMicro(plan.Time)).Abs() > time.Hour {
+		t.Errorf("the plan says it is %v", time.UnixMicro(plan.Time))
 	}
 	for _, op := range quiet.ops[1:] {
 		if rec := put(quiet, op, 50); rec.Code != http.StatusOK {
