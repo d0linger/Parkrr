@@ -246,6 +246,23 @@ func TestSettleOnlyOwnSpotBatches(t *testing.T) {
 	if rec := settleBatch(h, hallID, op, first); rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &got) != nil || !got.Done {
 		t.Errorf("asked by the right one: %d %s", rec.Code, rec.Body.String())
 	}
+	// The second one knows its name by now, from a log for example: that tells them nothing, and
+	// it is not theirs to take back.
+	theirEpoch := planEpoch(t, h, hallID, second)
+	wantConflict(t, "asked by someone else", settleBatch(h, hallID, op, second), "other_user")
+	wantConflict(t, "repeated by someone else", batchPut(t, h, hallID, put, second), "other_user")
+	back := map[string]any{"op": spotOp(theirEpoch, 2), "undo_of": op, "spots": []map[string]any{{"id": ids[0], "geometry": map[string]any{"x": 1, "y": 5, "w": 2, "h": 2}}}}
+	wantConflict(t, "taken back by someone else", batchPut(t, h, hallID, back, second), "other_user")
+	if now := planEpoch(t, h, hallID, second); now != theirEpoch {
+		t.Errorf("the second one's epoch is %d, want it to stay %d", now, theirEpoch)
+	}
+	if err := h.Pool.QueryRow(t.Context(), `SELECT (geometry->>'x')::float8 FROM spots WHERE id=$1`, ids[0]).Scan(&x); err != nil || x != 7 {
+		t.Errorf("the spot stands at %v (%v), want 7", x, err)
+	}
+	back["op"] = spotOp(planEpoch(t, h, hallID, first), 2)
+	if rec := batchPut(t, h, hallID, back, first); rec.Code != http.StatusOK {
+		t.Errorf("taken back by the right one: %d %s", rec.Code, rec.Body.String())
+	}
 }
 
 // A restored backup knows neither the cancellations nor the results since it was made; a page

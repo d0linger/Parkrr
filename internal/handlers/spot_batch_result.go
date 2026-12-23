@@ -32,9 +32,9 @@ func batchOpEpoch(op string) (int64, bool) {
 
 // storeSpotBatch keeps what a named batch wrote, in its own transaction: whoever finds
 // the row knows that the batch was carried out. Only ids and versions are kept, no
-// label. The caller holds the hall lock. A row stays until RetireSpotBatches can remove it
+// label, with the user whose batch it was: nobody else is told. The caller holds the hall lock. A row stays until RetireSpotBatches can remove it
 // without a repeat being carried out as a new batch.
-func storeSpotBatch(ctx context.Context, tx pgx.Tx, hallID int64, op string, res spotBatchResult) error {
+func storeSpotBatch(ctx context.Context, tx pgx.Tx, hallID, userID int64, op string, res spotBatchResult) error {
 	placed := make([]placedVehicle, len(res.placed))
 	for i, p := range res.placed {
 		placed[i] = placedVehicle{VehicleID: p.VehicleID, ID: p.ID, Version: p.Version}
@@ -47,7 +47,7 @@ func storeSpotBatch(ctx context.Context, tx pgx.Tx, hallID int64, op string, res
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO hall_spot_batches (hall_id, op, versions, placed) VALUES ($1,$2,$3,$4)`, hallID, op, versions, places)
+	_, err = tx.Exec(ctx, `INSERT INTO hall_spot_batches (hall_id, op, versions, placed, user_id) VALUES ($1,$2,$3,$4,NULLIF($5::bigint,0))`, hallID, op, versions, places, userID)
 	return err
 }
 
@@ -153,17 +153,22 @@ func (h *Handler) EndSessionsAfterRestore(ctx context.Context) error {
 	})
 }
 
-// storedSpotBatch reads what the named batch wrote; false when it was not carried out. The
-// caller holds the hall lock.
-func storedSpotBatch(ctx context.Context, tx pgx.Tx, hallID int64, op string) (spotBatchResult, bool, error) {
+// storedSpotBatch reads what the named batch of this user wrote; false when it was not carried
+// out. That of another user is refused (errOtherUser) rather than called not carried out: a
+// name is no secret, it stands in request logs. The caller holds the hall lock.
+func storedSpotBatch(ctx context.Context, tx pgx.Tx, hallID, userID int64, op string) (spotBatchResult, bool, error) {
 	res := spotBatchResult{placed: []placedVehicle{}, versions: map[string]time.Time{}}
+	var owner int64
 	var versions, placed []byte
-	err := tx.QueryRow(ctx, `SELECT versions, placed FROM hall_spot_batches WHERE hall_id=$1 AND op=$2`, hallID, op).Scan(&versions, &placed)
+	err := tx.QueryRow(ctx, `SELECT COALESCE(user_id, 0), versions, placed FROM hall_spot_batches WHERE hall_id=$1 AND op=$2`, hallID, op).Scan(&owner, &versions, &placed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return res, false, nil
 	}
 	if err != nil {
 		return res, false, err
+	}
+	if owner != userID {
+		return res, false, errOtherUser
 	}
 	if err := json.Unmarshal(versions, &res.versions); err != nil {
 		return res, false, err
@@ -171,11 +176,11 @@ func storedSpotBatch(ctx context.Context, tx pgx.Tx, hallID int64, op string) (s
 	return res, true, json.Unmarshal(placed, &res.placed)
 }
 
-// undoneBatchConflict refuses to take back a batch this hall did not carry out. A page left open
+// undoneBatchConflict refuses to take back a batch this hall did not carry out for this user. A page left open
 // while an older backup was restored still offers that: the vehicle may have left the same spot
 // in the backup as well, but on another occasion. The caller holds the hall lock.
-func undoneBatchConflict(ctx context.Context, tx pgx.Tx, hallID int64, op string) error {
-	_, known, err := storedSpotBatch(ctx, tx, hallID, op)
+func undoneBatchConflict(ctx context.Context, tx pgx.Tx, hallID, userID int64, op string) error {
+	_, known, err := storedSpotBatch(ctx, tx, hallID, userID, op)
 	if err == nil && !known {
 		return changedConflict("the change to take back is not known here")
 	}
@@ -183,7 +188,7 @@ func undoneBatchConflict(ctx context.Context, tx pgx.Tx, hallID int64, op string
 }
 
 // errOtherUser: the page that sends or settles a named batch was loaded by another account than the
-// one signed in by now in the same browser.
+// one signed in by now in the same browser, or the batch was carried out for another one.
 var errOtherUser = &spotConflict{status: http.StatusConflict, code: "other_user", msg: "another account is signed in by now"}
 
 // SettleSpotBatch answers POST /api/halls/{id}/spots/batches/{op}/settle, for a client whose
@@ -228,7 +233,7 @@ func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 		if _, found, err = lockHallPlacements(ctx, tx, hallID); err != nil || !found {
 			return err
 		}
-		if res, done, err = storedSpotBatch(ctx, tx, hallID, op); err != nil || done {
+		if res, done, err = storedSpotBatch(ctx, tx, hallID, userID, op); err != nil || done {
 			return err
 		}
 		sql := `INSERT INTO hall_user_epochs AS u (hall_id, user_id, epoch)

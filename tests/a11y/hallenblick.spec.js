@@ -296,20 +296,28 @@ test('overview: every hall row carries its floor plan with the placed vehicles',
 
 test('overview: without the module that works out the areas everything else is there, and it can be asked for again', async ({ page }) => {
   let blocked = true;
-  await open(page, 'dashboard', { '/occupancy': occupancyWithPlan }, { before: () => page.route('**/js/plan-core.js*', route => (blocked ? route.abort() : route.fallback())) });
+  const overviewOf = (route) => route.fulfill({ json: { ...overview, year: Number(new URL(route.request().url()).searchParams.get('year')) || 2026 } });
+  await open(page, 'dashboard', { '/occupancy': occupancyWithPlan, '/overview': overviewOf }, { before: () => page.route('**/js/plan-core.js*', route => (blocked ? route.abort() : route.fallback())) });
   const row = page.locator('.dash-occrow'), notice = page.locator('.load-notice', { hasText: 'Flächenauslastung' });
   await expect(row).toHaveAccessibleName(/2 Gefährte, Fläche nicht geladen$/);
   await expect(row.locator('.bar-val')).toHaveText('2');
   await expect(row.locator('.plan-mini-veh')).toHaveCount(2);
   await expect(page.getByRole('heading', { name: 'Export (CSV)' })).toBeVisible();
   await expect(notice).toBeVisible();
+  const year = page.getByRole('combobox', { name: 'Dashboard-Jahr' });
+  await year.selectOption('2025');
+  await expect(year).toHaveValue('2025');
   // Die Seite selbst wird neu geladen: ein fehlgeschlagener Baustein bleibt sonst gemerkt.
+  // Das gewählte Jahr bleibt dabei, aber nur dieses eine Mal.
   await page.evaluate(() => { window.sameDocument = true; });
   blocked = false;
   await notice.getByRole('button', { name: 'Erneut versuchen' }).click();
   await expect(row).toHaveAccessibleName(/36 % belegt/);
   await expect(notice).toHaveCount(0);
   expect(await page.evaluate(() => window.sameDocument)).toBeUndefined();
+  await expect(year).toHaveValue('2025');
+  await page.reload();
+  await expect(year).toHaveValue('2026');
 });
 
 test('overview: a hall the planner never opened shows no invented floor plan', async ({ page }) => {

@@ -1724,7 +1724,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
                 el('p', {}, text),
                 tech ? el('details', { class: 'route-error-tech' }, el('summary', {}, 'Technische Details'), el('code', {}, tech)) : null,
                 el('button', { class: 'btn btn-primary', type: 'button', onclick: () => {
-                    if (err.reloadRequired) location.reload(); else render();
+                    if (err.reloadRequired) reloadPage(); else render();
                 } }, 'Erneut versuchen')));
             syncPageTitle(host);
         } finally {
@@ -1973,7 +1973,20 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
     // ================= DASHBOARD =================
     // Selected dashboard year; null = current year (server default). Kept across
     // re-renders so slider toggles etc. don't reset the view.
-    let dashYear = null;
+    // Kept once across a reload of the page too (reloadPage).
+    const dashYearKey = 'parkrr.dashYear';
+    let dashYear = (() => {
+        try {
+            const year = Number(sessionStorage.getItem(dashYearKey));
+            sessionStorage.removeItem(dashYearKey);
+            return Number.isInteger(year) && year > 0 ? year : null;
+        } catch { return null; }
+    })();
+    // Ein Baustein, der nicht geladen wurde, kommt erst mit der Seite wieder (loadRouteModule).
+    function reloadPage() {
+        try { if (dashYear) sessionStorage.setItem(dashYearKey, String(dashYear)); } catch { /* storage may be unavailable */ }
+        location.reload();
+    }
     // Umsatz year-over-year compare mode, persisted: A = growth vs same window last
     // year, B = share of the full previous year, C = projected full-year vs last year.
     let yoyMode = (() => { try { return localStorage.getItem('parkrr-yoy') || 'A'; } catch (e) { return 'A'; } })();
@@ -2316,8 +2329,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             'Für ' + ov.year + ' sind noch keine umsatzrelevanten Vorgänge vorhanden. Offene Salden und Bestandszahlen zeigen weiterhin den Stand heute.'));
         if (missing.length) page.append(el('div', { class: 'load-notice', role: 'status' },
             el('span', {}, missing.join(', ') + ' konnten nicht geladen werden.'),
-            // Ein Baustein, der fehlt, kommt erst mit der Seite wieder (loadRouteModule).
-            el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => (planCore ? render() : location.reload()) }, 'Erneut versuchen')));
+            el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => (planCore ? render() : reloadPage()) }, 'Erneut versuchen')));
 
         // Empty state for a fresh install: no persons yet -> onboard instead of
         // showing a wall of zeros and empty charts.

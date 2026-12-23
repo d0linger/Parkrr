@@ -1764,6 +1764,11 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 	}
 	write := func(tx pgx.Tx) error {
 		spotVersion, spotAudit = nil, nil
+		// Before the vehicle, and also for one that stands nowhere: ExpectDims compares what
+		// the tariff adds.
+		if err := holdTariffs(ctx, tx); err != nil {
+			return err
+		}
 		// The spot is locked before the vehicle, as every spot writer locks them:
 		// its hall, the spot, then the vehicle. Which spot that is, is read without
 		// a lock and checked again once the vehicle row is locked.
@@ -2020,7 +2025,7 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 		}
 		if req.Op != "" {
 			var done bool
-			if res, done, err = storedSpotBatch(ctx, tx, hallID, req.Op); err != nil || done {
+			if res, done, err = storedSpotBatch(ctx, tx, hallID, batchUserID(r), req.Op); err != nil || done {
 				return err
 			}
 			if err := checkBatchEpoch(ctx, tx, hallID, batchUserID(r), epoch); err != nil {
@@ -2031,7 +2036,7 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 			return c
 		}
 		if req.UndoOf != "" {
-			if err := undoneBatchConflict(ctx, tx, hallID, req.UndoOf); err != nil {
+			if err := undoneBatchConflict(ctx, tx, hallID, batchUserID(r), req.UndoOf); err != nil {
 				return err
 			}
 		}
@@ -2043,7 +2048,7 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 		if res, err = h.applySpotBatchTx(ctx, tx, r, hallID, rev, batch); err != nil || req.Op == "" {
 			return err
 		}
-		return storeSpotBatch(ctx, tx, hallID, req.Op, res)
+		return storeSpotBatch(ctx, tx, hallID, batchUserID(r), req.Op, res)
 	})
 	if writeSpotBatchError(w, r, txErr, "could not update spots") {
 		return

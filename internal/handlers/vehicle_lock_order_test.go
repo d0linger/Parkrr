@@ -799,6 +799,76 @@ func TestRearrangeWaitsForWhoMayStay(t *testing.T) {
 	}
 }
 
+// Another default size of the tariff while a write is on its way that rests on the one the page
+// showed: it waits for the tariff before it compares, whichever write it is.
+func TestTariffSizeHoldsUntilTheWrite(t *testing.T) {
+	h := testHandler(t)
+	size, spotAt := map[string]any{"length_m": 5, "width_m": 2}, map[string]any{"x": 60, "y": 5, "w": 5, "h": 2}
+	for _, c := range []struct {
+		name   string
+		stands bool
+		send   func(hallID, spot, vid int64, version time.Time) *httptest.ResponseRecorder
+		code   string
+	}{
+		{"placement", false, func(hallID, _, vid int64, _ time.Time) *httptest.ResponseRecorder {
+			b, _ := json.Marshal(map[string]any{"vehicle_id": vid, "geometry": spotAt, "expect_size": size})
+			return callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/", idStr(hallID), string(b))
+		}, "resized"},
+		{"batch", false, func(hallID, _, vid int64, _ time.Time) *httptest.ResponseRecorder {
+			return batchPut(t, h, hallID, map[string]any{"place": []map[string]any{{"vehicle_id": vid, "geometry": spotAt, "expect_size": size}}})
+		}, "resized"},
+		{"previous place", false, func(_, spot, vid int64, _ time.Time) *httptest.ResponseRecorder {
+			b, _ := json.Marshal(map[string]any{"vehicle_id": vid, "expect_size": size})
+			return callJSONRaw(h, h.AssignSpotVehicle, http.MethodPut, "/", idStr(spot), string(b))
+		}, "resized"},
+		{"dimensions", false, func(_, _, vid int64, _ time.Time) *httptest.ResponseRecorder {
+			b, _ := json.Marshal(map[string]any{"length_m": 6, "width_m": 2, "expect_dims": size})
+			return callJSONRaw(h, h.SetVehicleDimensions, http.MethodPut, "/", idStr(vid), string(b))
+		}, "resized"},
+		{"dimensions on the plan", true, func(_, _, vid int64, _ time.Time) *httptest.ResponseRecorder {
+			b, _ := json.Marshal(map[string]any{"length_m": 6, "width_m": 2, "expect_dims": size})
+			return callJSONRaw(h, h.SetVehicleDimensions, http.MethodPut, "/", idStr(vid), string(b))
+		}, "resized"},
+		{"layout published", true, func(hallID, spot, _ int64, version time.Time) *httptest.ResponseRecorder {
+			b, _ := json.Marshal(map[string]any{"geometry": map[string]any{"Wm": 90}, "rev": 0, "spots_seen": []map[string]any{{"id": spot, "version": version, "w": 5, "h": 2}}})
+			return callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/", idStr(hallID), string(b))
+		}, "spots_changed"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			hallID, spots := mkHallWithSpots(t, h, 1)
+			_, vid, cat := seasonFixture(t, h, "")
+			if _, err := h.Pool.Exec(t.Context(), `UPDATE categories SET default_length_m=5, default_width_m=2 WHERE id=$1`, cat); err != nil {
+				t.Fatal(err)
+			}
+			if c.stands {
+				if _, err := h.Pool.Exec(t.Context(), `UPDATE vehicles SET spot_id=$2 WHERE id=$1`, vid, spots[0]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var version time.Time
+			if err := h.Pool.QueryRow(t.Context(), `SELECT updated_at FROM spots WHERE id=$1`, spots[0]).Scan(&version); err != nil {
+				t.Fatal(err)
+			}
+			tx, err := h.Pool.Begin(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(context.WithoutCancel(t.Context())) }()
+			var backend int
+			if err := tx.QueryRow(t.Context(), `UPDATE categories SET default_length_m=9 WHERE id=$1 RETURNING pg_backend_pid()`, cat).Scan(&backend); err != nil {
+				t.Fatal(err)
+			}
+			answer := make(chan *httptest.ResponseRecorder, 1)
+			go func() { answer <- c.send(hallID, spots[0], vid, version) }()
+			waitBlockedBy(t, h, backend)
+			if err := tx.Commit(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			wantConflict(t, "another default size meanwhile", <-answer, c.code)
+		})
+	}
+}
+
 // A spot written without the hall's lock while the spots seen are compared: the write waits for
 // it and is refused, also where its entry names no version of its own.
 func TestSpotsSeenHoldUntilTheWrite(t *testing.T) {

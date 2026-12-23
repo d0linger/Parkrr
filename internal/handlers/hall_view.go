@@ -910,16 +910,12 @@ func validSpotsSeen(seen *[]seenSpot) bool {
 }
 
 // holdHallPlan keeps the plan of a hall as it is until the caller commits, against the writes
-// that do not lock the hall: its spots, the tariffs (a spot and a vehicle without a size of
-// their own take the tariff's) and every vehicle that stands there or has a place kept there,
-// with the ones named, which the caller goes on to write. A pause locks its vehicle, so it
-// waits too. The caller holds the hall. Each kind in one go in id order: two steps could take
-// them out of it. NO KEY: a row that only refers to a vehicle can still be written meanwhile.
+// that do not lock the hall: its spots and every vehicle that stands there or has a place kept
+// there, with the ones named, which the caller goes on to write. A pause locks its vehicle, so
+// it waits too. The caller holds the hall and the tariffs (holdTariffs). Each kind in one go in
+// id order: two steps could take them out of it. NO KEY: a row that only refers to a vehicle can still be written meanwhile.
 func holdHallPlan(ctx context.Context, tx pgx.Tx, hallID int64, named []int64) error {
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM spots WHERE hall_id=$1 ORDER BY id FOR SHARE`, hallID); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM categories ORDER BY id FOR SHARE`); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx,
@@ -933,8 +929,8 @@ func holdHallPlan(ctx context.Context, tx pgx.Tx, hallID int64, named []int64) e
 
 // spotsSeenConflict refuses unless the hall holds exactly the spots the client saw, each with
 // the same last write and, where the client sent them, the same footprint and occupant. nil when
-// it does or the client named none. The caller holds the hall, which keeps out placing and
-// moving; everything else that is compared is held from here on (holdHallPlan), so it still
+// it does or the client named none. The caller holds the hall and the tariffs, which keeps out
+// placing, moving and other default sizes; everything else that is compared is held from here on (holdHallPlan), so it still
 // stands when the caller commits. named: the vehicles the caller goes on to place.
 func spotsSeenConflict(ctx context.Context, tx pgx.Tx, hallID int64, seen *[]seenSpot, named []int64) (*spotConflict, error) {
 	if seen == nil {
@@ -1048,6 +1044,10 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 	}
 	if rev != req.Rev {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "the hall layout was changed in the meantime", "rev": rev})
+		return
+	}
+	if err := holdTariffs(ctx, tx); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not apply draft")
 		return
 	}
 	if c, err := spotsSeenConflict(ctx, tx, id, req.SpotsSeen, nil); err != nil {

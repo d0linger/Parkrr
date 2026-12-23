@@ -529,7 +529,7 @@ func (h *Handler) ApplyIndexation(w http.ResponseWriter, r *http.Request) {
 	}
 	changed, cats, mails := 0, 0, 0
 	err = pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
-		// All of them first, in id order: whoever else takes several does too (holdHallPlan).
+		// All of them first, in id order: whoever else takes several does too (holdTariffs).
 		if _, err := tx.Exec(r.Context(), `SELECT 1 FROM categories WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE`, in.CategoryIDs); err != nil {
 			return err
 		}
