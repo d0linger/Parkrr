@@ -121,6 +121,16 @@ func TestBulkVehicleWritesLockInIDOrder(t *testing.T) {
 					return err
 				})
 			}},
+		{name: "credit applied", before: `start_date=CASE label WHEN 'Zweites' THEN date '2025-10-01' ELSE date '2025-12-01' END`, after: `paid_through IS NOT NULL`,
+			prepare: func(t *testing.T, pid int64, _ []int64) {
+				exec(t, `INSERT INTO payments (person_id, amount, paid_on, method) VALUES ($1,100000,'2026-01-15','bar')`, pid)
+			},
+			run: func(pid int64, _ []int64) error {
+				if rec := callJSONRaw(h, h.ApplyCredit, http.MethodPost, "/", idStr(pid), ""); rec.Code != http.StatusOK {
+					return fmt.Errorf("%d %s", rec.Code, rec.Body.String())
+				}
+				return nil
+			}},
 		{name: "payment reversed", before: `paid=true`, after: `NOT paid`,
 			prepare: func(t *testing.T, pid int64, ids []int64) {
 				payment(t, pid, ids)
@@ -709,11 +719,21 @@ func TestRearrangeRefusedOnceSomeoneMayStay(t *testing.T) {
 func TestRearrangeWaitsForWhoMayStay(t *testing.T) {
 	h := testHandler(t)
 	for _, moved := range []bool{true, false} {
-		for _, change := range []string{`UPDATE vehicles SET needs_power=true WHERE id=$1`,
-			`WITH v AS (UPDATE vehicles SET updated_at=now() WHERE id=$1) INSERT INTO vehicle_pauses (vehicle_id, start_date) VALUES ($1, CURRENT_DATE)`} {
+		for _, c := range []struct {
+			change string
+			kept   bool // it has left, and its place is kept for the return
+		}{
+			{change: `UPDATE vehicles SET needs_power=true WHERE id=$1`},
+			{change: `WITH v AS (UPDATE vehicles SET updated_at=now() WHERE id=$1) INSERT INTO vehicle_pauses (vehicle_id, start_date) VALUES ($1, CURRENT_DATE)`},
+			{change: `WITH v AS (UPDATE vehicles SET updated_at=now() WHERE id=$1) DELETE FROM vehicle_pauses WHERE vehicle_id=$1`, kept: true},
+		} {
 			hallID, spots := mkHallWithSpots(t, h, 2)
 			_, vid, _ := seasonFixture(t, h, "")
-			if _, err := h.Pool.Exec(t.Context(), `UPDATE vehicles SET spot_id=$2 WHERE id=$1`, vid, spots[0]); err != nil {
+			stand := `UPDATE vehicles SET spot_id=$2 WHERE id=$1`
+			if c.kept {
+				stand = `INSERT INTO vehicle_pauses (vehicle_id, start_date, prev_spot_id) VALUES ($1, CURRENT_DATE, $2)`
+			}
+			if _, err := h.Pool.Exec(t.Context(), stand, vid, spots[0]); err != nil {
 				t.Fatal(err)
 			}
 			var seen []map[string]any
@@ -723,14 +743,19 @@ func TestRearrangeWaitsForWhoMayStay(t *testing.T) {
 					t.Fatal(err)
 				}
 				who := map[string]any{"vehicle_id": 0}
-				if i == 0 {
+				if i == 0 && c.kept {
+					who["held"] = true
+				} else if i == 0 {
 					who["vehicle_id"] = vid
 				}
 				seen = append(seen, map[string]any{"id": id, "version": version, "occupant": who})
 			}
 			move := map[string]any{"id": spots[1], "geometry": map[string]any{"x": 60, "y": 5, "w": 2, "h": 2}}
 			if moved {
-				move["id"], move["vehicle_id"] = spots[0], vid
+				move["id"] = spots[0]
+				if !c.kept {
+					move["vehicle_id"] = vid
+				}
 			}
 			tx, err := h.Pool.Begin(t.Context())
 			if err != nil {
@@ -741,7 +766,7 @@ func TestRearrangeWaitsForWhoMayStay(t *testing.T) {
 			if err := tx.QueryRow(t.Context(), `SELECT pg_backend_pid()`).Scan(&backend); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := tx.Exec(t.Context(), change, vid); err != nil {
+			if _, err := tx.Exec(t.Context(), c.change, vid); err != nil {
 				t.Fatal(err)
 			}
 			answer := make(chan *httptest.ResponseRecorder, 1)
@@ -752,7 +777,7 @@ func TestRearrangeWaitsForWhoMayStay(t *testing.T) {
 			if err := tx.Commit(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			wantConflict(t, change, <-answer, "spots_changed")
+			wantConflict(t, c.change, <-answer, "spots_changed")
 			var x float64
 			if err := h.Pool.QueryRow(t.Context(), `SELECT (geometry->>'x')::float8 FROM spots WHERE id=$1`, move["id"]).Scan(&x); err != nil || x == 60 {
 				t.Errorf("moved %v: the spot stands at %v (%v), want it where it was", moved, x, err)

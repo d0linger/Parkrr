@@ -92,6 +92,17 @@ func lockVehiclesTx(ctx context.Context, tx pgx.Tx, ids []int64) error {
 	return err
 }
 
+// lockItemVehiclesTx does so for open items about to be settled, which come by date.
+func lockItemVehiclesTx(ctx context.Context, tx pgx.Tx, items []owedItem) error {
+	var ids []int64
+	for _, it := range items {
+		if it.Kind == "vehicle" {
+			ids = append(ids, it.ID)
+		}
+	}
+	return lockVehiclesTx(ctx, tx, ids)
+}
+
 // payment is one recorded money-in entry (see migration 023_payments.sql).
 type payment struct {
 	ID                int64     `json:"id"`
@@ -712,13 +723,7 @@ func (h *Handler) settlePaymentTx(ctx context.Context, tx pgx.Tx, paymentID int6
 		strict = true // auto: stop at the first item the amount can't cover
 	}
 
-	var vehicles []int64
-	for _, it := range targets {
-		if it.Kind == "vehicle" {
-			vehicles = append(vehicles, it.ID)
-		}
-	}
-	if err := lockVehiclesTx(ctx, tx, vehicles); err != nil {
+	if err := lockItemVehiclesTx(ctx, tx, targets); err != nil {
 		return 0, nil, err
 	}
 
@@ -1516,6 +1521,9 @@ func (h *Handler) ApplyCredit(w http.ResponseWriter, r *http.Request) {
 			openTotal += item.LineTotal
 		}
 		budget = round2(paymentsTotal - round2(accrued-openTotal))
+		if err := lockItemVehiclesTx(ctx, tx, items); err != nil {
+			return err
+		}
 		for _, it := range items {
 			if budget < 0.005 {
 				break // no drawable Guthaben left at all

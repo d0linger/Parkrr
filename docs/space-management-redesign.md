@@ -745,11 +745,11 @@ Phases 0 to 4 and a reduced phase 6 are implemented on branch `feat/hallenansich
 | Editor: underlay import (image, DXF) and calibration | Not ported. A stored image underlay is shown and can be hidden; import stays in the previous planner | Effort. DXF underlays are not drawn in the new editor. |
 | Editor: auto-arrange, wall materials, templates, room detection, SVG/DXF export | Not ported; available in the previous planner | Effort; see Q8 and Q9. |
 | Editor from 1024 px | As proposed. Tablets in portrait get the view, not the editor. | |
-| Free/occupied places on the dashboard | Not done; the hall view shows them | The dashboard reads a stored area figure that only the previous planner writes. |
+| Free/occupied places on the dashboard | Not done; the hall view shows them | The dashboard read a stored area figure that only the previous planner wrote (since then worked out from the layout, see 10.20). |
 
 ### 10.4 Known gaps
 
-- **Area figure (`park`)**: the dashboard's "Flächenauslastung" uses a number the previous planner stores with the layout. The new editor does not recompute it. After a layout change in the new editor, open the hall once in the previous planner as an editor to refresh it.
+- **Area figure (`park`)**: settled in 10.20. The dashboard's "Flächenauslastung" is worked out from the layout and no longer uses the number the previous planner stores.
 - **Two views, two rule sets**: the previous planner and the new view check collisions with their own code. Both use the same rules (floor, walls, blocking areas, minimum distance); they were not compared case by case.
 - **Minimum distance**: now stored per hall (`geometry.settings`). The previous planner reads it as its starting value; its own switch still changes only the open session.
 - **Not exercised with real data**: everything was tested on a demo database and with synthetic fixtures, not on the production halls.
