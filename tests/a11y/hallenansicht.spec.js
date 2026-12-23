@@ -920,6 +920,23 @@ test('Maße before placing: a size stored without an answer counts once the form
   await expect.poll(() => w.writes.map((x) => [x[0], x[1].vehicle_id, x[1].geometry.w, x[1].geometry.h])).toEqual([['place', 3, 7.5, 2.4]]);
 });
 
+test('while the search is open its keys do not reach the plan behind it', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await expect(page.locator('.hv-detail h3')).toHaveText('Demo Hobby');
+  await page.keyboard.press('Control+k');
+  await expect(page.locator('#cmdk')).toBeVisible();
+  await page.keyboard.type('Demo');
+  await expect(page.locator('.cmdk-input')).toHaveValue('Demo'); // getippt wird weiterhin
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#cmdk')).toHaveCount(0);
+  await expect(page.locator('.hv-detail h3')).toHaveText('Demo Hobby');
+  // Ohne die Suche gehört Esc wieder dem Plan.
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.hv-detail h3')).toHaveCount(0);
+});
+
 test('Strg+Z takes the last step back while its notice offers it', async ({ page }) => {
   const w = world();
   await open(page, w);

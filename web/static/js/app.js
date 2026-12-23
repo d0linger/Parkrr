@@ -10810,6 +10810,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             }, 180);
         };
         const onKey = (e) => {
+            // Solange die Suche offen ist, gehören ihr die Tasten: Esc bricht sonst auch das
+            // Platzieren im Plan dahinter ab. Nur Strg+K geht weiter (dort wird es dem Browser genommen).
+            if (!((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k')) e.stopPropagation();
             if (e.key === 'Escape') { e.preventDefault(); close(); }
             else if (e.key === 'ArrowDown') { e.preventDefault(); if (items.length) { sel = (sel + 1) % items.length; highlight(); } }
             else if (e.key === 'ArrowUp') { e.preventDefault(); if (items.length) { sel = (sel - 1 + items.length) % items.length; highlight(); } }

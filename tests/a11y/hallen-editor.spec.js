@@ -781,6 +781,29 @@ test('reloading a changed draft stays closed when the live layout cannot be read
   await expect(page.locator('.pl-zone')).toHaveCount(1);
 });
 
+// Neu aufgebaut wird dieselbe Seite etwa nach dem Speichern eines Formulars. Die offene Frage
+// bleibt stehen, danach fragt nur noch der Editor, der jetzt da ist.
+test('a question still waiting is not asked for an editor that was rebuilt', async ({ page }) => {
+  const w = world(), confirm = page.locator('#confirm'), asked = [];
+  heldBy(w, 77, 'anna', '2026-12-18T09:00:00Z');
+  await open(page, w);
+  await expect(confirm).toContainText('Entwurf von anna übernehmen?');
+  const rebuild = async () => {
+    const read = page.waitForResponse((r) => r.request().method() === 'GET' && /\/halls\/1\/draft$/.test(new URL(r.url()).pathname)).then((r) => r.finished());
+    await page.evaluate(() => { const t = document.querySelector('.tab[data-route]'), was = t.dataset.route; t.dataset.route = location.hash.slice(2); t.click(); t.dataset.route = was; });
+    await read;
+    await page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
+  };
+  await rebuild(); await rebuild();
+  for (let i = 0; i < 4 && await confirm.isVisible(); i++) {
+    asked.push(await page.locator('#confirm-title').textContent());
+    await page.locator('#confirm-cancel').click();
+    await page.evaluate(() => new Promise((r) => setTimeout(r, 150)));
+  }
+  expect(asked).toEqual(['Entwurf von anna übernehmen?', 'Entwurf von anna übernehmen?']);
+  await expect(page).toHaveURL(/#\/hall\/1$/);
+});
+
 // „Nein“ verwirft hier den eigenen Entwurf. Verlassen lehnt zwar ab, darf ihn aber nicht verwerfen.
 test('leaving the page while an outdated draft is asked about keeps the draft', async ({ page }) => {
   const draftGeom = { Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 4.2, load: 5, excl: [] };
