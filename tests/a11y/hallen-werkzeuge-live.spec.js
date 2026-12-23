@@ -1081,9 +1081,9 @@ test('icons, power and the usable area: the hall view offers and shows what the 
     await page.locator('.hv-power input').click();
     await expect.poll(async () => (await plan()).spots[0].needs_power).toBe(true);
     await expect(page.locator('.hv-power input')).toBeChecked();
-    const row = (await call('GET', '/occupancy')).halls.find((h) => h.hall_id === hall.id);
-    // 20 × 12 m ohne die 60 m² Fahrstraße; ein Gefährt mit 10 m².
-    expect([row.park_m2, row.used_m2, row.pct]).toEqual([180, 10, 6]);
     await expect(page.locator('.hv-counts')).toContainText('6 %');
+    // 20 × 12 m ohne die 60 m² Fahrstraße; ein Gefährt mit 10 m².
+    await page.goto('/#/dashboard');
+    await expect(page.locator('.dash-occrow', { hasText: hall.name })).toHaveAccessibleName(/, 6 % belegt, 10 m² von 180 m², 1 Gefährt$/);
   });
 });

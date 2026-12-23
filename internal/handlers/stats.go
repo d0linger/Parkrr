@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -1273,17 +1274,22 @@ type hallOccupancy struct {
 	Name       string `json:"name"`
 	GarageName string `json:"garage_name"`
 	Placed     int    `json:"placed"`
-	// Ausbauplan O1: belegte m² (alle Plätze der Halle, wie „belegt“ in der
-	// Hallenansicht), die nutzbare Fläche aus dem gespeicherten Grundriss (nil, solange
-	// er weder Umriss noch Maße hat) und daraus die Auslastung in Prozent.
-	UsedM2 float64  `json:"used_m2"`
-	ParkM2 *float64 `json:"park_m2"`
-	Pct    *int     `json:"pct"`
 	// Hallenblick: Umriss und belegte Flächen für die Hallenminiaturen, damit die
 	// Übersicht und die Listen sie ohne einen Planabruf je Halle zeichnen. Nur die
 	// Maß- und Umrissschlüssel, nie Hintergrundbilder oder Wände des Grundrisses.
 	Geometry json.RawMessage `json:"geometry"`
-	Spots    []occSpot       `json:"spots"`
+	// Excl: die Flächen des Grundrisses. Daraus, aus dem Umriss und den Plätzen rechnet die
+	// Übersicht die Auslastung wie die Hallenansicht (occupancy in plan-core.js).
+	Excl  json.RawMessage `json:"excl"`
+	Spots []occSpot       `json:"spots"`
+}
+
+// storedKeys picks some keys out of a stored geometry, each as it is stored: a null counts as 0
+// where a missing one takes the default (num in plan-core.js).
+func storedKeys(column string, keys ...string) string {
+	return `(SELECT COALESCE(jsonb_object_agg(k, val), '{}')
+	           FROM jsonb_each(CASE WHEN jsonb_typeof(` + column + `) = 'object' THEN ` + column + ` ELSE '{}' END) AS e(k, val)
+	          WHERE k IN ('` + strings.Join(keys, "', '") + `'))`
 }
 
 // occSpot is one footprint in a hall miniature: the spot's position on the plan and
@@ -1335,11 +1341,7 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := tx.Query(ctx,
 		`SELECT h.id, h.name, g.name, count(v.id) FILTER (WHERE v.archived = false),
-		        -- excl as stored: stripped inside, a null size would count as a missing one.
-		        jsonb_strip_nulls(jsonb_build_object('Wm', h.geometry->'Wm', 'Hm', h.geometry->'Hm',
-		                          'floor', h.geometry->'floor')) || jsonb_build_object('excl', h.geometry->'excl'),
-		        jsonb_strip_nulls(jsonb_build_object('Wm', h.geometry->'Wm', 'Hm', h.geometry->'Hm',
-		                          'shape', h.geometry->'shape', 'floor', h.geometry->'floor'))
+		        `+storedKeys("h.geometry", "Wm", "Hm", "shape", "floor")+`, COALESCE(h.geometry->'excl', '[]')
 		   FROM halls h
 		   JOIN garages g ON g.id = h.garage_id
 		   LEFT JOIN spots s ON s.hall_id = h.id
@@ -1351,16 +1353,14 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rows.Close()
-	layouts := map[int64][]byte{}
 	for rows.Next() {
 		var ho hallOccupancy
-		var layout, geo []byte
-		if err := rows.Scan(&ho.HallID, &ho.Name, &ho.GarageName, &ho.Placed, &layout, &geo); err != nil {
+		var geo, excl []byte
+		if err := rows.Scan(&ho.HallID, &ho.Name, &ho.GarageName, &ho.Placed, &geo, &excl); err != nil {
 			writeError(w, http.StatusInternalServerError, "query failed")
 			return
 		}
-		layouts[ho.HallID] = layout
-		ho.Geometry = json.RawMessage(geo)
+		ho.Geometry, ho.Excl = json.RawMessage(geo), json.RawMessage(excl)
 		ho.Spots = []occSpot{}
 		resp.Halls = append(resp.Halls, ho)
 	}
@@ -1377,11 +1377,6 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 		if s := spots[resp.Halls[i].HallID]; s != nil {
 			resp.Halls[i].Spots = s
 		}
-	}
-	used, err := hallUsedArea(ctx, tx)
-	if err != nil {
-		serverError(w, r, "query failed", err)
-		return
 	}
 	// FE4: today's snapshot is written by the background occupancy loop (see
 	// RecordOccupancySnapshot), so this dashboard GET stays a pure read and never
@@ -1408,35 +1403,15 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 	} else {
 		slog.Warn("occupancy trend query failed", "err", terr)
 	}
-	// Everything is read: the areas are worked out without holding the connection, and
-	// only for who shows them. The miniatures in lists ask with area=0.
-	_ = tx.Rollback(ctx)
-	net := map[int64]*float64{}
-	if r.URL.Query().Get("area") != "0" {
-		net = hallAreas.of(layouts)
-	}
-	for i := range resp.Halls {
-		ho := &resp.Halls[i]
-		m2 := math.Round(used[ho.HallID]*100) / 100
-		if !finite(m2) {
-			continue // a stored size past any figure: no occupancy for this hall
-		}
-		ho.UsedM2 = m2
-		if park := net[ho.HallID]; park != nil {
-			m2 := round2(*park)
-			ho.ParkM2, ho.Pct = &m2, areaPct(used[ho.HallID], park)
-		}
-	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
 // hallFootprints lists every spot per hall with its position and the active vehicle
-// on it, for the hall miniatures. Same joins and size fallbacks as hallUsedArea.
+// on it, for the hall miniatures and the usage on the overview, with the size fallbacks of the plan.
 func hallFootprints(ctx context.Context, q pgx.Tx) (map[int64][]occSpot, error) {
 	rows, err := q.Query(ctx,
 		`SELECT s.hall_id,
-		        jsonb_strip_nulls(jsonb_build_object('x', s.geometry->'x', 'y', s.geometry->'y',
-		                          'w', s.geometry->'w', 'h', s.geometry->'h', 'rot', s.geometry->'rot')),
+		        `+storedKeys("s.geometry", "x", "y", "w", "h", "rot")+`,
 		        CASE WHEN v.archived THEN NULL ELSE v.id END,
 		        COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m),
 		        COALESCE(cat.name, '')

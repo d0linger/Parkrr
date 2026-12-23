@@ -988,9 +988,8 @@ function halfPlane(poly, f, work = null) {
 // Per side of a convex outline with the corners in the order of quad(): >= 0 inside.
 const inward = (poly) => poly.map((a, i) => { const b = poly[(i + 1) % poly.length]; return (p) => (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]); });
 // The floor area the blocks cover: only what lies on the floor, and an area under two
-// blocks once. The server works out the same figure for the dashboard (hallNetArea in
-// internal/handlers/hall_area.go); tests/fixtures/hall-area-cases.json holds both to it.
-// null past BLOCK_LIMIT blocks or WORK_LIMIT pieces and corners looked at (the server alike): every pair
+// blocks once.
+// null past BLOCK_LIMIT blocks or WORK_LIMIT pieces and corners looked at: every pair
 // is compared, blocks lying on each other fall into many pieces, and each piece is cut out of
 // the whole outline. No stored layout may stall the plan; a rougher sum would be a wrong figure.
 const BLOCK_LIMIT = 200, WORK_LIMIT = 2000000;
@@ -1034,18 +1033,18 @@ export function coveredArea(floor, blocks) {
     return sum;
 }
 
-// Below this a hall counts as one without usable floor, and past this (or below 0) no share is
-// given (the server draws the same lines: minParkArea, maxAreaPct).
+// Below this a hall counts as one without usable floor (blocked), and past this (or below 0) no
+// share is given.
 const MIN_NET = 0.3, MAX_PCT = 1e6;
 // Occupied share of the usable floor: the floor without the areas nothing may stand in.
-// The dashboard shows the same figure. net and pct are null where no figure can be given.
+// The overview shows it as well. net and pct are null where no figure can be given.
 export function occupancy(m) {
     const floorArea = polyArea(m.floor);
-    const blocked = coveredArea(m.floor, m.zones.filter((z) => zoneDef(z.kind).blocking));
-    const used = m.spots.reduce((a, s) => a + s.w * s.h, 0), free = Math.max(0, floorArea - blocked);
-    const net = blocked === null || !Number.isFinite(free) ? null : free;
+    const covered = coveredArea(m.floor, m.zones.filter((z) => zoneDef(z.kind).blocking));
+    const used = m.spots.reduce((a, s) => a + s.w * s.h, 0), free = Math.max(0, floorArea - covered);
+    const net = covered === null || !Number.isFinite(free) ? null : free;
     const pct = net >= MIN_NET ? Math.round(used / net * 100) : NaN;
-    return { floorArea, net, used, pct: pct >= 0 && pct <= MAX_PCT ? pct : null };
+    return { floorArea, net, used, blocked: net !== null && net < MIN_NET, pct: pct >= 0 && pct <= MAX_PCT ? pct : null };
 }
 
 // ---------- keyboard focus over a redraw ----------

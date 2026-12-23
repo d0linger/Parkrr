@@ -3,11 +3,11 @@ package handlers
 import (
 	"context"
 	"encoding/json"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -60,181 +60,61 @@ func TestCatFootMatchesPlanner(t *testing.T) {
 			t.Errorf("catFoot(%q) = %v, want %v", typ, got, want)
 		}
 	}
-	// num() aus app.js: Zahl gilt, null zählt als 0, fehlend oder Text nimmt den Ersatz.
-	l, w := 6.0, 2.4
-	for _, c := range []struct {
-		gw, gh string
-		want   float64
-	}{{"4", "2", 8}, {"", "", 14.4}, {"null", "2", 0}, {`"x"`, "2", 12}} {
-		var gw, gh []byte
-		if c.gw != "" {
-			gw = []byte(c.gw)
-		}
-		if c.gh != "" {
-			gh = []byte(c.gh)
-		}
-		if got := spotFootprint(gw, gh, &l, &w, "Wohnmobil"); math.Abs(got-c.want) > 1e-9 {
-			t.Errorf("spotFootprint(%s, %s) = %v, want %v", c.gw, c.gh, got, c.want)
-		}
-	}
 }
 
-// O1: Auslastung = belegte m² aller Plätze / nutzbare Fläche aus dem Grundriss. Ein
-// früher vom Planer gespeicherter Wert (geometry.park) zählt nicht mehr.
-func TestOccupancyAreaPercent(t *testing.T) {
+// O1: Die Auslastung rechnet die Übersicht selbst (occupancy in plan-core.js). Der Server gibt
+// ihr dafür alles so, wie es gespeichert ist: eine null zählt dort anders als ein fehlender Wert.
+func TestOccupancyGivesWhatTheAreaNeeds(t *testing.T) {
 	h := testHandler(t)
 	ctx := context.Background()
 	_, vid, _ := seasonFixture(t, h, "")
 	garage, _ := testGarage(t, h)
-	full := testHall(t, h, garage, "Fläche", `{"floor":[[0,0],[10,0],[10,8],[0,8]],"park":7,"excl":[{"kind":"lane","x":0,"y":3,"w":10,"h":3}]}`)
+	full := testHall(t, h, garage, "Fläche", `{"floor":[[0,0],[10,0],[10,8],[0,8]],"plan":{"href":"x"},"walls":{"nodes":[]},"excl":[{"kind":"lane","x":0,"y":3,"w":10,"h":null}]}`)
 	open := testHall(t, h, garage, "Ohne Grundriss", `{}`)
-	s1 := testSpot(t, h, full, "A-01", `{"x":1,"y":1,"w":4,"h":2,"rot":0}`)
-	testSpot(t, h, full, "A-02", `{}`)                           // leer, ohne Maße: PKW 4,5 × 1,9
-	testSpot(t, h, full, "A-03", `{"x":1,"y":5,"w":3,"h":null}`) // null zählt wie in der Hallenansicht als 0
-	testSpot(t, h, open, "B-01", `{"x":1,"y":1,"w":2,"h":2}`)
+	odd := testHall(t, h, garage, "Alt", `[]`)
+	huge := testHall(t, h, garage, "Riesig", `{"Wm":1e200,"Hm":null}`)
+	s1 := testSpot(t, h, full, "A-01", `{"x":1,"y":1,"w":4,"h":2,"rot":0,"status":"busy"}`)
+	testSpot(t, h, full, "A-02", `{}`)
+	testSpot(t, h, full, "A-03", `{"x":1,"y":5,"w":3,"h":null}`)
 	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET spot_id = $2 WHERE id = $1`, vid, s1); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.RecordOccupancySnapshot(ctx); err != nil {
 		t.Fatal(err)
 	}
-	read := func(url string) occupancyResponse {
-		t.Helper()
-		w := callJSON(h, h.Occupancy, http.MethodGet, url, "", nil)
-		if w.Code != http.StatusOK {
-			t.Fatalf("occupancy: %d %s", w.Code, w.Body.String())
-		}
-		var resp occupancyResponse
-		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-			t.Fatal(err)
-		}
-		return resp
+	w := callJSON(h, h.Occupancy, http.MethodGet, "/api/occupancy", "", nil)
+	var resp occupancyResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || w.Code != http.StatusOK {
+		t.Fatalf("occupancy: %d %s (%v)", w.Code, w.Body.String(), err)
 	}
-	resp := read("/api/occupancy")
 	if len(resp.Trend) == 0 {
 		t.Error("the trend is empty although a snapshot exists")
 	}
-	// Die Miniaturen fragen ohne Fläche: Plätze und Zahlen sind da, gerechnet wird nichts.
-	for _, ho := range read("/api/occupancy?area=0").Halls {
-		if ho.HallID == full && (ho.ParkM2 != nil || ho.Pct != nil || ho.Placed != 1 || len(ho.Spots) != 3 || ho.UsedM2 != 16.55) {
-			t.Errorf("area=0: %+v", ho)
+	same := func(what string, got json.RawMessage, want string) {
+		t.Helper()
+		var a, b any
+		if json.Unmarshal(got, &a) != nil || json.Unmarshal([]byte(want), &b) != nil || !reflect.DeepEqual(a, b) {
+			t.Errorf("%s: %s, want %s", what, got, want)
 		}
 	}
 	got := map[int64]hallOccupancy{}
 	for _, ho := range resp.Halls {
 		got[ho.HallID] = ho
 	}
-	if f := got[full]; f.UsedM2 != 16.55 || f.ParkM2 == nil || *f.ParkM2 != 50 || f.Pct == nil || *f.Pct != 33 || f.Placed != 1 {
-		t.Fatalf("Halle mit Fläche: %+v (Fläche %v, pct %v), want 16,55 von 50 m², 33 %%, 1 platziert", f, f.ParkM2, f.Pct)
+	f := got[full]
+	if f.Placed != 1 || len(f.Spots) != 3 {
+		t.Fatalf("hall: %+v", f)
 	}
-	if o := got[open]; o.UsedM2 != 4 || o.Pct != nil || o.ParkM2 != nil {
-		t.Fatalf("Halle ohne Grundriss: %+v, want 4 m² und keine Prozentzahl", o)
+	same("outline", f.Geometry, `{"floor":[[0,0],[10,0],[10,8],[0,8]]}`)
+	same("areas", f.Excl, `[{"kind":"lane","x":0,"y":3,"w":10,"h":null}]`)
+	same("spot", f.Spots[0].Geometry, `{"x":1,"y":1,"w":4,"h":2,"rot":0}`)
+	same("spot without a size", f.Spots[1].Geometry, `{}`)
+	same("spot with a null", f.Spots[2].Geometry, `{"x":1,"y":5,"w":3,"h":null}`)
+	for _, id := range []int64{open, odd} {
+		same("no layout", got[id].Geometry, `{}`)
+		same("no areas", got[id].Excl, `[]`)
 	}
-}
-
-// Die nutzbare Fläche ist auf dem Server dieselbe wie in der Hallenansicht: beide lesen
-// diese Tabelle (tests/frontend/hall-area.test.js).
-func TestHallAreaCasesFixture(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "tests", "fixtures", "hall-area-cases.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cases []struct {
-		Name     string          `json:"name"`
-		Geometry json.RawMessage `json:"geometry"`
-		Net      *float64        `json:"net"`
-	}
-	if err := json.Unmarshal(raw, &cases); err != nil {
-		t.Fatal(err)
-	}
-	if len(cases) < 10 {
-		t.Fatalf("only %d cases", len(cases))
-	}
-	for _, c := range cases {
-		got := hallNetArea(c.Geometry)
-		if (got == nil) != (c.Net == nil) {
-			t.Errorf("%s: %v, want %v", c.Name, got, c.Net)
-		} else if got != nil && math.Abs(*got-*c.Net) > 0.005 {
-			t.Errorf("%s: %v, want %v", c.Name, *got, *c.Net)
-		}
-	}
-}
-
-// Die Fläche wird je Grundriss einmal gerechnet; ein geänderter zählt sofort.
-func TestHallAreaCache(t *testing.T) {
-	var c areaCache
-	a, b := []byte(`{"Wm":10,"Hm":5}`), []byte(`{"Wm":10,"Hm":6}`)
-	first := c.of(map[int64][]byte{1: a, 2: b, 3: []byte(`{}`)})
-	if *first[1] != 50 || *first[2] != 60 || first[3] != nil {
-		t.Fatalf("areas %v", first)
-	}
-	again := c.of(map[int64][]byte{1: a, 2: a})
-	if again[1] != first[1] {
-		t.Error("an unchanged layout was worked out again")
-	}
-	if *again[2] != 50 {
-		t.Errorf("changed layout: %v, want 50", *again[2])
-	}
-	if len(c.last) != 2 {
-		t.Errorf("%d halls kept, want 2", len(c.last))
-	}
-}
-
-// Kein gespeicherter Grundriss hält die Übersicht auf: Streifen, die sich alle kreuzen,
-// zerfallen aneinander in immer mehr Teile.
-func TestHallNetAreaStaysQuick(t *testing.T) {
-	grid := func(n int) []byte {
-		var excl []map[string]any
-		for i := range n {
-			at := float64(i) * 60 / float64(n)
-			excl = append(excl, map[string]any{"kind": "lane", "x": 0, "y": at, "w": 60, "h": 0.05})
-		}
-		for i := range n {
-			at := float64(i) * 60 / float64(n)
-			excl = append(excl, map[string]any{"kind": "lane", "x": at, "y": 0, "w": 0.05, "h": 60})
-		}
-		raw, err := json.Marshal(map[string]any{"floor": [][2]int{{0, 0}, {60, 0}, {60, 60}, {0, 60}}, "excl": excl})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return raw
-	}
-	start := time.Now()
-	if net := hallNetArea(grid(100)); net == nil || math.Abs(*net-3025) > 0.01 {
-		t.Errorf("crossing lanes: %v, want 3025", net)
-	}
-	// Past the limit, and past what a float64 holds: no figure rather than a wrong one.
-	if net := hallNetArea(grid(101)); net != nil {
-		t.Errorf("202 blocks: %v, want none", *net)
-	}
-	// A long outline: every piece is cut out of all of it.
-	outline := make([][2]float64, 20000)
-	for i := range outline {
-		a := 2 * math.Pi * float64(i) / float64(len(outline))
-		outline[i] = [2]float64{30 + 30*math.Cos(a), 30 + 30*math.Sin(a)}
-	}
-	var g map[string]any
-	if err := json.Unmarshal(grid(100), &g); err != nil {
-		t.Fatal(err)
-	}
-	g["floor"] = outline
-	long, err := json.Marshal(g)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if net := hallNetArea(long); net != nil {
-		t.Errorf("long outline: %v, want none", *net)
-	}
-	for _, g := range []string{`{"Wm":1e200,"Hm":1e200}`, `{"floor":[[0,0],[1e307,0],[1e307,1],[0,1]]}`} {
-		if net := hallNetArea([]byte(g)); net != nil {
-			t.Errorf("%s: %v, want none", g, *net)
-		}
-	}
-	hallNetArea(grid(1000))
-	// Far above what it takes (0.3 s), also with the race detector on a busy machine.
-	if d := time.Since(start); d > 15*time.Second {
-		t.Errorf("took %s", d)
-	}
+	same("odd sizes", got[huge].Geometry, `{"Wm":1e200,"Hm":null}`)
 }
 
 // PUT /api/halls/{id}/park-area schreibt nur geometry.park und prüft den Wert.

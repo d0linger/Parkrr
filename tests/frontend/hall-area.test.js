@@ -1,7 +1,6 @@
 'use strict';
-// Nutzbare Fläche einer Halle: die Hallenansicht (occupancy in plan-core.js) und das
-// Dashboard (hallNetArea in internal/handlers/hall_area.go) zeigen dieselbe Zahl. Beide
-// lesen dieselbe Tabelle; der Go-Test prüft sie gegen den Server.
+// Nutzbare Fläche einer Halle: die Hallenansicht und die Übersicht zeigen dieselbe Zahl (occupancy in
+// plan-core.js).
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -12,9 +11,9 @@ const core = () => import(pathToFileURL(path.join(__dirname, '../../web/static/j
 const cases = JSON.parse(fs.readFileSync(path.join(__dirname, '../fixtures/hall-area-cases.json'), 'utf8'));
 
 for (const c of cases) {
-  // Eine noch nicht gezeichnete Halle zeigt die Ansicht als Standardrechteck; der Server nennt keine Zahl.
+  // Eine noch nicht gezeichnete Halle zeigt die Ansicht als Standardrechteck; die Übersicht nennt keine Zahl.
   if (c.net === null) continue;
-  test('usable area as on the server: ' + c.name, async () => {
+  test('usable area: ' + c.name, async () => {
     const { parseLayout, occupancy } = await core();
     assert.ok(Math.abs(occupancy({ ...parseLayout(c.geometry), spots: [] }).net - c.net) < 0.005);
   });
@@ -36,7 +35,7 @@ test('usable area: no stored layout stalls it', async () => {
   const floor = Array.from({ length: 20000 }, (_, i) => { const a = 2 * Math.PI * i / 20000; return [30 + 30 * Math.cos(a), 30 + 30 * Math.sin(a)]; });
   assert.equal(occupancy({ ...parseLayout({ floor, excl: grid(100) }), spots: [] }).net, null);
   assert.equal(occupancy({ ...parseLayout({ Wm: 1e200, Hm: 1e200 }), spots: [] }).net, null);
-  // A share is given only where it can be one: the rule of areaPct in hall_area.go.
+  // A share is given only where it can be one.
   const pct = (w, h) => occupancy({ ...parseLayout({ Wm: 10, Hm: 8 }), spots: [{ w, h }] }).pct;
   assert.deepEqual([pct(10, 4), pct(1e200, 1e200), pct(-1e200, 1e200), pct(-5, 8)], [50, null, null, null]);
 });

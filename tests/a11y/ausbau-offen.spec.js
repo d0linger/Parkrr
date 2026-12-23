@@ -30,8 +30,8 @@ async function open(page, route) {
 test('Startseite: Belegung je Halle als Flächenauslastung wie in der Hallenansicht', async ({ page }) => {
   await mockUI(page, { role: 'admin', overrides: { ...overrides,
     '/occupancy': { active: 5, placed: 3, trend: [], halls: [
-      { hall_id: 1, name: 'Halle Nord', garage_name: 'Standort Nord', placed: 2, used_m2: 33.6, park_m2: 80, pct: 42 },
-      { hall_id: 2, name: 'Halle Süd', garage_name: 'Standort Nord', placed: 1, used_m2: 8, park_m2: null, pct: null }] } } });
+      { hall_id: 1, name: 'Halle Nord', garage_name: 'Standort Nord', placed: 2, geometry: { Wm: 10, Hm: 8 }, excl: [], spots: [{ vehicle_id: 1, geometry: { x: 1, y: 1, w: 7, h: 4.8 } }] },
+      { hall_id: 2, name: 'Halle Süd', garage_name: 'Standort Nord', placed: 1, geometry: {}, excl: [], spots: [{ vehicle_id: 2, geometry: { x: 1, y: 1, w: 4, h: 2 } }] }] } } });
   await open(page, 'dashboard');
   const nord = page.getByRole('button', { name: /^Halle Nord \(Standort Nord\) im Planer öffnen/ });
   await expect(nord).toHaveAccessibleName('Halle Nord (Standort Nord) im Planer öffnen, 42 % belegt, 34 m² von 80 m², 2 Gefährte');

@@ -2035,6 +2035,12 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 				return err
 			}
 		}
+		if req.SpotsSeen != nil {
+			// Before the comparison: it also looks at who stands there (seenSpot.Occupant).
+			if err := lockHallVehicles(ctx, tx, hallID, batch.vehicleIDs); err != nil {
+				return err
+			}
+		}
 		if c, err := spotsSeenConflict(ctx, tx, hallID, req.SpotsSeen); err != nil {
 			return err
 		} else if c != nil {

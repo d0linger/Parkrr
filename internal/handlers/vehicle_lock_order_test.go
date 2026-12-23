@@ -704,6 +704,63 @@ func TestRearrangeRefusedOnceSomeoneMayStay(t *testing.T) {
 	}
 }
 
+// The same change while the rearranging is on its way: it waits for the vehicle before it
+// compares, whether it was to move that vehicle or to leave it where it is.
+func TestRearrangeWaitsForWhoMayStay(t *testing.T) {
+	h := testHandler(t)
+	for _, moved := range []bool{true, false} {
+		for _, change := range []string{`UPDATE vehicles SET needs_power=true WHERE id=$1`,
+			`WITH v AS (UPDATE vehicles SET updated_at=now() WHERE id=$1) INSERT INTO vehicle_pauses (vehicle_id, start_date) VALUES ($1, CURRENT_DATE)`} {
+			hallID, spots := mkHallWithSpots(t, h, 2)
+			_, vid, _ := seasonFixture(t, h, "")
+			if _, err := h.Pool.Exec(t.Context(), `UPDATE vehicles SET spot_id=$2 WHERE id=$1`, vid, spots[0]); err != nil {
+				t.Fatal(err)
+			}
+			var seen []map[string]any
+			for i, id := range spots {
+				var version time.Time
+				if err := h.Pool.QueryRow(t.Context(), `SELECT updated_at FROM spots WHERE id=$1`, id).Scan(&version); err != nil {
+					t.Fatal(err)
+				}
+				who := map[string]any{"vehicle_id": 0}
+				if i == 0 {
+					who["vehicle_id"] = vid
+				}
+				seen = append(seen, map[string]any{"id": id, "version": version, "occupant": who})
+			}
+			move := map[string]any{"id": spots[1], "geometry": map[string]any{"x": 60, "y": 5, "w": 2, "h": 2}}
+			if moved {
+				move["id"], move["vehicle_id"] = spots[0], vid
+			}
+			tx, err := h.Pool.Begin(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(context.WithoutCancel(t.Context())) }()
+			var backend int
+			if err := tx.QueryRow(t.Context(), `SELECT pg_backend_pid()`).Scan(&backend); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec(t.Context(), change, vid); err != nil {
+				t.Fatal(err)
+			}
+			answer := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				answer <- batchPut(t, h, hallID, map[string]any{"spots_seen": seen, "spots": []map[string]any{move}})
+			}()
+			waitBlockedBy(t, h, backend)
+			if err := tx.Commit(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			wantConflict(t, change, <-answer, "spots_changed")
+			var x float64
+			if err := h.Pool.QueryRow(t.Context(), `SELECT (geometry->>'x')::float8 FROM spots WHERE id=$1`, move["id"]).Scan(&x); err != nil || x == 60 {
+				t.Errorf("moved %v: the spot stands at %v (%v), want it where it was", moved, x, err)
+			}
+		}
+	}
+}
+
 // A spot written without the hall's lock while the spots seen are compared: the write waits for
 // it and is refused, also where its entry names no version of its own.
 func TestSpotsSeenHoldUntilTheWrite(t *testing.T) {

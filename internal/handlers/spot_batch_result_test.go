@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -481,56 +480,6 @@ func TestHallPlanNamesClosedVehicles(t *testing.T) {
 				t.Errorf("archived %v: %q closed %v, want %v", archived, s.Label, s.VehicleClosed, want)
 			}
 		}
-	}
-}
-
-// Shares nobody can mean are not given, and never wrap around.
-func TestAreaPct(t *testing.T) {
-	park := func(v float64) *float64 { return &v }
-	for _, c := range []struct {
-		used float64
-		park *float64
-		want int // -1: none
-	}{{40, park(80), 50}, {40, nil, -1}, {1, park(0.29), -1}, {0.3, park(0.3), 100}, {1e200, park(80), -1}, {math.NaN(), park(80), -1}, {math.Inf(1), park(80), -1}, {math.Inf(-1), park(80), -1}, {-40, park(80), -1}, {0, park(80), 0}} {
-		got := areaPct(c.used, c.park)
-		if (got == nil) != (c.want < 0) || (got != nil && *got != c.want) {
-			t.Errorf("%v of %v: %v, want %d", c.used, c.park, got, c.want)
-		}
-	}
-}
-
-// The overview answers whatever a hall has stored, with the figure the hall view shows.
-func TestOccupancyAreaOfOddLayouts(t *testing.T) {
-	h := testHandler(t)
-	garage, _ := testGarage(t, h)
-	floor := `"floor":[[0,0],[10,0],[10,8],[0,8]]`
-	null := testHall(t, h, garage, "Null", `{`+floor+`,"excl":[{"kind":"lane","x":0,"y":3,"w":10,"h":null}]}`)
-	huge := testHall(t, h, garage, "Riesig", `{"Wm":1e200,"Hm":1e200}`)
-	full := testHall(t, h, garage, "Voll", `{`+floor+`,"excl":[{"kind":"maint","x":-1,"y":-1,"w":20,"h":20}]}`)
-	testSpot(t, h, full, "Zu groß", `{"x":1,"y":1,"w":1e200,"h":1e200}`)
-	rec := httptest.NewRecorder()
-	h.Occupancy(rec, httptest.NewRequest(http.MethodGet, "/api/occupancy", nil))
-	var got struct {
-		Halls []struct {
-			HallID int64    `json:"hall_id"`
-			ParkM2 *float64 `json:"park_m2"`
-		} `json:"halls"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-		t.Fatalf("%d, unreadable: %v", rec.Code, err)
-	}
-	park := map[int64]*float64{}
-	for _, x := range got.Halls {
-		park[x.HallID] = x.ParkM2
-	}
-	if p := park[null]; p == nil || *p != 79.5 {
-		t.Errorf("null size: %v, want 79.5", p)
-	}
-	if p := park[huge]; p != nil {
-		t.Errorf("huge: %v, want none", *p)
-	}
-	if _, ok := park[full]; !ok {
-		t.Error("hall missing")
 	}
 }
 

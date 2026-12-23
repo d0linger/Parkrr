@@ -928,12 +928,28 @@ func lockHallSpotsShared(ctx context.Context, tx pgx.Tx, hallID int64) error {
 	return err
 }
 
+// lockHallVehicles locks every vehicle that stands in the hall, or has a place kept there, and
+// the ones named, in one go in id order: two steps could lock them out of that order. The caller
+// holds the hall lock and then takes the spots first.
+func lockHallVehicles(ctx context.Context, tx pgx.Tx, hallID int64, named []int64) error {
+	if err := lockHallSpotsShared(ctx, tx, hallID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx,
+		`WITH here AS (SELECT id FROM spots WHERE hall_id=$1)
+		 SELECT 1 FROM vehicles
+		  WHERE spot_id IN (SELECT id FROM here) OR id = ANY($2)
+		     OR id IN (SELECT vehicle_id FROM vehicle_pauses WHERE NOT ended AND prev_spot_id IN (SELECT id FROM here))
+		  ORDER BY id FOR NO KEY UPDATE`, hallID, named)
+	return err
+}
+
 // spotsSeenConflict refuses unless the hall holds exactly the spots the client saw, each with
 // the same last write and, where the client sent them, the same footprint and occupant. nil when it does or
 // the client named none. The caller holds the hall lock, which keeps out placing and moving;
 // the spots are locked here as well, against the writes that do not take the hall. So what was
-// compared still stands when the caller commits. A write of a vehicle or a pause alone is not
-// kept out: it does not look at the plan, so it may as well come right after.
+// compared still stands when the caller commits. That goes for the occupants where the caller
+// holds the vehicles (lockHallVehicles): a pause locks its vehicle too.
 func spotsSeenConflict(ctx context.Context, tx pgx.Tx, hallID int64, seen *[]seenSpot) (*spotConflict, error) {
 	if seen == nil {
 		return nil, nil

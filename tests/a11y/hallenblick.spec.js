@@ -38,10 +38,11 @@ const months = { vehicle_id: 1, as_of: '2026-12-10', flat_rate: false, accrued: 
   rest: { kind: 'forecast', from: '2026-12-11', until: '2026-12-31', total: 40.65, months: [{ month: '2026-12', cost: 40.65 }] } };
 const fleet = overrides['/vehicles'].map((v, i) => i ? v : { ...v, accrued_cost: 112.25, end_date: null, reserved_from: null });
 
-async function open(page, route, extra = {}, { role = 'admin', width = 1440 } = {}) {
+async function open(page, route, extra = {}, { role = 'admin', width = 1440, before = async () => {} } = {}) {
   await page.setViewportSize({ width, height: 900 });
   const requests = await mockUI(page, { role, overrides: { ...overrides, '/overview': overview, '/vehicles': fleet,
     '/persons/1/stats': stats, '/persons/1/invoices': invoices, '/vehicles/1/months': months, ...extra } });
+  await before();
   await page.goto(origin + '/#/' + route);
   await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
   return requests;
@@ -270,59 +271,42 @@ test('vehicle: an unplaced vehicle shows no floor plan', async ({ page }) => {
 });
 
 // Hall miniatures from /occupancy: one read per page, outline plus footprints.
+// Halle Nord: 126 m² ohne die 14 m² Fahrstraße, belegt 39,8 m².
 const hallGeometry = { Wm: 14, Hm: 9, shape: 'rect', floor: [[0, 0], [14, 0], [14, 9], [0, 9]] };
 const occupancyWithPlan = { active: 12, placed: 2, trend: [], halls: [{ hall_id: 1, name: 'Halle Nord', garage_name: 'Standort Nord',
-  placed: 2, used_m2: 25.4, park_m2: 126, pct: 20, geometry: hallGeometry, spots: [
+  placed: 2, geometry: hallGeometry, excl: [{ kind: 'lane', x: 0, y: 4, w: 14, h: 1 }, { kind: 'stell', x: 1, y: 1, w: 6, h: 2.4 }], spots: [
     { vehicle_id: 1, geometry: { x: 1, y: 1, w: 6, h: 2.4 } }, { vehicle_id: 2, geometry: { x: 8, y: 1, w: 5, h: 2.2 } },
     { vehicle_id: null, geometry: { x: 1, y: 5, w: 6, h: 2.4 } }] }] };
 const placedFleet = fleet.map((v, i) => i < 2 ? { ...v, spot_id: i + 1, hall_id: 1, hall_name: 'Halle Nord' } : v);
 
 test('overview: every hall row carries its floor plan with the placed vehicles', async ({ page }) => {
   const requests = await open(page, 'dashboard', { '/occupancy': occupancyWithPlan });
-  const row = page.getByRole('button', { name: /^Halle Nord \(Standort Nord\) im Planer öffnen, 20 % belegt/ });
+  const row = page.getByRole('button', { name: /^Halle Nord \(Standort Nord\) im Planer öffnen, 36 % belegt, 40 m² von 112 m², 2 Gefährte$/ });
   const mini = row.locator('svg.occ-mini');
   await expect(mini).toHaveAttribute('aria-hidden', 'true');
   await expect(mini.locator('.plan-mini-floor')).toHaveCount(1);
   await expect(mini.locator('.plan-mini-veh')).toHaveCount(2);
   await expect(mini.locator('.plan-mini-free')).toHaveCount(1);
   await expect(mini.locator('.is-own')).toHaveCount(0);
-  await expect(row.locator('.bar-val')).toHaveText('20 %');
-  // Einmal ohne die Flächen für die Seite, einmal mit ihnen für die Balken.
-  expect(requests.filter(r => r.path === '/occupancy')).toHaveLength(2);
+  await expect(row.locator('.bar-val')).toHaveText('36 %');
+  // Alles in der Karte aus einer Antwort: die Zahlen können sich nicht widersprechen.
+  expect(requests.filter(r => r.path === '/occupancy')).toHaveLength(1);
   noWrites(requests);
 });
 
-test('overview: the page does not wait for the areas; they follow in their rows, or can be asked for again', async ({ page }) => {
-  let release, fail = false;
-  const gate = new Promise(resolve => { release = resolve; });
-  const { halls: [hall] } = occupancyWithPlan, bare = { ...hall, used_m2: 25.4, park_m2: undefined, pct: undefined };
-  const undrawn = { ...bare, hall_id: 2, name: 'Halle Süd', placed: 0, geometry: {}, spots: [] };
-  await open(page, 'dashboard', { '/occupancy': async route => {
-    const areas = !new URL(route.request().url()).searchParams.has('area');
-    if (areas) await gate;
-    if (areas && fail) { fail = false; return route.fulfill({ status: 503, contentType: 'application/json', body: '{}' }); }
-    return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ...occupancyWithPlan, halls: [areas ? hall : bare, undrawn] }) });
-  } });
-  // Alles andere steht schon da, auch was unter der Belegung kommt.
-  await expect(page.getByRole('heading', { name: 'Export (CSV)' })).toBeVisible();
-  const row = page.locator('.dash-occrow').first(), other = page.locator('.dash-occrow').nth(1), val = row.locator('.bar-val');
-  await expect(row).toHaveAccessibleName(/2 Gefährte, Fläche wird berechnet$/);
-  await expect(val).toHaveText('…');
-  await expect(other).toHaveAccessibleName(/leer, Grundriss noch nicht gezeichnet$/);
-  await expect(other.locator('.bar-val')).toHaveText('leer');
-  await row.focus();
-  fail = true;
-  release();
+test('overview: without the module that works out the areas everything else is there, and it can be asked for again', async ({ page }) => {
+  let blocked = true;
+  await open(page, 'dashboard', { '/occupancy': occupancyWithPlan }, { before: () => page.route('**/js/plan-core.js*', route => (blocked ? route.abort() : route.fallback())) });
+  const row = page.locator('.dash-occrow'), notice = page.locator('.load-notice', { hasText: 'Flächenauslastung' });
   await expect(row).toHaveAccessibleName(/2 Gefährte, Fläche nicht geladen$/);
-  await expect(val).toHaveText('2');
-  await expect(row).toBeFocused();
-  await expect(page.locator('.dash-occ [role="status"]')).toContainText('Die Flächen konnten nicht geladen werden.');
-  await page.locator('.occ-retry').click();
-  await expect(row).toHaveAccessibleName(/20 % belegt, 25 m² von 126 m², 2 Gefährte$/);
-  await expect(val).toHaveText('20 %');
-  await expect(row.locator('.dash-bar-fill')).toHaveCount(1);
-  await expect(page.locator('.occ-retry')).toHaveCount(0);
-  await expect(row).toBeFocused();
+  await expect(row.locator('.bar-val')).toHaveText('2');
+  await expect(row.locator('.plan-mini-veh')).toHaveCount(2);
+  await expect(page.getByRole('heading', { name: 'Export (CSV)' })).toBeVisible();
+  await expect(notice).toBeVisible();
+  blocked = false;
+  await page.reload();
+  await expect(row).toHaveAccessibleName(/36 % belegt/);
+  await expect(notice).toHaveCount(0);
 });
 
 test('overview: a hall the planner never opened shows no invented floor plan', async ({ page }) => {
@@ -332,9 +316,13 @@ test('overview: a hall the planner never opened shows no invented floor plan', a
 });
 
 test('overview: a hall without a percentage says why', async ({ page }) => {
-  const [hall] = occupancyWithPlan.halls, rows = [[0, hall.geometry, 'keine nutzbare Fläche'], [undefined, hall.geometry, 'Fläche nicht berechenbar'], [undefined, {}, 'Grundriss noch nicht gezeichnet']];
-  await open(page, 'dashboard', { '/occupancy': { ...occupancyWithPlan, halls: rows.map(([park_m2, geometry], i) => ({ ...hall, hall_id: 90 + i, name: 'Halle ' + i, park_m2, geometry, pct: null })) } });
-  for (const [i, [, , why]] of rows.entries()) await expect(page.getByRole('button', { name: new RegExp('^Halle ' + i + ' .*, ' + why + '$') })).toBeVisible();
+  const [hall] = occupancyWithPlan.halls, all = [{ kind: 'maint', x: -1, y: -1, w: 20, h: 20 }];
+  const rows = [[{ excl: all }, 'keine nutzbare Fläche'], [{ excl: Array(201).fill(all[0]) }, 'Fläche nicht berechenbar'],
+    [{ excl: undefined }, 'Fläche nicht berechenbar'], // ein Server einer älteren Version
+    [{ geometry: {}, excl: [] }, 'Grundriss noch nicht gezeichnet']];
+  await open(page, 'dashboard', { '/occupancy': { ...occupancyWithPlan, halls: rows.map(([own], i) => ({ ...hall, ...own, hall_id: 90 + i, name: 'Halle ' + i })) } });
+  for (const [i, [, why]] of rows.entries()) await expect(page.getByRole('button', { name: new RegExp('^Halle ' + i + ' .*, 2 Gefährte, ' + why + '$') })).toBeVisible();
+  await expect(page.locator('.dash-occ .bar-val')).toHaveText(['2', '2', '2', '2']);
 });
 
 test('register and vehicle cards: a placed vehicle shows where it stands', async ({ page }) => {

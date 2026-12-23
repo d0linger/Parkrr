@@ -42,7 +42,7 @@ test('Hallendienst: eigene Startseite, kein Tarife-Reiter, keine Rechnungen im M
   // Gebraucht wird nur die Zahl ohne Platz, nicht die Fläche jeder Halle.
   await page.locator('.today-more summary').click();
   await expect(page.getByText('2 aktive Gefährte ohne Platz')).toBeVisible();
-  expect(asked.filter((p) => p.startsWith('/api/occupancy'))).toEqual(['/api/occupancy?area=0']);
+  expect(asked.filter((p) => p.startsWith('/api/occupancy'))).toEqual(['/api/occupancy']);
   await expect(page.locator('.tab[data-route="tariffs"]')).toBeHidden();
   await page.locator('#menu-btn').click();
   const menu = page.locator('#menu');
