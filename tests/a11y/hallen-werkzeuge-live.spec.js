@@ -244,6 +244,32 @@ for (const old of [false, true]) {
   });
 }
 
+// Nach einer Wiederherstellung ist die Epoche höher, die Nummern beginnen aber wieder niedriger.
+// Die nächste Anfrage nennt beides so, wie es zusammen kam, auch ohne neuen Plan dazwischen.
+test('a new epoch comes with its own number of results', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1]], async ({ hall, where }) => {
+    const asked = []; let lost = false, epoch = 0;
+    await page.route('**/spots/geometry', (route) => (lost ? route.abort() : route.fallback()));
+    await page.route('**/halls/*/plan', async (route) => {
+      if (asked.length) return route.abort();
+      const res = await route.fetch(), body = await res.json(); epoch = body.batch_epoch;
+      await route.fulfill({ response: res, json: { ...body, batch_seq: 41 } });
+    });
+    await page.route('**/spots/batches/**', (route) => {
+      asked.push([Number(route.request().url().match(/batches\/(\d+)-/)[1]), route.request().postDataJSON().after_seq]);
+      return route.fulfill({ json: { done: false, unknown: false, batch_epoch: epoch + 1000, batch_seq: 7 } });
+    });
+    await openHall(page, hall.id);
+    await nudgeBoth(page, where);
+    lost = true;
+    await page.locator('.hv-unarrange').click();
+    await expect.poll(() => asked).toEqual([[epoch, 41]]);
+    await page.locator('.hv-unarrange').click();
+    await expect.poll(() => asked).toEqual([[epoch, 41], [epoch + 1000, 7]]);
+    lost = false;
+  });
+});
+
 test('the server goes back a version before it says what became of a step: the page says so and goes on', async ({ page, context }) => {
   await withHall(page, context, [[1, 1], [7, 1]], async ({ hall, where }) => {
     const state = { older: false, lose: false }, move = async (key) => {

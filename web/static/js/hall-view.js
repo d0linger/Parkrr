@@ -65,10 +65,12 @@ export function mountHallView(page, ctx) {
     // results were cleared away. A plan asked for before the newest such answer may have an
     // older one, so that does not lower it; one asked for after it is the truth.
     // Without one the server is of an older version, which takes no named requests (older).
-    // batchSeq: how many results the server had numbered when the plan on screen was read.
+    // batchSeq: the highest number of a result there, as heard with this epoch. The two belong
+    // together: after a restore the epoch is a higher one, but the numbers begin lower again.
     let epoch = 0, answers = 0, older = false, batchSeq = 0;
+    const hear = (e = 0, n = 0) => { if (e >= epoch) { batchSeq = e > epoch ? n : Math.max(batchSeq, n); epoch = e; } };
     let silent = 'Keine Antwort vom Server'; // why askBatch had no answer the last time
-    const heard = (res) => { if (res && res.batch_epoch != null) { answers++; epoch = Math.max(epoch, res.batch_epoch); } return res; };
+    const heard = (res) => { if (res && res.batch_epoch != null) { answers++; hear(res.batch_epoch, res.batch_seq); } return res; };
     // Several vehicles selected together (spot ids). While it is filled, sel is empty.
     // picking: a plain press adds and takes out, as with Shift.
     let group = [], picking = false, show = storedShow();
@@ -203,8 +205,8 @@ export function mountHallView(page, ctx) {
     function apply(data, free, asked) {
         m = parseHall(data, { catFoot: app.catFoot });
         older = data.batch_epoch == null;
-        batchSeq = data.batch_seq || 0;
-        epoch = asked === answers ? data.batch_epoch || 0 : Math.max(epoch, data.batch_epoch || 0);
+        if (asked === answers) epoch = -1;
+        hear(data.batch_epoch, data.batch_seq);
         unplaced = free || [];
         const walls = wallBodies(m);
         wallsC = walls;

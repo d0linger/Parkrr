@@ -665,14 +665,15 @@ func TestSpotBatchResultsRetire(t *testing.T) {
 	// Asked about, nobody can say any more what became of it: not that it was not carried out.
 	// A name since then that never arrived is known not to have been.
 	// The numbers tell that apart: a batch has a higher one than its page had heard. No clock does.
+	// One named by an epoch that was never given up cannot have been removed, whatever the number.
 	fresh := spotOp(planEpoch(t, h, own.id, u), 5)
 	for _, c := range []struct {
 		op      string
 		after   int64
 		unknown bool
-	}{{mine, heard, true}, {mine, 0, true}, {mine, planSeq(own.id), false}, {fresh, planSeq(own.id), false}} {
+	}{{mine, heard, true}, {mine, 0, true}, {mine, planSeq(own.id), false}, {fresh, heard, false}, {fresh, 0, false}} {
 		rec := settleBatchBody(h, own.id, c.op, fmt.Sprintf(`{"user_id":%d,"after_seq":%d}`, u.ID, c.after), u)
-		if want := fmt.Sprintf(`"done":false,"unknown":%v`, c.unknown); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), want) {
+		if want := fmt.Sprintf(`"batch_seq":%d,"done":false,"unknown":%v`, planSeq(own.id), c.unknown); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), want) {
 			t.Errorf("%s, sent after %d: %d %s, want %s", c.op, c.after, rec.Code, rec.Body.String(), want)
 		}
 	}

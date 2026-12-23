@@ -78,7 +78,9 @@ func batchUserID(r *http.Request) int64 {
 }
 
 // batchSeqNow is the highest number a result of a hall has had so far, in SQL for a query of
-// halls h: every batch carried out there later gets a higher one.
+// halls h: every batch carried out there later gets a higher one. After a restore the numbers
+// begin lower again, so one only counts together with the epoch it was heard with: a restore
+// raises that (EndSessionsAfterRestore), and refuses every name from before.
 const batchSeqNow = `GREATEST(h.batches_removed, (SELECT max(b.seq) FROM hall_spot_batches b WHERE b.hall_id = h.id))`
 
 // checkBatchEpoch refuses a named batch from before the epoch of its user in this hall was last
@@ -207,8 +209,9 @@ var errOtherUser = &spotConflict{status: http.StatusConflict, code: "other_user"
 // running holds the hall lock and is waited for. Asked again, the answer is the same as long as
 // the result is kept (RetireSpotBatches), and the epoch is not raised again: a name with an
 // older one is refused already. unknown=true with it: the result may have been removed since.
-// after_seq is the number the client had heard (batch_seq of the plan) when it sent the batch, so
-// a result of that has a higher one. If none that high was removed, there never was one.
+// That needs two things. The hall's own epoch is above the one in the name, or RetireSpotBatches
+// would have kept it. And a number above after_seq was removed: that is the one the client had
+// heard with this epoch (batch_seq) when it sent the batch, so a result of that has a higher one.
 func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 	hallID, ok := pathID(r)
 	op := r.PathValue("op")
@@ -236,6 +239,7 @@ func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	var res spotBatchResult
+	var seq int64
 	done, found, unknown := false, false, false
 	err := pgx.BeginFunc(ctx, h.Pool, func(tx pgx.Tx) error {
 		var err error
@@ -253,7 +257,8 @@ func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 		} else if err != nil {
 			return err
 		}
-		if err := tx.QueryRow(ctx, `SELECT batches_removed > $2 FROM halls WHERE id=$1`, hallID, req.AfterSeq).Scan(&unknown); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT h.batch_epoch > $2 AND h.batches_removed > $3, `+batchSeqNow+` FROM halls h WHERE h.id=$1`,
+			hallID, epoch, req.AfterSeq).Scan(&unknown, &seq); err != nil {
 			return err
 		}
 		return tx.QueryRow(ctx, sql, hallID, userID).Scan(&epoch)
@@ -272,7 +277,7 @@ func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !done {
-		writeJSON(w, http.StatusOK, map[string]any{"done": false, "unknown": unknown, "batch_epoch": epoch})
+		writeJSON(w, http.StatusOK, map[string]any{"done": false, "unknown": unknown, "batch_epoch": epoch, "batch_seq": seq})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"done": true, "placed": res.placed, "versions": res.versions})
