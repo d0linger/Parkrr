@@ -84,8 +84,10 @@ test('Hallendienst: Hallenansicht platziert Gefährte, den Grundriss gibt es nic
   await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
   await page.locator('.hv-list .hv-row').first().click();
   await expect(page.locator('.hv-mode-ok')).toBeVisible();
-  // Auch die Adresse des Editors führt zur Hallenansicht.
+  // Auch die Adresse des Editors führt zur Hallenansicht, und zwar zu einer neuen: die von eben
+  // stand noch beim Einstellen.
   await open(page, 'hall/1?grundriss=1');
+  await expect(page.locator('.hv-mode-ok')).toHaveCount(0);
   await expect(page.locator('.hv')).toBeVisible();
   await expect(page.locator('.he')).toHaveCount(0);
 });
