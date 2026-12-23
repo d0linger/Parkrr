@@ -59,6 +59,27 @@ test('Unterwegs: Ist zurück, +1 Woche und Doch abgeholt', async ({ page }) => {
   await expect.poll(() => calls.map(c => c[0])).toEqual(['put', 'return', 'collect']);
 });
 
+// Nur ein Hinweis mit „Rückgängig“ weicht einem neueren. Dieses Angebot käme sonst nicht wieder.
+test('Ist zurück, der alte Platz ist belegt: Das Angebot „Im Plan platzieren“ behält seine Zeit', async ({ page }) => {
+  const pause = { id: 5, from: '2026-10-01T00:00:00Z', until: '9999-12-31T00:00:00Z', planned: '2026-10-14T00:00:00Z', hold_spot: true }, toast = page.locator('#toast');
+  await page.clock.install();
+  const requests = await mockUI(page, { role: 'editor', overrides: { ...overrides, '/vehicles': stored({ pauses: [pause] }), '/vehicles/1/paid': { status: 'ok' },
+    '/vehicle-pauses/5/return': { removed: false, relinked: false, prev_spot_id: 11, vehicle_id: 1 } } });
+  await open(page, 'vehicle/1');
+  await page.clock.pauseAt(Date.now() + 60000); // ab hier vergeht Zeit nur mit runFor
+  await page.getByRole('button', { name: 'Demo Wohnmobil 1 ist zurück' }).first().click();
+  await expect(toast).toContainText('Zurück');
+  await page.clock.runFor(3500);
+  await expect(toast).toContainText('Der alte Platz ist belegt');
+  await page.getByRole('radiogroup', { name: 'Zahlstatus' }).first().getByRole('radio').first().click();
+  await expect.poll(() => requests.filter(r => r.path === '/vehicles/1/paid').length).toBe(1);
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+  await page.clock.runFor(4000);
+  await expect(toast).toContainText('Der alte Platz ist belegt');
+  await page.clock.runFor(4500);
+  await expect(toast).toContainText('markiert');
+});
+
 test('Heute-Liste: Rückkehr fällig führt zum Gefährt', async ({ page }) => {
   await mockUI(page, { role: 'editor', overrides: { ...overrides,
     '/pauses/due': [{ pause_id: 5, vehicle_id: 1, label: 'Demo Wohnmobil 1', person_name: 'Demo Berger 1', from: '2026-10-01T00:00:00Z', until: '2026-10-14T00:00:00Z', reason: 'return' }] } });

@@ -710,8 +710,7 @@ test('something is gone only when the server itself says so', async () => {
   const { isGone } = await core();
   const own = { error: 'hall not found' };
   assert.equal(isGone({ status: 404, data: own }), true);
-  assert.equal(isGone({ status: 403, data: { error: 'forbidden' } }), true);
   // Ein Proxy oder eine Wartungsseite antwortet ohne das JSON des Servers.
-  for (const err of [{ status: 404 }, { status: 403, data: null }, { status: 404, data: {} }]) assert.equal(isGone(err), false);
-  for (const err of [{ status: 500, data: own }, { status: 409, data: own }, { network: true }, undefined, null]) assert.equal(isGone(err), false);
+  for (const err of [{ status: 404 }, { status: 404, data: null }, { status: 404, data: {} }]) assert.equal(isGone(err), false);
+  for (const err of [{ status: 403, data: own }, { status: 500, data: own }, { status: 409, data: own }, { network: true }, undefined, null]) assert.equal(isGone(err), false);
 });

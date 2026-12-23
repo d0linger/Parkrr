@@ -33,8 +33,11 @@ der Implementierung („neue Spalte in export.go").
   Platz neu belegt, überschreibt der Plan das nicht mehr: Parkrr lehnt ab, sagt den
   Grund und lädt den Plan neu.
 - Strg+Z wirkt auch in der Hallenansicht. Folgen mehrere Schritte rasch aufeinander,
-  steht überall gleich der Hinweis „Rückgängig“ zum neuesten da; bisher wartete er,
-  bis der vorige abgelaufen war.
+  steht der Hinweis „Rückgängig“ zum neuesten gleich da; bisher wartete er, bis der
+  vorige abgelaufen war. Nur eine anstehende Löschung und ein anderes Angebot, etwa
+  „Im Plan platzieren“, wartet er weiterhin ab.
+- Wer am Handy den Hinweis einer Löschung berührte, hielt sie manchmal für immer an:
+  Der Eintrag blieb bestehen. Jetzt läuft die Zeit nach dem Loslassen weiter.
 - Es entfallen die Wahl des Wandmaterials (gespeicherte Angaben bleiben), die Fläche
   je Raum und „Zuparken erlaubt“.
 

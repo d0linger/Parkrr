@@ -814,21 +814,47 @@ for (const [what, answer] of [['', null], [', also when the server cannot say wh
   // Er fragt nur, ob es die Halle noch gibt.
   await expect.poll(() => before.asked('/halls/1/draft')).toBe(drafts + 1);
   await page.evaluate(() => new Promise((r) => setTimeout(r, 200)));
+  await expect(zones).toHaveCount(n + 1); // ein neu aufgebauter Editor zeigte hier n
   await page.keyboard.press('Control+z');
   await expect(zones).toHaveCount(n);
 });
 
-test('the hall was deleted by something done on the page before: the editor gives way to a page that says so', async ({ page }) => {
-  const w = world(), plan = w.overrides['/halls/1/plan'], missing = [404, { error: 'hall not found' }];
+// Ab gone() gibt es die Halle nicht mehr: So antwortet der Server auf den Plan und auf den Entwurf.
+function deletable(w) {
+  const plan = w.overrides['/halls/1/plan'], missing = [404, { error: 'hall not found' }];
   let gone = false;
   w.overrides['/halls/1/plan'] = (route) => (gone ? route.fulfill({ status: missing[0], contentType: 'application/json', body: JSON.stringify(missing[1]) }) : plan(route));
-  w.get = () => (gone ? missing : null);
+  w.get = w.put = () => (gone ? missing : null);
+  return () => { gone = true; };
+}
+test('the hall was deleted by something done on the page before: the editor and its open question give way to a page that says so', async ({ page }) => {
+  const w = world(), gone = deletable(w), confirm = page.locator('#confirm');
   const before = await lateSave(page, w, '#/hall/1?grundriss=1');
   await ready(page);
-  gone = true;
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  await page.locator('.he-discard').click();
+  await expect(confirm).toContainText('Entwurf verwerfen?');
+  gone();
   await before.release();
   await expect(page.locator('.route-error')).toContainText('Diesen Eintrag gibt es nicht mehr');
   await expect(page.locator('.he')).toHaveCount(0);
+  await expect(confirm).toBeHidden();
+  expect(w.deleted, 'die Frage gilt als abgelehnt').toBe(0);
+});
+
+test('leaving with an unsaved change once the hall is deleted: nobody is sent back to its editor', async ({ page }) => {
+  const w = world(), gone = deletable(w), refused = () => w.log.filter((x) => x === 'put 404').length;
+  await open(page, w);
+  await ready(page);
+  gone();
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await expect.poll(refused).toBe(1);
+  await page.evaluate(() => { location.hash = '#/garages'; });
+  await expect.poll(refused).toBe(2);
+  await expect(page.locator('.he')).toHaveCount(0);
+  await page.evaluate(() => new Promise((r) => setTimeout(r, 200)));
+  await expect(page.locator('#toast')).toBeHidden();
 });
 
 // Neu aufgebaut wird dieselbe Seite, wenn man sie noch einmal ansteuert. Die offene Frage bleibt

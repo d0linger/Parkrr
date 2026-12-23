@@ -268,13 +268,15 @@ export function mountHallView(page, ctx) {
     // A list that is read beside the plan, not with every write. The newest answer counts, and
     // when the request fails, the list shown so far stays. use: called when it is another one.
     function beside(list, read, use) {
-        let asked = 0, last = JSON.stringify(list);
+        let asked = 0, taken = 0, last = JSON.stringify(list);
         return async () => {
             const mine = ++asked;
             let next;
             try { next = await read(); } catch (e) { return; }
+            if (!alive || mine < taken) return;
+            taken = mine;
             const now = JSON.stringify(next);
-            if (!alive || mine !== asked || now === last) return;
+            if (now === last) return;
             last = now;
             use(next);
         };
@@ -604,7 +606,7 @@ export function mountHallView(page, ctx) {
         });
         if (!alive) return;
         // A symbol refused may be gone by now: read again what there is to choose from.
-        if (!saved && 'planner_symbol' in change) loadSymbols();
+        if (saved === false && 'planner_symbol' in change) loadSymbols();
         R.redrawVehicles(); paint();
     }
     function paintGroupDetail() {

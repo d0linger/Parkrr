@@ -193,63 +193,125 @@ test('Eine Löschvorschau, die erst nach dem Ende der Sitzung ankommt, fragt nic
   await expect(page.locator('#confirm')).toBeHidden();
 });
 
-// Gelöscht wird, wenn der Hinweis dazu abläuft. Löst ihn ein neuerer ab, wartet auch das Löschen,
-// bis er wieder da war und seine restliche Zeit um ist. Danach stehen zwei Löschungen an, die
-// zweite 2 s nach der ersten, und die Zeit vergeht nur noch mit runFor.
-async function deleteTwo(page) {
-  const [a, b] = overrides['/vehicles'], deleted = [], toast = page.locator('#toast');
+// Ein Löschen kann das vorige voraussetzen: Einen Tarif löscht der Server erst, wenn ihn kein
+// Gefährt mehr nutzt. Ein neuer Hinweis löst deshalb keinen ab, an dessen Ende gelöscht wird.
+test('Drei Löschungen nacheinander laufen in dieser Reihenfolge, jede genau einmal nach ihrem eigenen Hinweis', async ({ page }) => {
+  const [a, b, c] = overrides['/vehicles'], deleted = [], toast = page.locator('#toast');
   const answer = v => route => { if (route.request().method() === 'DELETE') { deleted.push(v.id); return json({ status: 'deleted' })(route); } return json(v)(route); };
   await page.clock.install();
   await mockUI(page, { role: 'editor', overrides: { ...overrides,
-    ['/vehicles/' + a.id + '/delete-check']: { deletable: true }, ['/vehicles/' + b.id + '/delete-check']: { deletable: true },
-    ['/vehicles/' + a.id]: answer(a), ['/vehicles/' + b.id]: answer(b) } });
+    ...Object.fromEntries([a, b, c].flatMap(v => [['/vehicles/' + v.id, answer(v)], ['/vehicles/' + v.id + '/delete-check', { deletable: true }]])) } });
   await open(page, 'vehicles');
-  await page.clock.pauseAt(Date.now() + 60000);
-  for (const v of [a, b]) {
+  await page.clock.pauseAt(Date.now() + 60000); // ab hier vergeht Zeit nur mit runFor
+  for (const v of [a, b, c]) {
     await page.locator('#page').getByRole('button', { name: v.label + ' löschen', exact: true }).click();
     await expect(page.locator('#confirm-title')).toHaveText('Gefährt löschen?');
     await page.locator('#confirm-ok').click();
     await expect(toast).toContainText('Gefährt wird gelöscht');
-    await page.clock.runFor(2000);
+    await page.clock.runFor(1000);
   }
-  return { a, b, deleted, toast };
-}
-test('Zwei Löschungen nacheinander: jede läuft genau einmal, und erst nach ihrem eigenen Hinweis', async ({ page }) => {
-  const { a, b, deleted, toast } = await deleteTwo(page);
-  // Die zweite steht seit 2 s da, von der ersten fehlen noch 2,5 s Hinweis.
-  await page.clock.runFor(2000);
+  // Jeder Hinweis steht 4,5 s, der nächste kommt kurz danach. Jetzt ist es 3 s nach der ersten.
   expect(deleted).toEqual([]);
-  await page.clock.runFor(1000);
-  await expect.poll(() => deleted).toEqual([b.id]);
+  await page.clock.runFor(2000);
+  await expect.poll(() => deleted).toEqual([a.id]);
   await expect(toast).toContainText('Gefährt wird gelöscht');
+  await page.clock.runFor(3500);
+  expect(deleted).toEqual([a.id]);
   await page.clock.runFor(1500);
-  expect(deleted).toEqual([b.id]);
+  await expect.poll(() => deleted).toEqual([a.id, b.id]);
+  await page.clock.runFor(3000);
+  expect(deleted).toEqual([a.id, b.id]);
   await page.clock.runFor(1500);
-  await expect.poll(() => deleted).toEqual([b.id, a.id]);
+  await expect.poll(() => deleted).toEqual([a.id, b.id, c.id]);
   await page.clock.runFor(20000);
-  expect(deleted).toEqual([b.id, a.id]);
+  expect(deleted).toEqual([a.id, b.id, c.id]);
 });
 
-test('Zwei Löschungen, die zweite zurückgenommen: erst „Abgebrochen“, dann wieder der Hinweis zur ersten', async ({ page }) => {
-  const { a, deleted, toast } = await deleteTwo(page);
-  await page.keyboard.press('Control+z');
-  await expect(toast).toHaveText('Abgebrochen');
-  await page.clock.runFor(3200);
+test('Löschungen bleiben in ihrer Reihenfolge, auch wenn dazwischen etwas anderes geschah', async ({ page }) => {
+  const [a, b, c, d] = overrides['/vehicles'], deleted = [], toast = page.locator('#toast');
+  const answer = v => route => { if (route.request().method() === 'DELETE') { deleted.push(v.id); return json({ status: 'deleted' })(route); } return json(v)(route); };
+  const button = (v, what) => page.locator('#page').getByRole('button', { name: v.label + ' ' + what, exact: true });
+  const remove = async v => {
+    await button(v, 'löschen').click();
+    await page.locator('#confirm-ok').click();
+    await expect(page.locator('#confirm')).toBeHidden();
+  };
+  await page.clock.install();
+  const requests = await mockUI(page, { role: 'editor', overrides: { ...overrides, ['/vehicles/' + c.id + '/paid']: { status: 'ok' },
+    ...Object.fromEntries([a, b, d].flatMap(v => [['/vehicles/' + v.id, answer(v)], ['/vehicles/' + v.id + '/delete-check', { deletable: true }]])) } });
+  await open(page, 'vehicles');
+  await page.clock.pauseAt(Date.now() + 60000); // ab hier vergeht Zeit nur mit runFor
+  await remove(a);
+  await page.clock.runFor(1000);
+  await remove(b);
+  // Der dritte Schritt ist keine Löschung. Sein Hinweis kommt nach dem ersten, vor dem zweiten.
+  const lists = () => requests.filter(r => r.method === 'GET' && r.path === '/vehicles').length, before = lists();
+  await page.getByRole('radiogroup', { name: 'Zahlstatus · ' + c.label, exact: true }).getByRole('radio', { name: 'Zahlung offen' }).click();
+  await expect.poll(lists).toBe(before + 1);
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+  await page.clock.runFor(4000);
+  await expect.poll(() => deleted).toEqual([a.id]);
+  await expect(toast).toContainText('markiert');
+  await remove(d);
+  for (const n of [2, 3]) {
+    await page.clock.runFor(n === 2 ? 13000 : 6000);
+    await expect.poll(() => deleted.length).toBe(n);
+  }
+  expect(deleted).toEqual([a.id, b.id, d.id]);
+});
+
+test('Löschen nach einem anderen Schritt: Strg+Z nimmt das Löschen zurück, nicht den Schritt davor', async ({ page }) => {
+  const [a, , b] = overrides['/vehicles'], toast = page.locator('#toast');
+  await page.clock.install();
+  const requests = await mockUI(page, { role: 'editor', overrides: { ...overrides, ['/vehicles/' + b.id + '/paid']: { status: 'ok' }, ['/vehicles/' + a.id + '/delete-check']: { deletable: true } } });
+  const sent = (method, path) => requests.filter(r => r.method === method && r.path === path).length;
+  await open(page, 'vehicles');
+  await page.clock.pauseAt(Date.now() + 60000); // ab hier vergeht Zeit nur mit runFor
+  await page.getByRole('radiogroup', { name: 'Zahlstatus · ' + b.label, exact: true }).getByRole('radio', { name: 'Zahlung offen' }).click();
+  await expect(toast).toContainText('Als offen markiert');
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+  await page.locator('#page').getByRole('button', { name: a.label + ' löschen', exact: true }).click();
+  await page.locator('#confirm-ok').click();
   await expect(toast).toContainText('Gefährt wird gelöscht');
-  expect(deleted).toEqual([]);
+  await page.keyboard.press('Control+z');
+  await page.clock.runFor(500);
+  await expect(toast).toHaveText('Abgebrochen');
   await page.clock.runFor(20000);
+  expect([sent('DELETE', '/vehicles/' + a.id), sent('POST', '/vehicles/' + b.id + '/paid')]).toEqual([0, 1]);
+});
+
+// Der Browser lässt :hover nach einem Tipp stehen. Hier steht dafür die Maus auf dem Hinweis,
+// während ein Finger ihn verlässt.
+test('Am Handy berührt: Der Hinweis läuft nach dem Loslassen weiter, und gelöscht wird', async ({ page }) => {
+  const [a] = overrides['/vehicles'], deleted = [], toast = page.locator('#toast');
+  await page.clock.install();
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, ['/vehicles/' + a.id + '/delete-check']: { deletable: true },
+    ['/vehicles/' + a.id]: route => { if (route.request().method() === 'DELETE') deleted.push(a.id); return json({ status: 'deleted' })(route); } } });
+  await open(page, 'vehicles');
+  await page.clock.pauseAt(Date.now() + 60000);
+  await page.locator('#page').getByRole('button', { name: a.label + ' löschen', exact: true }).click();
+  await page.locator('#confirm-ok').click();
+  await expect(toast).toContainText('Gefährt wird gelöscht');
+  await toast.hover();
+  await page.clock.runFor(20000);
+  expect(deleted, 'berührt: die Zeit steht').toEqual([]);
+  await toast.dispatchEvent('pointerleave', { pointerType: 'touch' });
+  await page.clock.runFor(6000);
   await expect.poll(() => deleted).toEqual([a.id]);
 });
 
-test('Gefährt bearbeiten: ein eigenes Symbol bleibt, auch wenn die Symbole gerade nicht zu laden sind', async ({ page }) => {
+for (const [what, icons, shown, saved] of [
+  ['die Symbole sind gerade nicht zu laden: das eigene bleibt', json({ error: 'query failed' }, 500), 'Eigenes Symbol', 'custom:7'],
+  ['das eigene Symbol ist inzwischen gelöscht: es gilt „Automatisch“', [], 'Automatisch (aus Typ)', null],
+]) test('Gefährt bearbeiten, ' + what, async ({ page }) => {
   const v = { ...overrides['/vehicles'][0], planner_symbol: 'custom:7' }, sent = [];
-  await mockUI(page, { role: 'editor', overrides: { ...overrides, '/vehicles': [v], '/planner-icons': json({ error: 'query failed' }, 500),
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, '/vehicles': [v], '/planner-icons': icons,
     ['/vehicles/' + v.id]: route => { if (route.request().method() === 'PUT') sent.push(bodyOf(route)); return json(v)(route); } } });
   await open(page, 'vehicles');
   await page.locator('#page').getByRole('button', { name: v.label + ' bearbeiten', exact: true }).click();
-  await expect(page.locator('#f_planner_symbol option:checked')).toHaveText('Eigenes Symbol');
+  await expect(page.locator('#f_planner_symbol option:checked')).toHaveText(shown);
   await page.locator('#modal-submit').click();
-  await expect.poll(() => sent.map(b => b.planner_symbol)).toEqual(['custom:7']);
+  await expect.poll(() => sent.map(b => b.planner_symbol)).toEqual([saved]);
 });
 
 // Ein Formular lädt oft erst etwas nach. Endet die Sitzung in dieser Zeit, läge es sonst mit den

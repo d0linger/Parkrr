@@ -1136,15 +1136,16 @@ export function mountHallEditor(page, ctx) {
         // queues behind a write in flight. Not during Apply or Discard, which end the
         // draft and are waited for instead. If the save fails the state is kept
         // (strand): leaving cannot be held back. Reopening the editor waits (leaving).
+        // A hall deleted meanwhile has no editor to come back to.
         let tail = op;
-        if (!tail && dirty && !locked) tail = flush().catch(() => { if (strand()) toast(LOST, 'error'); });
+        if (!tail && dirty && !locked) tail = flush().catch((err) => { if (!isGone(err) && strand()) toast(LOST, 'error'); });
         if (!tail) return;
         const last = tail.then(() => { if (leaving.get(hallId) === last) leaving.delete(hallId); });
         leaving.set(hallId, last);
     }
     app.setCleanup(teardown);
     // Something saved elsewhere does not touch the draft: nothing to load again. Only the hall
-    // itself may have been deleted by it, or the right to edit it is gone: the page says so then.
+    // itself may have been deleted by it: the page says so then.
     app.onReload(async () => {
         try { await api.get(draftPath()); } catch (err) { if (alive && isGone(err)) app.rebuild(); }
     });

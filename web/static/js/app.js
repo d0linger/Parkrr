@@ -374,53 +374,55 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (toastCur) return;
         let it = toastQ.shift();
         // Nichts Neues mehr: der zuletzt abgelöste (swapToast), dessen Zeit nicht um ist.
-        while (!it && toastBack.length) { const old = toastBack.pop(); if (!old.until || old.until > Date.now()) it = old; }
+        while (!it && toastBack.length) { const old = toastBack.pop(); if (old.until > Date.now()) it = old; }
         if (it) showToast(it);
     }
-    // Erst geht der Hinweis, dann läuft seine Aktion: Was sie meldet, wartet so nicht auf ihn.
-    function takeToast() { const it = toastCur; if (!it || !it.action) return; hideToast(); it.action(); }
     function showToast(it) {
         toastCur = it; toastRemaining = 0; it.shownAt = Date.now(); const box = $('#toast');
         box.innerHTML = ''; box.className = 'toast' + (it.kind ? ' ' + it.kind : ''); box.hidden = false;
         box.append(document.createTextNode(it.text + (it.action ? '  ' : '')));
         if (it.action) {
             const btn = el('button', { class: 'toast-undo', type: 'button', title: it.undo ? it.actionLabel + ' (Strg+Z)' : null }, it.actionLabel);
-            btn.addEventListener('click', takeToast);
+            btn.addEventListener('click', () => { it.action(); hideToast(); });
             box.append(btn);
         }
-        const left = it.left || (it.until && it.until - Date.now()); // schon gezeigt und abgelöst: der Rest
-        armToast(left ? Math.max(left, 1500) : toastMs(it));
+        armToast(it.until ? Math.max(it.until - Date.now(), 1500) : toastMs(it)); // abgelöst und wieder da: der Rest
         if (it.onShow) { const f = it.onShow; it.onShow = null; f(); } // fire once, when the toast is actually visible
     }
     // Knopf und Strg+Z nehmen zurück, was der sichtbare Hinweis nennt. Ein neuer mit „Rückgängig“
-    // löst deshalb einen älteren mit Knopf sofort ab, statt dessen Ende abzuwarten: Bis dahin
-    // ginge sonst eine frühere Änderung zurück statt der eben gemachten. Der ältere kommt wieder,
-    // wenn nichts Neues wartet und seine Zeit nicht um ist. Wartet auf sein Ende noch etwas
-    // (onExpire: deleteWithUndo löscht dort), bekommt er seinen ganzen Rest. Ist er wieder da,
-    // weicht er auch einem Fehler: Ging das Zurücknehmen davor nicht, steht das gleich da.
-    // Einer, den gerade jemand berührt, bleibt: Unter dem Finger wechselt kein Knopf.
+    // löst deshalb einen älteren gleich ab, statt dessen Ende abzuwarten: Bis dahin ginge sonst
+    // eine frühere Änderung zurück statt der eben gemachten. Der ältere kommt wieder, wenn nichts
+    // Neues wartet und seine Zeit nicht um ist, und weicht dann auch einem Fehler: Ging das
+    // Zurücknehmen davor nicht, steht das gleich da.
+    // Stehen bleiben ein Angebot ohne „Rückgängig“ (etwa „Im Plan platzieren“), ein Hinweis, den
+    // gerade jemand berührt (unter dem Finger wechselt kein Knopf), und einer, an dessen Ende
+    // gelöscht wird (onExpire). Löschungen laufen der Reihe nach, denn eine kann die vorige
+    // voraussetzen (erst das letzte Gefährt, dann sein Tarif): Von den wartenden kommt deshalb
+    // auch nur die erste vorzeitig dran.
     function swapToast() {
-        if (!toastCur || !toastCur.action || toastRemaining) return;
-        const old = toastCur, back = old.left || old.until;
-        const i = toastQ.findIndex((q) => q.no > old.no && (q.undo || (back && q.kind === 'error')));
+        if (!toastCur || !toastCur.undo || toastCur.onExpire || toastRemaining) return;
+        const old = toastCur, due = toastQ.find((q) => q.onExpire);
+        const i = toastQ.findIndex((q) => q.no > old.no && (q.onExpire ? q === due : q.undo || (old.until && q.kind === 'error')));
         if (i < 0) return;
-        if (old.onExpire) old.left = Math.max(1, toastDeadline - Date.now()); else old.until = toastDeadline;
+        old.until = toastDeadline;
         toastBack.push(old);
         showToast(toastQ.splice(i, 1)[0]);
     }
     // Wer den Hinweis berührt oder per Tastatur/Screenreader hineinspringt, liest ihn
     // gerade: dann läuft die Zeit nicht weiter (toastRemaining, 0 heißt: sie läuft).
     function pauseToast() { if (!toastCur || toastRemaining) return; clearTimeout(toastTimer); toastRemaining = Math.max(1, toastDeadline - Date.now()); }
-    function resumeToast() {
+    // Nach einem Tipp bleibt :hover stehen, obwohl kein Finger mehr da ist. Es zählt nur für die
+    // Maus: Sonst liefe der Hinweis nie weiter, und was an seinem Ende gelöscht wird, bliebe.
+    function resumeToast(mouse = true) {
         const box = $('#toast');
-        if (!toastCur || !toastRemaining || box.matches(':hover') || box.contains(document.activeElement)) return;
+        if (!toastCur || !toastRemaining || (mouse && box.matches(':hover')) || box.contains(document.activeElement)) return;
         const left = toastRemaining; toastRemaining = 0; armToast(Math.max(left, 1500));
         setTimeout(swapToast, 400); // nicht gleich: beim Tippen kommt der Klick erst nach dem Loslassen
     }
     $('#toast').addEventListener('pointerenter', pauseToast);
-    $('#toast').addEventListener('pointerleave', () => setTimeout(resumeToast, 0));
+    $('#toast').addEventListener('pointerleave', (e) => setTimeout(() => resumeToast(e.pointerType === 'mouse'), 0));
     $('#toast').addEventListener('focusin', pauseToast);
-    $('#toast').addEventListener('focusout', () => setTimeout(resumeToast, 0));
+    $('#toast').addEventListener('focusout', () => setTimeout(() => resumeToast(), 0));
     // Strg+Z / ⌘Z nimmt zurück, was der sichtbare Hinweis anbietet (welcher das ist: swapToast).
     // Nicht in Eingabefeldern (dort gehört Strg+Z dem Text), nicht hinter einem offenen Dialog
     // (dort ist auch der Knopf im Hinweis nicht erreichbar) und nicht im Grundriss-Editor, der
@@ -432,7 +434,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (e.target && e.target.closest && e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
         if (modalIsOpen() || document.querySelector('#page .he')) return;
         e.preventDefault();
-        takeToast();
+        it.action(); hideToast();
     });
     function enqueueToast(it) {
         it.no = ++toastNo;
@@ -441,7 +443,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // Action (undo) toasts jump ahead of plain toasts so the undo window isn't buried behind a
         // queue; plain toasts append. The 4-item cap trims only the OLDEST PLAIN toasts — never an
         // action toast (they sit at the front, so a plain splice-from-front must skip them).
-        if (it.action) { toastQ.unshift(it); }
+        // Mehrere anstehende Löschungen behalten ihre Reihenfolge (warum: swapToast).
+        if (it.action) { toastQ.splice(it.onExpire ? toastQ.map((q) => !!q.onExpire).lastIndexOf(true) + 1 : 0, 0, it); }
         else {
             toastQ.push(it);
             let plain = toastQ.filter((t) => !t.action).length;
@@ -6724,7 +6727,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 ? existing.rate
                 : (existing.effective_rate ?? existing.rate ?? catDefault(initCat, initPeriod)))
             : (preset?.rate ?? catDefault(initCat, initPeriod));
-        const symbols = withSymbol(await symbolOptions().catch(() => SYMBOLS), existing?.planner_symbol);
+        const symbols = await symbolOptions().catch(() => withSymbol(SYMBOLS, existing?.planner_symbol));
         await formModal({
             title: existing ? 'Gefährt bearbeiten' : 'Neues Gefährt',
             fields: [
@@ -9838,8 +9841,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const own = await api.get('/planner-icons');
         return SYMBOLS.concat(own.map((ic) => ({ value: 'custom:' + ic.id, label: 'Eigenes: ' + ic.name })));
     }
-    // Der gespeicherte steht immer zur Wahl, auch wenn die eigenen nicht geladen sind: Sonst zeigte
-    // die Auswahl „Automatisch“, und das nächste Speichern nähme ihn dem Gefährt weg.
+    // Dazu der gespeicherte, wenn er in der Liste fehlt, weil die eigenen nicht (neu) geladen sind:
+    // Sonst zeigte die Auswahl „Automatisch“, und das nächste Speichern nähme ihn dem Gefährt weg.
     const withSymbol = (list, own) => (!own || list.some((o) => o.value === own) ? list : list.concat({ value: own, label: own.startsWith('custom:') ? 'Eigenes Symbol' : own }));
     // seq: der Aufbau (renderSeq), zu dem die Ansicht gehört. Meldet sie ihr Aufräumen
     // erst an, nachdem eine neuere Route übernommen hat, wird sofort aufgeräumt statt
@@ -9849,8 +9852,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         userId: state.user ? state.user.id : null, vehIcon: hallVehIcon, symbols: SYMBOLS, symbolOptions, withSymbol, handoverForm, pauseSheet, iconsDialog: plannerIconsDialog,
         setCleanup: (fn) => { if (seq !== renderSeq) { fn(); return; } const prev = routeLayoutCleanup; routeLayoutCleanup = () => { if (prev) prev(); fn(); }; },
         onReload: (fn) => { if (seq === renderSeq) routeReload = { fn, at: location.hash }; },
-        // Baut die Seite neu auf. Für eine Halle, die es nicht mehr gibt: Der Aufbau sagt es.
-        rebuild: () => { if (seq === renderSeq) renderRoute(); },
+        // Baut die Seite neu auf. Für eine Halle, die es nicht mehr gibt: Der Aufbau sagt es. Eine
+        // offene Rückfrage gehörte zur alten Seite und gilt wie beim Verlassen als abgelehnt.
+        rebuild: () => { if (seq === renderSeq) { leaveQuestions(); renderRoute(); } },
         openView: (hallId) => navigate('hall/' + hallId),
         openEditor: (hallId) => navigate('hall/' + hallId + '?grundriss=1'),
     });

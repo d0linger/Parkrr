@@ -802,7 +802,7 @@ test('move by keyboard: "Drehen" keeps the focus, so a second Enter turns again 
 
 test('by keyboard: a button that is busy meanwhile gets the focus back, a tab keeps it', async ({ page }) => {
   const w = world();
-  w.overrides['/vehicles/1/planner'] = (route) => { w.spots[0].needs_power = route.request().postDataJSON().needs_power; return w.json(route, 200, { status: 'ok' }); };
+  w.overrides['/vehicles/1/planner'] = (route) => { w.spots[0].needs_power = route.request().postDataJSON().needs_power; return route.fulfill({ status: 204 }); };
   await open(page, w);
   await page.locator('.hv-row', { hasText: 'Demo Hobby' }).focus();
   await page.keyboard.press('Enter');
@@ -1401,12 +1401,14 @@ test('symbol per vehicle: chosen in the detail, together with the need for power
   w.overrides['/vehicles/1/planner'] = (route) => {
     const b = route.request().postDataJSON(); sent.push(b);
     Object.assign(w.spots[0], b);
-    return w.json(route, 200, { status: 'ok' });
+    return route.fulfill({ status: 204 });
   };
-  await open(page, w, { role: 'hallendienst' });
+  const requests = await open(page, w, { role: 'hallendienst' }), lists = () => requests.filter((r) => r.path === '/planner-icons').length;
   await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
   const symbol = page.locator('.hv-symbol select');
   await expect(symbol).toHaveValue('');
+  await expect(symbol.locator('option', { hasText: 'Eigenes: Oldtimer' })).toHaveCount(1);
+  const read = lists();
   await symbol.selectOption({ label: 'Eigenes: Oldtimer' });
   await expect(symbol).toBeEnabled();
   await expect(symbol).toHaveValue('custom:7');
@@ -1418,6 +1420,8 @@ test('symbol per vehicle: chosen in the detail, together with the need for power
   // Nur das Geänderte: was jemand anders am zweiten geändert hat, bleibt.
   await expect.poll(() => sent).toEqual([{ planner_symbol: 'custom:7', partial: true }, { needs_power: true, partial: true }, { planner_symbol: null, partial: true }]);
   await expect(symbol).toHaveValue('');
+  await expect(symbol).toBeEnabled();
+  expect(lists(), 'gelungen: die Liste ist noch die richtige').toBe(read);
 });
 
 // Die eigenen Symbole, wie sie der Server gerade nennt (icons); null: Die Anfrage scheitert.
@@ -1434,7 +1438,7 @@ function ownIcons(w, icons) {
 const OWN = [{ id: 7, name: 'Oldtimer' }];
 test('symbol per vehicle: own ones that failed to load come with the next plan', async ({ page }) => {
   const w = world(), st = ownIcons(w, null), offered = page.locator('.hv-symbol option');
-  w.overrides['/vehicles/1/planner'] = (route) => { w.spots[0].needs_power = true; return w.json(route, 200, { status: 'ok' }); };
+  w.overrides['/vehicles/1/planner'] = (route) => { w.spots[0].needs_power = true; return route.fulfill({ status: 204 }); };
   await open(page, w);
   await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
   await expect(offered.filter({ hasText: 'PKW' })).toHaveCount(1); // die eingebauten stehen immer da
@@ -1442,6 +1446,27 @@ test('symbol per vehicle: own ones that failed to load come with the next plan',
   st.icons = OWN;
   await page.locator('.hv-power input').click();
   await expect(offered.filter({ hasText: 'Eigenes: Oldtimer' })).toHaveCount(1);
+});
+
+// Gefragt wird beim Öffnen und beim Neuladen. Die erste Antwort kommt zuletzt.
+for (const [what, first, second] of [
+  ['counts as long as no newer one has come', [200, OWN], [500, { error: 'query failed' }]],
+  ['does not replace a newer one', [200, []], [200, OWN]],
+]) test('symbol per vehicle: a late answer ' + what, async ({ page }) => {
+  const w = world(), offered = page.locator('.hv-symbol option', { hasText: 'Eigenes: Oldtimer' });
+  let release, n = 0;
+  const held = new Promise((r) => { release = r; });
+  w.overrides['/planner-icons'] = async (route) => { const early = ++n === 1; if (early) await held; return w.json(route, ...(early ? first : second)); };
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await reloaded(page);
+  await expect.poll(() => n).toBeGreaterThan(1);
+  await page.evaluate(() => fetch('/api/halls/1/plan').then((r) => r.text()));
+  await expect(offered).toHaveCount(second[0] === 200 ? 1 : 0);
+  const late = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/planner-icons').then((r) => r.finished());
+  release(); await late;
+  await page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
+  await expect(offered).toHaveCount(1);
 });
 
 test('symbol per vehicle: one deleted meanwhile is refused in German and not offered any more', async ({ page }) => {
