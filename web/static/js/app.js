@@ -7117,16 +7117,18 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // kann. Das Protokoll wird unter der HEUTIGEN Person des Gefährts abgelegt, also
         // zählt sie: frisch geholt, und beim Speichern prüft der Server sie noch einmal.
         const seq = renderSeq; // die Ansicht, aus der das Protokoll geöffnet wurde
+        const here = () => seq === renderSeq && (!still || still());
         const fresh = await api.get('/vehicles/' + vehicleId).catch(() => null);
         // Ohne das Gefährt kein Formular: es könnte weder sagen, wofür unterschrieben
         // wird, noch sicher sein, für wen gespeichert würde.
         if (!fresh || !fresh.id) {
-            if (seq === renderSeq && (!still || still())) toast('Das Gefährt ließ sich nicht laden – bitte erneut versuchen.', 'error');
+            if (here()) toast('Das Gefährt ließ sich nicht laden – bitte erneut versuchen.', 'error');
             return;
         }
         // Auch der Hinweis unten gehört zu dem Gefährt, für das geöffnet wurde: nicht über eine
-        // andere Ansicht oder Auswahl legen.
-        if (seq !== renderSeq || (still && !still())) return;
+        // andere Ansicht oder Auswahl legen. Muss er auf eine offene Rückfrage warten, gilt das
+        // erst recht, wenn er drankommt (valid).
+        if (!here()) return;
         const ownerId = (fresh && fresh.person_id) || (vehicle && vehicle.person_id) || null;
         // Zeigt die Ansicht noch eine andere Person als der Server, wird nicht still
         // umgeschwenkt: wer gleich unterschreibt, soll wissen, in wessen Akte. Erst die
@@ -7135,7 +7137,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             await confirmDialog('Gefährt gehört inzwischen einer anderen Person',
                 'Die Ansicht ist nicht mehr aktuell' + (fresh.person_name ? ': das Gefährt ist jetzt „' + fresh.person_name + '“ zugeordnet' : '')
                 + '. Bitte die Ansicht neu laden und das Übergabeprotokoll danach erneut öffnen.',
-                'Verstanden', { tone: 'neutral', single: true });
+                'Verstanden', { tone: 'neutral', single: true, valid: here });
             // Neu aufgebaut wird nur die Ansicht, aus der geöffnet wurde, und nur, wenn sie
             // noch offen ist. Die Hallenansicht (rerender: false) bleibt stehen und lädt
             // ihren Plan selbst neu, damit Auswahl und Zoom bleiben.
@@ -7150,7 +7152,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         ]);
         // Das Laden hat gedauert. Ist die Ansicht inzwischen eine andere oder steht schon
         // ein anderes Formular offen, wird dieses nicht mehr darübergelegt.
-        if (seq !== renderSeq || $('#modal').open || (still && !still())) return;
+        if (!here() || $('#modal').open) return;
         // Wer unterschreibt, sieht, wofür: Gefährt und Person stehen im Formular.
         const about = fresh || vehicle || {};
         const forWhom = [about.label, about.license_plate, about.person_name].filter(Boolean).join(' · ');

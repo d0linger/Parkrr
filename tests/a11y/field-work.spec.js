@@ -402,3 +402,41 @@ test('Hallenansicht: der Hinweis auf eine andere Person erscheint nicht über ei
   await handover.click();
   await expect(page.locator('#confirm-title')).toHaveText('Gefährt gehört inzwischen einer anderen Person');
 });
+
+for (const other of [false, true]) {
+  test('Hallenansicht: der Hinweis auf eine andere Person wartet auf eine offene Rückfrage und ' + (other ? 'entfällt, wenn auf dem Platz ein anderes Gefährt steht' : 'kommt danach'), async ({ page }) => {
+    let release, changed = false;
+    const held = new Promise(resolve => { release = resolve; }), title = page.locator('#confirm-title');
+    await mockUI(page, { role: 'admin', overrides });
+    await page.route('**/api/vehicles/*', async route => {
+      const id = Number(new URL(route.request().url()).pathname.split('/').pop()), v = overrides['/vehicles'].find(x => x.id === id);
+      if (route.request().method() !== 'GET' || !v) return route.fallback();
+      await held;
+      return json({ ...v, person_id: v.person_id + 500, person_name: 'Neue Halterin' })(route);
+    });
+    // Zwei Gefährte, damit es etwas anzuordnen gibt und die Rückfrage dazu.
+    await page.route('**/api/halls/1/plan', route => {
+      const plan = overrides['/halls/1/plan'], [one] = plan.spots, two = { ...one, id: 2, vehicle_id: 2, vehicle_label: 'Demo Zweites', geometry: { ...one.geometry, x: 9, y: 5 } };
+      return json({ ...plan, spots: [changed ? { ...one, vehicle_id: 701, vehicle_label: 'Anderes Gefährt' } : one, two] })(route);
+    });
+    await open(page, 'hall/1');
+    await page.locator('.hv-list .hv-row', { hasText: overrides['/halls/1/plan'].spots[0].vehicle_label }).click();
+    await page.locator('.hv-detail').getByRole('button', { name: 'Übergabe', exact: true }).click();
+    await page.locator('.hv-arrange').click();
+    await expect(title).toHaveText('Gefährte neu anordnen');
+    const answered = page.waitForResponse(r => /\/api\/vehicles\/\d+$/.test(new URL(r.url()).pathname));
+    release();
+    await (await answered).finished();
+    await page.evaluate(() => new Promise(r => setTimeout(r, 100)));
+    await expect(title).toHaveText('Gefährte neu anordnen');
+    if (other) {
+      changed = true;
+      await page.evaluate(() => { window.dispatchEvent(new Event('online')); });
+      await expect(page.locator('.hv-detail h3')).toHaveText('Anderes Gefährt');
+    }
+    await page.locator('#confirm-cancel').click();
+    if (!other) { await expect(title).toHaveText('Gefährt gehört inzwischen einer anderen Person'); return; }
+    await page.evaluate(() => new Promise(r => setTimeout(r, 100)));
+    await expect(page.locator('#confirm')).toBeHidden();
+  });
+}

@@ -482,6 +482,33 @@ test('a draft of another user is taken over only on request; a foreign draft dec
   expect(requests.filter((r) => r.method !== 'GET')).toEqual([]);
 });
 
+for (const left of [false, true]) {
+  test('a question that has to wait for another one is ' + (left ? 'not asked once the editor was left' : 'asked after it'), async ({ page }) => {
+    const w = world(), confirm = page.locator('#confirm'), go = (to) => page.evaluate((h) => { location.hash = h; }, to);
+    await open(page, w);
+    await ready(page);
+    await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+    await saved(page);
+    await page.locator('.he-discard').click();
+    await expect(confirm).toContainText('Entwurf verwerfen?');
+    // Mit „Zurück“ und „Vor“ des Browsers: die offene Rückfrage bleibt dabei stehen.
+    await go('#/hall/1');
+    await expect(page.locator('.hv')).toHaveCount(1);
+    heldBy(w, 77, 'anna', '2026-12-18T09:00:00Z');
+    const read = page.waitForResponse((r) => r.request().method() === 'GET' && /\/halls\/1\/draft$/.test(new URL(r.url()).pathname)).then((r) => r.finished());
+    await go('#/hall/1?grundriss=1');
+    await read;
+    await page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
+    await expect(confirm).toContainText('Entwurf verwerfen?');
+    if (left) { await go('#/dashboard'); await expect(page.locator('.he')).toHaveCount(0); }
+    await page.locator('#confirm-cancel').click();
+    if (!left) { await expect(confirm).toContainText('Entwurf von anna übernehmen?'); return; }
+    await page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
+    await expect(confirm).toBeHidden();
+    expect(new URL(page.url()).hash).toBe('#/dashboard');
+  });
+}
+
 test('taking over names the draft that was shown; if it changed meanwhile the question comes again', async ({ page }) => {
   const geom = (kind) => ({ Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 3, load: 5, excl: [{ kind, x: 2, y: 2, w: 4, h: 3, rot: 0, zid: 'zp', label: 'x' }] });
   const w = world({ draft: { geometry: geom('power'), draft: { by_id: 77, by_name: 'anna', at: '2026-12-09T08:00:00Z', base_rev: 3 }, rev: 3 } });
