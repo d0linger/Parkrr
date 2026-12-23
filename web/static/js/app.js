@@ -360,7 +360,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Toasts run through a small FIFO queue so several messages in quick succession are shown one
     // after another instead of the last one clobbering the rest. Rapid repeats of the same plain
     // message are deduped, and the backlog is capped so it can never flood (QW3).
-    let toastQ = [], toastCur = null, toastDeadline = 0, toastRemaining = 0;
+    let toastQ = [], toastBack = [], toastCur = null, toastDeadline = 0, toastRemaining = 0, toastNo = 0;
     function hideToast() { $('#toast').hidden = true; toastCur = null; clearTimeout(toastTimer); setTimeout(pumpToast, 150); }
     // Abgelaufen, ohne dass die Aktion gewählt wurde: erst JETZT darf onExpire laufen
     // (deleteWithUndo löscht dort). So endet das Rückgängig-Fenster nie vor dem Hinweis,
@@ -371,31 +371,57 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // verlangten Mindestdauer.
     const toastMs = (it) => Math.max(it.ms, 1200 + 60 * String(it.text || '').length);
     function pumpToast() {
-        if (toastCur || !toastQ.length) return;
-        const it = toastQ.shift(); toastCur = it; toastRemaining = 0; it.shownAt = Date.now(); const box = $('#toast');
+        if (toastCur) return;
+        let it = toastQ.shift();
+        // Nichts Neues mehr: der zuletzt abgelöste (swapToast), dessen Zeit nicht um ist.
+        while (!it && toastBack.length) { const old = toastBack.pop(); if (!old.until || old.until > Date.now()) it = old; }
+        if (it) showToast(it);
+    }
+    // Erst geht der Hinweis, dann läuft seine Aktion: Was sie meldet, wartet so nicht auf ihn.
+    function takeToast() { const it = toastCur; if (!it || !it.action) return; hideToast(); it.action(); }
+    function showToast(it) {
+        toastCur = it; toastRemaining = 0; it.shownAt = Date.now(); const box = $('#toast');
         box.innerHTML = ''; box.className = 'toast' + (it.kind ? ' ' + it.kind : ''); box.hidden = false;
         box.append(document.createTextNode(it.text + (it.action ? '  ' : '')));
         if (it.action) {
             const btn = el('button', { class: 'toast-undo', type: 'button', title: it.undo ? it.actionLabel + ' (Strg+Z)' : null }, it.actionLabel);
-            btn.addEventListener('click', () => { it.action(); hideToast(); });
+            btn.addEventListener('click', takeToast);
             box.append(btn);
         }
-        armToast(toastMs(it));
+        const left = it.left || (it.until && it.until - Date.now()); // schon gezeigt und abgelöst: der Rest
+        armToast(left ? Math.max(left, 1500) : toastMs(it));
         if (it.onShow) { const f = it.onShow; it.onShow = null; f(); } // fire once, when the toast is actually visible
     }
+    // Knopf und Strg+Z nehmen zurück, was der sichtbare Hinweis nennt. Ein neuer mit „Rückgängig“
+    // löst deshalb einen älteren mit Knopf sofort ab, statt dessen Ende abzuwarten: Bis dahin
+    // ginge sonst eine frühere Änderung zurück statt der eben gemachten. Der ältere kommt wieder,
+    // wenn nichts Neues wartet und seine Zeit nicht um ist. Wartet auf sein Ende noch etwas
+    // (onExpire: deleteWithUndo löscht dort), bekommt er seinen ganzen Rest. Ist er wieder da,
+    // weicht er auch einem Fehler: Ging das Zurücknehmen davor nicht, steht das gleich da.
+    // Einer, den gerade jemand berührt, bleibt: Unter dem Finger wechselt kein Knopf.
+    function swapToast() {
+        if (!toastCur || !toastCur.action || toastRemaining) return;
+        const old = toastCur, back = old.left || old.until;
+        const i = toastQ.findIndex((q) => q.no > old.no && (q.undo || (back && q.kind === 'error')));
+        if (i < 0) return;
+        if (old.onExpire) old.left = Math.max(1, toastDeadline - Date.now()); else old.until = toastDeadline;
+        toastBack.push(old);
+        showToast(toastQ.splice(i, 1)[0]);
+    }
     // Wer den Hinweis berührt oder per Tastatur/Screenreader hineinspringt, liest ihn
-    // gerade: dann läuft die Zeit nicht weiter.
-    function pauseToast() { if (!toastCur || toastRemaining) return; clearTimeout(toastTimer); toastRemaining = Math.max(0, toastDeadline - Date.now()); }
+    // gerade: dann läuft die Zeit nicht weiter (toastRemaining, 0 heißt: sie läuft).
+    function pauseToast() { if (!toastCur || toastRemaining) return; clearTimeout(toastTimer); toastRemaining = Math.max(1, toastDeadline - Date.now()); }
     function resumeToast() {
         const box = $('#toast');
         if (!toastCur || !toastRemaining || box.matches(':hover') || box.contains(document.activeElement)) return;
         const left = toastRemaining; toastRemaining = 0; armToast(Math.max(left, 1500));
+        setTimeout(swapToast, 400); // nicht gleich: beim Tippen kommt der Klick erst nach dem Loslassen
     }
     $('#toast').addEventListener('pointerenter', pauseToast);
     $('#toast').addEventListener('pointerleave', () => setTimeout(resumeToast, 0));
     $('#toast').addEventListener('focusin', pauseToast);
     $('#toast').addEventListener('focusout', () => setTimeout(resumeToast, 0));
-    // Strg+Z / ⌘Z nimmt die letzte Änderung zurück, solange ihr Hinweis sichtbar ist.
+    // Strg+Z / ⌘Z nimmt zurück, was der sichtbare Hinweis anbietet (welcher das ist: swapToast).
     // Nicht in Eingabefeldern (dort gehört Strg+Z dem Text), nicht hinter einem offenen Dialog
     // (dort ist auch der Knopf im Hinweis nicht erreichbar) und nicht im Grundriss-Editor, der
     // ein eigenes Rückgängig führt.
@@ -406,9 +432,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (e.target && e.target.closest && e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
         if (modalIsOpen() || document.querySelector('#page .he')) return;
         e.preventDefault();
-        it.action(); hideToast();
+        takeToast();
     });
     function enqueueToast(it) {
+        it.no = ++toastNo;
         const last = toastQ.length ? toastQ[toastQ.length - 1] : toastCur;
         if (!it.action && last && last.text === it.text && !last.action) return; // skip an immediate repeat
         // Action (undo) toasts jump ahead of plain toasts so the undo window isn't buried behind a
@@ -426,7 +453,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             const minLeft = toastCur.shownAt + 1500 - Date.now();
             if (toastDeadline - Date.now() > minLeft) armToast(Math.max(0, minLeft));
         }
-        pumpToast();
+        swapToast(); pumpToast();
     }
     function toast(msg, kind = '') { enqueueToast({ text: t(msg), kind, ms: 3000 }); }
     function toastAction(msg, actionLabel, onAction, ms = 4500, onShow = null, onExpire = null) {
@@ -1665,7 +1692,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // begonnenes Platzieren und die Schritte zum Rückgängigmachen. Ein Seitenwechsel, navigate()
     // auf dieselbe Seite und die Anmeldung bauen immer neu auf (renderRoute).
     let routeReload = null;
-    function render() { return routeReload && routeReload.at === location.hash ? routeReload.fn() : renderRoute(); }
+    const reloadsInPlace = () => !!routeReload && routeReload.at === location.hash;
+    function render() { return reloadsInPlace() ? routeReload.fn() : renderRoute(); }
     async function renderRoute() {
         const mySeq = ++renderSeq;
         clearRouteLayout();
@@ -5395,11 +5423,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             let icons = []; try { icons = await api.get('/planner-icons'); } catch (e) { /* offline */ }
             const grid = el('div', { class: 'icongrid' });
             if (!icons.length) grid.append(el('div', { class: 'muted', style: 'font-size:var(--text-base)' }, 'Noch keine eigenen Icons.'));
+            // Gelöscht wird erst mit dem Ende des Hinweises, oft nach dem Schließen: Ein offener Plan
+            // liest sich dann neu und bietet das Symbol nicht mehr an.
             icons.forEach((ic) => grid.append(el('div', { class: 'iconcell' + (editId === ic.id ? ' editing' : '') },
                 el('img', { src: '/api/planner-icons/' + ic.id + '?t=' + (ic.byte_size || 0), alt: ic.name }),
                 el('span', { title: ic.name }, ic.name),
                 el('button', { class: 'btn btn-ghost btn-sm iconedit', title: 'Umbenennen / Bild ersetzen', 'aria-label': ic.name + ' umbenennen oder Bild ersetzen', onclick: () => { editId = ic.id; editName = ic.name; render(); } }, icon('edit', 14)),
-                el('button', { class: 'btn btn-ghost btn-sm icondel', title: 'Löschen', onclick: (e) => deleteWithUndo('Icon löschen?', `„${ic.name}" wird entfernt. Fahrzeuge, die es nutzen, fallen aufs Kategorie-Symbol zurück.`, () => api.del('/planner-icons/' + ic.id), () => { if (editId === ic.id) editId = null; render(); }, e.currentTarget.closest('.iconcell')) }, icon('close', 14)))));
+                el('button', { class: 'btn btn-ghost btn-sm icondel', title: 'Löschen', onclick: (e) => deleteWithUndo('Icon löschen?', `„${ic.name}" wird entfernt. Fahrzeuge, die es nutzen, fallen aufs Kategorie-Symbol zurück.`, () => api.del('/planner-icons/' + ic.id), () => { if (editId === ic.id) editId = null; render(); if (reloadsInPlace()) routeReload.fn(); }, e.currentTarget.closest('.iconcell')) }, icon('close', 14)))));
             body.append(grid);
             // Built-in category icons (read-only): always available per vehicle under
             // „Planer-Symbol", not stored in the DB and therefore not editable/deletable.
@@ -6694,7 +6724,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 ? existing.rate
                 : (existing.effective_rate ?? existing.rate ?? catDefault(initCat, initPeriod)))
             : (preset?.rate ?? catDefault(initCat, initPeriod));
-        const symbols = await symbolOptions();
+        const symbols = withSymbol(await symbolOptions().catch(() => SYMBOLS), existing?.planner_symbol);
         await formModal({
             title: existing ? 'Gefährt bearbeiten' : 'Neues Gefährt',
             fields: [
@@ -9802,19 +9832,25 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const slug = CATICON[CATICON[sym] ? sym : catKey(s.type)];
         return slug ? CATICON_BASE + slug + '.png' : null;
     };
-    // Die Symbole zur Wahl je Gefährt: Automatik, eingebaute, eigene (die sind optional).
+    // Die Symbole zur Wahl je Gefährt: Automatik und eingebaute, dazu die eigenen vom Server.
+    const SYMBOLS = [{ value: '', label: 'Automatisch (aus Typ)' }].concat(['PKW', 'Motorrad', 'Transporter', 'Wohnmobil', 'Wohnwagen', 'Anhänger', 'Boot / Trailer', 'Traktor', 'Ladewagen', 'Rückewagen', 'Kipper'].map((k) => ({ value: k, label: k })));
     async function symbolOptions() {
-        let customIcons = []; try { customIcons = await api.get('/planner-icons'); } catch (e) { /* optional */ }
-        return [{ value: '', label: 'Automatisch (aus Typ)' }].concat(['PKW', 'Motorrad', 'Transporter', 'Wohnmobil', 'Wohnwagen', 'Anhänger', 'Boot / Trailer', 'Traktor', 'Ladewagen', 'Rückewagen', 'Kipper'].map((k) => ({ value: k, label: k }))).concat(customIcons.map((ic) => ({ value: 'custom:' + ic.id, label: 'Eigenes: ' + ic.name })));
+        const own = await api.get('/planner-icons');
+        return SYMBOLS.concat(own.map((ic) => ({ value: 'custom:' + ic.id, label: 'Eigenes: ' + ic.name })));
     }
+    // Der gespeicherte steht immer zur Wahl, auch wenn die eigenen nicht geladen sind: Sonst zeigte
+    // die Auswahl „Automatisch“, und das nächste Speichern nähme ihn dem Gefährt weg.
+    const withSymbol = (list, own) => (!own || list.some((o) => o.value === own) ? list : list.concat({ value: own, label: own.startsWith('custom:') ? 'Eigenes Symbol' : own }));
     // seq: der Aufbau (renderSeq), zu dem die Ansicht gehört. Meldet sie ihr Aufräumen
     // erst an, nachdem eine neuere Route übernommen hat, wird sofort aufgeräumt statt
     // es an die neue Seite zu hängen.
     const hallApp = (seq) => ({
         el, api, toast, toastAction, confirmDialog, formModal, navigate, canManage, canHall, catFoot, fmtDate, today,
-        userId: state.user ? state.user.id : null, vehIcon: hallVehIcon, symbolOptions, handoverForm, pauseSheet, iconsDialog: plannerIconsDialog,
+        userId: state.user ? state.user.id : null, vehIcon: hallVehIcon, symbols: SYMBOLS, symbolOptions, withSymbol, handoverForm, pauseSheet, iconsDialog: plannerIconsDialog,
         setCleanup: (fn) => { if (seq !== renderSeq) { fn(); return; } const prev = routeLayoutCleanup; routeLayoutCleanup = () => { if (prev) prev(); fn(); }; },
         onReload: (fn) => { if (seq === renderSeq) routeReload = { fn, at: location.hash }; },
+        // Baut die Seite neu auf. Für eine Halle, die es nicht mehr gibt: Der Aufbau sagt es.
+        rebuild: () => { if (seq === renderSeq) renderRoute(); },
         openView: (hallId) => navigate('hall/' + hallId),
         openEditor: (hallId) => navigate('hall/' + hallId + '?grundriss=1'),
     });

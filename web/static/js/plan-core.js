@@ -260,6 +260,10 @@ export function parseHall(data, { catFoot } = {}) {
     return m;
 }
 
+// The server's own word that what was asked for is not there (any more), or that this account may
+// not see it. A gateway or a maintenance page answers 403 and 404 too, but without the server's JSON.
+export const isGone = (err) => !!err && [403, 404].includes(err.status) && !!(err.data && err.data.error);
+
 // The spots a check or an arrangement rests on, for the server to compare under its lock
 // (spots_seen): it refuses once one was placed, moved or removed since. Each with the
 // footprint drawn: a spot sized by its vehicle changes when that is collected, which does not

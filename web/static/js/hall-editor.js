@@ -7,7 +7,7 @@
 
 import {
     parseHall, parseLayout, layoutOut, toSaved, layoutBounds, checkPlacement, wallBodies, wallOutline, places, centre, quad, polyArea,
-    Camera, bindPointer, createRenderer, svgEl, r2, fmtM, newId, hasUnderlay, keepFocus, ZONES, WALLS, OPENINGS, seenSpots,
+    Camera, bindPointer, createRenderer, svgEl, r2, fmtM, newId, hasUnderlay, keepFocus, ZONES, WALLS, OPENINGS, seenSpots, isGone,
 } from './plan-core.js';
 import { readUnderlay, MAX_LAYOUT } from './plan-underlay.js';
 
@@ -1143,8 +1143,11 @@ export function mountHallEditor(page, ctx) {
         leaving.set(hallId, last);
     }
     app.setCleanup(teardown);
-    // Something saved elsewhere does not touch the draft: nothing to load again.
-    app.onReload(() => {});
+    // Something saved elsewhere does not touch the draft: nothing to load again. Only the hall
+    // itself may have been deleted by it, or the right to edit it is gone: the page says so then.
+    app.onReload(async () => {
+        try { await api.get(draftPath()); } catch (err) { if (alive && isGone(err)) app.rebuild(); }
+    });
 
     // ---------- start ----------
     root.dataset.tool = tool;

@@ -1048,6 +1048,97 @@ test('Strg+Z takes the last step back while its notice offers it', async ({ page
   await expect.poll(() => w.writes.map((x) => [x[0], x[1].vehicle_id])).toEqual([['place', 1]]);
 });
 
+// Beide der Reihe nach aus dem Plan genommen; jedes Mal steht der Hinweis dazu gleich da.
+async function takeBothOff(page, between = async () => {}) {
+  for (const name of ['Demo Hobby', 'Demo Knaus']) {
+    await page.locator('.hv-row', { hasText: name }).click();
+    await page.locator('.hv-act-remove').click();
+    await expect(page.locator('#toast')).toContainText(name + ' aus dem Plan genommen');
+    await between();
+  }
+}
+const placedAgain = (w) => w.writes.filter((x) => x[0] === 'place').map((x) => x[1].vehicle_id);
+test('two steps in a row: Strg+Z takes back the newest first, then the one before it', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  await takeBothOff(page);
+  await page.keyboard.press('Control+z');
+  await expect.poll(() => placedAgain(w)).toEqual([2]);
+  await expect(page.locator('#toast')).toContainText('Demo Hobby aus dem Plan genommen');
+  await page.keyboard.press('Control+z');
+  await expect.poll(() => placedAgain(w)).toEqual([2, 1]);
+});
+
+test('two steps in a row: once the newest notice has run out, an older one that has too does not come back', async ({ page }) => {
+  const w = world();
+  await page.clock.install();
+  await open(page, w);
+  await page.clock.pauseAt(Date.now() + 60000); // ab hier vergeht Zeit nur mit runFor
+  await takeBothOff(page, () => page.clock.runFor(1000));
+  await page.clock.runFor(6500); // der zweite steht 7 s, danach käme gleich der nächste
+  await expect(page.locator('#toast')).toBeHidden();
+  await page.keyboard.press('Control+z');
+  await page.evaluate(() => fetch('/api/halls/1/plan').then((r) => r.text())); // ist die da, wäre es das Einstellen auch
+  expect(placedAgain(w)).toEqual([]);
+});
+
+test('two steps in a row: that the newest cannot be taken back shows at once, then the older notice again', async ({ page }) => {
+  const w = world(), toast = page.locator('#toast');
+  let answer;
+  const held = new Promise((r) => { answer = r; });
+  w.overrides['/halls/1/placements'] = async (route) => { await held; return w.json(route, 409, { error: 'overlaps', code: 'occupied' }); };
+  await page.clock.install();
+  await open(page, w);
+  await page.clock.pauseAt(Date.now() + 60000); // ab hier vergeht Zeit nur mit runFor
+  await takeBothOff(page);
+  await page.keyboard.press('Control+z');
+  await page.clock.runFor(200);
+  await expect(toast).toContainText('Demo Hobby aus dem Plan genommen');
+  answer();
+  await expect(toast).toHaveText('Dort steht inzwischen ein anderes Gefährt – Plan neu geladen');
+  await page.clock.runFor(5000);
+  await expect(toast).toContainText('Demo Hobby aus dem Plan genommen');
+});
+
+test('a notice someone is touching stays, and the newer one takes its place once they let go', async ({ page }) => {
+  const w = world(), toast = page.locator('#toast');
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-act-remove').click();
+  await expect(toast).toContainText('Demo Hobby aus dem Plan genommen');
+  await toast.hover();
+  // Das zweite mit der Tastatur, der Zeiger bleibt auf dem Hinweis.
+  await page.locator('.hv-row', { hasText: 'Demo Knaus' }).focus();
+  await page.keyboard.press('Enter');
+  await page.locator('.hv-act-remove').focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.hv-counts')).toContainText('0 Gefährte');
+  await page.evaluate(() => new Promise((r) => { setTimeout(r, 200); }));
+  await expect(toast).toContainText('Demo Hobby aus dem Plan genommen');
+  await page.mouse.move(5, 5);
+  await expect(toast).toContainText('Demo Knaus aus dem Plan genommen');
+  await toast.getByRole('button', { name: 'Rückgängig' }).click();
+  await expect.poll(() => placedAgain(w)).toEqual([2]);
+});
+
+test('a tap on a notice takes back what it says, also when a newer one came while the finger was down', async ({ page }) => {
+  const w = world(), toast = page.locator('#toast');
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-act-remove').click();
+  await expect(toast).toContainText('Demo Hobby aus dem Plan genommen');
+  await toast.dispatchEvent('pointerenter');
+  await page.locator('.hv-row', { hasText: 'Demo Knaus' }).click();
+  await page.locator('.hv-act-remove').click();
+  await expect(page.locator('.hv-counts')).toContainText('0 Gefährte');
+  // Beim Loslassen verlässt der Finger den Hinweis, erst danach kommt der Klick.
+  await toast.evaluate((box) => new Promise((r) => {
+    box.dispatchEvent(new PointerEvent('pointerleave'));
+    setTimeout(() => { box.querySelector('button').click(); r(); }, 50);
+  }));
+  await expect.poll(() => placedAgain(w)).toEqual([1]);
+});
+
 test('Maße before placing: what is confirmed while the plan still reloads has the new size', async ({ page }) => {
   const w = world();
   w.overrides['/vehicles/3/dimensions'] = (route) => { w.hold = new Promise((r) => { w.release = r; }); Object.assign(w.unplaced[0], { length_m: 7.5 }); return w.json(route, 200, { status: 'ok' }); };
@@ -1149,6 +1240,89 @@ for (const [i, stays] of [[1, true], [0, false]]) {
   });
 }
 
+// Ab gone() gibt es die Halle nicht mehr: So antwortet der Server auf den Plan und auf jedes Schreiben.
+function deletable(w) {
+  let gone = false;
+  for (const path of ['/halls/1/plan', '/halls/1/spots/geometry']) {
+    const before = w.overrides[path];
+    w.overrides[path] = (route) => (gone ? w.json(route, 404, { error: 'hall not found' }) : before(route));
+  }
+  return () => { gone = true; };
+}
+async function saysGone(page) {
+  await expect(page.locator('.route-error')).toContainText('Diesen Eintrag gibt es nicht mehr');
+  await expect(page.locator('.hv')).toHaveCount(0);
+}
+test('the hall was deleted meanwhile: the page says so, and an open question goes with the view', async ({ page }) => {
+  const w = world(), gone = deletable(w);
+  await open(page, w);
+  await page.locator('.hv-arrange').click();
+  await expect(page.locator('#confirm')).toBeVisible();
+  gone();
+  await reloaded(page);
+  await saysGone(page);
+  await expect(page.locator('#confirm')).toBeHidden();
+});
+
+test('the hall was deleted meanwhile: the page says so as well when a change is refused for it', async ({ page }) => {
+  const w = world(), gone = deletable(w);
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  gone();
+  await page.locator('.hv-act-remove').click();
+  await saysGone(page);
+});
+
+test('a spot that is gone by the time it is changed: the plan is loaded again', async ({ page }) => {
+  const w = world();
+  w.overrides['/spots/11'] = (route) => { w.spots = w.spots.filter((s) => s.id !== 11); return w.json(route, 404, { error: 'spot not found' }); };
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-statseg .hv-seg-btn', { hasText: 'Reserviert' }).click();
+  await expect(page.locator('.pl-veh')).toHaveCount(1);
+  await expect(page.locator('.hv-counts')).toContainText('1 Gefährt');
+});
+
+for (const [what, says, fail] of [
+  ['the server reports an error', 'Der Server meldet einen Fehler. Der Plan zeigt den Stand von', { status: 500, contentType: 'application/json', body: '{"error":"query failed"}' }],
+  ['a proxy answers in its place', 'Keine Verbindung. Der Plan zeigt den Stand von', { status: 404, contentType: 'text/html', body: '<h1>Not Found</h1>' }],
+]) test('the plan stays on screen and says why it is an old one: ' + what, async ({ page }) => {
+  const w = world(), plan = w.overrides['/halls/1/plan'], note = page.locator('.hv-offline');
+  let down = false;
+  w.overrides['/halls/1/plan'] = (route) => (down ? route.fulfill(fail) : plan(route));
+  await open(page, w);
+  down = true;
+  await reloaded(page);
+  await expect(note).toContainText(says);
+  await expect(page.locator('.pl-veh')).toHaveCount(2);
+  await note.getByRole('button', { name: 'Erneut laden' }).click();
+  await expect(page.locator('#toast')).toContainText('Der Plan konnte nicht neu geladen werden');
+  down = false;
+  await note.getByRole('button', { name: 'Erneut laden' }).click();
+  await expect(note).toBeHidden();
+});
+
+test('a hall deleted elsewhere is not offered any more after a reload; a list that fails to load stays', async ({ page }) => {
+  const w = world(), all = w.overrides['/garages/1/halls'], pick = page.locator('.hv-hallpick'), other = page.locator('.hv-detail').getByRole('button', { name: 'In andere Halle' });
+  let halls = all;
+  w.overrides['/garages/1/halls'] = (route) => (halls ? w.json(route, 200, halls) : w.json(route, 500, { error: 'query failed' }));
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await expect(other).toBeVisible();
+  halls = null;
+  const failed = page.waitForResponse((r) => r.url().endsWith('/api/garages/1/halls'));
+  await reloaded(page);
+  await (await failed).finished();
+  await page.evaluate(() => new Promise((r) => { setTimeout(r, 100); }));
+  await expect(pick.locator('option')).toHaveText(['Halle Nord', 'Halle Süd']);
+  await expect(other).toBeVisible();
+  halls = all.slice(0, 1);
+  await reloaded(page);
+  await expect(other).toHaveCount(0);
+  await expect(pick).toBeHidden();
+  await expect(page.locator('.hv-detail h3')).toHaveText('Demo Hobby');
+});
+
 test('placing: measured by somebody else meanwhile, it goes on with the new size about the same centre', async ({ page }) => {
   const w = world(), size = page.locator('.hv-d-title p');
   await open(page, w);
@@ -1246,6 +1420,60 @@ test('symbol per vehicle: chosen in the detail, together with the need for power
   await expect(symbol).toHaveValue('');
 });
 
+// Die eigenen Symbole, wie sie der Server gerade nennt (icons); null: Die Anfrage scheitert.
+function ownIcons(w, icons) {
+  const st = { icons };
+  w.overrides['/planner-icons'] = (route) => (st.icons ? w.json(route, 200, st.icons) : w.json(route, 500, { error: 'query failed' }));
+  w.overrides['/planner-icons/7'] = (route) => {
+    if (route.request().method() !== 'DELETE') return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="4"/>' });
+    st.icons = [];
+    return w.json(route, 200, { status: 'ok' });
+  };
+  return st;
+}
+const OWN = [{ id: 7, name: 'Oldtimer' }];
+test('symbol per vehicle: own ones that failed to load come with the next plan', async ({ page }) => {
+  const w = world(), st = ownIcons(w, null), offered = page.locator('.hv-symbol option');
+  w.overrides['/vehicles/1/planner'] = (route) => { w.spots[0].needs_power = true; return w.json(route, 200, { status: 'ok' }); };
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await expect(offered.filter({ hasText: 'PKW' })).toHaveCount(1); // die eingebauten stehen immer da
+  await expect(offered.filter({ hasText: 'Oldtimer' })).toHaveCount(0);
+  st.icons = OWN;
+  await page.locator('.hv-power input').click();
+  await expect(offered.filter({ hasText: 'Eigenes: Oldtimer' })).toHaveCount(1);
+});
+
+test('symbol per vehicle: one deleted meanwhile is refused in German and not offered any more', async ({ page }) => {
+  const w = world(), st = ownIcons(w, OWN), symbol = page.locator('.hv-symbol select');
+  w.overrides['/vehicles/1/planner'] = (route) => { st.icons = []; return w.json(route, 400, { error: 'invalid planner_symbol' }); };
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await symbol.selectOption({ label: 'Eigenes: Oldtimer' });
+  await expect(page.locator('#toast')).toHaveText('Dieses Symbol gibt es nicht mehr');
+  await expect(symbol.locator('option', { hasText: 'Oldtimer' })).toHaveCount(0);
+  await expect(symbol).toHaveValue('');
+});
+
+test('an icon deleted in „Icons“ is not offered any more once it is really deleted, also with the dialog closed', async ({ page }) => {
+  const w = world();
+  ownIcons(w, OWN);
+  await page.clock.install();
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  const offered = page.locator('.hv-symbol option', { hasText: 'Oldtimer' });
+  await expect(offered).toHaveCount(1);
+  await page.locator('.hv-icons').click();
+  await page.locator('.iconmodal .icondel').click();
+  await page.locator('#confirm-ok').click();
+  await page.locator('.iconmodal').getByRole('button', { name: 'Schließen' }).click();
+  await expect(page.locator('.iconmodal')).toHaveCount(0);
+  await expect(page.locator('#toast')).toContainText('Icon wird gelöscht');
+  await expect(offered).toHaveCount(1); // solange „Rückgängig“ noch geht
+  await page.clock.runFor(6000);
+  await expect(offered).toHaveCount(0);
+});
+
 test('symbol per vehicle: a refused one is taken back', async ({ page }) => {
   const w = world();
   w.overrides['/vehicles/1/planner'] = (route) => w.json(route, 400, { error: 'unknown symbol' });
@@ -1327,12 +1555,19 @@ test('Maße: a failed save keeps the form open, and a retry sends the footprint 
   expect(w.dims[1]).toMatchObject({ length_m: 7, expect_spot_version: V0, spot_geometry: { w: 7, h: 2.2 }, hall_rev: 3 });
   expect(w.puts).toEqual([]);
 });
-test('Maße: a refusal names the conflict and the reload', async ({ page }) => {
+// Das Formular kennt nur den Stand, mit dem es aufging: Ein zweites Speichern hilft bloß, wo
+// jemand anderes im Weg steht (kleineres Maß).
+for (const [code, says] of [
+  ['changed', 'Der Stellplatz wurde inzwischen geändert – Plan neu geladen. Bitte schließen und neu öffnen.'],
+  ['layout_changed', 'Der Grundriss wurde inzwischen geändert – Plan neu geladen. Bitte schließen und neu öffnen.'],
+  ['resized', 'Das Gefährt wurde inzwischen neu vermessen – Plan neu geladen. Bitte schließen und neu öffnen.'],
+  ['occupied', 'Dort steht inzwischen ein anderes Gefährt – Plan neu geladen'],
+]) test('Maße: a refusal names the conflict, the reload and what to do: ' + code, async ({ page }) => {
   const w = world();
-  const dlg = await openDims(page, w, { dims: (route) => w.json(route, 409, { error: 'the spot was changed in the meantime', code: 'changed' }), spotPut: (route) => w.json(route, 200, {}) });
+  const dlg = await openDims(page, w, { dims: (route) => w.json(route, 409, { error: 'refused', code }), spotPut: (route) => w.json(route, 200, {}) });
   await dlg.getByLabel('Breite (m)').fill('2.5');
   await dlg.getByRole('button', { name: 'Speichern' }).click();
-  await expect(dlg.locator('.form-error')).toHaveText('Der Stellplatz wurde inzwischen geändert – Plan neu geladen');
+  await expect(dlg.locator('.form-error')).toHaveText(says);
   await expect(dlg).toBeVisible();
   expect(w.puts).toEqual([]);
 });

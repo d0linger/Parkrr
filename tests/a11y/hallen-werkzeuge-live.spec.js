@@ -332,8 +332,8 @@ test('the hall is deleted before the server says what became of an arrangement: 
     await page.route('**/spots/geometry', async (route) => { await route.fetch(); deleted = true; await route.abort(); });
     await page.locator('.hv-arrange').click();
     await page.locator('#confirm-ok').click();
-    await says(page, 'Diese Halle gibt es nicht mehr');
-    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    await expect(page.locator('.route-error')).toContainText('Diesen Eintrag gibt es nicht mehr');
+    await expect(page.locator('.hv')).toHaveCount(0);
   });
 });
 

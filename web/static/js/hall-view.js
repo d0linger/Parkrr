@@ -8,7 +8,7 @@
 import {
     parseHall, layoutBounds, checkPlacement, wallBodies, places, placeOf, fitInZone, suggest, meetsSpot, previousPlace, occupancy,
     inPower, hasPowerZones, heightOK, weightOK, centre, pointInBlock, quad, Camera, bindPointer, createRenderer, svgEl, r2, fmtM, STATUS,
-    exitContext, canExit, magnet, placeId, packVehicles, rearrange, checkGroup, boxAround, spotsInFrame, keepFocus, lendFocus, seenSpots,
+    exitContext, canExit, magnet, placeId, packVehicles, rearrange, checkGroup, boxAround, spotsInFrame, keepFocus, lendFocus, seenSpots, isGone,
 } from './plan-core.js';
 import { openExport } from './plan-export.js';
 // Sets window.PG: packing, way-out check and scored suggestions.
@@ -43,7 +43,11 @@ const CONFLICT = {
 const OLDER = 'Auf dem Server läuft inzwischen eine andere Version, bitte die Seite neu laden';
 // A server of an older version refuses what it does not know (400). The plan just loaded tells.
 // So does its answer when it cannot read the request at all: what this page sends is well-formed.
-const refusedText = (err, older) => (err && err.status === 400 && (older || err.message === 'invalid request body') ? OLDER : (err && err.message) || 'Das hat nicht geklappt');
+const refusedText = (err, older) => {
+    if (err && err.message === 'invalid planner_symbol') return 'Dieses Symbol gibt es nicht mehr';
+    if (err && err.status === 400 && (older || err.message === 'invalid request body')) return OLDER;
+    return (err && err.message) || 'Das hat nicht geklappt';
+};
 const conflictText = (err) => (err && err.status === 409 && err.data && CONFLICT[err.data.code]) || null;
 
 // What an error says about the write: no answer at all (a gateway's 502 to 504 is none either,
@@ -57,7 +61,8 @@ export function mountHallView(page, ctx) {
     const { el, api, toast } = app;
     const canAct = app.canHall(), canEdit = app.canManage();
     const memKey = app.userId + ':' + hallId, mem = memo.get(memKey) || {};
-    let m = null, unplaced = [], halls = ctx.halls || [];
+    const slim = (list) => list.map((h) => ({ id: h.id, name: h.name }));
+    let m = null, unplaced = [], halls = slim(ctx.halls || []);
     let sel = mem.sel || null, mode = null, q = '', tab = mem.tab || 'plan', overlay = mem.overlay || 'belegung';
     let conflicts = new Map(), placeHi = null, stale = null, alive = true, firstFit = true, wallsC = null, busyAll = false;
     let loadSeq = 0, latest = null;
@@ -246,23 +251,53 @@ export function mountHallView(page, ctx) {
             if (seq !== loadSeq) return latest;
             apply(data, free, asked);
             settle();
+            if (symbolsDue) loadSymbols();
             return true;
         } catch (err) {
             if (!alive) return false;
             if (seq !== loadSeq) return latest;
             if (err && err.status === 401) return false;
-            stale = stale || new Date();
+            // There is no plan left to keep on screen. The page is built anew and says why.
+            if (isGone(err)) { app.rebuild(); return false; }
+            stale = { at: stale ? stale.at : new Date(), lost: noAnswer(err) };
             paintOffline();
-            if (!quiet) toast(err.message || 'Plan konnte nicht geladen werden', 'error');
+            if (!quiet) toast('Der Plan konnte nicht neu geladen werden', 'error');
             return false;
         }
+    }
+    // A list that is read beside the plan, not with every write. The newest answer counts, and
+    // when the request fails, the list shown so far stays. use: called when it is another one.
+    function beside(list, read, use) {
+        let asked = 0, last = JSON.stringify(list);
+        return async () => {
+            const mine = ++asked;
+            let next;
+            try { next = await read(); } catch (e) { return; }
+            const now = JSON.stringify(next);
+            if (!alive || mine !== asked || now === last) return;
+            last = now;
+            use(next);
+        };
+    }
+    // The halls to change to or to move a vehicle into.
+    const loadHalls = beside(halls, async () => slim(await api.get('/garages/' + ctx.data.hall.garage_id + '/halls')), (list) => { halls = list; paintHalls(); if (!mode) paintDetail(); });
+    // The symbols to choose from, the same list as in the vehicle form. Due until the server's own
+    // ones were read once; until then only the built-in ones can be chosen.
+    let symbols = app.symbols, symbolsDue = canAct;
+    const loadSymbols = beside(symbols, async () => { const list = await app.symbolOptions(); symbolsDue = false; return list; }, (list) => { symbols = list; if (detail.querySelector('.hv-symbol')) paintDetail(); });
+    // Everything on screen, as when the view was opened: after an outage, and when something was
+    // changed on another page or in the icons. A write of this view needs only the plan again.
+    function reload(opts = { quiet: true }) {
+        loadHalls();
+        if (canAct) loadSymbols();
+        return refresh(opts);
     }
     function paintOffline() {
         offline.hidden = !stale;
         if (!stale) return;
         offline.replaceChildren(
-            el('span', {}, 'Keine Verbindung. Der Plan zeigt den Stand von ' + stale.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) + ' Uhr.'),
-            el('button', { type: 'button', class: 'btn btn-sm', onclick: () => refresh() }, 'Erneut laden'));
+            el('span', {}, (stale.lost ? 'Keine Verbindung.' : 'Der Server meldet einen Fehler.') + ' Der Plan zeigt den Stand von ' + stale.at.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) + ' Uhr.'),
+            el('button', { type: 'button', class: 'btn btn-sm', onclick: () => reload({}) }, 'Erneut laden'));
     }
     // One write, then the truth from the server. `fn` returns a promise.
     async function act(fn, okText) {
@@ -279,7 +314,8 @@ export function mountHallView(page, ctx) {
             }
             else {
                 toast((err && err.message) || 'Das hat nicht geklappt', 'error');
-                if (unclear(err)) refresh({ quiet: true });
+                // Maybe carried out, or what it was about is gone: the spot or the whole hall.
+                if (unclear(err) || isGone(err)) refresh({ quiet: true });
             }
             return false;
         }
@@ -304,9 +340,11 @@ export function mountHallView(page, ctx) {
             stat('ausgenommen', occ.net == null ? '–' : Math.round(occ.floorArea - occ.net) + ' m²'),
             stat('Halle', fmtM(Math.max(...fx) - Math.min(...fx)) + ' × ' + fmtM(Math.max(...fy) - Math.min(...fy)) + ' m'),
             stat('Torhöhe', fmtM(m.tor) + ' m'));
+        paintHalls(); paintHead(); paintPanes(); paintOverlay(); paintTabs(); paintList(); paintDetail(); paintPlanState(); paintOffline();
+    }
+    function paintHalls() {
         hallPick.hidden = halls.length < 2;
         hallPick.replaceChildren(...halls.map((h) => { const o = el('option', { value: String(h.id) }, h.name); if (h.id === hallId) o.selected = true; return o; }));
-        paintHead(); paintPanes(); paintOverlay(); paintTabs(); paintList(); paintDetail(); paintPlanState(); paintOffline();
     }
     function paintHead() {
         headActions.replaceChildren();
@@ -321,7 +359,7 @@ export function mountHallView(page, ctx) {
             headActions.append(b);
         }
         headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-export', title: 'Hallenplan als Bild, PDF oder CAD-Datei speichern', onclick: () => openExport({ m, app, root, date: app.fmtDate(app.today()) }) }, 'Exportieren'));
-        if (canEdit) headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-icons', title: 'Eigene Draufsicht-Symbole für Gefährte verwalten', onclick: async () => { await app.iconsDialog(); if (alive) { loadSymbols(); refresh({ quiet: true }); } } }, 'Icons'));
+        if (canEdit) headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-icons', title: 'Eigene Draufsicht-Symbole für Gefährte verwalten', onclick: async () => { await app.iconsDialog(); if (alive) reload(); } }, 'Icons'));
     }
     function paintPanes() {
         const pane = root.dataset.pane;
@@ -551,25 +589,23 @@ export function mountHallView(page, ctx) {
             detail.append(more);
         }
     }
-    // The symbols to choose from, the same list as in the vehicle form.
-    let symbols = [{ value: '', label: 'Automatisch (aus Typ)' }];
-    function loadSymbols() {
-        return app.symbolOptions().then((list) => { symbols = list; if (alive && detail.querySelector('.hv-symbol')) paintDetail(); });
-    }
     function symbolSelect(s) {
-        const own = s.symbol || '', all = symbols.some((o) => o.value === own) ? symbols : symbols.concat({ value: own, label: own.startsWith('custom:') ? 'Eigenes Symbol' : own });
-        return el('select', {}, ...all.map((o) => { const n = el('option', { value: o.value }, o.label); n.selected = o.value === own; return n; }));
+        const own = s.symbol || '';
+        return el('select', {}, ...app.withSymbol(symbols, own).map((o) => { const n = el('option', { value: o.value }, o.label); n.selected = o.value === own; return n; }));
     }
     // Need for power or symbol. Only what was changed goes out: the server keeps the other as
     // it stands, whoever set it last.
     async function saveAttrs(s, change, shown) {
-        await act(async () => {
+        const saved = await act(async () => {
             const res = await api.put('/vehicles/' + s.vehId + '/planner', { ...change, partial: true });
             // The saved value goes into the plan at once: the reload after it may fail.
             for (const x of m.spots) if (x.vehId === s.vehId) Object.assign(x, shown);
             return res;
         });
-        if (alive) { R.redrawVehicles(); paint(); }
+        if (!alive) return;
+        // A symbol refused may be gone by now: read again what there is to choose from.
+        if (!saved && 'planner_symbol' in change) loadSymbols();
+        R.redrawVehicles(); paint();
     }
     function paintGroupDetail() {
         const items = group.map(vehOf);
@@ -1280,8 +1316,11 @@ export function mountHallView(page, ctx) {
         const reason = async (err) => {
             const fresh = err && [400, 409].includes(err.status) && await refresh({ quiet: true });
             if (!(err && err.status === 409)) return refusedText(err, older);
+            // The form keeps the stand it was opened on, so saving again from it cannot work. With
+            // another vehicle in the way the stand still holds, and a smaller size may do.
+            const code = err.data && err.data.code;
             return (conflictText(err) || err.message || 'Inzwischen geändert') + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden')
-                + (err.data && err.data.code === 'already_placed' ? '. Bitte schließen und die Maße an seinem Platz ändern.' : '');
+                + (code === 'occupied' ? '' : '. Bitte schließen und ' + (code === 'already_placed' ? 'die Maße an seinem Platz ändern.' : 'neu öffnen.'));
         };
         await app.formModal({
             title: 'Maße · ' + s.label, submitLabel: 'Speichern',
@@ -1443,18 +1482,18 @@ export function mountHallView(page, ctx) {
     document.addEventListener('keydown', onKey);
     const onVisible = () => { if (document.visibilityState === 'visible' && !mode && !document.querySelector('dialog[open]')) refresh({ quiet: true }); };
     document.addEventListener('visibilitychange', onVisible);
-    const onOnline = () => refresh({ quiet: true });
+    const onOnline = () => reload();
     window.addEventListener('online', onOnline);
     // A question of "Alle platzieren" still open is closed with the view, which answers it with no.
     const closeAsk = () => { const c = asking && document.getElementById('confirm'); if (c && c.open) c.close(); };
     app.setCleanup(() => { alive = false; closeAsk(); if (stopScan) stopScan(); ro.disconnect(); document.removeEventListener('keydown', onKey); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('online', onOnline); memo.set(memKey, { ...mem, sel, tab, overlay, pane: root.dataset.pane }); });
-    app.onReload(() => refresh({ quiet: true }));
+    app.onReload(() => reload());
     memo.set(memKey, mem);
 
     // ---------- start ----------
     apply(ctx.data, ctx.unplaced);
     settle();
-    if (canAct) loadSymbols();
+    if (symbolsDue) loadSymbols();
     const start = ctx.start || {};
     if (incoming && incoming.by === app.userId && incoming.target === hallId && canAct) {
         const s = incoming.s;

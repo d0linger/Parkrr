@@ -801,7 +801,7 @@ async function lateSave(page, w, to) {
   } };
 }
 
-test('something saved on the page before leaves the editor and its undo steps alone', async ({ page }) => {
+for (const [what, answer] of [['', null], [', also when the server cannot say whether the hall still exists', [500, { error: 'query failed' }]]]) test('something saved on the page before leaves the editor and its undo steps alone' + what, async ({ page }) => {
   const w = world(), before = await lateSave(page, w, '#/hall/1?grundriss=1');
   await ready(page);
   const zones = page.locator('.pl-zone'), n = await zones.count();
@@ -809,11 +809,26 @@ test('something saved on the page before leaves the editor and its undo steps al
   await saved(page);
   await expect(zones).toHaveCount(n + 1);
   const drafts = before.asked('/halls/1/draft');
+  if (answer) w.get = () => answer;
   await before.release();
+  // Er fragt nur, ob es die Halle noch gibt.
+  await expect.poll(() => before.asked('/halls/1/draft')).toBe(drafts + 1);
   await page.evaluate(() => new Promise((r) => setTimeout(r, 200)));
-  expect(before.asked('/halls/1/draft')).toBe(drafts);
   await page.keyboard.press('Control+z');
   await expect(zones).toHaveCount(n);
+});
+
+test('the hall was deleted by something done on the page before: the editor gives way to a page that says so', async ({ page }) => {
+  const w = world(), plan = w.overrides['/halls/1/plan'], missing = [404, { error: 'hall not found' }];
+  let gone = false;
+  w.overrides['/halls/1/plan'] = (route) => (gone ? route.fulfill({ status: missing[0], contentType: 'application/json', body: JSON.stringify(missing[1]) }) : plan(route));
+  w.get = () => (gone ? missing : null);
+  const before = await lateSave(page, w, '#/hall/1?grundriss=1');
+  await ready(page);
+  gone = true;
+  await before.release();
+  await expect(page.locator('.route-error')).toContainText('Diesen Eintrag gibt es nicht mehr');
+  await expect(page.locator('.he')).toHaveCount(0);
 });
 
 // Neu aufgebaut wird dieselbe Seite, wenn man sie noch einmal ansteuert. Die offene Frage bleibt

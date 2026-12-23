@@ -324,6 +324,8 @@ Crisp but friendly. Cards 14px, larger surfaces 16px, buttons and fields 12px, q
 ### Toasts and undo
 Pill toasts at the bottom (top on phones). Destructive actions ask first and then still offer "Rückgängig" while the toast is visible; the server call runs only when the toast expires.
 
+Ctrl+Z and the button take back what the visible toast names. A new "Rückgängig" therefore replaces an older one at once, so the newest change goes back first. The older one returns when nothing new is waiting and its time is not up; one with a delete still to come gets all the time it had left. Once back, it also gives way to an error, such as that the newer step could not be taken back. A toast someone is touching stays until they let go.
+
 ### Hall planner (signature)
 A scale floor plan: vehicles as true-to-size blocks, walls as mitred polygons, numbered places. A vehicle is placed by picking a suggestion or tapping the plan, adjusted by dragging, and saved only with an explicit confirmation; an invalid position is red, names its reason and cannot be saved.
 

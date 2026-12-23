@@ -29,8 +29,12 @@ der Implementierung („neue Spalte in export.go").
 - Beim Einstellen steht der bisherige oder der Vorjahresplatz zuerst, wenn er frei ist.
 - Eine Halle lässt sich auf der Garagenseite duplizieren. Das ersetzt die
   Wandvorlagen; gespeicherte Vorlagen bleiben in der Datenbank.
-- Was jemand anderes inzwischen geändert hat, wird im Plan nicht mehr überschrieben:
-  Parkrr lehnt ab, sagt den Grund und lädt den Plan neu.
+- Hat inzwischen jemand anderes ein Gefährt umgestellt, neu vermessen oder seinen
+  Platz neu belegt, überschreibt der Plan das nicht mehr: Parkrr lehnt ab, sagt den
+  Grund und lädt den Plan neu.
+- Strg+Z wirkt auch in der Hallenansicht. Folgen mehrere Schritte rasch aufeinander,
+  steht überall gleich der Hinweis „Rückgängig“ zum neuesten da; bisher wartete er,
+  bis der vorige abgelaufen war.
 - Es entfallen die Wahl des Wandmaterials (gespeicherte Angaben bleiben), die Fläche
   je Raum und „Zuparken erlaubt“.
 
