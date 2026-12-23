@@ -32,7 +32,7 @@ func batchOpEpoch(op string) (int64, bool) {
 
 // storeSpotBatch keeps what a named batch wrote, in its own transaction: whoever finds
 // the row knows that the batch was carried out. Only ids and versions are kept, no
-// label, with the user whose batch it was: nobody else is told. The caller holds the hall lock. A row stays until RetireSpotBatches can remove it
+// label, with the user whose batch it was: a name counts for its user only. The caller holds the hall lock. A row stays until RetireSpotBatches can remove it
 // without a repeat being carried out as a new batch.
 func storeSpotBatch(ctx context.Context, tx pgx.Tx, hallID, userID int64, op string, res spotBatchResult) error {
 	placed := make([]placedVehicle, len(res.placed))
@@ -102,7 +102,8 @@ func checkBatchEpoch(ctx context.Context, tx pgx.Tx, hallID, userID, epoch int64
 }
 
 // spotBatchRetention is how long the result of a named batch is kept, in SQL: longer than a
-// client can sensibly wait for an answer, or a page stay open with an Undo in it.
+// client can sensibly wait for an answer, or a page stay open with an Undo in it. The page counts
+// on it (RESULTS_KEPT in hall-view.js).
 const spotBatchRetention = `interval '90 days'`
 
 // RetireSpotBatches removes the results past spotBatchRetention and returns how many. A result
@@ -153,22 +154,19 @@ func (h *Handler) EndSessionsAfterRestore(ctx context.Context) error {
 	})
 }
 
-// storedSpotBatch reads what the named batch of this user wrote; false when it was not carried
-// out. That of another user is refused (errOtherUser) rather than called not carried out: a
-// name is no secret, it stands in request logs. The caller holds the hall lock.
+// storedSpotBatch reads what the named batch of this user wrote; false when there is none. A
+// batch of another user by that name is none either, and nothing tells the two apart: a name is
+// no secret, it stands in request logs. The caller holds the hall lock.
 func storedSpotBatch(ctx context.Context, tx pgx.Tx, hallID, userID int64, op string) (spotBatchResult, bool, error) {
 	res := spotBatchResult{placed: []placedVehicle{}, versions: map[string]time.Time{}}
-	var owner int64
 	var versions, placed []byte
-	err := tx.QueryRow(ctx, `SELECT COALESCE(user_id, 0), versions, placed FROM hall_spot_batches WHERE hall_id=$1 AND op=$2`, hallID, op).Scan(&owner, &versions, &placed)
+	err := tx.QueryRow(ctx, `SELECT versions, placed FROM hall_spot_batches
+		 WHERE hall_id=$1 AND op=$2 AND user_id IS NOT DISTINCT FROM NULLIF($3::bigint,0)`, hallID, op, userID).Scan(&versions, &placed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return res, false, nil
 	}
 	if err != nil {
 		return res, false, err
-	}
-	if owner != userID {
-		return res, false, errOtherUser
 	}
 	if err := json.Unmarshal(versions, &res.versions); err != nil {
 		return res, false, err
@@ -188,7 +186,7 @@ func undoneBatchConflict(ctx context.Context, tx pgx.Tx, hallID, userID int64, o
 }
 
 // errOtherUser: the page that sends or settles a named batch was loaded by another account than the
-// one signed in by now in the same browser, or the batch was carried out for another one.
+// one signed in by now in the same browser.
 var errOtherUser = &spotConflict{status: http.StatusConflict, code: "other_user", msg: "another account is signed in by now"}
 
 // SettleSpotBatch answers POST /api/halls/{id}/spots/batches/{op}/settle, for a client whose
@@ -200,7 +198,10 @@ var errOtherUser = &spotConflict{status: http.StatusConflict, code: "other_user"
 // be final, and there is none. One that is
 // running holds the hall lock and is waited for. Asked again, the answer is the same as long as
 // the result is kept (RetireSpotBatches), and the epoch is not raised again: a name with an
-// older one is refused already.
+// older one is refused already. unknown=true with it: a result by that name may have been
+// removed since (RetireSpotBatches does so only below the hall's own epoch), or be missing from
+// a restored backup. Whether the batch was carried out can then only be said by whoever knows
+// that it was sent within spotBatchRetention, as the page does (RESULTS_KEPT): it was not.
 func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 	hallID, ok := pathID(r)
 	op := r.PathValue("op")
@@ -227,7 +228,7 @@ func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	var res spotBatchResult
-	done, found := false, false
+	done, found, unknown := false, false, false
 	err := pgx.BeginFunc(ctx, h.Pool, func(tx pgx.Tx) error {
 		var err error
 		if _, found, err = lockHallPlacements(ctx, tx, hallID); err != nil || !found {
@@ -242,6 +243,9 @@ func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 		if err := checkBatchEpoch(ctx, tx, hallID, userID, epoch); errors.Is(err, errSpotBatchCancelled) {
 			sql = `SELECT ` + batchEpochFor("$2") + ` FROM halls h WHERE h.id=$1`
 		} else if err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `SELECT batch_epoch > $2 FROM halls WHERE id=$1`, hallID, epoch).Scan(&unknown); err != nil {
 			return err
 		}
 		return tx.QueryRow(ctx, sql, hallID, userID).Scan(&epoch)
@@ -260,7 +264,7 @@ func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !done {
-		writeJSON(w, http.StatusOK, map[string]any{"done": false, "batch_epoch": epoch})
+		writeJSON(w, http.StatusOK, map[string]any{"done": false, "unknown": unknown, "batch_epoch": epoch})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"done": true, "placed": res.placed, "versions": res.versions})

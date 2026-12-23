@@ -1970,7 +1970,7 @@ func (h *Handler) BatchUpdateSpotGeometry(w http.ResponseWriter, r *http.Request
 		// kept, a repeat is answered with it instead of being carried out again, and
 		// SettleSpotBatch tells a client that got no answer.
 		Op string `json:"op"`
-		// UserID is whose page sends a named request. It has to be the account signed in
+		// UserID is whose page sends a named request; the name counts for that user only. It has to be the account signed in
 		// (errOtherUser): only for that one is an answer of SettleSpotBatch final.
 		UserID int64 `json:"user_id"`
 		// UndoOf is the name of the batch this one takes back (undoneBatchConflict). Needed

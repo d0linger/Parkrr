@@ -202,6 +202,39 @@ async function loseToOlder(page, state) {
 const reopen = async (page, id) => { await page.evaluate(() => { location.hash = '#/dashboard'; }); await expect(page.locator('.hv')).toHaveCount(0); await openHall(page, id); };
 const says = (page, text) => expect(page.locator('#toast')).toContainText(text, { timeout: 15000 }); // eine Meldung mit „Rückgängig“ davor steht 7 s
 
+// Der Aufräumer hat alte Ergebnisse entfernt. Ergebnisse der letzten 90 Tage bleiben dabei: fehlt
+// eines von heute, kam die Anfrage nicht an. War sie älter, weiß es niemand mehr.
+for (const old of [false, true]) {
+  test('the server has removed old results: ' + (old ? 'of an old step nobody can tell' : 'a step of today can be taken back again'), async ({ page, context }) => {
+    await withHall(page, context, [[1, 1], [7, 1]], async ({ hall, where }) => {
+      let lose = false;
+      await page.route('**/spots/geometry', async (route) => {
+        if (!lose) return route.fallback();
+        lose = false;
+        if (old) { await route.fetch(); await page.evaluate(() => { const now = Date.now; Date.now = () => now() + 91 * 86400000; }); }
+        await route.abort();
+      });
+      await page.route('**/spots/batches/**', (route) => route.fulfill({ json: { done: false, unknown: true, batch_epoch: 1 } }));
+      await openHall(page, hall.id);
+      const start = await where(), moved = await nudgeBoth(page, where);
+      lose = true;
+      await page.locator('.hv-unarrange').click();
+      if (!old) {
+        await says(page, 'Es wurde nichts geändert');
+        expect(await where()).toEqual(moved);
+        await takeBack(page, where, start);
+        return;
+      }
+      await says(page, 'Ob das Zurücknehmen gespeichert ist, lässt sich nicht mehr feststellen');
+      await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+      expect(await where()).toEqual(start);
+      // Der Plan zeigt den Stand des Servers: von dort geht es weiter, auch wieder zurück.
+      await nudgeBoth(page, where);
+      await takeBack(page, where, start);
+    });
+  });
+}
+
 test('the server goes back a version before it says what became of a step: the page says so and goes on', async ({ page, context }) => {
   await withHall(page, context, [[1, 1], [7, 1]], async ({ hall, where }) => {
     const state = { older: false, lose: false }, move = async (key) => {

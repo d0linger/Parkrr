@@ -124,11 +124,13 @@ func lockHallPlacements(ctx context.Context, tx pgx.Tx, hallID int64) (rev int, 
 	return rev, err == nil, err
 }
 
-// holdTariffs keeps the default sizes of the tariffs as they are until the caller commits. A
-// vehicle or a spot without a size of its own takes them, so whatever compares a size or looks
-// for an overlap rests on them. All of them, in id order and before any vehicle, as the
+// holdTariffs keeps the default sizes of the tariffs there are as they are until the caller
+// commits. A vehicle or a spot without a size of its own takes them, so whatever compares a size
+// or looks for an overlap rests on them. All of them, in id order and before any vehicle, as the
 // indexation locks them; whoever changes a tariff never waits for a hall. SHARE: writers in
-// other halls do not wait for each other.
+// other halls do not wait for each other. A tariff added after this is not held, nor can it be:
+// the vehicle that was given it may be locked by then. Its size changed in that moment counts
+// like one changed right after the commit.
 func holdTariffs(ctx context.Context, tx pgx.Tx) error {
 	_, err := tx.Exec(ctx, `SELECT 1 FROM categories ORDER BY id FOR SHARE`)
 	return err

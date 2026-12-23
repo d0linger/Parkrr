@@ -7,6 +7,8 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,9 +32,13 @@ func TestNamedSpotBatchResult(t *testing.T) {
 		rec := settleBatch(h, hall, op, u)
 		var got struct {
 			Done     bool                 `json:"done"`
+			Unknown  bool                 `json:"unknown"`
 			Versions map[string]time.Time `json:"versions"`
 		}
 		_ = json.Unmarshal(rec.Body.Bytes(), &got)
+		if hall == hallID && got.Unknown {
+			t.Errorf("%s: unknown, although no result was removed", op)
+		}
 		return rec.Code, got.Done, got.Versions
 	}
 	body := map[string]any{"op": op, "spots": []map[string]any{{"id": ids[0], "geometry": map[string]any{"x": 5, "y": 5, "w": 2, "h": 2}}}}
@@ -246,18 +252,36 @@ func TestSettleOnlyOwnSpotBatches(t *testing.T) {
 	if rec := settleBatch(h, hallID, op, first); rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &got) != nil || !got.Done {
 		t.Errorf("asked by the right one: %d %s", rec.Code, rec.Body.String())
 	}
-	// The second one knows its name by now, from a log for example: that tells them nothing, and
-	// it is not theirs to take back.
-	theirEpoch := planEpoch(t, h, hallID, second)
-	wantConflict(t, "asked by someone else", settleBatch(h, hallID, op, second), "other_user")
-	wantConflict(t, "repeated by someone else", batchPut(t, h, hallID, put, second), "other_user")
-	back := map[string]any{"op": spotOp(theirEpoch, 2), "undo_of": op, "spots": []map[string]any{{"id": ids[0], "geometry": map[string]any{"x": 1, "y": 5, "w": 2, "h": 2}}}}
-	wantConflict(t, "taken back by someone else", batchPut(t, h, hallID, back, second), "other_user")
-	if now := planEpoch(t, h, hallID, second); now != theirEpoch {
-		t.Errorf("the second one's epoch is %d, want it to stay %d", now, theirEpoch)
+	// Someone else knows its name by now, from a log for example. It is a name like any other to
+	// them: asked about, used or taken back, it does not even show that there is such a batch.
+	third := mkHallUser(t, h, "third")
+	back := map[string]any{"undo_of": op, "spots": []map[string]any{{"id": ids[0], "geometry": map[string]any{"x": 1, "y": 5, "w": 2, "h": 2}}}}
+	answers := func(name string) (out []string) {
+		t.Helper()
+		u := mkHallUser(t, h, "outsider")
+		undo := maps.Clone(back)
+		undo["op"], undo["undo_of"] = spotOp(planEpoch(t, h, hallID, u), 2), name
+		for _, rec := range []*httptest.ResponseRecorder{batchPut(t, h, hallID, undo, u), settleBatch(h, hallID, name, u)} {
+			out = append(out, strconv.Itoa(rec.Code)+regexp.MustCompile(`"batch_epoch":\d+`).ReplaceAllString(rec.Body.String(), ""))
+		}
+		return out
+	}
+	if known, none := answers(op), answers(spotOp(before, 77)); !slices.Equal(known, none) || !strings.HasPrefix(none[0], "409") || !strings.Contains(none[1], `"done":false`) {
+		t.Errorf("another one's batch answers %v, one that never was %v", known, none)
 	}
 	if err := h.Pool.QueryRow(t.Context(), `SELECT (geometry->>'x')::float8 FROM spots WHERE id=$1`, ids[0]).Scan(&x); err != nil || x != 7 {
 		t.Errorf("the spot stands at %v (%v), want 7", x, err)
+	}
+	same := maps.Clone(put)
+	same["spots"] = []map[string]any{{"id": ids[0], "geometry": map[string]any{"x": 9, "y": 5, "w": 2, "h": 2}}}
+	if rec := batchPut(t, h, hallID, same, third); rec.Code != http.StatusOK {
+		t.Errorf("a batch of one's own by the same name: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := h.Pool.QueryRow(t.Context(), `SELECT (geometry->>'x')::float8 FROM spots WHERE id=$1`, ids[0]).Scan(&x); err != nil || x != 9 {
+		t.Errorf("the spot stands at %v (%v), want 9", x, err)
+	}
+	if rec := settleBatch(h, hallID, op, first); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"done":true`) {
+		t.Errorf("asked by the right one again: %d %s", rec.Code, rec.Body.String())
 	}
 	back["op"] = spotOp(planEpoch(t, h, hallID, first), 2)
 	if rec := batchPut(t, h, hallID, back, first); rec.Code != http.StatusOK {
@@ -627,6 +651,13 @@ func TestSpotBatchResultsRetire(t *testing.T) {
 	// The one removed is refused, the ones kept are answered with what they wrote.
 	wantConflict(t, "repeat of a removed one", put(quiet, quiet.ops[0], 50), "cancelled")
 	wantConflict(t, "repeat of one named by the user's own epoch", repeat(), "cancelled")
+	// Asked about, nobody can say any more what became of it: not that it was not carried out.
+	// A name since then that never arrived is known not to have been.
+	for op, want := range map[string]string{mine: `"unknown":true`, spotOp(planEpoch(t, h, own.id, u), 5): `"unknown":false`} {
+		if rec := settleBatch(h, own.id, op, u); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"done":false`) || !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("asked about %s: %d %s, want %s", op, rec.Code, rec.Body.String(), want)
+		}
+	}
 	for _, op := range quiet.ops[1:] {
 		if rec := put(quiet, op, 50); rec.Code != http.StatusOK {
 			t.Errorf("repeat of one kept: %d %s", rec.Code, rec.Body.String())

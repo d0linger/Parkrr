@@ -714,6 +714,18 @@ func TestRearrangeRefusedOnceSomeoneMayStay(t *testing.T) {
 	}
 }
 
+// planState is everything a write of the hall could have changed: its layout, its spots and the
+// vehicle. Read in a transaction that changes something, it is how all should be left after it.
+func planState(t *testing.T, q rowQuerier, hallID, vid int64) (state string) {
+	t.Helper()
+	if err := q.QueryRow(t.Context(), `SELECT jsonb_build_array(v.spot_id, v.length_m, v.width_m, h.rev, h.geometry,
+		(SELECT jsonb_agg(to_jsonb(s) ORDER BY s.id) FROM spots s WHERE s.hall_id = h.id))::text
+		FROM vehicles v, halls h WHERE v.id=$1 AND h.id=$2`, vid, hallID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
 // The same change while the rearranging is on its way: it waits for the vehicle before it
 // compares, whether it was to move that vehicle or to leave it where it is.
 func TestRearrangeWaitsForWhoMayStay(t *testing.T) {
@@ -787,13 +799,13 @@ func TestRearrangeWaitsForWhoMayStay(t *testing.T) {
 				answer <- batchPut(t, h, hallID, map[string]any{"spots_seen": seen, "spots": []map[string]any{move}})
 			}()
 			waitBlockedBy(t, h, backend)
+			want := planState(t, tx, hallID, vid)
 			if err := tx.Commit(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			wantConflict(t, c.change, <-answer, "spots_changed")
-			var x float64
-			if err := h.Pool.QueryRow(t.Context(), `SELECT (geometry->>'x')::float8 FROM spots WHERE id=$1`, move["id"]).Scan(&x); err != nil || x == 60 {
-				t.Errorf("moved %v: the spot stands at %v (%v), want it where it was", moved, x, err)
+			if got := planState(t, h.Pool, hallID, vid); got != want {
+				t.Errorf("moved %v: refused, but left %s, want %s", moved, got, want)
 			}
 		}
 	}
@@ -861,10 +873,14 @@ func TestTariffSizeHoldsUntilTheWrite(t *testing.T) {
 			answer := make(chan *httptest.ResponseRecorder, 1)
 			go func() { answer <- c.send(hallID, spots[0], vid, version) }()
 			waitBlockedBy(t, h, backend)
+			want := planState(t, tx, hallID, vid)
 			if err := tx.Commit(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			wantConflict(t, "another default size meanwhile", <-answer, c.code)
+			if got := planState(t, h.Pool, hallID, vid); got != want {
+				t.Errorf("refused, but left %s, want %s", got, want)
+			}
 		})
 	}
 }
@@ -905,13 +921,13 @@ func TestSpotsSeenHoldUntilTheWrite(t *testing.T) {
 				answer <- callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/", idStr(hallID), string(body))
 			}()
 			waitBlockedBy(t, h, backend)
+			want := planState(t, tx, hallID, vid)
 			if err := tx.Commit(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			wantConflict(t, "written meanwhile", <-answer, "spots_changed")
-			var x float64
-			if err := h.Pool.QueryRow(t.Context(), `SELECT (geometry->>'x')::float8 FROM spots WHERE id=$1`, spots[0]).Scan(&x); err != nil || x != 70 {
-				t.Errorf("the spot stands at %v (%v), want 70", x, err)
+			if got := planState(t, h.Pool, hallID, vid); got != want {
+				t.Errorf("refused, but left %s, want %s", got, want)
 			}
 		})
 	}

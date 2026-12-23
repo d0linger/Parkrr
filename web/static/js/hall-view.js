@@ -888,8 +888,17 @@ export function mountHallView(page, ctx) {
     // the same for the request that takes it back. was: the version each moved or removed spot
     // had before. An older one can be taken back once the newer one was (undone).
     const arrangements = mem.arrangements = mem.arrangements || [];
-    // The name of a request begins with the epoch: made right before it is sent.
-    const newOp = () => epoch + '-' + Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+    // The name of a request begins with the epoch: made right before it is sent. When that was
+    // stays known (sentAt), also to the next view.
+    const sentAt = mem.sentAt = mem.sentAt || new Map();
+    const newOp = () => {
+        const op = epoch + '-' + Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+        sentAt.set(op, Date.now());
+        return op;
+    };
+    // The server keeps results for 90 days (spotBatchRetention). It finds none for a request
+    // younger than that: then it was not carried out, whatever else was removed since.
+    const RESULTS_KEPT = 89 * 86400000;
     const lastArranged = () => { const r = arrangements[arrangements.length - 1]; return r && r.state === 'done' ? r : null; };
     const dropArranged = (rec) => { const i = arrangements.indexOf(rec); if (i >= 0) arrangements.splice(i, 1); };
     // Gone for good, and with it the older ones on the same spots, on theirs and so on: what
@@ -953,13 +962,15 @@ export function mountHallView(page, ctx) {
     mem.told = () => { if (alive) refresh({ quiet: true }); };
     // What became of a request, for good: { done, versions, placed }, or null without an answer
     // to that either. Not done means never: the server refuses it should it still arrive.
-    // unknown: nobody can say any more. The server went back to a version without this question,
-    // or the hall is gone (gone). It names whose request it was: with another account signed in by
+    // unknown: nobody can say any more. The server has removed old results since, or went back to
+    // a version without this question, or the hall is gone (gone). It names whose request it was: with another account signed in by
     // now in this browser there is no answer either, until this one is back.
     async function askBatch(op) {
         silent = 'Keine Antwort vom Server';
-        try { return heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', { user_id: app.userId })); }
-        catch (err) { if (!err || ![404, 405].includes(err.status)) { silent = conflictText(err) || silent; return null; } }
+        try {
+            const res = heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', { user_id: app.userId }));
+            return res.unknown && Date.now() - sentAt.get(op) < RESULTS_KEPT ? { ...res, unknown: false } : res;
+        } catch (err) { if (!err || ![404, 405].includes(err.status)) { silent = conflictText(err) || silent; return null; } }
         // That says an older version, but also a proxy or a maintenance page in its place. The
         // plan tells them apart: only the server has one, and an older one's has no batch_epoch.
         try { const plan = await api.get('/halls/' + hallId + '/plan'); return plan && plan.hall && plan.batch_epoch == null ? { unknown: true } : null; }
