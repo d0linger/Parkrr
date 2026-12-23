@@ -182,7 +182,8 @@ func undoneBatchConflict(ctx context.Context, tx pgx.Tx, hallID int64, op string
 	return err
 }
 
-// errOtherUser: the page that asks was loaded by another account than the one signed in now.
+// errOtherUser: the page that sends or settles a named batch was loaded by another account than the
+// one signed in by now in the same browser.
 var errOtherUser = &spotConflict{status: http.StatusConflict, code: "other_user", msg: "another account is signed in by now"}
 
 // SettleSpotBatch answers POST /api/halls/{id}/spots/batches/{op}/settle, for a client whose

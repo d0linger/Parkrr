@@ -635,6 +635,13 @@ test('with another account signed in meanwhile, a request on its way is not call
       expect(after).not.toEqual(before);
       await page.locator('.tab[data-route="dashboard"]').click();
       await openHall(page, hall.id);
+      await expect(page.locator('.hv-unarrange')).toBeEnabled();
+      // Auch geschickt wird nichts unter dem anderen Konto; der Schritt bleibt, bis das eigene zurück ist.
+      await signIn(name, password);
+      await page.locator('.hv-unarrange').click();
+      await expect(page.locator('#toast')).toContainText('In diesem Browser ist inzwischen ein anderes Konto angemeldet. Es wurde nichts geändert');
+      await own();
+      expect(await where()).toEqual(after);
       await takeBack(page, where, before);
     } finally {
       await mine.dispose();

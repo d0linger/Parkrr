@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -208,7 +209,8 @@ func TestCancelledSpotBatchStaysRefused(t *testing.T) {
 
 // Two accounts in one browser: the page of the first asks about its request while the second is
 // signed in. The request may still arrive as the first one's, so nothing is said to be final and
-// nothing of the second one's is refused.
+// nothing of the second one's is refused. Nor is a request of that page carried out as the second
+// one's: settled by the first one later, it could still arrive.
 func TestSettleOnlyOwnSpotBatches(t *testing.T) {
 	h := testHandler(t)
 	hallID, ids := mkHallWithSpots(t, h, 1)
@@ -227,6 +229,15 @@ func TestSettleOnlyOwnSpotBatches(t *testing.T) {
 		}
 	}
 	put := map[string]any{"op": op, "spots": []map[string]any{{"id": ids[0], "geometry": map[string]any{"x": 7, "y": 5, "w": 2, "h": 2}}}}
+	theirs := maps.Clone(put)
+	theirs["user_id"] = first.ID
+	wantConflict(t, "sent under another account", batchPut(t, h, hallID, theirs, second), "other_user")
+	theirs["user_id"] = 0
+	wantConflict(t, "sent without saying whose", batchPut(t, h, hallID, theirs, second), "other_user")
+	var x float64
+	if err := h.Pool.QueryRow(t.Context(), `SELECT (geometry->>'x')::float8 FROM spots WHERE id=$1`, ids[0]).Scan(&x); err != nil || x == 7 {
+		t.Errorf("carried out under another account: x=%v err=%v", x, err)
+	}
 	if rec := batchPut(t, h, hallID, put, first); rec.Code != http.StatusOK {
 		t.Fatalf("arriving late: %d %s", rec.Code, rec.Body.String())
 	}

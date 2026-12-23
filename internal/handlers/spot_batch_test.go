@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -46,9 +47,14 @@ func mkHallWithSpots(t *testing.T, h *Handler, n int) (hallID int64, spotIDs []i
 	return hallID, spotIDs
 }
 
-// as: who sends it, nobody signed in without.
+// as: who sends it, from their own page (user_id, for a named one); nobody signed in without.
 func batchPut(t *testing.T, h *Handler, hallID int64, body any, as ...*models.User) *httptest.ResponseRecorder {
 	t.Helper()
+	if m, ok := body.(map[string]any); ok && len(as) > 0 && m["op"] != nil && m["user_id"] == nil {
+		m = maps.Clone(m)
+		m["user_id"] = as[0].ID
+		body = m
+	}
 	b, _ := json.Marshal(body)
 	req := httptest.NewRequest(http.MethodPut, "/api/halls/"+strconv.FormatInt(hallID, 10)+"/spots/geometry", bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")

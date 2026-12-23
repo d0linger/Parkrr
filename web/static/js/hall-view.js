@@ -38,6 +38,7 @@ const CONFLICT = {
     resized: 'Das Gefährt wurde inzwischen neu vermessen',
     spots_changed: 'In der Halle wurde inzwischen etwas umgestellt',
     cancelled: 'Der Plan war nicht mehr aktuell',
+    other_user: 'In diesem Browser ist inzwischen ein anderes Konto angemeldet',
 };
 const conflictText = (err) => (err && err.status === 409 && err.data && CONFLICT[err.data.code]) || null;
 
@@ -931,14 +932,14 @@ export function mountHallView(page, ctx) {
         }
         arrangements.splice(0, i + 1, ...older);
     }
-    // The server refused to take rec back. Someone merely in the way or "kurz weg", or a
-    // failure: it can be tried again. A newer arrangement of the same spots came first: again after that one.
+    // The server refused to take rec back. Someone merely in the way or "kurz weg", another
+    // account signed in by now, or a failure: it can be tried again. A newer arrangement of the same spots came first: again after that one.
     // Else what it wrote was changed since, for good, and the older ones on those spots go with
     // it: theirs was overwritten before. After a new layout none of them can be taken back.
     function refusedUndo(rec, code) {
         const i = arrangements.indexOf(rec);
         rec.undo = null;
-        if (i < 0 || ['occupied', 'away', 'error'].includes(code)) return;
+        if (i < 0 || ['occupied', 'away', 'error', 'other_user'].includes(code)) return;
         if (code === 'layout_changed') arrangements.splice(0, i + 1);
         else if (!arrangements.slice(i + 1).some((o) => [...o.was.keys()].some((id) => rec.was.has(id)))) dropWithOlder(i);
     }
@@ -951,8 +952,9 @@ export function mountHallView(page, ctx) {
     // or the hall is gone (gone). It names whose request it was: with another account signed in by
     // now in this browser there is no answer either, until this one is back.
     async function askBatch(op) {
+        silent = 'Keine Antwort vom Server';
         try { return heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', { user_id: app.userId })); }
-        catch (err) { if (!err || ![404, 405].includes(err.status)) { silent = err && err.data && err.data.code === 'other_user' ? 'In diesem Browser ist inzwischen ein anderes Konto angemeldet' : 'Keine Antwort vom Server'; return null; } }
+        catch (err) { if (!err || ![404, 405].includes(err.status)) { silent = conflictText(err) || silent; return null; } }
         // That says an older version, but also a proxy or a maintenance page in its place. The
         // plan tells them apart: only the server has one, and an older one's has no batch_epoch.
         try { const plan = await api.get('/halls/' + hallId + '/plan'); return plan && plan.hall && plan.batch_epoch == null ? { unknown: true } : null; }
@@ -993,7 +995,7 @@ export function mountHallView(page, ctx) {
     // Returns { versions, placed }, { refused: code } or { lost: true }.
     async function writeBatch(body) {
         let err;
-        try { const res = await api.put('/halls/' + hallId + '/spots/geometry', body); return { versions: (res && res.versions) || {}, placed: (res && res.placed) || [] }; }
+        try { const res = await api.put('/halls/' + hallId + '/spots/geometry', { ...body, user_id: app.userId }); return { versions: (res && res.versions) || {}, placed: (res && res.placed) || [] }; }
         catch (e) { err = e || {}; }
         const lost = unclear(err), said = lost ? await askBatch(body.op) : null, was = said && !said.unknown ? said : null;
         if (was && was.done) return { versions: was.versions || {}, placed: was.placed || [] };
