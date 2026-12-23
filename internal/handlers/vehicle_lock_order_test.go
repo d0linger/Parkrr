@@ -722,10 +722,12 @@ func TestRearrangeWaitsForWhoMayStay(t *testing.T) {
 		for _, c := range []struct {
 			change string
 			kept   bool // it has left, and its place is kept for the return
+			sized  bool // drawn with the size of its tariff
 		}{
 			{change: `UPDATE vehicles SET needs_power=true WHERE id=$1`},
 			{change: `WITH v AS (UPDATE vehicles SET updated_at=now() WHERE id=$1) INSERT INTO vehicle_pauses (vehicle_id, start_date) VALUES ($1, CURRENT_DATE)`},
 			{change: `WITH v AS (UPDATE vehicles SET updated_at=now() WHERE id=$1) DELETE FROM vehicle_pauses WHERE vehicle_id=$1`, kept: true},
+			{change: `UPDATE categories SET default_length_m=9 WHERE id=(SELECT category_id FROM vehicles WHERE id=$1)`, sized: true},
 		} {
 			hallID, spots := mkHallWithSpots(t, h, 2)
 			_, vid, _ := seasonFixture(t, h, "")
@@ -735,6 +737,13 @@ func TestRearrangeWaitsForWhoMayStay(t *testing.T) {
 			}
 			if _, err := h.Pool.Exec(t.Context(), stand, vid, spots[0]); err != nil {
 				t.Fatal(err)
+			}
+			if c.sized {
+				if _, err := h.Pool.Exec(t.Context(), `WITH v AS (UPDATE vehicles SET length_m=NULL, width_m=NULL WHERE id=$1 RETURNING category_id),
+					s AS (UPDATE spots SET geometry='{"x":1,"y":1}' WHERE id=$2)
+					UPDATE categories SET default_length_m=5, default_width_m=2 WHERE id=(SELECT category_id FROM v)`, vid, spots[0]); err != nil {
+					t.Fatal(err)
+				}
 			}
 			var seen []map[string]any
 			for i, id := range spots {
@@ -748,7 +757,11 @@ func TestRearrangeWaitsForWhoMayStay(t *testing.T) {
 				} else if i == 0 {
 					who["vehicle_id"] = vid
 				}
-				seen = append(seen, map[string]any{"id": id, "version": version, "occupant": who})
+				s := map[string]any{"id": id, "version": version, "occupant": who}
+				if i == 0 && c.sized {
+					s["w"], s["h"] = 5, 2
+				}
+				seen = append(seen, s)
 			}
 			move := map[string]any{"id": spots[1], "geometry": map[string]any{"x": 60, "y": 5, "w": 2, "h": 2}}
 			if moved {

@@ -2316,7 +2316,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadGeometry, loadHallV
             'Für ' + ov.year + ' sind noch keine umsatzrelevanten Vorgänge vorhanden. Offene Salden und Bestandszahlen zeigen weiterhin den Stand heute.'));
         if (missing.length) page.append(el('div', { class: 'load-notice', role: 'status' },
             el('span', {}, missing.join(', ') + ' konnten nicht geladen werden.'),
-            el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => render() }, 'Erneut versuchen')));
+            // Ein Baustein, der fehlt, kommt erst mit der Seite wieder (loadRouteModule).
+            el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => (planCore ? render() : location.reload()) }, 'Erneut versuchen')));
 
         // Empty state for a fresh install: no persons yet -> onboard instead of
         // showing a wall of zeros and empty charts.

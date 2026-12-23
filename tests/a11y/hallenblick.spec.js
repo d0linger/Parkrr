@@ -303,10 +303,13 @@ test('overview: without the module that works out the areas everything else is t
   await expect(row.locator('.plan-mini-veh')).toHaveCount(2);
   await expect(page.getByRole('heading', { name: 'Export (CSV)' })).toBeVisible();
   await expect(notice).toBeVisible();
+  // Die Seite selbst wird neu geladen: ein fehlgeschlagener Baustein bleibt sonst gemerkt.
+  await page.evaluate(() => { window.sameDocument = true; });
   blocked = false;
-  await page.reload();
+  await notice.getByRole('button', { name: 'Erneut versuchen' }).click();
   await expect(row).toHaveAccessibleName(/36 % belegt/);
   await expect(notice).toHaveCount(0);
+  expect(await page.evaluate(() => window.sameDocument)).toBeUndefined();
 });
 
 test('overview: a hall the planner never opened shows no invented floor plan', async ({ page }) => {

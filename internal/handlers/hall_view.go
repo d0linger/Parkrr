@@ -168,7 +168,7 @@ func (h *Handler) PlaceVehicle(w http.ResponseWriter, r *http.Request) {
 	if layoutMoved(w, req.HallRev, rev) {
 		return
 	}
-	if c, err := spotsSeenConflict(ctx, tx, hallID, req.SpotsSeen); err != nil {
+	if c, err := spotsSeenConflict(ctx, tx, hallID, req.SpotsSeen, []int64{req.VehicleID}); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not place vehicle")
 		return
 	} else if c != nil {
@@ -909,30 +909,17 @@ func validSpotsSeen(seen *[]seenSpot) bool {
 	return len(*seen) <= maxSeenSpots && len(ids) == len(*seen)
 }
 
-// lockHallPlanShared keeps the plan of a hall as it is until the caller commits, against the
-// writes that do not lock the hall: FOR SHARE on the spots keeps out a plain update or delete
-// of a spot, FOR SHARE on the vehicles standing on them a collection or reassignment that
-// would change a footprint drawn with the vehicle's size. The caller holds the hall row FOR
-// UPDATE. Hall, spots, then vehicles, as every writer locks.
-func lockHallPlanShared(ctx context.Context, tx pgx.Tx, hallID int64) error {
-	if err := lockHallSpotsShared(ctx, tx, hallID); err != nil {
+// holdHallPlan keeps the plan of a hall as it is until the caller commits, against the writes
+// that do not lock the hall: its spots, the tariffs (a spot and a vehicle without a size of
+// their own take the tariff's) and every vehicle that stands there or has a place kept there,
+// with the ones named, which the caller goes on to write. A pause locks its vehicle, so it
+// waits too. The caller holds the hall. Each kind in one go in id order: two steps could take
+// them out of it. NO KEY: a row that only refers to a vehicle can still be written meanwhile.
+func holdHallPlan(ctx context.Context, tx pgx.Tx, hallID int64, named []int64) error {
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM spots WHERE hall_id=$1 ORDER BY id FOR SHARE`, hallID); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx,
-		`SELECT 1 FROM vehicles WHERE spot_id IN (SELECT id FROM spots WHERE hall_id=$1) ORDER BY id FOR SHARE`, hallID)
-	return err
-}
-
-func lockHallSpotsShared(ctx context.Context, tx pgx.Tx, hallID int64) error {
-	_, err := tx.Exec(ctx, `SELECT 1 FROM spots WHERE hall_id=$1 ORDER BY id FOR SHARE`, hallID)
-	return err
-}
-
-// lockHallVehicles locks every vehicle that stands in the hall, or has a place kept there, and
-// the ones named, in one go in id order: two steps could lock them out of that order. The caller
-// holds the hall lock and then takes the spots first.
-func lockHallVehicles(ctx context.Context, tx pgx.Tx, hallID int64, named []int64) error {
-	if err := lockHallSpotsShared(ctx, tx, hallID); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM categories ORDER BY id FOR SHARE`); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx,
@@ -945,16 +932,15 @@ func lockHallVehicles(ctx context.Context, tx pgx.Tx, hallID int64, named []int6
 }
 
 // spotsSeenConflict refuses unless the hall holds exactly the spots the client saw, each with
-// the same last write and, where the client sent them, the same footprint and occupant. nil when it does or
-// the client named none. The caller holds the hall lock, which keeps out placing and moving;
-// the spots are locked here as well, against the writes that do not take the hall. So what was
-// compared still stands when the caller commits. That goes for the occupants where the caller
-// holds the vehicles (lockHallVehicles): a pause locks its vehicle too.
-func spotsSeenConflict(ctx context.Context, tx pgx.Tx, hallID int64, seen *[]seenSpot) (*spotConflict, error) {
+// the same last write and, where the client sent them, the same footprint and occupant. nil when
+// it does or the client named none. The caller holds the hall, which keeps out placing and
+// moving; everything else that is compared is held from here on (holdHallPlan), so it still
+// stands when the caller commits. named: the vehicles the caller goes on to place.
+func spotsSeenConflict(ctx context.Context, tx pgx.Tx, hallID int64, seen *[]seenSpot, named []int64) (*spotConflict, error) {
 	if seen == nil {
 		return nil, nil
 	}
-	if err := lockHallSpotsShared(ctx, tx, hallID); err != nil {
+	if err := holdHallPlan(ctx, tx, hallID, named); err != nil {
 		return nil, err
 	}
 	want := make(map[int64]seenSpot, len(*seen))
@@ -1064,18 +1050,12 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "the hall layout was changed in the meantime", "rev": rev})
 		return
 	}
-	if req.SpotsSeen != nil {
-		if err := lockHallPlanShared(ctx, tx, id); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not apply draft")
-			return
-		}
-		if c, err := spotsSeenConflict(ctx, tx, id, req.SpotsSeen); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not apply draft")
-			return
-		} else if c != nil {
-			c.write(w)
-			return
-		}
+	if c, err := spotsSeenConflict(ctx, tx, id, req.SpotsSeen, nil); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not apply draft")
+		return
+	} else if c != nil {
+		c.write(w)
+		return
 	}
 	// geometry.park is not part of what the editor edits: the classic planner
 	// derives it and stores it without a new revision (SetHallParkArea). The
