@@ -204,8 +204,8 @@ angemeldete Konto aus, auch an Hallendienst und Buchhaltung, nicht nur an
 Administrator und Bearbeiter. Soll ihn sonst niemand sehen, vor dem Rückweg in jeder
 betroffenen Halle den Bauplan im Grundriss-Editor entfernen und „Übernehmen“. Oder
 Parkrr stoppen, das Backup von vor dem Update wiederherstellen und die ältere Version
-erst danach starten; Baupläne, die schon in diesem Backup sind, sehen dort wieder
-alle, wie vor dem Update.
+erst danach starten; dabei geht verloren, was seit dem Update eingetragen wurde.
+Baupläne, die schon in diesem Backup sind, sehen dort wieder alle, wie vor dem Update.
 
 ## 4. Die Schalter, die Verhalten ändern (alle Default AUS)
 

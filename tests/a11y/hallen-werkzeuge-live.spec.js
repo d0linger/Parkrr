@@ -585,7 +585,7 @@ test('requests another user cancelled in this hall hold nobody else up', async (
       const cancel = async (n) => {
         const { batch_epoch: epoch } = await (await other.request.get('/api/halls/' + hall.id + '/plan')).json();
         const csrf = (await theirs.cookies()).find((c) => c.name === 'parkrr_csrf').value;
-        const res = await other.request.post('/api/halls/' + hall.id + '/spots/batches/' + epoch + '-' + String(n).repeat(32) + '/settle', { headers: { 'X-CSRF-Token': csrf }, data: {} });
+        const res = await other.request.post('/api/halls/' + hall.id + '/spots/batches/' + epoch + '-' + String(n).repeat(32) + '/settle', { headers: { 'X-CSRF-Token': csrf }, data: { user_id: user.id } });
         expect(res.status()).toBe(200);
         const said = await res.json();
         expect(said.done).toBe(false); expect(said.batch_epoch).toBeGreaterThan(epoch);
@@ -607,12 +607,50 @@ test('requests another user cancelled in this hall hold nobody else up', async (
   });
 });
 
+// In einem anderen Fenster desselben Browsers hat sich ein anderes Konto angemeldet, während die
+// Anfrage dieser Seite noch unterwegs ist. Dann ist nicht zu erfahren, was aus ihr wird, und das
+// sagt die Seite; sobald das eigene Konto wieder angemeldet ist, steht es fest.
+test('with another account signed in meanwhile, a request on its way is not called undone', async ({ page, context, playwright }) => {
+  await withHall(page, context, SPREAD, async ({ call, hall, where, tag }) => {
+    const before = await where(), name = 'halle-' + tag, password = 'e2e-hallendienst-' + tag, base = new URL(page.url()).origin;
+    const user = await call('POST', '/users', { username: name, email: name + '@example.com', role: 'hallendienst', password });
+    const signIn = async (username, pass) => expect((await context.request.post('/api/auth/login', { data: { username, password: pass } })).status()).toBe(200);
+    const own = () => signIn(process.env.PARKRR_E2E_USER || 'admin', process.env.PARKRR_E2E_PASS || 'ci-a11y-admin-password');
+    const mine = await playwright.request.newContext({ baseURL: base, storageState: await context.storageState() });
+    try {
+      await openHall(page, hall.id);
+      let late = null;
+      await page.route('**/spots/geometry', async (route) => {
+        if (late) return route.fallback();
+        late = { url: new URL(route.request().url()).pathname, data: route.request().postDataJSON(), headers: { 'X-CSRF-Token': route.request().headers()['x-csrf-token'] } };
+        await signIn(name, password);
+        await route.abort();
+      });
+      await page.locator('.hv-arrange').click();
+      await page.locator('#confirm-ok').click();
+      await expect(page.locator('#toast')).toContainText('Ob die Änderung gespeichert ist, zeigt der Plan');
+      expect((await mine.put(late.url, { data: late.data, headers: late.headers })).status()).toBe(200);
+      await own();
+      const after = await where();
+      expect(after).not.toEqual(before);
+      await page.locator('.tab[data-route="dashboard"]').click();
+      await openHall(page, hall.id);
+      await takeBack(page, where, before);
+    } finally {
+      await mine.dispose();
+      await own();
+      await call('DELETE', '/users/' + user.id);
+    }
+  });
+});
+
 // Dasselbe Konto in einem anderen Fenster: was vorher geladen war, gilt nicht mehr. Der neu
 // geladene Plan geht, das Zurücknehmen auch.
 test('a request the same user cancelled in another window holds up the next step once, not for good', async ({ page, context }) => {
   await withHall(page, context, [[1, 1], [7, 1]], async ({ call, hall, plan, where }) => {
     const before = await where(), toast = page.locator('#toast');
-    const cancel = async (n) => call('POST', '/halls/' + hall.id + '/spots/batches/' + (await plan()).batch_epoch + '-' + String(n).repeat(32) + '/settle', {});
+    const { id: me } = await call('GET', '/auth/me');
+    const cancel = async (n) => call('POST', '/halls/' + hall.id + '/spots/batches/' + (await plan()).batch_epoch + '-' + String(n).repeat(32) + '/settle', { user_id: me });
     await openHall(page, hall.id);
     await cancel(1);
     await page.locator('.hv-arrange').click();

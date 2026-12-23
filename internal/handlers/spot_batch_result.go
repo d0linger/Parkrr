@@ -182,11 +182,16 @@ func undoneBatchConflict(ctx context.Context, tx pgx.Tx, hallID int64, op string
 	return err
 }
 
+// errOtherUser: the page that asks was loaded by another account than the one signed in now.
+var errOtherUser = &spotConflict{status: http.StatusConflict, code: "other_user", msg: "another account is signed in by now"}
+
 // SettleSpotBatch answers POST /api/halls/{id}/spots/batches/{op}/settle, for a client whose
 // batch got no answer: what the batch wrote, or done=false, and then for good. A batch not
 // carried out so far is cancelled, so that it is refused should this user's request still arrive
 // (checkBatchEpoch); batch_epoch is what the client puts into names from then on. Only names of
-// this user are refused by that, not what others have prepared in the hall. One that is
+// this user are refused by that, not what others have prepared in the hall. So user_id says whose
+// request it was: with another account signed in by now in the same browser, the answer could not
+// be final, and there is none. One that is
 // running holds the hall lock and is waited for. Asked again, the answer is the same as long as
 // the result is kept (RetireSpotBatches), and the epoch is not raised again: a name with an
 // older one is refused already.
@@ -201,6 +206,17 @@ func (h *Handler) SettleSpotBatch(w http.ResponseWriter, r *http.Request) {
 	userID := batchUserID(r)
 	if userID == 0 {
 		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	var req struct {
+		UserID int64 `json:"user_id"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.UserID != userID {
+		errOtherUser.write(w)
 		return
 	}
 	ctx := r.Context()

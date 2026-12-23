@@ -81,12 +81,20 @@ func mkHallUser(t *testing.T, h *Handler, name string) *models.User {
 	return u
 }
 
-// settleBatch asks what became of a named batch.
+// settleBatch asks what became of a named batch of that user.
 func settleBatch(h *Handler, hallID int64, op string, as ...*models.User) *httptest.ResponseRecorder {
+	body := "{}"
+	if len(as) > 0 {
+		body = fmt.Sprintf(`{"user_id":%d}`, as[0].ID)
+	}
+	return settleBatchBody(h, hallID, op, body, as...)
+}
+
+func settleBatchBody(h *Handler, hallID int64, op, body string, as ...*models.User) *httptest.ResponseRecorder {
 	return callJSONRaw(h, func(w http.ResponseWriter, r *http.Request) {
 		r.SetPathValue("op", op)
 		h.SettleSpotBatch(w, signedIn(r, as))
-	}, http.MethodPost, "/", idStr(hallID), "")
+	}, http.MethodPost, "/", idStr(hallID), body)
 }
 
 // Der Batch schreibt alle Geometrien in einer Transaktion (Hundert 74).

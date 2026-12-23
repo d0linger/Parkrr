@@ -62,6 +62,7 @@ export function mountHallView(page, ctx) {
     // older one, so that does not lower it; one asked for after it is the truth.
     // Without one the server is of an older version, which takes no named requests (older).
     let epoch = 0, answers = 0, older = false;
+    let silent = 'Keine Antwort vom Server'; // why askBatch had no answer the last time
     const heard = (res) => { if (res && res.batch_epoch != null) { answers++; epoch = Math.max(epoch, res.batch_epoch); } return res; };
     // Several vehicles selected together (spot ids). While it is filled, sel is empty.
     // picking: a plain press adds and takes out, as with Shift.
@@ -947,10 +948,11 @@ export function mountHallView(page, ctx) {
     // What became of a request, for good: { done, versions, placed }, or null without an answer
     // to that either. Not done means never: the server refuses it should it still arrive.
     // unknown: nobody can say any more. The server went back to a version without this question,
-    // or the hall is gone (gone).
+    // or the hall is gone (gone). It names whose request it was: with another account signed in by
+    // now in this browser there is no answer either, until this one is back.
     async function askBatch(op) {
-        try { return heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', {})); }
-        catch (err) { if (!err || ![404, 405].includes(err.status)) return null; }
+        try { return heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', { user_id: app.userId })); }
+        catch (err) { if (!err || ![404, 405].includes(err.status)) { silent = err && err.data && err.data.code === 'other_user' ? 'In diesem Browser ist inzwischen ein anderes Konto angemeldet' : 'Keine Antwort vom Server'; return null; } }
         // That says an older version, but also a proxy or a maintenance page in its place. The
         // plan tells them apart: only the server has one, and an older one's has no batch_epoch.
         try { const plan = await api.get('/halls/' + hallId + '/plan'); return plan && plan.hall && plan.batch_epoch == null ? { unknown: true } : null; }
@@ -1097,7 +1099,7 @@ export function mountHallView(page, ctx) {
             // What became of every request before this one has to be known: it decides which
             // older ones can still be taken back after it, and with which versions.
             if (arrangements.some((x) => waits(x, true))) {
-                if (!await settle(true)) { toast('Keine Antwort vom Server. Es wurde nichts geändert.', 'error'); return; }
+                if (!await settle(true)) { toast(silent + '. Es wurde nichts geändert.', 'error'); return; }
                 if (!alive) return;
                 if (lastArranged() !== u) {
                     if (u.undone) toast(u.what + ' zurückgenommen', 'success');

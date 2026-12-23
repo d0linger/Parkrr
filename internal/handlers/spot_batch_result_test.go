@@ -206,6 +206,38 @@ func TestCancelledSpotBatchStaysRefused(t *testing.T) {
 	}
 }
 
+// Two accounts in one browser: the page of the first asks about its request while the second is
+// signed in. The request may still arrive as the first one's, so nothing is said to be final and
+// nothing of the second one's is refused.
+func TestSettleOnlyOwnSpotBatches(t *testing.T) {
+	h := testHandler(t)
+	hallID, ids := mkHallWithSpots(t, h, 1)
+	first, second := mkHallUser(t, h, "first"), mkHallUser(t, h, "second")
+	before := planEpoch(t, h, hallID, first)
+	op := spotOp(before, 1)
+	page := fmt.Sprintf(`{"user_id":%d}`, first.ID)
+	wantConflict(t, "asked under another account", settleBatchBody(h, hallID, op, page, second), "other_user")
+	wantConflict(t, "without saying whose", settleBatchBody(h, hallID, op, `{}`, second), "other_user")
+	if rec := settleBatchBody(h, hallID, op, ``, second); rec.Code != http.StatusBadRequest {
+		t.Errorf("no body: %d %s", rec.Code, rec.Body.String())
+	}
+	for _, u := range []*models.User{first, second} {
+		if now := planEpoch(t, h, hallID, u); now != before {
+			t.Errorf("%s: epoch %d, want it to stay %d", u.Username, now, before)
+		}
+	}
+	put := map[string]any{"op": op, "spots": []map[string]any{{"id": ids[0], "geometry": map[string]any{"x": 7, "y": 5, "w": 2, "h": 2}}}}
+	if rec := batchPut(t, h, hallID, put, first); rec.Code != http.StatusOK {
+		t.Fatalf("arriving late: %d %s", rec.Code, rec.Body.String())
+	}
+	var got struct {
+		Done bool `json:"done"`
+	}
+	if rec := settleBatch(h, hallID, op, first); rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &got) != nil || !got.Done {
+		t.Errorf("asked by the right one: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 // A restored backup knows neither the cancellations nor the results since it was made; a page
 // left open does. Nothing named before the restore is carried out after it.
 func TestRestoreRefusesEarlierSpotBatches(t *testing.T) {
@@ -238,6 +270,18 @@ func TestRestoreRefusesEarlierSpotBatches(t *testing.T) {
 	if rec := put(spotOp(planEpoch(t, h, hallID, u), 9)); rec.Code != http.StatusOK {
 		t.Errorf("after the restore: %d %s", rec.Code, rec.Body.String())
 	}
+	// The clock was set back since the user cancelled: their epoch, in the backup, is ahead of it.
+	if _, err := h.Pool.Exec(t.Context(), `INSERT INTO hall_user_epochs (hall_id, user_id, epoch) VALUES ($1, $2, `+batchEpochClock+` + 3600000000)`, hallID, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	ahead := planEpoch(t, h, hallID, u)
+	if err := h.reconcileSchemaAfterRestore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if now := planEpoch(t, h, hallID, u); now <= ahead {
+		t.Errorf("epoch %d after a restore, want it above %d", now, ahead)
+	}
+	wantConflict(t, "named before the clock was set back", put(spotOp(ahead, 10)), "cancelled")
 }
 
 // spotOp is the name of a batch, as the hall view makes it.
