@@ -411,18 +411,20 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Wer den Hinweis berührt oder per Tastatur/Screenreader hineinspringt, liest ihn
     // gerade: dann läuft die Zeit nicht weiter (toastRemaining, 0 heißt: sie läuft).
     function pauseToast() { if (!toastCur || toastRemaining) return; clearTimeout(toastTimer); toastRemaining = Math.max(1, toastDeadline - Date.now()); }
-    // Nach einem Tipp bleibt :hover stehen, obwohl kein Finger mehr da ist. Es zählt nur für die
-    // Maus: Sonst liefe der Hinweis nie weiter, und was an seinem Ende gelöscht wird, bliebe.
-    function resumeToast(mouse = true) {
+    // Nach einem Tipp bleibt :hover stehen, obwohl kein Finger mehr da ist. Es zählt nur, solange
+    // eine Maus auf dem Hinweis ist (toastMouse): Sonst liefe er nie weiter, und was an seinem
+    // Ende gelöscht wird, bliebe.
+    let toastMouse = false;
+    function resumeToast() {
         const box = $('#toast');
-        if (!toastCur || !toastRemaining || (mouse && box.matches(':hover')) || box.contains(document.activeElement)) return;
+        if (!toastCur || !toastRemaining || (toastMouse && box.matches(':hover')) || box.contains(document.activeElement)) return;
         const left = toastRemaining; toastRemaining = 0; armToast(Math.max(left, 1500));
         setTimeout(swapToast, 400); // nicht gleich: beim Tippen kommt der Klick erst nach dem Loslassen
     }
-    $('#toast').addEventListener('pointerenter', pauseToast);
-    $('#toast').addEventListener('pointerleave', (e) => setTimeout(() => resumeToast(e.pointerType === 'mouse'), 0));
+    $('#toast').addEventListener('pointerenter', (e) => { toastMouse = e.pointerType === 'mouse'; pauseToast(); });
+    $('#toast').addEventListener('pointerleave', () => { toastMouse = false; setTimeout(resumeToast, 0); });
     $('#toast').addEventListener('focusin', pauseToast);
-    $('#toast').addEventListener('focusout', () => setTimeout(() => resumeToast(), 0));
+    $('#toast').addEventListener('focusout', () => setTimeout(resumeToast, 0));
     // Strg+Z / ⌘Z nimmt zurück, was der sichtbare Hinweis anbietet (welcher das ist: swapToast).
     // Nicht in Eingabefeldern (dort gehört Strg+Z dem Text), nicht hinter einem offenen Dialog
     // (dort ist auch der Knopf im Hinweis nicht erreichbar) und nicht im Grundriss-Editor, der

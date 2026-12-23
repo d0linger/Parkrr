@@ -282,7 +282,7 @@ test('Löschen nach einem anderen Schritt: Strg+Z nimmt das Löschen zurück, ni
 
 // Der Browser lässt :hover nach einem Tipp stehen. Hier steht dafür die Maus auf dem Hinweis,
 // während ein Finger ihn verlässt.
-test('Am Handy berührt: Der Hinweis läuft nach dem Loslassen weiter, und gelöscht wird', async ({ page }) => {
+for (const keys of [false, true]) test('Mit dem Finger berührt: Der Hinweis läuft nach dem Loslassen weiter, und gelöscht wird' + (keys ? ', auch wenn die Tastatur danach hinein- und wieder hinausspringt' : ''), async ({ page }) => {
   const [a] = overrides['/vehicles'], deleted = [], toast = page.locator('#toast');
   await page.clock.install();
   await mockUI(page, { role: 'editor', overrides: { ...overrides, ['/vehicles/' + a.id + '/delete-check']: { deletable: true },
@@ -293,9 +293,17 @@ test('Am Handy berührt: Der Hinweis läuft nach dem Loslassen weiter, und gelö
   await page.locator('#confirm-ok').click();
   await expect(toast).toContainText('Gefährt wird gelöscht');
   await toast.hover();
-  await page.clock.runFor(20000);
-  expect(deleted, 'berührt: die Zeit steht').toEqual([]);
+  await toast.getByRole('button').focus();
+  await toast.getByRole('button').blur();
+  // Die Zeit steht: Der Hinweis ist noch da, gelöscht ist nichts.
+  const stopped = async () => { await page.clock.runFor(20000); await expect(toast.filter({ hasText: 'Gefährt wird gelöscht' })).toBeVisible(); expect(deleted).toEqual([]); };
+  await stopped();
   await toast.dispatchEvent('pointerleave', { pointerType: 'touch' });
+  if (keys) {
+    await toast.getByRole('button').focus();
+    await stopped();
+    await toast.getByRole('button').blur();
+  }
   await page.clock.runFor(6000);
   await expect.poll(() => deleted).toEqual([a.id]);
 });

@@ -34,7 +34,7 @@ der Implementierung („neue Spalte in export.go").
   Grund und lädt den Plan neu.
 - Strg+Z wirkt auch in der Hallenansicht. Folgen mehrere Schritte rasch aufeinander,
   steht der Hinweis „Rückgängig“ zum neuesten gleich da; bisher wartete er, bis der
-  vorige abgelaufen war. Nur eine anstehende Löschung und ein anderes Angebot, etwa
+  vorige abgelaufen war. Eine anstehende Löschung und ein anderes Angebot, etwa
   „Im Plan platzieren“, wartet er weiterhin ab.
 - Wer am Handy den Hinweis einer Löschung berührte, hielt sie manchmal für immer an:
   Der Eintrag blieb bestehen. Jetzt läuft die Zeit nach dem Loslassen weiter.
