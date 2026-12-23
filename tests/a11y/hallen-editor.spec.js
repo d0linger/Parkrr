@@ -781,8 +781,43 @@ test('reloading a changed draft stays closed when the live layout cannot be read
   await expect(page.locator('.pl-zone')).toHaveCount(1);
 });
 
-// Neu aufgebaut wird dieselbe Seite etwa nach dem Speichern eines Formulars. Die offene Frage
-// bleibt stehen, danach fragt nur noch der Editor, der jetzt da ist.
+// Ein Kundenwunsch, auf der Übersicht abgelehnt, dessen Antwort erst kommt, wenn man schon weiter
+// ist (release). Mit dem letzten Wunsch zeigt die App den Stand der offenen Seite neu.
+async function lateSave(page, w, to) {
+  let release;
+  const held = new Promise((r) => { release = r; });
+  w.overrides['/portal-requests'] = [{ id: 9, person_id: 1, person_name: 'Demo Person 1', kind: 'pickup', status: 'offen', created_at: '2026-12-01T08:00:00Z', payload: { date: '2026-12-20' } }];
+  w.overrides['/portal-requests/9/resolve'] = async (route) => { await held; return route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' }); };
+  const requests = await mockUI(page, { role: 'admin', overrides: w.overrides });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(origin + '/#/dashboard');
+  await page.locator('.pr-row').getByRole('button', { name: 'Ablehnen' }).click();
+  await page.evaluate((h) => { location.hash = h; }, to);
+  const asked = (path) => requests.filter((r) => r.method === 'GET' && r.path === path).length;
+  return { asked, release: async () => {
+    const answered = page.waitForResponse((r) => /\/portal-requests\/9\/resolve$/.test(new URL(r.url()).pathname));
+    release(); await (await answered).finished();
+    await expect(page.locator('#toast')).toContainText('Abgelehnt');
+  } };
+}
+
+test('something saved on the page before leaves the editor and its undo steps alone', async ({ page }) => {
+  const w = world(), before = await lateSave(page, w, '#/hall/1?grundriss=1');
+  await ready(page);
+  const zones = page.locator('.pl-zone'), n = await zones.count();
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  await expect(zones).toHaveCount(n + 1);
+  const drafts = before.asked('/halls/1/draft');
+  await before.release();
+  await page.evaluate(() => new Promise((r) => setTimeout(r, 200)));
+  expect(before.asked('/halls/1/draft')).toBe(drafts);
+  await page.keyboard.press('Control+z');
+  await expect(zones).toHaveCount(n);
+});
+
+// Neu aufgebaut wird dieselbe Seite, wenn man sie noch einmal ansteuert. Die offene Frage bleibt
+// stehen, danach fragt nur noch der Editor, der jetzt da ist.
 test('a question still waiting is not asked for an editor that was rebuilt', async ({ page }) => {
   const w = world(), confirm = page.locator('#confirm'), asked = [];
   heldBy(w, 77, 'anna', '2026-12-18T09:00:00Z');

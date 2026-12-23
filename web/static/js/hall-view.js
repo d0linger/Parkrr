@@ -1428,6 +1428,7 @@ export function mountHallView(page, ctx) {
     // A question of "Alle platzieren" still open is closed with the view, which answers it with no.
     const closeAsk = () => { const c = asking && document.getElementById('confirm'); if (c && c.open) c.close(); };
     app.setCleanup(() => { alive = false; closeAsk(); if (stopScan) stopScan(); ro.disconnect(); document.removeEventListener('keydown', onKey); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('online', onOnline); memo.set(memKey, { ...mem, sel, tab, overlay, pane: root.dataset.pane }); });
+    app.onReload(() => refresh({ quiet: true }));
     memo.set(memKey, mem);
 
     // ---------- start ----------

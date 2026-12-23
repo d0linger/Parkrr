@@ -1143,6 +1143,8 @@ export function mountHallEditor(page, ctx) {
         leaving.set(hallId, last);
     }
     app.setCleanup(teardown);
+    // Something saved elsewhere does not touch the draft: nothing to load again.
+    app.onReload(() => {});
 
     // ---------- start ----------
     root.dataset.tool = tool;

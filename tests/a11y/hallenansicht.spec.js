@@ -920,6 +920,78 @@ test('Maße before placing: a size stored without an answer counts once the form
   await expect.poll(() => w.writes.map((x) => [x[0], x[1].vehicle_id, x[1].geometry.w, x[1].geometry.h])).toEqual([['place', 3, 7.5, 2.4]]);
 });
 
+// Ein Kundenwunsch, auf der Übersicht abgelehnt, dessen Antwort erst kommt, wenn man schon weiter
+// ist (release). Mit dem letzten Wunsch zeigt die App den Stand der offenen Seite neu.
+async function lateSave(page, w, to) {
+  let release;
+  const held = new Promise((r) => { release = r; });
+  w.overrides['/portal-requests'] = [{ id: 9, person_id: 1, person_name: 'Demo Person 1', kind: 'pickup', status: 'offen', created_at: '2026-12-01T08:00:00Z', payload: { date: '2026-12-20' } }];
+  w.overrides['/portal-requests/9/resolve'] = async (route) => { await held; return route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' }); };
+  const requests = await mockUI(page, { role: 'admin', overrides: w.overrides });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(origin + '/#/dashboard');
+  await page.locator('.pr-row').getByRole('button', { name: 'Ablehnen' }).click();
+  await page.evaluate((h) => { location.hash = h; }, to);
+  const asked = (path) => requests.filter((r) => r.method === 'GET' && r.path === path).length;
+  return { asked, release: async () => {
+    const answered = page.waitForResponse((r) => /\/portal-requests\/9\/resolve$/.test(new URL(r.url()).pathname));
+    release(); await (await answered).finished();
+    await expect(page.locator('#toast')).toContainText('Abgelehnt');
+  } };
+}
+
+test('something saved on the page before keeps an open question of the hall view, and its answer counts', async ({ page }) => {
+  const w = world(), sent = [], title = page.locator('#confirm-title');
+  w.overrides['/halls/1/spots/geometry'] = (route) => { sent.push(route.request().postDataJSON()); return w.json(route, 200, { updated: 0, removed: 0, placed: [], versions: {} }); };
+  const before = await lateSave(page, w, '#/hall/1');
+  await page.locator('.hv-arrange').click();
+  await expect(title).toHaveText('Gefährte neu anordnen');
+  const plans = before.asked('/halls/1/plan');
+  w.spots[0].vehicle_label = 'Demo Hobby neu';
+  await before.release();
+  // Der Plan dahinter zeigt den neuen Stand, die Frage steht noch.
+  await expect.poll(() => before.asked('/halls/1/plan')).toBe(plans + 1);
+  await expect(page.locator('.hv-row', { hasText: 'Demo Hobby neu' })).toHaveCount(1);
+  await expect(page.locator('#confirm')).toBeVisible();
+  await expect(title).toHaveText('Gefährte neu anordnen');
+  await page.locator('#confirm-ok').click();
+  await expect.poll(() => sent.length).toBe(1);
+});
+
+test('something saved on the page before keeps a vehicle being placed', async ({ page }) => {
+  const w = world(), before = await lateSave(page, w, '#/hall/1');
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-acts button', { hasText: 'Umsetzen' }).click();
+  await expect(page.locator('.hv-mode-ok')).toBeVisible();
+  const plans = before.asked('/halls/1/plan');
+  await before.release();
+  await expect.poll(() => before.asked('/halls/1/plan')).toBe(plans + 1);
+  await page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
+  await expect(page.locator('.hv-mode-ok')).toBeVisible();
+});
+
+test('„Kurz weg“ from the hall view shows in the plan at once, with the vehicle still selected', async ({ page }) => {
+  const w = world();
+  w.overrides['/vehicles/1/pause'] = (route) => { Object.assign(w.spots[0], { pause_id: 5, pause_from: '2026-12-10' }); return w.json(route, 201, { id: 5 }); };
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-detail').getByRole('button', { name: 'Kurz weg', exact: true }).click();
+  await page.locator('#modal').getByRole('button', { name: 'Eintragen' }).click();
+  await expect(page.locator('.hv-detail').getByRole('button', { name: 'Wieder da', exact: true })).toBeVisible();
+  await expect(page.locator('.hv-detail h3')).toHaveText('Demo Hobby');
+});
+
+test('a hall view that failed while opening is built again by „Erneut versuchen“', async ({ page }) => {
+  const w = world(), spots = w.spots;
+  w.spots = [null]; // damit scheitert die Ansicht erst beim Zeichnen, nicht schon beim Laden
+  await open(page, w);
+  await expect(page.locator('.route-error')).toBeVisible();
+  w.spots = spots;
+  await page.getByRole('button', { name: 'Erneut versuchen' }).click();
+  await expect(page.locator('.hv-row', { hasText: 'Demo Hobby' })).toBeVisible();
+  await expect(page.locator('.route-error')).toHaveCount(0);
+});
+
 test('while the search is open its keys do not reach the plan behind it', async ({ page }) => {
   const w = world();
   await open(page, w);

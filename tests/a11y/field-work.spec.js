@@ -112,6 +112,7 @@ test('Person löschen ohne Vorschau: die Rückfrage sagt, dass die Liste ungepr�
 
 test('Eine offene Rückfrage geht mit der Seite: „Zurück“ lehnt sie ab', async ({ page }) => {
   const deleted = [];
+  await page.clock.install();
   await mockUI(page, { role: 'editor', overrides: { ...overrides, '/vehicles/1/delete-check': { deletable: true } } });
   page.on('request', r => { if (r.method() === 'DELETE') deleted.push(r.url()); });
   await open(page, 'persons/1');
@@ -122,6 +123,7 @@ test('Eine offene Rückfrage geht mit der Seite: „Zurück“ lehnt sie ab', as
   await page.goBack();
   await expect(page).toHaveURL(/#\/persons\/1$/);
   await expect(confirm).toBeHidden();
+  await page.clock.runFor(6000); // gelöscht würde erst nach dem Rückgängig-Fenster
   // Zurück auf der Seite geht die nächste ganz normal auf und nimmt die Antwort an.
   await page.goForward();
   await ask.click();
@@ -129,6 +131,29 @@ test('Eine offene Rückfrage geht mit der Seite: „Zurück“ lehnt sie ab', as
   expect(deleted).toEqual([]);
   await page.locator('#confirm-ok').click();
   await expect(page.locator('#toast')).toContainText('Rückgängig');
+});
+
+test('Rückfragen gehen mit der Sitzung: über der Anmeldung steht keine, auch keine, die noch wartete', async ({ page }) => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, '/garages': json({ error: 'not authenticated' }, 401), '/halls': json({ error: 'not authenticated' }, 401),
+    '/persons/1/delete-check': async route => { await held; return json({ deletable: true, vehicles: [] })(route); } } });
+  await open(page, 'persons/1');
+  await page.getByRole('button', { name: 'Bearbeiten', exact: true }).click();
+  const dlg = page.locator('#modal'), pause = () => page.evaluate(() => new Promise(r => setTimeout(r, 150)));
+  await dlg.locator('#f_phone').pressSequentially('0664');
+  await page.locator('.person-danger').getByRole('button', { name: 'Person löschen' }).click();
+  await dlg.getByRole('button', { name: 'Schließen' }).click();
+  await expect(page.locator('#confirm-title')).toHaveText('Eingaben verwerfen?');
+  const checked = page.waitForResponse(r => /\/persons\/1\/delete-check$/.test(new URL(r.url()).pathname));
+  release();
+  await (await checked).finished();
+  await pause(); // die Rückfrage zum Löschen wartet jetzt
+  // Eine Anfrage der Seite dahinter meldet, dass die Sitzung vorbei ist, ohne sie neu aufzubauen.
+  await page.locator('#page').getByRole('button', { name: 'Im Plan platzieren' }).first().dispatchEvent('click');
+  await expect(page.locator('#login-view')).toBeVisible();
+  await pause();
+  await expect(page.locator('#confirm')).toBeHidden();
 });
 
 test('Eine verspätete Löschvorschau beantwortet nicht die Rückfrage zum Formular', async ({ page }) => {

@@ -448,7 +448,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Rückfrage warten und gilt inzwischen nicht mehr (die Ansicht, zu der sie gehört,
     // wurde ersetzt), erscheint sie nicht und gilt als abgelehnt.
     // Für jede gilt: Sie gehört zu der Seite, auf der sie gestellt wurde. Wer die verlässt (etwa
-    // mit „Zurück“), lehnt sie ab, ob sie schon offen ist oder noch wartet (leaveQuestions).
+    // mit „Zurück“ oder weil die Sitzung endet), lehnt sie ab, ob sie schon offen ist oder noch
+    // wartet (leaveQuestions).
     let leftPages = 0, declineOpen = null;
     function leaveQuestions() { leftPages++; if (declineOpen) declineOpen(); }
     function confirmDialog(...args) {
@@ -1597,7 +1598,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // die aktuelle Seite darin liegt — bisher war auf diesen Seiten nichts markiert.
     const MENU_ROUTES = new Set(['invoices', 'billing', 'finance', 'taxyear', 'settings', 'users', 'audit', 'backup', 'help', 'service', 'keys', 'bank']);
     function navigate(path) {
-        if (('#/' + path) === location.hash) render();
+        if (('#/' + path) === location.hash) renderRoute();
         else location.hash = '#/' + path;
     }
     function updateRouteQuery(changes) {
@@ -1650,9 +1651,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     let routeLayoutCleanup = null;
     function clearRouteLayout() {
         if (routeLayoutCleanup) routeLayoutCleanup();
-        routeLayoutCleanup = null;
+        routeLayoutCleanup = null; routeReload = null;
     }
-    async function render() {
+    // Den Stand der offenen Seite neu zeigen, meist nach dem Speichern. Die Antwort kann von
+    // einer Seite kommen, die längst verlassen ist. Hallenansicht und Grundriss-Editor übernehmen
+    // das an Ort und Stelle (onReload): neu aufgebaut verlören sie eine offene Rückfrage, ein
+    // begonnenes Platzieren und die Schritte zum Rückgängigmachen. Ein Seitenwechsel, navigate()
+    // auf dieselbe Seite und die Anmeldung bauen immer neu auf (renderRoute).
+    let routeReload = null;
+    function render() { return routeReload && routeReload.at === location.hash ? routeReload.fn() : renderRoute(); }
+    async function renderRoute() {
         const mySeq = ++renderSeq;
         clearRouteLayout();
         const portalToken = consumePortalToken();
@@ -1705,6 +1713,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             // Antworten und authFloor) — hier nur nichts anzeigen.
             if (err.status === 401) return;
             if (mySeq !== renderSeq) return; // der Abbruch gehört zur alten Route — nicht anzeigen
+            routeReload = null; // hier steht keine Ansicht: „Erneut versuchen“ baut neu auf
             page.innerHTML = '';
             const { text, tech } = routeErrorText(err);
             page.append(el('div', { class: 'empty route-error', role: 'alert' },
@@ -9795,6 +9804,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         el, api, toast, toastAction, confirmDialog, formModal, navigate, canManage, canHall, catFoot, fmtDate, today,
         userId: state.user ? state.user.id : null, vehIcon: hallVehIcon, symbolOptions, handoverForm, pauseSheet, iconsDialog: plannerIconsDialog,
         setCleanup: (fn) => { if (seq !== renderSeq) { fn(); return; } const prev = routeLayoutCleanup; routeLayoutCleanup = () => { if (prev) prev(); fn(); }; },
+        onReload: (fn) => { if (seq === renderSeq) routeReload = { fn, at: location.hash }; },
         openView: (hallId) => navigate('hall/' + hallId),
         openEditor: (hallId) => navigate('hall/' + hallId + '?grundriss=1'),
     });
@@ -9992,7 +10002,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         $('#app-view').hidden = false;
         refreshBackupDot();
         if (!location.hash || location.hash === '#') location.hash = '#/dashboard';
-        else render();
+        else renderRoute();
     }
 
     // Backup-Ampel im Header. Nur für Bearbeiter und Admins: Nur-Leser können auf
@@ -10239,7 +10249,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         }
     }
     function showLogin(logoutFailed = false) {
-        clearRouteLayout();
+        clearRouteLayout(); leaveQuestions();
         $('#app-view').hidden = true;
         $('#login-view').hidden = false;
         paintLoginBays();
@@ -10526,7 +10536,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 if (!guard || guard()) e.currentTarget.close();
             });
         }
-        window.addEventListener('hashchange', () => { leaveQuestions(); if (state.user) render(); });
+        window.addEventListener('hashchange', () => { leaveQuestions(); if (state.user) renderRoute(); });
     }
 
     // PWA install prompt: offer installation when the browser allows it.
