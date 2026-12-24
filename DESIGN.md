@@ -324,6 +324,8 @@ Crisp but friendly. Cards 14px, larger surfaces 16px, buttons and fields 12px, q
 ### Toasts and undo
 Pill toasts at the bottom (top on phones). Destructive actions ask first and then still offer "Rückgängig" while the toast is visible; the server call runs only when the toast expires.
 
+When the session ends, by signing out or because it expired, the toasts with a button go with it. A delete whose toast has not expired by then is not carried out, and a toast names it: nobody signed in next in the same tab should run or undo what someone else did.
+
 Ctrl+Z and the button take back what the visible toast names. A new "Rückgängig" therefore replaces an older one at once, so the newest change goes back first. The older one returns when nothing new is waiting and its time is not up. Once back, it also gives way to an error, such as that the newer step could not be taken back. The server still checks that undo and may refuse it. Three toasts are not replaced: an offer other than "Rückgängig" (such as "Im Plan platzieren"), one someone is touching, until they let go, and one whose delete runs when it expires. Deletes run in the order they were asked for, since one may depend on the one before (the last vehicle of a tariff, then the tariff); of those waiting, only the first may replace a toast.
 
 ### Hall planner (signature)

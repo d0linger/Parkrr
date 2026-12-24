@@ -193,6 +193,128 @@ test('Eine Löschvorschau, die erst nach dem Ende der Sitzung ankommt, fragt nic
   await expect(page.locator('#confirm')).toBeHidden();
 });
 
+// Abmelden, und im selben Tab meldet sich jemand anderes an. Was ein Hinweis mit Knopf noch vorhat,
+// gehört zur ersten Sitzung und geht mit ihr.
+const second = { '/auth/logout': { status: 'ok' }, '/auth/login': { id: 9, username: 'zweite', role: 'editor', is_admin: false } };
+const signOut = async page => { await page.locator('#menu-btn').click(); await page.locator('.menu-item', { hasText: 'Abmelden' }).click(); };
+const signIn = async page => {
+  await page.locator('#login-username').fill('zweite');
+  await page.locator('#login-password').fill('x');
+  await page.locator('#login-form button[type="submit"]').click();
+  await expect(page.locator('#app-view')).toBeVisible();
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+};
+// Merkt sich, was gelöscht wird, und löscht wie jemand, der die Rückfrage bestätigt.
+const deletable = (vehicles, deleted) => Object.fromEntries(vehicles.flatMap(v => [['/vehicles/' + v.id + '/delete-check', { deletable: true }],
+  ['/vehicles/' + v.id, route => { if (route.request().method() === 'DELETE') { deleted.push(v.id); return json({ status: 'deleted' })(route); } return json(v)(route); }]]));
+const deleteButton = (page, v) => page.locator('#page').getByRole('button', { name: v.label + ' löschen', exact: true });
+const remove = async (page, v) => { await deleteButton(page, v).click(); await page.locator('#confirm-ok').click(); await expect(page.locator('#confirm')).toBeHidden(); };
+const UNDONE = 'Nicht ausgeführt, weil die Sitzung vorher endete: Gefährt löschen';
+
+for (const expired of [false, true]) test('Bestätigte Löschungen gehen mit der Sitzung (' + (expired ? 'abgelaufen' : 'abgemeldet') + '): Unter der nächsten Anmeldung wird nichts gelöscht', async ({ page }) => {
+  const [a, b, c] = overrides['/vehicles'], deleted = [], toast = page.locator('#toast');
+  let over = false;
+  await page.clock.install();
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...second, ...deletable([a, b], deleted), ['/vehicles/' + c.id + '/paid']: { status: 'ok' } } });
+  await page.route('**/api/**', route => (over && !/\/auth\//.test(route.request().url()) ? json({ error: 'not authenticated' }, 401)(route) : route.fallback()));
+  await open(page, 'vehicles');
+  await page.clock.pauseAt(Date.now() + 60000); // ab hier vergeht Zeit nur mit runFor
+  await remove(page, a);
+  // Die Hinweise zu den nächsten beiden Schritten warten noch hinter dem ersten.
+  await remove(page, b);
+  const marked = page.waitForResponse(r => r.url().endsWith('/paid'));
+  await page.getByRole('radiogroup', { name: 'Zahlstatus · ' + c.label, exact: true }).getByRole('radio', { name: 'Zahlung offen' }).click();
+  await marked;
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+  await expect(toast).toContainText('Gefährt wird gelöscht');
+  await page.mouse.move(0, 0); // auf dem Hinweis hielte sie seine Zeit an
+  if (expired) { over = true; await page.evaluate(() => { location.hash = '#/garages'; }); } else await signOut(page);
+  await expect(page.locator('#login-view')).toBeVisible();
+  await expect(toast).toHaveText(UNDONE + ' (2 ×)');
+  if (expired) { await page.clock.runFor(1700); await expect(toast).toHaveText('Sitzung abgelaufen – bitte erneut anmelden.'); }
+  over = false;
+  await signIn(page);
+  await page.clock.runFor(30000);
+  await expect(toast).toBeHidden();
+  expect(deleted).toEqual([]);
+});
+
+test('Während die Abmeldung unterwegs ist, läuft keine Löschung los, auch nicht die, die erst dann bestätigt wird', async ({ page }) => {
+  const [a, b] = overrides['/vehicles'], deleted = [], toast = page.locator('#toast');
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.clock.install();
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...second, ...deletable([a, b], deleted),
+    '/auth/logout': async route => { await held; return json({ status: 'ok' })(route); } } });
+  await open(page, 'vehicles');
+  await page.clock.pauseAt(Date.now() + 60000);
+  await remove(page, a);
+  await expect(deleteButton(page, a)).toBeHidden();
+  await signOut(page);
+  await expect(toast).toHaveText(UNDONE);
+  await expect(deleteButton(page, a)).toBeVisible(); // nicht gelöscht, also steht der Eintrag wieder da
+  await page.clock.runFor(10000);
+  expect(deleted).toEqual([]);
+  await remove(page, b);
+  await expect(toast).toContainText('Gefährt wird gelöscht');
+  release();
+  await expect(page.locator('#login-view')).toBeVisible();
+  await expect(toast).toHaveText(UNDONE);
+  await signIn(page);
+  await page.clock.runFor(30000);
+  expect(deleted).toEqual([]);
+});
+
+test('Ein „Rückgängig“ geht mit der Sitzung: Strg+Z der nächsten Person nimmt die Änderung davor nicht zurück', async ({ page }) => {
+  const paid = overrides['/vehicles'].filter(v => v.paid).slice(0, 3), toast = page.locator('#toast');
+  let release;
+  const held = new Promise(resolve => { release = resolve; }), late = paid.pop();
+  await page.clock.install();
+  const requests = await mockUI(page, { role: 'editor', overrides: { ...overrides, ...second, ...Object.fromEntries(paid.map(v => ['/vehicles/' + v.id + '/paid', { status: 'ok' }])),
+    ['/vehicles/' + late.id + '/paid']: async route => { await held; return json({ status: 'ok' })(route); } } });
+  const mark = v => page.getByRole('radiogroup', { name: 'Zahlstatus · ' + v.label, exact: true }).getByRole('radio', { name: 'Zahlung offen' }).click();
+  const posts = () => requests.filter(r => /\/paid$/.test(r.path)).map(r => r.path), lists = () => requests.filter(r => r.method === 'GET' && r.path === '/vehicles').length;
+  await open(page, 'vehicles');
+  await page.clock.pauseAt(Date.now() + 60000);
+  for (const v of paid) { // der zweite Hinweis löst den ersten ab, der sonst wiederkäme
+    const before = lists();
+    await mark(v);
+    await expect.poll(lists).toBe(before + 1);
+    await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+    await expect(toast).toHaveText(/Als offen markiert\s+Rückgängig/);
+  }
+  await mark(late); // die Antwort kommt erst nach dem Abmelden
+  await expect.poll(() => posts().length).toBe(3);
+  await signOut(page);
+  await expect(page.locator('#login-view')).toBeVisible();
+  await page.clock.runFor(500);
+  await expect(toast).toBeHidden(); // auch der abgelöste kommt nicht wieder
+  release();
+  await expect(toast).toHaveText('Als offen markiert');
+  await signIn(page);
+  await page.keyboard.press('Control+z');
+  await page.clock.runFor(10000);
+  await expect(toast).toBeHidden();
+  expect(posts()).toEqual([...paid, late].map(v => '/vehicles/' + v.id + '/paid'));
+});
+
+test('Die Mehrfachauswahl der Zusatzkosten geht mit der Sitzung', async ({ page }) => {
+  const charge = (id, description) => ({ id, person_id: 1, person_name: 'Demo Berger 1', description, amount: 45, quantity: 1, total: 45, charged_on: '2026-09-02', paid: false });
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...second, '/charges': [charge(1, 'Innenreinigung'), charge(2, 'Batterie laden')] } });
+  const pick = page.getByRole('button', { name: 'Mehrfachauswahl' }), bar = page.locator('.bulk-bar');
+  await open(page, 'finance');
+  await pick.click();
+  await page.getByRole('checkbox', { name: /Innenreinigung/ }).check();
+  await expect(bar).toContainText('1 ausgewählt');
+  await signOut(page);
+  await expect(page.locator('#login-view')).toBeVisible();
+  await signIn(page);
+  await expect(pick).toHaveAttribute('aria-pressed', 'false');
+  await expect(bar).toBeHidden();
+  await pick.click();
+  await expect(bar).toContainText('0 ausgewählt');
+});
+
 // Ein Löschen kann das vorige voraussetzen: Einen Tarif löscht der Server erst, wenn ihn kein
 // Gefährt mehr nutzt. Ein neuer Hinweis löst deshalb keinen ab, an dessen Ende gelöscht wird.
 test('Drei Löschungen nacheinander laufen in dieser Reihenfolge, jede genau einmal nach ihrem eigenen Hinweis', async ({ page }) => {

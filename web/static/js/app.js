@@ -366,6 +366,17 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // (deleteWithUndo löscht dort). So endet das Rückgängig-Fenster nie vor dem Hinweis,
     // auch nicht, wenn er wegen Berührung oder Fokus angehalten war.
     function expireToast() { const it = toastCur; hideToast(); if (it && it.onExpire) it.onExpire(); }
+    // Ein Hinweis mit Knopf gehört zu der Sitzung, in der er kam, und geht mit ihr. Sonst nähme
+    // Strg+Z unter der nächsten Anmeldung im selben Tab die Änderung eines anderen zurück, und es
+    // liefe eine Löschung, die dort niemand bestätigt hat. Was deshalb unterblieb, steht danach da.
+    function leaveToasts() {
+        const due = [toastCur, ...toastQ].filter((q) => q && q.onExpire);
+        toastQ = toastQ.filter((q) => !q.action); toastBack = [];
+        if (toastCur && toastCur.action) hideToast();
+        const left = new Map();
+        for (const q of due) { const what = q.onExpire(true); left.set(what, (left.get(what) || 0) + 1); }
+        if (left.size) toast('Nicht ausgeführt, weil die Sitzung vorher endete: ' + [...left].map(([what, n]) => (n > 1 ? what + ' (' + n + ' ×)' : what)).join(', '), 'warn');
+    }
     function armToast(ms) { clearTimeout(toastTimer); toastDeadline = Date.now() + ms; toastTimer = setTimeout(expireToast, ms); }
     // Lesezeit statt fester Dauer: ~60 ms pro Zeichen, nie unter der vom Aufrufer
     // verlangten Mindestdauer.
@@ -462,7 +473,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     }
     function toast(msg, kind = '') { enqueueToast({ text: t(msg), kind, ms: 3000 }); }
     function toastAction(msg, actionLabel, onAction, ms = 4500, onShow = null, onExpire = null) {
-        enqueueToast({ text: t(msg), action: onAction, actionLabel: t(actionLabel), ms, onShow, onExpire, undo: actionLabel === 'Rückgängig' });
+        const undo = actionLabel === 'Rückgängig';
+        // Kommt die Antwort erst nach dem Abmelden, ist niemand da, der es zurücknehmen könnte.
+        if (undo && !state.user) { toast(msg); return; }
+        enqueueToast({ text: t(msg), action: onAction, actionLabel: t(actionLabel), ms, onShow, onExpire, undo });
     }
 
     // ---------- confirm ----------
@@ -622,7 +636,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             try { await doDelete(); toast(verb === 'storniert' ? 'Storniert' : 'Gelöscht', 'success'); onDone && onDone(); }
             catch (e) { toast(e.message, 'error'); if (node) node.hidden = false; onDone && onDone(); }
         };
-        toastAction(pendingText, 'Rückgängig', () => { cancelled = true; if (node) node.hidden = false; toast('Abgebrochen'); }, 4500, null, commit);
+        // ended: Die Sitzung endet vorher (leaveToasts). Dann bleibt der Eintrag, und zurück kommt,
+        // was unterblieb.
+        const expire = (ended) => {
+            if (!ended) { commit(); return ''; }
+            if (node) node.hidden = false;
+            return title.replace('?', '');
+        };
+        toastAction(pendingText, 'Rückgängig', () => { cancelled = true; if (node) node.hidden = false; toast('Abgebrochen'); }, 4500, null, expire);
         return true;
     }
 
@@ -10348,22 +10369,26 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     }
     async function logout() {
         let logoutFailed = false;
+        leaveToasts(); // damit keine Löschung losläuft, während die Abmeldung unterwegs ist
         try { sessionStorage.setItem('parkrr.logoutPending', '1'); } catch { /* storage may be unavailable */ }
         try {
             await api.post('/auth/logout');
             try { sessionStorage.removeItem('parkrr.logoutPending'); } catch { /* storage may be unavailable */ }
         } catch { logoutFailed = true; }
         state.user = null;
+        leaveToasts(); // was in dieser Zeit noch dazukam
         // Die Oberfläche wird beim Abmelden NICHT neu geladen — die Anwendung bleibt
         // dieselbe Seite. Ohne das Zurücksetzen erbte der nächste Anmeldende am selben
         // Rechner die Ansichtszustände des vorigen: dessen getippte Suchbegriffe
         // (oft Kundennamen) standen wieder im Suchfeld, die Liste war stumm
-        // vorgefiltert, und die Mehrfachauswahl trug noch fremde Gefährte.
+        // vorgefiltert, und die Mehrfachauswahl trug noch fremde Gefährte und Posten.
         listState.clear();
         // Ebenso die Filter der Register neben Person, Gefährt und Rechnung.
         for (const kind of Object.keys(registerQuery)) delete registerQuery[kind];
         bulkSel.clear();
         bulkMode = false;
+        chargeSel.clear();
+        chargeBulkMode = false;
         dashYear = null;
         calMonth = null;
         // Die 2FA-Hinweis-Sperre ist an die SITZUNG gebunden, nicht an die Seite.

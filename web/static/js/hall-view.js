@@ -191,9 +191,11 @@ export function mountHallView(page, ctx) {
                 else startMove(hit.spot, true);
                 if (!mode) return null; // a group while another change is being saved
             } else if (!onGhost) return null;
-            const off = { x: w.x - mode.cand.x, y: w.y - mode.cand.y };
+            // Held from the centre: that is what stays when the plan loaded again meanwhile brings
+            // the vehicle a new size (startPlace).
+            const c0 = centre(mode.cand), off = { x: w.x - c0.x, y: w.y - c0.y };
             return {
-                move(e2, w2) { setCand(snapCand({ ...mode.cand, x: w2.x - off.x, y: w2.y - off.y }), true); },
+                move(e2, w2) { const c = mode.cand; setCand(snapCand({ ...c, x: w2.x - off.x - c.w / 2, y: w2.y - off.y - c.h / 2 }), true); },
                 end() { if (mode) { mode.light = false; mode.chk = null; renderMode(); cam.reveal(spotBox(mode.cand), pad()); } },
                 cancel() { if (mode) { mode.light = false; mode.chk = null; renderMode(); } },
             };

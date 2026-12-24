@@ -38,6 +38,8 @@ der Implementierung („neue Spalte in export.go").
   „Im Plan platzieren“, wartet er weiterhin ab.
 - Wer am Handy den Hinweis einer Löschung berührte, hielt sie manchmal für immer an:
   Der Eintrag blieb bestehen. Jetzt läuft die Zeit nach dem Loslassen weiter.
+- Endet die Sitzung, bevor eine bestätigte Löschung ausgeführt ist, entfällt sie, und
+  Parkrr sagt das. Bisher konnte sie unter der nächsten Anmeldung im selben Tab laufen.
 - Es entfallen die Wahl des Wandmaterials (gespeicherte Angaben bleiben), die Fläche
   je Raum und „Zuparken erlaubt“.
 

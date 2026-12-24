@@ -1344,6 +1344,30 @@ test('placing: measured by somebody else meanwhile, it goes on with the new size
   await expect.poll(() => w.writes.map((x) => [x[0], x[1].geometry.w, x[1].geometry.h, x[1].expect_size])).toEqual([['place', 5, 2, { length_m: 5, width_m: 2 }]]);
 });
 
+test('placing: a new size that arrives while the vehicle is being dragged leaves it under the pointer', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  await page.getByRole('tab', { name: /^Nicht platziert/ }).click();
+  await page.locator('.hv-row', { hasText: 'Demo Käfer' }).click();
+  // Seine Mitte auf dem Bildschirm und die Pixel je Meter.
+  const centre = () => page.locator('.pl-ghost').evaluate((g) => { const t = g.getScreenCTM(); return { x: t.e, y: t.f, k: Math.hypot(t.a, t.b) }; });
+  // Von seinem Platz auf freien Boden, wo es kein Platz in seine Mitte holt. Die Kanten der Nachbarn
+  // ziehen es dort um höchstens ein paar Dezimeter an; das halbe Mehr an Länge sind 1,9 m.
+  const from = await centre(), k = from.k, x = from.x + 20 + 1.5 * k, y = from.y + 8 - 7 * k;
+  await page.mouse.move(from.x + 20, from.y + 8); await page.mouse.down(); await page.mouse.move(x, y, { steps: 8 });
+  const before = await centre();
+  expect(Math.hypot(x - 20 - before.x, y - 8 - before.y) / k).toBeLessThan(0.6);
+  Object.assign(w.unplaced[0], { length_m: 8, width_m: 2.5 });
+  await reloaded(page);
+  await expect(page.locator('.hv-d-title p')).toHaveText('8,0 × 2,5 m');
+  await page.mouse.move(x + 1, y); await page.mouse.move(x, y);
+  const after = await centre();
+  expect(Math.hypot(x - 20 - after.x, y - 8 - after.y) / k).toBeLessThan(0.6);
+  await page.mouse.up();
+  await page.locator('.hv-mode-ok').click();
+  await expect.poll(() => w.writes.map((r) => [r[0], r[1].geometry.w, r[1].geometry.h])).toEqual([['place', 8, 2.5]]);
+});
+
 for (const here of [true, false]) {
   test('placing ends when the vehicle ' + (here ? 'stands in this hall by now: it is shown there' : 'cannot be placed any more'), async ({ page }) => {
     const w = world();
