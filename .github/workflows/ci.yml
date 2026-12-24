@@ -184,8 +184,9 @@ jobs:
         with:
           persist-credentials: false
       # Pure geometry and isolated SPA auth tests via Node's built-in test runner
-      # (preinstalled on the runner — no extra action or running backend).
+      # (preinstalled on the runner — no extra action or running backend). A test that
+      # waits forever is named after a minute instead of holding the job to its limit.
       - name: Reject local-only screenshots, mockups and review artifacts
         run: node scripts/check-local-artifacts.cjs --index
       - name: Run frontend unit tests
-        run: node --test tests/geometry/*.test.js tests/frontend/*.test.js
+        run: node --test --test-timeout=60000 tests/geometry/*.test.js tests/frontend/*.test.js

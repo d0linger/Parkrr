@@ -21,21 +21,29 @@ function forbidden(error) {
 test('unconfirmed logout stays locally locked until a successful retry', async () => {
     const stored = new Map();
     const views = [];
+    const steps = [];
     let fail = true;
     const state = { user: { id: 1 } };
     // A register filter typed by this user (often a customer's name).
     const registerQuery = { person: 'Muster', vehicle: 'WM-12' };
+    const sandbox = { state, api: { post: async () => { steps.push('request'); if (fail) throw new Error('offline'); } },
+        sessionStorage: { setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) },
+        leaveToasts: () => steps.push(state.user ? 'notices, signed in' : 'notices, signed out'),
+        totalCounts: new Map(), listState: new Map(), registerQuery,
+        bulkSel: new Set([3]), bulkMode: true, chargeSel: new Set([7]), chargeBulkMode: true,
+        twoFARedirected: false, mfaLogoutPending: null, dashYear: null, calMonth: null,
+        document: { querySelectorAll: () => [] }, showLogin: failed => views.push(failed) };
     const logout = vm.runInNewContext(
         section('    let twoFARedirected =', '    // ---------- state ----------') +
-        section('    async function logout()', '    // ---------- passkeys (WebAuthn) ----------') + '\nlogout;',
-        { state, api: { post: async () => { if (fail) throw new Error('offline'); } },
-            sessionStorage: { setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) },
-            totalCounts: new Map(), listState: new Map(), registerQuery, bulkSel: new Set(), bulkMode: false,
-            twoFARedirected: false, mfaLogoutPending: null, dashYear: null, calMonth: null,
-            document: { querySelectorAll: () => [] }, showLogin: failed => views.push(failed) });
+        section('    async function logout()', '    // ---------- passkeys (WebAuthn) ----------') + '\nlogout;', sandbox);
     await logout();
     assert.equal(state.user, null);
+    // The notices go before the request, so that no confirmed delete starts while it is under way,
+    // and once more after it, for what arrived in between.
+    assert.deepEqual(steps, ['notices, signed in', 'request', 'notices, signed out']);
     assert.deepEqual(Object.keys(registerQuery), [], 'the next user inherits no register filter');
+    assert.deepEqual([sandbox.bulkSel.size, sandbox.bulkMode, sandbox.chargeSel.size, sandbox.chargeBulkMode], [0, false, 0, false],
+        'the next user inherits no selection');
     assert.equal(stored.get('parkrr.logoutPending'), '1');
     assert.deepEqual(views, [true]);
     fail = false;
@@ -63,7 +71,7 @@ test('concurrent MFA failures log out and warn once, then reset for the next ses
         section('    async function logout()', '    // ---------- passkeys (WebAuthn) ----------') +
         '\n({ handle, logout });',
         { state, api, totalCounts: new Map(), listState: new Map(), registerQuery: {}, bulkSel: new Set(),
-            bulkMode: false, dashYear: null, calMonth: null,
+            bulkMode: false, chargeSel: new Set(), chargeBulkMode: false, dashYear: null, calMonth: null, leaveToasts: () => {},
             // logout() closes open <dialog>s; the sandbox has none to close.
             document: { querySelectorAll: () => [] },
             showLogin: () => { loginViews++; },
@@ -79,7 +87,8 @@ test('concurrent MFA failures log out and warn once, then reset for the next ses
         const started = new Promise((resolve) => { logoutStarted = resolve; });
         const pending = Promise.allSettled(Array.from({ length: 20 }, () =>
             handlers.handle(forbidden('2fa_authentication_required'))));
-        await started;
+        // A logout that breaks before its request fails this test instead of keeping it waiting.
+        await Promise.race([started, pending.then(([first]) => assert.fail('no logout request: ' + first.reason))]);
         assert.equal(logoutCalls, session, 'only one logout is in flight');
         assert.equal(warnings.length, 0, 'warning waits for logout');
         if (session === 1) releaseLogout.resolve();
