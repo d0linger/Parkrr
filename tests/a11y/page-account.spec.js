@@ -102,6 +102,53 @@ test('Eine hier bestätigte Löschung läuft nicht unter dem Konto, das sich inz
   expect([server.sent, server.refused]).toEqual([[], []]);
 });
 
+// Bis der Hinweis abläuft, wartet eine Löschung. Bestätigt ist sie für die Sitzung von eben, nicht für
+// die nächste, auch wenn sich dasselbe Konto anmeldet.
+test('Eine bestätigte Löschung geht auf keine neue Sitzung über, auch nicht auf eine desselben Kontos', async ({ page }) => {
+  const v = overrides['/vehicles'][0], toast = page.locator('#toast'), left = 'Nicht ausgeführt, weil die Sitzung vorher endete: Gefährt löschen';
+  const button = page.locator('#page').getByRole('button', { name: v.label + ' löschen', exact: true });
+  await page.clock.install();
+  const server = await serve(page, { ['/vehicles/' + v.id + '/delete-check']: { deletable: true }, ['/vehicles/' + v.id]: json({ status: 'deleted' }) });
+  const deletes = () => server.sent.filter(([, method]) => method === 'DELETE');
+  await open(page, 'vehicles');
+  await page.clock.pauseAt(Date.now() + 60000); // ab hier vergeht Zeit nur mit runFor
+  const confirm = async () => {
+    await button.click();
+    await page.locator('#confirm-ok').click();
+    await expect(toast).toContainText('Gefährt wird gelöscht');
+    await expect(button).toBeHidden();
+    await page.mouse.move(0, 0); // auf dem Hinweis hielte sie seine Zeit an
+  };
+  for (const known of [false, true]) { // die Seite weiß von der neuen Sitzung noch nichts, oder sie hat schon gefragt
+    await confirm();
+    await server.signIn(anna);
+    if (known) { const asked = server.asked; await comeBack(page); await expect.poll(() => server.asked, 'gefragt, und danach die Anfrage selbst').toBe(asked + 2); }
+    await page.clock.runFor(5000);
+    await expect(toast).toHaveText(left);
+    await expect(button).toBeVisible(); // nicht gelöscht, also steht der Eintrag wieder da
+    await settled(page);
+    await page.clock.runFor(10000);
+    await expect(toast).toBeHidden();
+    expect([deletes(), server.refused]).toEqual([[], []]);
+  }
+  // In der neuen Sitzung bestätigt, läuft sie dort.
+  await confirm();
+  await page.clock.runFor(5000);
+  await expect(toast).toHaveText('Gelöscht');
+  expect(deletes()).toEqual([['anna', 'DELETE', '/vehicles/' + v.id]]);
+  // Endet sie ganz, sagt der Hinweis auch das, und nicht nur, dass niemand angemeldet ist.
+  await settled(page);
+  await page.clock.runFor(10000);
+  await confirm();
+  await server.signIn(null);
+  await page.clock.runFor(5000);
+  await expect(page.locator('#login-view')).toBeVisible();
+  await expect(toast).toHaveText('Sitzung abgelaufen – bitte erneut anmelden.');
+  await page.clock.runFor(1700);
+  await expect(toast).toHaveText(left);
+  expect(deletes().length).toBe(1);
+});
+
 // Wem die Sitzung gehört, kann nur der Server sagen. Bis er es sagt, geht nichts hinaus: weder was
 // speichert, noch was nur liest, denn auch das käme unter dem anderen Konto zurück.
 const UNSURE = 'Nicht ausgeführt: Der Server hat die Anmeldung gerade nicht bestätigt, bitte erneut versuchen';
@@ -384,27 +431,45 @@ test('Eine Anmeldung ohne den verlangten zweiten Faktor führt zurück zur Anmel
   expect([server.sent, server.refused, server.user]).toEqual([[['anna', 'POST', '/auth/logout']], [], null]);
 });
 
-// Die Abmeldung kam nicht durch, und die Seite wird neu geladen: Sie versucht es noch einmal. Steht
-// der Browser inzwischen auf einem anderen Konto, ist das nicht mehr die Sitzung, die enden sollte.
-for (const next of ['anna', 'berta', 'niemand', 'eine ältere Version']) test('Eine ausstehende Abmeldung gilt nach dem Neuladen nur dem eigenen Konto: ' + next, async ({ page }) => {
+// Die Abmeldung kam nicht durch, und die Seite wird neu geladen: Sie versucht es noch einmal, solange
+// der Browser die Sitzung noch hat, die enden sollte. Hat sich seither jemand neu angemeldet, findet die
+// nächste Seite nichts mehr vor: Eine ältere Version (nach einem Rollback) beendete sonst die neue Sitzung.
+const PENDING = 'parkrr.logoutPending', WHOSE = 'parkrr.logoutAccount';
+for (const [next, { change = () => {}, found = '1', stays = null, says = false }] of Object.entries({
+  'die Sitzung ist noch da': {},
+  'niemand ist mehr angemeldet': { change: ({ server }) => server.signIn(null) },
+  'eine ältere Version hat nicht vermerkt, wessen sie war': { change: ({ page }) => page.evaluate(key => sessionStorage.removeItem(key), WHOSE) },
+  'ein anderes Konto hat sich angemeldet': { change: ({ server }) => server.signIn(berta), found: null, stays: berta },
+  'dasselbe Konto hat sich neu angemeldet': { change: ({ server }) => server.signIn(anna), found: null, stays: anna },
+  // Nach einem Absturz des Tabs steht der Vermerk noch da. Dann entscheidet, wessen Sitzung es ist.
+  'ein anderes Konto hat sich angemeldet, und der Tab ist abgestürzt': { change: async ({ server, page }) => {
+    await server.signIn(berta);
+    await page.addInitScript(([pending, whose]) => {
+      if (sessionStorage.getItem('crashed')) return;
+      for (const [key, value] of [['crashed', '1'], [pending, '1'], [whose, '{"id":1,"name":"anna"}']]) sessionStorage.setItem(key, value);
+    }, [PENDING, WHOSE]);
+  }, stays: berta, says: true },
+})) test('Eine ausstehende Abmeldung gilt nach dem Neuladen nur ihrer Sitzung: ' + next, async ({ page }) => {
   let lost = true;
   const server = await serve(page, { '/auth/logout': async route => { if (lost) return route.abort('failed'); await server.signIn(null); return json({ status: 'ok' })(route); } });
   await open(page, 'persons');
   await signOut(page);
   await expect(page.locator('#logout-pending')).toBeVisible();
   lost = false; server.sent.length = 0;
-  if (next === 'berta') await server.signIn(berta);
-  if (next === 'niemand') await server.signIn(null);
-  if (next === 'eine ältere Version') await page.evaluate(() => sessionStorage.removeItem('parkrr.logoutAccount')); // das vermerkte sie nicht
+  await change({ server, page });
+  await page.addInitScript(key => { window.found = sessionStorage.getItem(key); }, PENDING);
   await page.reload();
-  await expect(page.locator('#login-form')).toBeVisible();
+  const opened = !!stays && !says;
+  await expect(page.locator(opened ? '#app-view' : '#login-form')).toBeVisible();
+  if (opened) await settled(page);
+  expect(await page.evaluate(() => window.found), 'was die nächste Seite vorfindet').toBe(found);
   await expect(page.locator('#logout-pending')).toHaveCount(0);
-  await expect(page.locator('#app-view')).toBeHidden();
+  await expect(page.locator('#login-view')).toBeVisible({ visible: !opened });
   expect(server.refused).toEqual([]);
   expect(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('parkrr.logout')))).toEqual([]);
-  if (next !== 'berta') { expect(server.user).toBe(null); await expect(banner(page)).toBeHidden(); return; }
-  expect(server.user).toBe(berta);
-  expect(server.sent).toEqual([]);
+  expect(server.user).toBe(stays);
+  if (stays) expect(server.sent).toEqual([]);
+  if (!says) { await expect(banner(page)).toBeHidden(); return; }
   await expect(banner(page)).toHaveText(SAID + '. Neu laden');
   await banner(page).getByRole('button', { name: 'Neu laden' }).click();
   await settled(page);

@@ -319,16 +319,23 @@ test('Zwei Tabs, zwei Konten: jede Seite handelt nur unter ihrem eigenen', async
   try {
     await page.goto('/#/persons/' + person.data.id);
     expect(await there()).toBe(true);
-    await remove();
-    await said(page).hover(); // solange der Zeiger darauf steht, läuft der Hinweis nicht ab
     await other.goto('/');
     await other.waitForSelector('#app-view:not([hidden])', { timeout: 15000 });
-    await signOutHere(other);
-    await signInHere(other, name, pass);
-    expect(await whoIs(context)).toBe(name);
-    await page.mouse.move(0, 0);
-    await expect(said(page)).toContainText('In diesem Browser ist jetzt „' + name + '“ angemeldet, nicht mehr „' + ADMIN + '“', { timeout: 15000 });
-    expect(await there(), 'nicht unter dem anderen Konto gelöscht').toBe(true);
+    // Auch dasselbe Konto beginnt eine neue Sitzung, und die Löschung war für die davor bestätigt.
+    for (const [who, secret, says] of [
+      [ADMIN, APASS, 'Nicht ausgeführt, weil die Sitzung vorher endete: Person löschen'],
+      [name, pass, 'In diesem Browser ist jetzt „' + name + '“ angemeldet, nicht mehr „' + ADMIN + '“'],
+    ]) {
+      await remove();
+      await said(page).hover(); // solange der Zeiger darauf steht, läuft der Hinweis nicht ab
+      await signOutHere(other);
+      await signInHere(other, who, secret);
+      expect(await whoIs(context)).toBe(who);
+      await page.mouse.move(0, 0);
+      await expect(said(page)).toContainText(says, { timeout: 15000 });
+      expect(await there(), 'nicht gelöscht: ' + who).toBe(true);
+      await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+    }
 
     // Abmelden beendet hier nur, was dieser Seite gehört: Der zweite Tab arbeitet weiter.
     await signOutHere(page);
@@ -345,6 +352,20 @@ test('Zwei Tabs, zwei Konten: jede Seite handelt nur unter ihrem eigenen', async
     await expect(other.locator('.route-error')).toContainText('In diesem Browser ist jetzt „' + ADMIN + '“ angemeldet, nicht mehr „' + name + '“');
     await remove();
     await expect.poll(there, { timeout: 15000 }).toBe(false);
+
+    // Eine Abmeldung kommt nicht durch, und danach meldet sich das andere Konto an. Neu geladen beendet
+    // der erste Tab dessen Sitzung nicht, er zeigt sie.
+    await page.route('**/api/auth/logout', (route) => route.abort('failed'));
+    await signOutHere(page);
+    await expect(page.locator('#logout-pending')).toBeVisible();
+    await page.unroute('**/api/auth/logout');
+    await signOutHere(other);
+    await signInHere(other, name, pass);
+    await page.reload();
+    await page.waitForSelector('#app-view:not([hidden])', { timeout: 15000 });
+    expect(await whoIs(context)).toBe(name);
+    await page.locator('#menu-btn').click();
+    await expect(page.locator('#menu')).toContainText(name);
   } finally {
     await other.close();
     expect((await context.request.post('/api/auth/login', { data: { username: ADMIN, password: APASS } })).status()).toBe(200);

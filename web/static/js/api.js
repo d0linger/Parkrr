@@ -50,10 +50,11 @@ export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, 
         promise.then(resolve, reject);
     }));
     const api = {
-        async request(method, path, body, headers = {}, rawJSON = false, signal = undefined) {
+        async request(method, path, body, headers = {}, rawJSON = false, signal = undefined, within = undefined) {
             if (method !== 'GET' && offline()) throw new Error(offlineMessage);
-            // Rejects unless this page's account is the one signed in: nothing is sent then.
-            const token = await orAborted(sessionToken(path, method !== 'GET'), signal);
+            // Rejects unless this page's account is the one signed in, and with within unless that very
+            // session goes on: nothing is sent then.
+            const token = await orAborted(sessionToken(path, method !== 'GET', within), signal);
             const options = {
                 method,
                 headers: { Accept: 'application/json', ...headers },
@@ -89,6 +90,6 @@ export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, 
     // Keep imported JSON intact so server validation can detect duplicate keys.
     api.postJSONText = (path, text) => api.request('POST', path, text, {}, true);
     api.put = (path, body) => api.request('PUT', path, body);
-    api.del = (path, body) => api.request('DELETE', path, body);
+    api.del = (path, body, within) => api.request('DELETE', path, body, {}, false, undefined, within);
     return api;
 }

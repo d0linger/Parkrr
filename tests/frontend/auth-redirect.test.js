@@ -13,6 +13,7 @@ function section(start, end) {
     assert.ok(from >= 0 && to > from, 'SPA test section exists');
     return source.slice(from, to);
 }
+const signOutSection = section('    let unconfirmed = null;', '    // ---------- passkeys (WebAuthn) ----------');
 function forbidden(error) {
     return { status: 403, ok: false, headers: new Map([['content-type', 'application/json']]),
         json: async () => ({ error }) };
@@ -29,12 +30,12 @@ const transport = fs.readFileSync(path.join(__dirname, '../../web/static/js/api.
 // that says about the session the browser has, in order; the last one stays. Each entry is a user,
 // [status, body], or a function that is run for it and may throw (no answer).
 function signIn({ cookie = 'first', me = [], limits = true } = {}) {
-    const seen = { asked: 0, limits: [], bounded: 0, sent: [], shown: [], reloads: 0, painted: 0, toasts: [], login: [], down: 0 };
+    const seen = { asked: 0, limits: [], bounded: 0, sent: [], shown: [], reloads: 0, painted: 0, toasts: [], notices: [], undone: [], login: [], down: 0, leave: null, reply: null };
     const state = { user: null }, jar = { cookie }, login = { hidden: false }, stored = new Map();
     let page;
     const createAPI = vm.runInNewContext(transport + '\ncreateAPI;', { navigator: { onLine: true }, fetch: async (url, options) => {
         // Without a method: the page asks whose session it is. Everything else is a request of the app.
-        if (options.method) { seen.sent.push([options.method, url.slice(4), options.headers['X-CSRF-Token']]); return answer(200, { status: 'ok' }); }
+        if (options.method) { seen.sent.push([options.method, url.slice(4), options.headers['X-CSRF-Token']]); return seen.reply ? seen.reply(options.method) : answer(200, { status: 'ok' }); }
         assert.equal(url, '/api/auth/me');
         if (options.signal && options.signal.reason.name === 'TimeoutError') seen.bounded++;
         const next = me[Math.min(seen.asked++, me.length - 1)], now = typeof next === 'function' ? await next(options) : next;
@@ -49,14 +50,16 @@ function signIn({ cookie = 'first', me = [], limits = true } = {}) {
         $: () => login, location: { reload: () => { seen.reloads++; } }, navigate() {},
         showApp: () => seen.shown.push(state.user && state.user.username),
         sessionStorage: { setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) },
-        leaveToasts() {}, toast: message => seen.toasts.push(message),
+        leaveToasts() {}, toast: message => seen.toasts.push(message), leftUndone: what => seen.undone.push(what),
+        confirmDialog: async () => true, toastAction: (text, label, undo, ms, onShow, expire) => seen.notices.push({ undo, expire }),
+        window: { addEventListener: (type, listener) => { assert.equal(type, 'pagehide'); seen.leave = listener; } },
         totalCounts: new Map(), listState: new Map(), registerQuery: {}, bulkSel: new Set(), bulkMode: false,
         chargeSel: new Set(), chargeBulkMode: false, dashYear: null, calMonth: null,
         document: { querySelectorAll: () => [] }, showLogin: failed => seen.login.push(failed) };
     page = vm.runInNewContext(
         section('    let twoFARedirected =', '    // ---------- state ----------') +
-        section('    async function logout()', '    // ---------- passkeys (WebAuthn) ----------') +
-        '\n({ signedIn, sessionToken, handle, logout, next: () => ++reqSeq, banner: () => (session ? session.other : null) });', sandbox);
+        signOutSection + section('    async function deleteWithUndo(', '    // ---------- form modal ----------') +
+        '\n({ signedIn, sessionToken, handle, logout, deleteWithUndo, next: () => ++reqSeq, banner: () => (session ? session.other : null) });', sandbox);
     return { ...sandbox, ...page };
 }
 
@@ -211,6 +214,53 @@ test('the same account with a new session goes on unnoticed', async () => {
     assert.equal(page.seen.asked, 2, 'asked once per change');
 });
 
+// A delete waits until its notice expires. Meanwhile the browser can get another session, also one of
+// the same account, and the page may have noticed that by then or not.
+for (const [what, { confirmed = 'first', later = [], me = user(1, 'anna'), sent = null, undone = !sent, toasts = [] }] of Object.entries({
+    'its session goes on': { sent: 'first', toasts: ['Gelöscht'] },
+    'the same account signed in again': { later: ['second'] },
+    'the same account signed in again, and the page knows': { later: ['second', 'ask'] },
+    'the same account signed in again before, and the page did not know': { confirmed: 'second', sent: 'second', toasts: ['Gelöscht'] },
+    'another account came in between': { later: ['second', 'third'] },
+    'another account is signed in': { later: ['second'], me: user(2, 'berta'), undone: false, toasts: ['In diesem Browser ist jetzt „berta“ angemeldet, nicht mehr „anna“, bitte die Seite neu laden'] },
+    'nobody is signed in any more': { later: [''], me: NOBODY, toasts: [EXPIRED] },
+    'nobody was signed in when it was confirmed': { confirmed: '', later: ['second'] },
+    'the new session lacks its second factor': { later: ['second'], me: [403, { error: '2fa_authentication_required' }], toasts: [FACTOR] },
+    'the server does not say': { later: ['second'], me: [503, { error: 'synthetic' }], undone: false, toasts: ['Nicht ausgeführt: Der Server hat die Anmeldung gerade nicht bestätigt, bitte erneut versuchen'] },
+})) test('a confirmed delete runs in the session it was confirmed in, or not at all: ' + what, async () => {
+    const page = signIn({ cookie: confirmed, me: [me] }), entry = { hidden: false };
+    page.signedIn(user(1, 'anna'), 'first');
+    let deleted;
+    const over = new Promise(resolve => { deleted = resolve; });
+    await page.deleteWithUndo('Gefährt löschen?', 'synthetic', '/vehicles/1', deleted, entry);
+    assert.deepEqual([entry.hidden, page.seen.sent, page.seen.notices.length], [true, [], 1], 'it waits');
+    for (const step of later) { if (step === 'ask') await page.sessionToken('/persons', false); else page.jar.cookie = step; }
+    page.seen.notices[0].expire(false);
+    assert.equal(await over, !!sent);
+    assert.deepEqual(page.seen.sent.filter(([method]) => method === 'DELETE'), sent ? [['DELETE', '/vehicles/1', sent]] : []);
+    assert.equal(entry.hidden, !!sent, 'an entry that was not deleted is shown again');
+    assert.deepEqual([page.seen.undone, page.seen.toasts], [undone ? ['Gefährt löschen'] : [], toasts]);
+});
+
+// Once it is sent, signing out does not take it back, and only the server knows whether it was carried out.
+test('a delete already on its way when the page signs out is not called "not executed"', async () => {
+    for (const [ends, says] of [[noAnswer, 'unreachable'], [() => answer(500, { error: 'synthetic' }), 'synthetic'], [() => answer(409, { error: 'in use' }), 'in use']]) {
+        const page = signIn(), entry = { hidden: false };
+        page.signedIn(user(1, 'anna'), 'first');
+        let deleted, release;
+        const over = new Promise(resolve => { deleted = resolve; }), held = new Promise(resolve => { release = resolve; });
+        page.seen.reply = async method => { if (method === 'DELETE') { await held; return ends(); } return answer(200, { status: 'ok' }); };
+        await page.deleteWithUndo('Gefährt löschen?', 'synthetic', '/vehicles/1', deleted, entry);
+        page.seen.notices[0].expire(false);
+        await new Promise(resolve => { setImmediate(resolve); });
+        await page.logout();
+        assert.deepEqual([page.seen.sent.map(([method]) => method), page.state.user], [['DELETE', 'POST'], null]);
+        release();
+        assert.equal(await over, false);
+        assert.deepEqual([page.seen.undone, page.seen.toasts, entry.hidden], [[], [says], false]);
+    }
+});
+
 test('an answer about a session that was replaced meanwhile does not count', async () => {
     let page;
     const swap = () => { page.jar.cookie = 'third'; return user(1, 'anna'); };
@@ -254,6 +304,38 @@ test('a second try of a sign-out that failed does not end the session of another
     await page.logout();
     assert.deepEqual(page.seen.sent, []);
     assert.deepEqual(page.seen.login, [true, false]);
+});
+
+// The mark is what the next page in this tab goes by. An older version (after a rollback) ends whatever
+// session it finds because of it, so it may stay only while that is the one the sign-out was meant for.
+test('a pending sign-out leaves its mark to the next page only while nobody else has signed in', async () => {
+    const broken = async () => { throw new Error('synthetic network failure'); };
+    const leaving = page => { page.seen.leave(); return [...page.stored.keys()]; }, MARK = ['parkrr.logoutPending', 'parkrr.logoutAccount'];
+    for (const [cookie, mark] of [['first', MARK], ['', MARK], ['second', []]]) {
+        const page = signIn({ me: [[503, { error: 'synthetic' }]] }), post = page.api.post;
+        page.signedIn(user(1, 'anna'), 'first');
+        assert.deepEqual(leaving(page), [], 'nothing is pending');
+        page.api.post = broken;
+        await page.logout();
+        assert.deepEqual([...page.stored.keys()], MARK);
+        page.jar.cookie = cookie;
+        assert.deepEqual(leaving(page), mark, 'with the cookie ' + cookie);
+        // Tried again in vain: it is still meant for the session of the first try.
+        page.api.post = post;
+        if (cookie === 'second') { await page.logout(); assert.deepEqual([...page.stored.keys()], MARK); assert.deepEqual(leaving(page), mark); }
+    }
+    // One that is done leaves nothing to the next: that one is about its own session.
+    const page = signIn({ me: [user(1, 'anna')] }), post = page.api.post;
+    page.signedIn(user(1, 'anna'), 'first');
+    await page.logout();
+    page.jar.cookie = 'second';
+    page.signedIn(user(1, 'anna'), 'second');
+    page.api.post = broken;
+    await page.logout();
+    assert.deepEqual(leaving(page), MARK);
+    page.api.post = post;
+    await page.logout();
+    assert.deepEqual(leaving(page), []);
 });
 
 test('the same account signs in again on the page, another one starts with a fresh page', async () => {
@@ -302,6 +384,7 @@ test('unconfirmed logout stays locally locked until a successful retry', async (
     // A register filter typed by this user (often a customer's name).
     const registerQuery = { person: 'Muster', vehicle: 'WM-12' };
     const sandbox = { state, api: { post: async () => { steps.push('request'); if (fail) throw new Error('offline'); } },
+        getCookie: () => 'first', window: { addEventListener() {} },
         sessionStorage: { setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) },
         leaveToasts: () => steps.push(state.user ? 'notices, signed in' : 'notices, signed out'),
         totalCounts: new Map(), listState: new Map(), registerQuery,
@@ -310,7 +393,7 @@ test('unconfirmed logout stays locally locked until a successful retry', async (
         document: { querySelectorAll: () => [] }, showLogin: failed => views.push(failed) };
     const logout = vm.runInNewContext(
         section('    let twoFARedirected =', '    // ---------- state ----------') +
-        section('    async function logout()', '    // ---------- passkeys (WebAuthn) ----------') + '\nlogout;', sandbox);
+        signOutSection + '\nlogout;', sandbox);
     await logout();
     assert.equal(state.user, null);
     // The notices go before the request, so that no confirmed delete starts while it is under way,
@@ -343,12 +426,12 @@ test('concurrent MFA failures log out and warn once, then reset for the next ses
     } };
     const handlers = vm.runInNewContext(
         section('    let twoFARedirected =', '    // ---------- state ----------') +
-        section('    async function logout()', '    // ---------- passkeys (WebAuthn) ----------') +
+        signOutSection +
         '\n({ handle, logout });',
         { state, api, totalCounts: new Map(), listState: new Map(), registerQuery: {}, bulkSel: new Set(),
             bulkMode: false, chargeSel: new Set(), chargeBulkMode: false, dashYear: null, calMonth: null, leaveToasts: () => {},
             // logout() closes open <dialog>s; the sandbox has none to close.
-            document: { querySelectorAll: () => [] },
+            document: { querySelectorAll: () => [] }, getCookie: () => 'first', window: { addEventListener() {} },
             showLogin: () => { loginViews++; },
             toast: (message) => warnings.push(message), navigate: (page) => redirects.push(page) },
     );

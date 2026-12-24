@@ -274,7 +274,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // oder löscht, liefe unter dessen Namen, auch eine Löschung, deren Hinweis noch steht. Darum
     // schickt sie den Schlüssel der eigenen Anmeldung mit, nicht den gerade vorgefundenen: Der Server
     // nimmt ihn nur zu der Sitzung an, aus der er berechnet ist. (Die eine Ausnahme beim Abmelden
-    // steht in sessionToken.)
+    // steht in ownToken.)
     let session = null, asking = null; // session: { id, name, token, other }, die eigene Anmeldung
     const paintBanner = () => { if (reach.onChange) reach.onChange(); };
     // Abgelehnt wie vom Server, nur ist gar nichts gesendet. Ohne Status hielten es die Aufrufer für
@@ -292,9 +292,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         showApp();
     }
     // Der Schlüssel für eine Anfrage, oder ein Fehler: Dann geht sie nicht hinaus, auch keine, die nur
-    // liest. Hat der Browser eine andere Sitzung als diese Seite, gilt sie nur, wenn der Server eben
-    // gesagt hat, dass sie demselben Konto gehört (Passwort geändert, neu angemeldet).
-    async function sessionToken(path, write = true) {
+    // liest. within: der Schlüssel der einen Sitzung, für die sie gilt. Was vor dem Senden noch wartet,
+    // eine bestätigte Löschung, geht nicht auf eine neue Sitzung über, auch nicht desselben Kontos.
+    async function sessionToken(path, write = true, within = undefined) {
+        const token = await ownToken(path, write);
+        if (within !== undefined && token !== within) throw refusal('Nicht ausgeführt, weil die Sitzung vorher endete', 412, { ended: true });
+        return token;
+    }
+    // Hat der Browser eine andere Sitzung als diese Seite, gilt sie nur, wenn der Server eben gesagt
+    // hat, dass sie demselben Konto gehört (Passwort geändert, neu angemeldet).
+    async function ownToken(path, write) {
         const now = getCookie('parkrr_csrf'), signOut = path === '/auth/logout';
         if (!state.user && !needsNoUser(path, write)) throw refusal((write ? 'Nicht ausgeführt: ' : '') + 'Hier ist niemand mehr angemeldet', 401);
         if (!session || (!state.user && !signOut)) return now; // vor und bei der Anmeldung
@@ -448,8 +455,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (toastCur && toastCur.action) hideToast();
         const left = new Map();
         for (const q of due) { const what = q.onExpire(true); left.set(what, (left.get(what) || 0) + 1); }
-        if (left.size) toast('Nicht ausgeführt, weil die Sitzung vorher endete: ' + [...left].map(([what, n]) => (n > 1 ? what + ' (' + n + ' ×)' : what)).join(', '), 'warn');
+        if (left.size) leftUndone([...left].map(([what, n]) => (n > 1 ? what + ' (' + n + ' ×)' : what)).join(', '));
     }
+    const leftUndone = (what) => toast('Nicht ausgeführt, weil die Sitzung vorher endete: ' + what, 'warn');
     function armToast(ms) { clearTimeout(toastTimer); toastDeadline = Date.now() + ms; toastTimer = setTimeout(expireToast, ms); }
     // Lesezeit statt fester Dauer: ~60 ms pro Zeichen, nie unter der vom Aufrufer
     // verlangten Mindestdauer.
@@ -691,8 +699,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     }
     const deleteBlocked = (title, who, reason, valid) =>
         confirmDialog(title, who + '\n\n' + reason, 'Verstanden', { tone: 'neutral', single: true, valid });
-    async function deleteWithUndo(title, message, doDelete, onDone, node, { confirm = 'Löschen', valid = null } = {}) {
+    // path, body: was gelöscht wird. onDone(deleted) baut danach die Ansicht neu, auch wenn es nicht ging.
+    async function deleteWithUndo(title, message, path, onDone, node, { confirm = 'Löschen', valid = null, body = undefined } = {}) {
         if (!await confirmDialog(title, message, confirm, { valid })) return;
+        const within = getCookie('parkrr_csrf'); // Sie gilt in der Sitzung, in der sie bestätigt wurde.
         let cancelled = false;
         // "Person löschen?" -> "Person wird gelöscht …": der Hinweis sagt, WAS gerade geht.
         const what = /^(.+) (löschen|stornieren)\?$/.exec(title);
@@ -704,17 +714,24 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // Gelöscht wird, wenn der Hinweis ABLÄUFT (onExpire) — nicht nach einem eigenen
         // Timer. Ein angehaltener oder länger stehender Hinweis verlängert damit auch das
         // Rückgängig-Fenster; "Rückgängig" kann nie nach dem Löschen noch sichtbar sein.
+        const name = title.replace('?', '');
         const commit = async () => {
             if (cancelled) return;
-            try { await doDelete(); toast(verb === 'storniert' ? 'Storniert' : 'Gelöscht', 'success'); onDone && onDone(); }
-            catch (e) { toast(e.message, 'error'); if (node) node.hidden = false; onDone && onDone(); }
+            let deleted = false;
+            try { await api.del(path, body, within); deleted = true; toast(verb === 'storniert' ? 'Storniert' : 'Gelöscht', 'success'); }
+            catch (e) {
+                if (node) node.hidden = false;
+                // Nur, wo es feststeht: Ohne Antwort oder nach einem Fehler des Servers kann es ausgeführt sein.
+                if (e.ended || e.status === 401 || lacksFactor(e.status, e.data)) leftUndone(name); else toast(e.message, 'error');
+            }
+            if (onDone) onDone(deleted);
         };
         // ended: Die Sitzung endet vorher (leaveToasts). Dann bleibt der Eintrag, und zurück kommt,
         // was unterblieb.
         const expire = (ended) => {
             if (!ended) { commit(); return ''; }
             if (node) node.hidden = false;
-            return title.replace('?', '');
+            return name;
         };
         toastAction(pendingText, 'Rückgängig', () => { cancelled = true; if (node) node.hidden = false; toast('Abgebrochen'); }, 4500, null, expire);
         return true;
@@ -2931,7 +2948,6 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     async function delPerson(p, node, { leave = false } = {}) {
         const here = location.hash;
         const seq = renderSeq;
-        let deleted = false;
         const check = await deleteCheck('/persons/' + p.id);
         if (check === 'busy') return false;
         // Die Vorschau braucht einen Moment. Wer inzwischen woanders war (auch wenn er
@@ -2956,14 +2972,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             const shown = list.map((v) => '• ' + ([v.label, v.license_plate].filter(Boolean).join(' · ') || 'Gefährt ohne Bezeichnung'));
             message = `„${personName(p)}“ und ${list.length === 1 ? 'das zugehörige Gefährt werden' : 'alle ' + list.length + ' zugehörigen Gefährte werden'} gelöscht:\n` + shown.join('\n');
         }
-        return deleteWithUndo('Person löschen?', message,
-            // Der Server löscht nur, solange genau die gezeigten Gefährte dazugehören.
-            async () => { await api.del('/persons/' + p.id, list ? { expect_vehicle_ids: list.map((v) => v.id) } : undefined); deleted = true; },
+        return deleteWithUndo('Person löschen?', message, '/persons/' + p.id,
             // Neu aufgebaut wird nur diese Route: wer während des Rückgängig-Fensters
             // weitergegangen ist, behält seine neue Ansicht samt Arbeit. Hier zählt die
             // Route, nicht die Ansicht von vorhin: wurde sie inzwischen neu aufgebaut, zeigte
             // sie den Eintrag sonst weiter, obwohl er gelöscht ist.
-            () => { if (location.hash !== here) return; if (leave && deleted) navigate('persons'); else render(); }, node, { valid: sameView });
+            (deleted) => { if (location.hash !== here) return; if (leave && deleted) navigate('persons'); else render(); }, node,
+            // Der Server löscht nur, solange genau die gezeigten Gefährte dazugehören.
+            { valid: sameView, body: list ? { expect_vehicle_ids: list.map((v) => v.id) } : undefined });
     }
 
     // DSGVO Art. 17, wenn Löschen nicht geht: sobald Rechnungen an einer Person
@@ -3162,7 +3178,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                     el('a', { class: 'att-name', href: '/api/attachments/' + a.id, download: '' }, esc(a.filename || ('Anhang #' + a.id))),
                     el('span', { class: 'att-meta' }, Math.max(1, Math.round(a.byte_size / 1024)) + ' KB · ' + new Date(a.created_at).toLocaleDateString('de-DE')));
                 if (canManage()) row.append(el('button', { class: 'btn btn-ghost btn-sm', title: (a.filename || 'Anhang') + ' löschen', 'aria-label': (a.filename || 'Anhang') + ' löschen',
-                    onclick: (e) => deleteWithUndo('Anhang löschen?', `„${a.filename || 'Anhang'}" wird dauerhaft entfernt.`, () => api.del('/attachments/' + a.id), () => reload(), e.currentTarget.closest('.att-row')) }, icon('trash', 14)));
+                    onclick: (e) => deleteWithUndo('Anhang löschen?', `„${a.filename || 'Anhang'}" wird dauerhaft entfernt.`, '/attachments/' + a.id, () => reload(), e.currentTarget.closest('.att-row')) }, icon('trash', 14)));
                 listEl.append(row);
             });
         };
@@ -3670,7 +3686,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // BAO: the payment is not deleted but reversed (Storno) — the record is kept.
         deleteWithUndo('Zahlung stornieren?',
             eur(p.amount) + ' vom ' + new Date(p.paid_on).toLocaleDateString('de-DE') + ' wird als Erfassungsfehler korrigiert. Der Datensatz bleibt erhalten und zählt nicht mehr als Einnahme. Dies erfasst keine tatsächliche Rückzahlung.',
-            () => api.del('/payments/' + p.id), () => render(), node, { confirm: 'Stornieren' });
+            '/payments/' + p.id, () => render(), node, { confirm: 'Stornieren' });
     }
     async function paymentForm(personId, stats) {
         const open = Math.max(0, Number(stats && stats.balance) || 0);
@@ -5528,7 +5544,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 el('img', { src: '/api/planner-icons/' + ic.id + '?t=' + (ic.byte_size || 0), alt: ic.name }),
                 el('span', { title: ic.name }, ic.name),
                 el('button', { class: 'btn btn-ghost btn-sm iconedit', title: 'Umbenennen / Bild ersetzen', 'aria-label': ic.name + ' umbenennen oder Bild ersetzen', onclick: () => { editId = ic.id; editName = ic.name; render(); } }, icon('edit', 14)),
-                el('button', { class: 'btn btn-ghost btn-sm icondel', title: 'Löschen', onclick: (e) => deleteWithUndo('Icon löschen?', `„${ic.name}" wird entfernt. Fahrzeuge, die es nutzen, fallen aufs Kategorie-Symbol zurück.`, () => api.del('/planner-icons/' + ic.id), () => { if (editId === ic.id) editId = null; render(); if (reloadsInPlace()) routeReload.fn(); }, e.currentTarget.closest('.iconcell')) }, icon('close', 14)))));
+                el('button', { class: 'btn btn-ghost btn-sm icondel', title: 'Löschen', onclick: (e) => deleteWithUndo('Icon löschen?', `„${ic.name}" wird entfernt. Fahrzeuge, die es nutzen, fallen aufs Kategorie-Symbol zurück.`, '/planner-icons/' + ic.id, () => { if (editId === ic.id) editId = null; render(); if (reloadsInPlace()) routeReload.fn(); }, e.currentTarget.closest('.iconcell')) }, icon('close', 14)))));
             body.append(grid);
             // Built-in category icons (read-only): always available per vehicle under
             // „Planer-Symbol", not stored in the DB and therefore not editable/deletable.
@@ -6202,7 +6218,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     }
     function delRecurring(rc, node) {
         deleteWithUndo('Wiederkehrende Kosten löschen?', `„${rc.description}“ wird entfernt.`,
-            () => api.del('/recurring/' + rc.id), () => render(), node);
+            '/recurring/' + rc.id, () => render(), node);
     }
     async function delAgreement(a) {
         const count = (a.vehicle_ids || []).length;
@@ -6890,7 +6906,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             return;
         }
         deleteWithUndo('Gefährt löschen?', who + ' wird gelöscht.',
-            () => api.del('/vehicles/' + v.id, expect), () => { if (location.hash === here) render(); }, node, { valid: sameView });
+            '/vehicles/' + v.id, () => { if (location.hash === here) render(); }, node, { valid: sameView, body: expect });
     }
 
     // ---------- VEHICLE DETAIL ----------
@@ -7247,13 +7263,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         } catch (e) { toast(e.message, 'error'); if (progressEl) progressEl.hidden = true; }
     }
     function delPhoto(p, node) {
-        deleteWithUndo('Foto löschen?', 'Das Foto wird dauerhaft entfernt — das Original lässt sich nicht wiederherstellen.', () => api.del('/photos/' + p.id), () => render(), node);
+        deleteWithUndo('Foto löschen?', 'Das Foto wird dauerhaft entfernt — das Original lässt sich nicht wiederherstellen.', '/photos/' + p.id, () => render(), node);
     }
     function delHandover(ho, node) {
         // deleteWithUndo (Hundert UX-52): ein unterschriebener Beleg ist das Letzte,
         // das ein Fehlklick unwiederbringlich entfernen sollte.
         deleteWithUndo('Protokoll löschen?', 'Das Übergabeprotokoll wird dauerhaft entfernt.',
-            () => api.del('/handovers/' + ho.id), () => render(), node);
+            '/handovers/' + ho.id, () => render(), node);
     }
     // Übergabeprotokoll form: direction + condition notes + signer + a drawn signature.
     // Ausbau 24/34: Schäden als Liste, Zustandsfotos je Ansicht (bei der Abholung neben
@@ -7805,7 +7821,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     }
     function delFinance(it, node) {
         deleteWithUndo('Position löschen?', 'Der Eintrag wird entfernt.',
-            () => api.del('/charges/' + it.id), () => render(), node);
+            '/charges/' + it.id, () => render(), node);
     }
 
     // Turn a formModal <select name=field> into a Parkrr segmented pill (the tab
@@ -8332,7 +8348,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (openNow) setTimeout(() => nameI.focus(), 50);
         return card;
     }
-    function delCategory(c, node) { deleteWithUndo('Tarif löschen?', `„${c.name}“ wird endgültig gelöscht. Das geht nur, wenn kein Gefährt den Tarif nutzt — sonst besser archivieren.`, () => api.del('/categories/' + c.id), () => render(), node); }
+    function delCategory(c, node) { deleteWithUndo('Tarif löschen?', `„${c.name}“ wird endgültig gelöscht. Das geht nur, wenn kein Gefährt den Tarif nutzt — sonst besser archivieren.`, '/categories/' + c.id, () => render(), node); }
     async function setCatArchived(c, archived) {
         try { await api.post('/categories/' + c.id + '/archived', { archived }); toast(archived ? 'Tarif archiviert' : 'Tarif reaktiviert', 'success'); render(); }
         catch (e) { toast(e.message, 'error'); }
@@ -8383,7 +8399,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         try { await api.post('/services/' + s.id + '/archived', { archived }); toast(archived ? 'Dienst archiviert' : 'Dienst reaktiviert', 'success'); render(); }
         catch (e) { toast(e.message, 'error'); }
     }
-    function delService(s, node) { deleteWithUndo('Dienst löschen?', `„${s.name}“ wird gelöscht. Schon gebuchte Posten behalten ihre Werte; nur neu buchen lässt sich der Dienst danach nicht mehr.`, () => api.del('/services/' + s.id), () => render(), node); }
+    function delService(s, node) { deleteWithUndo('Dienst löschen?', `„${s.name}“ wird gelöscht. Schon gebuchte Posten behalten ihre Werte; nur neu buchen lässt sich der Dienst danach nicht mehr.`, '/services/' + s.id, () => render(), node); }
 
     // ================= USERS (admin) =================
     routes.users = async (page) => {
@@ -9079,7 +9095,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             },
         });
     }
-    function delUser(u, node) { deleteWithUndo('Benutzer löschen?', `„${u.username}“ wird gelöscht. Zugang, Sitzungen und Passkeys entfallen sofort; erstellte Rechnungen, Zahlungen und Protokolle bleiben erhalten, verlieren aber die Namenszuordnung.`, () => api.del('/users/' + u.id), () => render(), node); }
+    function delUser(u, node) { deleteWithUndo('Benutzer löschen?', `„${u.username}“ wird gelöscht. Zugang, Sitzungen und Passkeys entfallen sofort; erstellte Rechnungen, Zahlungen und Protokolle bleiben erhalten, verlieren aber die Namenszuordnung.`, '/users/' + u.id, () => render(), node); }
 
     // ================= AUDIT (admin) =================
     const AUDIT_ACTIONS = { create: 'Erstellt', update: 'Geändert', delete: 'Gelöscht', login: 'Login', logout: 'Logout', revoke: 'Widerrufen', backup: 'Backup', backup_failed: 'Backup fehlgeschlagen', restore: 'Wiederherstellung', remind: 'Mahnung', import: 'Import', security: 'Sicherheit', export: 'Export' };
@@ -9862,7 +9878,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // deleteWithUndo (Hundert UX-52): eine Garage nimmt alle Hallen und Plätze
         // mit — genau die Sorte Klick, für die das Rückgängig-Fenster existiert.
         deleteWithUndo('Garage löschen?', `„${g.name}" samt allen Hallen und Stellplätzen wird entfernt. Zugewiesene Gefährte werden freigegeben (nicht gelöscht).`,
-            () => api.del('/garages/' + g.id), () => render(), node);
+            '/garages/' + g.id, () => render(), node);
     }
 
     // ---- halls of a garage ----
@@ -9921,7 +9937,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     }
     function delHall(hl, node) {
         deleteWithUndo('Halle löschen?', `„${hl.name}" samt Stellplätzen wird entfernt. Zugewiesene Gefährte werden freigegeben.`,
-            () => api.del('/halls/' + hl.id), () => render(), node);
+            '/halls/' + hl.id, () => render(), node);
     }
 
     // ---- Halle: Hallenansicht und Grundriss-Editor (eigene Module) ----
@@ -10441,8 +10457,19 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             retry.focus();
         }
     }
+    // Die Sitzung, der eine offene Abmeldung gilt: der Schlüssel, den der Browser beim ersten Versuch
+    // hatte. Hat er seither eine andere (neu angemeldet, neues Passwort), kann er die gemeinte nicht mehr
+    // beenden, und der Vermerk geht mit der Seite. Eine ältere Version (nach einem Rollback) fragt
+    // nicht, wessen Sitzung da ist, und beendete sonst die neue.
+    let unconfirmed = null;
+    const forgetLogout = () => { try { sessionStorage.removeItem('parkrr.logoutPending'); sessionStorage.removeItem('parkrr.logoutAccount'); } catch { /* storage may be unavailable */ } };
+    window.addEventListener('pagehide', () => {
+        const now = getCookie('parkrr_csrf');
+        if (unconfirmed !== null && now && now !== unconfirmed) forgetLogout();
+    });
     async function logout() {
         let logoutFailed = false;
+        if (unconfirmed === null) unconfirmed = getCookie('parkrr_csrf');
         leaveToasts(); // damit keine Löschung losläuft, während die Abmeldung unterwegs ist
         try {
             sessionStorage.setItem('parkrr.logoutPending', '1');
@@ -10457,9 +10484,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             // anderes Konto. Dessen Sitzung bleibt, und der Hinweisstreifen sagt es.
             logoutFailed = !(e.otherAccount || e.nobody);
         }
-        if (!logoutFailed) {
-            try { sessionStorage.removeItem('parkrr.logoutPending'); sessionStorage.removeItem('parkrr.logoutAccount'); } catch { /* storage may be unavailable */ }
-        }
+        if (!logoutFailed) { unconfirmed = null; forgetLogout(); }
         state.user = null;
         leaveToasts(); // was in dieser Zeit noch dazukam
         // Die Oberfläche wird beim Abmelden NICHT neu geladen, erst wenn sich danach ein anderes
