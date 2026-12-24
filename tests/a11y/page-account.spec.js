@@ -1,0 +1,318 @@
+const { test: base, expect } = require('@playwright/test');
+const AxeBuilder = require('@axe-core/playwright').default;
+const { mockUI, origin } = require('./helpers/ui-fixture');
+const { overrides } = require('./helpers/overhaul-fixture');
+
+// Eine geladene Seite gehört einem Konto, die Anmeldung dagegen dem ganzen Browser. Meldet sich
+// in einem anderen Tab jemand anderes an, läuft hier nichts mehr unter dessen Namen.
+const test = base.extend({
+  browserErrors: [async ({ page }, use) => {
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await use(errors);
+    expect(errors, 'uncaught browser errors').toEqual([]);
+  }, { auto: true }],
+});
+test.use({ serviceWorkers: 'block', locale: 'de-DE', timezoneId: 'Europe/Vienna', reducedMotion: 'reduce' });
+
+const account = (id, username, role = 'editor') => ({ id, username, role, is_admin: role === 'admin' });
+const anna = account(1, 'anna'), berta = account(2, 'berta');
+const SAID = 'In diesem Browser ist jetzt „berta“ angemeldet, nicht mehr „anna“';
+const json = (body, status = 200) => route => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+
+// Ein Server mit Sitzungen: Wie der echte führt er nur aus, was den Schlüssel der laufenden Sitzung
+// mitbringt; abmelden geht auch, wenn sie schon beendet ist. sent: was er ausführt, [Konto, Methode, Pfad]. refused: was ankommt und abgelehnt wird.
+async function serve(page, extra = {}, me = anna) {
+  const server = { user: null, token: '', count: 0, sent: [], refused: [], asked: 0, me };
+  server.signIn = async user => {
+    Object.assign(server, { user, token: user ? user.username + '-' + ++server.count : '' });
+    await page.context().addCookies([{ name: 'parkrr_csrf', value: server.token || 'x', url: origin, expires: server.token ? -1 : 1 }]);
+  };
+  const who = route => { server.asked++; return server.user ? json(server.user)(route) : json({ error: 'not authenticated' }, 401)(route); };
+  await mockUI(page, { overrides: { ...overrides, '/auth/me': who,
+    '/auth/login': async route => { await server.signIn([anna, berta].find(u => u.username === route.request().postDataJSON().username)); return json(server.user)(route); },
+    '/auth/logout': async route => { await server.signIn(null); return json({ status: 'ok' })(route); }, ...extra } });
+  await page.route('**/api/**', route => {
+    const request = route.request(), path = new URL(request.url()).pathname.slice(4);
+    if (/^\/auth\/(me|login|capabilities)/.test(path) || (path === '/auth/logout' && !server.user)) return route.fallback();
+    if (!server.user) return json({ error: 'not authenticated' }, 401)(route);
+    if (request.method() === 'GET') return route.fallback();
+    const call = [server.user.username, request.method(), path];
+    if (request.headers()['x-csrf-token'] !== server.token) { server.refused.push(call); return json({ error: 'invalid CSRF token' }, 403)(route); }
+    server.sent.push(call);
+    return route.fallback();
+  });
+  await server.signIn(me);
+  return server;
+}
+async function open(page, route) {
+  await page.goto(origin + '/#/' + route);
+  await settled(page);
+}
+const settled = async page => { await expect(page.locator('#app-view')).toBeVisible(); await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false'); };
+const banner = page => page.locator('.offline-banner');
+const openMenu = page => page.locator('#menu-btn').click();
+const signOut = async page => { await openMenu(page); await page.locator('.menu-item', { hasText: 'Abmelden' }).click(); };
+const signInHere = async (page, name) => {
+  await page.locator('#login-username').fill(name);
+  await page.locator('#login-password').fill('x');
+  await page.locator('#login-form button[type="submit"]').click();
+};
+// Woran zu sehen ist, dass die Seite noch dieselbe ist oder eine frische.
+const mark = page => page.evaluate(() => { window.samePage = true; });
+const same = page => page.evaluate(() => window.samePage === true);
+const comeBack = page => page.evaluate(() => { document.dispatchEvent(new Event('visibilitychange')); });
+const newCharge = async page => {
+  await page.getByRole('button', { name: '+ Position' }).click();
+  const dlg = page.locator('#modal');
+  await dlg.locator('#f_description').fill('Innenreinigung');
+  await dlg.locator('#f_amount').fill('45');
+  return dlg;
+};
+
+test('Eine hier bestätigte Löschung läuft nicht unter dem Konto, das sich inzwischen in einem anderen Tab angemeldet hat', async ({ page }) => {
+  const v = overrides['/vehicles'][0], toast = page.locator('#toast');
+  await page.clock.install();
+  const server = await serve(page, { ['/vehicles/' + v.id + '/delete-check']: { deletable: true } });
+  await open(page, 'vehicles');
+  await page.clock.pauseAt(Date.now() + 60000); // ab hier vergeht Zeit nur mit runFor
+  await page.locator('#page').getByRole('button', { name: v.label + ' löschen', exact: true }).click();
+  await page.locator('#confirm-ok').click();
+  await expect(toast).toContainText('Gefährt wird gelöscht');
+  await page.mouse.move(0, 0); // auf dem Hinweis hielte sie seine Zeit an
+  server.sent.length = 0;
+  await server.signIn(berta);
+  await page.clock.runFor(5000);
+  await expect(toast).toHaveText(SAID + ', bitte die Seite neu laden');
+  await expect(banner(page)).toHaveText(SAID + '. Neu laden');
+  await page.clock.runFor(60000);
+  expect([server.sent, server.refused]).toEqual([[], []]);
+  // Nach dem Neuladen gehört die Seite dem Konto, das angemeldet ist, und das Gefährt steht noch da.
+  await banner(page).getByRole('button', { name: 'Neu laden' }).click();
+  await settled(page);
+  await expect(banner(page)).toBeHidden();
+  await expect(page.locator('#page').getByRole('button', { name: v.label + ' löschen', exact: true })).toBeVisible();
+  await openMenu(page);
+  await expect(page.locator('.menu-sheet, #menu')).toContainText('berta');
+  expect([server.sent, server.refused]).toEqual([[], []]);
+});
+
+test('Ein offenes Formular behält seine Eingaben und speichert erst wieder unter dem eigenen Konto', async ({ page }) => {
+  const server = await serve(page, { '/charges': route => (route.request().method() === 'POST' ? json({ id: 99 }, 201)(route) : json([])(route)) });
+  await open(page, 'persons/1');
+  await mark(page);
+  const dlg = await newCharge(page);
+  await server.signIn(berta);
+  await dlg.getByRole('button', { name: 'Speichern' }).click();
+  await expect(dlg.locator('#modal-form-error')).toContainText(SAID + ', bitte die Seite neu laden');
+  await expect(dlg.locator('#f_description')).toHaveValue('Innenreinigung');
+  expect([server.sent, server.refused]).toEqual([[], []]);
+  // Das eigene Konto ist zurück, mit einer neuen Sitzung: Es geht einfach weiter.
+  await server.signIn(anna);
+  await dlg.getByRole('button', { name: 'Speichern' }).click();
+  await expect(dlg).toBeHidden();
+  expect(server.sent).toEqual([['anna', 'POST', '/charges']]);
+  expect(server.refused).toEqual([]);
+  await expect(banner(page)).toBeHidden();
+  expect(await same(page)).toBe(true);
+});
+
+test('Dasselbe Konto mit neuer Sitzung arbeitet weiter, ohne etwas davon zu merken', async ({ page }) => {
+  const server = await serve(page, { '/charges': route => (route.request().method() === 'POST' ? json({ id: 99 }, 201)(route) : json([])(route)) });
+  await open(page, 'persons/1');
+  const dlg = await newCharge(page);
+  await server.signIn(anna); // in einem anderen Tab abgemeldet und wieder angemeldet, oder das Passwort geändert
+  const asked = server.asked;
+  await dlg.getByRole('button', { name: 'Speichern' }).click();
+  await expect(dlg).toBeHidden();
+  await settled(page);
+  expect(server.sent).toEqual([['anna', 'POST', '/charges']]);
+  expect(server.refused).toEqual([]);
+  expect(server.asked - asked, 'einmal gefragt, nicht bei jeder Anfrage').toBe(1);
+  await expect(banner(page)).toBeHidden();
+});
+
+test('Eine Ansicht wird unter dem anderen Konto nicht geladen; der Knopf lädt die Seite neu', async ({ page }) => {
+  const server = await serve(page);
+  await open(page, 'persons');
+  await mark(page);
+  await server.signIn(berta);
+  await page.locator('.tab[data-route="vehicles"]').click();
+  await expect(page.locator('.route-error')).toContainText(SAID + ', bitte die Seite neu laden');
+  await page.locator('.route-error').getByRole('button', { name: 'Erneut versuchen' }).click();
+  await expect(page.locator('.route-error')).toHaveCount(0);
+  await settled(page);
+  expect(await same(page)).toBe(false);
+  expect(new URL(page.url()).hash).toBe('#/vehicles');
+  await expect(banner(page)).toBeHidden();
+});
+
+test('Zurück im Tab steht gleich da, wer angemeldet ist, oder die Anmeldung', async ({ page }) => {
+  const server = await serve(page);
+  await open(page, 'persons');
+  const asked = server.asked;
+  await comeBack(page);
+  await server.signIn(anna);
+  await comeBack(page);
+  await expect.poll(() => server.asked).toBeGreaterThan(asked);
+  await expect(banner(page)).toBeHidden();
+  await server.signIn(berta);
+  await comeBack(page);
+  await expect(banner(page)).toHaveText(SAID + '. Neu laden');
+  await expect(page.locator('.route-error')).toHaveCount(0); // was dasteht, bleibt stehen
+  await server.signIn(null);
+  await comeBack(page);
+  await expect(page.locator('#login-view')).toBeVisible();
+  await expect(banner(page)).toBeHidden();
+});
+
+test('Fehlt die Verbindung, sagt der Streifen das; danach wieder, wer angemeldet ist', async ({ page, context }) => {
+  const server = await serve(page);
+  await open(page, 'persons');
+  await server.signIn(berta);
+  await comeBack(page);
+  await expect(banner(page)).toHaveText(SAID + '. Neu laden');
+  await context.setOffline(true);
+  await expect(banner(page)).toHaveText(/^Offline/);
+  await expect(banner(page).getByRole('button')).toHaveCount(0);
+  await context.setOffline(false);
+  await expect(banner(page)).toHaveText(SAID + '. Neu laden');
+});
+
+// Ein Protokoll mit zwei Fotos und einem zurückgegebenen Schlüssel: vier Anfragen nacheinander.
+async function protocol(page) {
+  const v = overrides['/vehicles'][0], ho = '/vehicles/' + v.id + '/handovers';
+  let release, started;
+  const held = new Promise(resolve => { release = resolve; }), first = new Promise(resolve => { started = resolve; });
+  const server = await serve(page, { [ho]: route => (route.request().method() === 'POST' ? json({ id: 77 }, 201)(route) : json([])(route)),
+    ['/persons/' + v.person_id + '/access-media']: [{ id: 5, medium_id: 6, kind: 'key', label: 'Tor 2', issued_on: '2026-10-01' }],
+    '/access-media/6/return': { status: 'ok' },
+    '/handovers/77/photos': async route => { started(); await held; return json({ id: 900 }, 201)(route); } });
+  await open(page, 'vehicles');
+  await page.getByRole('button', { name: 'Übergabeprotokoll für ' + v.label, exact: true }).click();
+  const dlg = page.locator('#modal');
+  await expect(page.locator('#modal-title')).toHaveText('Übergabeprotokoll');
+  const photo = { mimeType: 'image/png', buffer: Buffer.from('synthetic') };
+  await dlg.locator('.ho-slot[data-view="schaden"] input[type=file]').setInputFiles([{ name: 'a.png', ...photo }, { name: 'b.png', ...photo }]);
+  await dlg.locator('.ho-key input').check();
+  await dlg.getByRole('button', { name: 'Speichern' }).click();
+  await first;
+  return { server, release, steps: [['anna', 'POST', ho], ['anna', 'POST', '/handovers/77/photos']] };
+}
+
+test('Was aus mehreren Schritten besteht, hört auf, sobald ein anderes Konto angemeldet ist', async ({ page }) => {
+  const { server, release, steps } = await protocol(page);
+  expect(server.sent).toEqual(steps);
+  await server.signIn(berta);
+  release();
+  await expect(page.locator('#toast')).toContainText('1 Foto nicht hochgeladen');
+  await expect(banner(page)).toHaveText(SAID + '. Neu laden');
+  expect(server.sent).toEqual(steps); // weder das zweite Foto noch der Schlüssel
+  expect(server.refused).toEqual([]);
+});
+
+test('Endet die Sitzung mitten darin, läuft der Rest auch unter der nächsten Anmeldung auf dieser Seite nicht', async ({ page }) => {
+  for (const next of ['anna', 'berta']) {
+    const { server, release, steps } = await protocol(page);
+    await mark(page);
+    await server.signIn(null);
+    await comeBack(page);
+    await expect(page.locator('#login-view')).toBeVisible();
+    if (next === 'berta') await signInHere(page, next); // das andere Konto bekommt eine frische Seite
+    release();
+    if (next === 'anna') { await expect(page.locator('#toast')).toContainText('1 Foto nicht hochgeladen'); await signInHere(page, next); }
+    await settled(page);
+    expect(await same(page)).toBe(next === 'anna');
+    await page.evaluate(() => new Promise(r => setTimeout(r, 300)));
+    expect(server.sent, next).toEqual(steps);
+    expect(server.refused).toEqual([]);
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await page.goto('about:blank');
+  }
+});
+
+test('Abmelden beendet nur die eigene Sitzung, nicht die des anderen Kontos', async ({ page }) => {
+  const server = await serve(page);
+  await open(page, 'persons');
+  await mark(page);
+  await server.signIn(berta);
+  await signOut(page);
+  await expect(page.locator('#login-view')).toBeVisible();
+  await expect(page.locator('#logout-pending')).toHaveCount(0); // es gibt nichts zu wiederholen
+  await expect(page.locator('#login-form')).toBeVisible();
+  await expect(banner(page)).toHaveText(SAID + '. Neu laden');
+  expect([server.sent, server.refused]).toEqual([[], []]);
+  expect(server.user).toBe(berta);
+  // Hier wieder angemeldet, gehört auch die Anmeldung wieder dem ersten Konto.
+  await signInHere(page, 'anna');
+  await settled(page);
+  await expect(banner(page)).toBeHidden();
+  expect(await same(page)).toBe(true);
+  // Jetzt ist es die eigene Sitzung, und Abmelden beendet sie.
+  await signOut(page);
+  await expect(page.locator('#login-view')).toBeVisible();
+  expect(server.sent).toEqual([['anna', 'POST', '/auth/logout']]);
+});
+
+// Die Abmeldung kam nicht durch, und die Seite wird neu geladen: Sie versucht es noch einmal. Steht
+// der Browser inzwischen auf einem anderen Konto, ist das nicht mehr die Sitzung, die enden sollte.
+for (const next of ['anna', 'berta', 'niemand', 'eine ältere Version']) test('Eine ausstehende Abmeldung gilt nach dem Neuladen nur dem eigenen Konto: ' + next, async ({ page }) => {
+  let lost = true;
+  const server = await serve(page, { '/auth/logout': async route => { if (lost) return route.abort('failed'); await server.signIn(null); return json({ status: 'ok' })(route); } });
+  await open(page, 'persons');
+  await signOut(page);
+  await expect(page.locator('#logout-pending')).toBeVisible();
+  lost = false; server.sent.length = 0;
+  if (next === 'berta') await server.signIn(berta);
+  if (next === 'niemand') await server.signIn(null);
+  if (next === 'eine ältere Version') await page.evaluate(() => sessionStorage.setItem('parkrr.logoutPending', '1'));
+  await page.reload();
+  await expect(page.locator('#login-form')).toBeVisible();
+  await expect(page.locator('#logout-pending')).toHaveCount(0);
+  await expect(page.locator('#app-view')).toBeHidden();
+  expect(server.refused).toEqual([]);
+  expect(await page.evaluate(() => sessionStorage.getItem('parkrr.logoutPending'))).toBeNull();
+  if (next !== 'berta') { expect(server.user).toBe(null); await expect(banner(page)).toBeHidden(); return; }
+  expect(server.user).toBe(berta);
+  expect(server.sent).toEqual([]);
+  await expect(banner(page)).toHaveText(SAID + '. Neu laden');
+  await banner(page).getByRole('button', { name: 'Neu laden' }).click();
+  await settled(page);
+  await expect(banner(page)).toBeHidden();
+});
+
+test('Eine Datensicherung wird nicht unter dem anderen Konto gezogen', async ({ page }) => {
+  const admin = account(1, 'anna', 'admin');
+  const server = await serve(page, { '/backup': route => route.fulfill({ status: 200, contentType: 'application/octet-stream', body: 'synthetic' }) }, admin);
+  await open(page, 'backup');
+  const button = page.getByRole('button', { name: 'Sofort herunterladen' });
+  await server.signIn({ ...berta, role: 'admin', is_admin: true });
+  await button.click();
+  await expect(page.locator('#toast')).toHaveText(SAID + ', bitte die Seite neu laden');
+  expect([server.sent, server.refused]).toEqual([[], []]);
+  await server.signIn(admin);
+  const download = page.waitForEvent('download');
+  await button.click();
+  await download;
+  expect(server.sent).toEqual([['anna', 'POST', '/backup']]);
+});
+
+test.describe('auf dem Telefon', () => {
+test.use({ viewport: { width: 360, height: 740 }, hasTouch: true, isMobile: true });
+for (const scheme of ['light', 'dark']) test('Der Streifen ist lesbar und bedienbar (' + scheme + ')', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: scheme, reducedMotion: 'reduce' });
+  const server = await serve(page);
+  await open(page, 'persons');
+  await server.signIn(account(2, 'eine-lange-anmeldung@beispielbetrieb.example'));
+  await comeBack(page);
+  const button = banner(page).getByRole('button', { name: 'Neu laden' });
+  await expect(button).toBeVisible();
+  const box = await button.boundingBox();
+  expect(box.height).toBeGreaterThanOrEqual(44);
+  expect(box.x).toBeGreaterThanOrEqual(0); expect(box.x + box.width).toBeLessThanOrEqual(360);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+  const { violations } = await new AxeBuilder({ page }).include('.offline-banner').analyze();
+  expect(violations.map(x => x.id)).toEqual([]);
+  if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT + '-' + scheme + '.png' });
+});
+});

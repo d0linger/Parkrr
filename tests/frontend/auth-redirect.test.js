@@ -18,6 +18,193 @@ function forbidden(error) {
         json: async () => ({ error }) };
 }
 
+const user = (id, username) => ({ id, username });
+function answer(status, body) { return { status, ok: status < 300, json: async () => body }; }
+// The page's sign-in with a cookie jar and a server of its own. me: what /auth/me answers, in order;
+// the last one stays. Each entry is a status, or a user, or a function that is run for it.
+function signIn({ cookie = 'first', me = [] } = {}) {
+    const seen = { asked: 0, shown: [], reloads: 0, painted: 0, posts: [], toasts: [], login: [] };
+    const state = { user: null };
+    const jar = { cookie };
+    const login = { hidden: false };
+    const sandbox = { state, jar, seen,
+        getCookie: name => (name === 'parkrr_csrf' ? jar.cookie : ''),
+        fetch: async (url, options) => {
+            assert.equal(url, '/api/auth/me');
+            assert.equal(options.method, undefined, 'asking is a plain read');
+            const next = me[Math.min(seen.asked++, me.length - 1)];
+            const now = typeof next === 'function' ? await next() : next;
+            return typeof now === 'number' ? answer(now, null) : answer(200, now);
+        },
+        reach: { onChange: () => { seen.painted++; } },
+        $: () => login, location: { reload: () => { seen.reloads++; } },
+        showApp: () => seen.shown.push(state.user && state.user.username),
+        // What createAPI does with it: no request without a token.
+        api: { post: async (requestPath) => { seen.posts.push([requestPath, await sandbox.sessionToken(requestPath)]); } },
+        sessionStorage: { setItem() {}, removeItem() {} }, leaveToasts() {}, toast: message => seen.toasts.push(message),
+        totalCounts: new Map(), listState: new Map(), registerQuery: {}, bulkSel: new Set(), bulkMode: false,
+        chargeSel: new Set(), chargeBulkMode: false, dashYear: null, calMonth: null,
+        document: { querySelectorAll: () => [] }, showLogin: (failed) => seen.login.push(failed) };
+    Object.assign(sandbox, vm.runInNewContext(
+        section('    let twoFARedirected =', '    // ---------- state ----------') +
+        section('    async function logout()', '    // ---------- passkeys (WebAuthn) ----------') +
+        '\n({ signedIn, sessionToken, logout, banner: () => (session ? session.other : null) });', sandbox));
+    return { ...sandbox, login };
+}
+
+test('while the session is its own, a page sends that token and asks nobody', async () => {
+    const page = signIn({ me: [500] });
+    assert.equal(await page.sessionToken('/auth/me', false), 'first', 'before any sign-in: what is there');
+    page.signedIn(user(1, 'anna'), 'first');
+    assert.deepEqual(page.seen.shown, ['anna']);
+    assert.equal(await page.sessionToken('/persons'), 'first');
+    assert.equal(await page.sessionToken('/persons', false), 'first');
+    assert.equal(await page.sessionToken(), 'first', 'a backup names no path');
+    assert.equal(page.seen.asked, 0);
+});
+
+// The answer to a sign-in names the account, but the cookie read after it can be another tab's already.
+test('right after signing in a page takes no token before the server has said whose it is', async () => {
+    const page = signIn({ me: [user(1, 'anna')] });
+    page.signedIn(user(1, 'anna'));
+    assert.deepEqual(await Promise.all([page.sessionToken('/persons', false), page.sessionToken('/vehicles', false)]), ['first', 'first']);
+    assert.equal(await page.sessionToken('/persons/1'), 'first');
+    assert.equal(page.seen.asked, 1, 'asked once');
+    const late = signIn({ cookie: 'second', me: [user(2, 'berta')] });
+    late.signedIn(user(1, 'anna'));
+    await assert.rejects(late.sessionToken('/persons/1'), { otherAccount: true });
+});
+
+test('once another account is signed in in this browser, a page sends nothing any more and says who it is', async () => {
+    const page = signIn({ me: [user(2, 'berta')] });
+    page.signedIn(user(1, 'anna'), 'first');
+    page.jar.cookie = 'second';
+    const refused = error => error.message === 'In diesem Browser ist jetzt „berta“ angemeldet, nicht mehr „anna“, bitte die Seite neu laden'
+        && error.status === 412 && error.otherAccount === true && error.reloadRequired === true;
+    // Three at once ask once.
+    const all = await Promise.allSettled([page.sessionToken('/persons/1'), page.sessionToken('/persons', false), page.sessionToken()]);
+    assert.ok(all.every(r => r.status === 'rejected' && refused(r.reason)));
+    assert.equal(page.seen.asked, 1);
+    assert.equal(page.banner(), 'In diesem Browser ist jetzt „berta“ angemeldet, nicht mehr „anna“');
+    // It is no once-only refusal.
+    await assert.rejects(page.sessionToken('/persons/1'), refused);
+    assert.equal(page.seen.asked, 2);
+    // Its own sign-out must not end the other account's session, and there is nothing to retry.
+    await page.logout();
+    assert.deepEqual(page.seen.posts, []);
+    assert.deepEqual(page.seen.login, [false]);
+    assert.equal(page.state.user, null);
+});
+
+test('the same account with a new session goes on unnoticed', async () => {
+    const page = signIn({ me: [user(2, 'berta'), user(1, 'anna')] });
+    page.signedIn(user(1, 'anna'), 'first');
+    page.jar.cookie = 'second';
+    await assert.rejects(page.sessionToken('/persons/1'));
+    // Anna is back, with a session of her own once more.
+    page.jar.cookie = 'third';
+    assert.equal(await page.sessionToken('/persons/1'), 'third');
+    assert.equal(page.banner(), '', 'the banner goes again');
+    assert.equal(await page.sessionToken('/persons/1'), 'third');
+    assert.equal(page.seen.asked, 2, 'asked once per change');
+});
+
+test('a session that ended lets the server say so, and the sign-out still goes through', async () => {
+    const page = signIn({ me: [401] });
+    page.signedIn(user(1, 'anna'), 'first');
+    page.jar.cookie = '';
+    assert.equal(await page.sessionToken('/persons/1'), '');
+    assert.equal(page.banner(), '');
+    await page.logout();
+    assert.deepEqual(page.seen.posts, [['/auth/logout', '']]);
+    assert.deepEqual(page.seen.login, [false]);
+});
+
+test('without a clear answer the page keeps its own token, which another session never accepts', async () => {
+    for (const unclear of [503, 403, () => { throw new TypeError('synthetic network failure'); }]) {
+        const page = signIn({ me: [unclear, user(2, 'berta')] });
+        page.signedIn(user(1, 'anna'), 'first');
+        page.jar.cookie = 'second';
+        assert.equal(await page.sessionToken('/persons/1'), 'first');
+        assert.equal(page.banner(), '', 'nothing is claimed');
+        await assert.rejects(page.sessionToken('/persons/1'), { otherAccount: true });
+        assert.equal(page.seen.asked, 2, 'asked again next time');
+    }
+});
+
+test('an answer about a session that was replaced meanwhile does not count', async () => {
+    let page;
+    const swap = () => { page.jar.cookie = 'third'; return user(1, 'anna'); };
+    page = signIn({ me: [swap, user(2, 'berta')] });
+    page.signedIn(user(1, 'anna'), 'first');
+    page.jar.cookie = 'second';
+    await assert.rejects(page.sessionToken('/persons/1'), { otherAccount: true });
+    assert.equal(page.seen.asked, 2);
+});
+
+test('with nobody signed in a page writes nothing, but signs in and out', async () => {
+    const page = signIn({ me: [500] });
+    const refused = error => error.status === 401 && error.message === 'Nicht ausgeführt: Hier ist niemand mehr angemeldet';
+    await assert.rejects(page.sessionToken('/persons/1'), refused);
+    page.signedIn(user(1, 'anna'), 'first');
+    await page.logout();
+    assert.deepEqual(page.seen.posts, [['/auth/logout', 'first']]);
+    page.jar.cookie = '';
+    await assert.rejects(page.sessionToken('/persons/1'), refused);
+    await assert.rejects(page.sessionToken(), refused, 'a backup neither');
+    for (const requestPath of ['/auth/login', '/auth/passkey/login/begin', '/auth/passkey/login/finish']) assert.equal(await page.sessionToken(requestPath), '');
+    assert.equal(await page.sessionToken('/auth/capabilities', false), '');
+    assert.equal(page.seen.asked, 0);
+});
+
+test('a second try of a sign-out that failed does not end the session of another account either', async () => {
+    const page = signIn({ me: [user(2, 'berta')] });
+    page.signedIn(user(1, 'anna'), 'first');
+    const post = page.api.post;
+    page.api.post = async () => { throw new Error('synthetic network failure'); };
+    await page.logout();
+    assert.deepEqual(page.seen.login, [true]);
+    page.api.post = post;
+    page.jar.cookie = 'second';
+    await page.logout();
+    assert.deepEqual(page.seen.posts, []);
+    assert.deepEqual(page.seen.login, [true, false]);
+});
+
+test('the same account signs in again on the page, another one starts with a fresh page', async () => {
+    const page = signIn({ me: [user(1, 'anna')] });
+    page.signedIn(user(1, 'anna'), 'first');
+    await page.logout();
+    page.jar.cookie = 'second';
+    page.signedIn(user(1, 'anna'));
+    assert.equal(page.seen.reloads, 0);
+    assert.deepEqual(page.seen.shown, ['anna', 'anna']);
+    assert.equal(await page.sessionToken('/persons/1'), 'second');
+    await page.logout();
+    page.jar.cookie = 'third';
+    page.signedIn(user(2, 'berta'));
+    assert.equal(page.seen.reloads, 1);
+    assert.deepEqual(page.seen.shown, ['anna', 'anna'], 'nothing is built for the other account on the old page');
+    assert.equal(page.login.hidden, true);
+    // Until it is gone nothing the first one started runs under the other name.
+    await assert.rejects(page.sessionToken('/persons/1'), { status: 401 });
+});
+
+test('every request takes its token from the sign-in of its page; only the error report reads the cookie', () => {
+    const dir = path.join(__dirname, '../../web/static/js');
+    const found = [];
+    for (const name of fs.readdirSync(dir).filter(file => file.endsWith('.js'))) {
+        const text = fs.readFileSync(path.join(dir, name), 'utf8');
+        const uses = [...text.matchAll(/X-CSRF-Token'\]?\s*[:=,]\s*((?:await )?\w+(?:\([^)]*\))?)/g)];
+        assert.equal(uses.length, text.split('X-CSRF-Token').length - 1, 'every use is read in ' + name);
+        for (const use of uses) found.push([name, use[1], text.slice(0, use.index).split('\n').slice(-2).join('\n')]);
+    }
+    const own = found.filter(([, token]) => ['token', 'await sessionToken()'].includes(token)), rest = found.filter(use => !own.includes(use));
+    assert.ok(own.length >= 8, 'the search finds them: ' + own.length);
+    assert.deepEqual(rest.map(([name, token]) => [name, token]), [['app.js', "getCookie('parkrr_csrf')"]]);
+    assert.match(rest[0][2], /\/api\/client-error/);
+});
+
 test('unconfirmed logout stays locally locked until a successful retry', async () => {
     const stored = new Map();
     const views = [];

@@ -105,7 +105,8 @@ for (const failure of [401, 403, 503, 'network']) {
     await expect(page.locator('#logout-pending')).toBeVisible();
     await expect(page.locator('#app-view')).toBeHidden();
     await expect(page.locator('#login-form')).toBeHidden();
-    expect(await page.evaluate(() => sessionStorage.getItem('parkrr.logoutPending'))).toBe('1');
+    // Wessen Abmeldung aussteht: Nach einem Neuladen gilt sie nur diesem Konto (page-account.spec.js).
+    expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem('parkrr.logoutPending')))).toEqual({ id: 1, name: 'Demo' });
     expect(attempts).toBe(1);
     await page.getByRole('button', { name: 'Abmeldung erneut versuchen', exact: true }).click();
     await expect(page.locator('#logout-pending')).toHaveCount(0);

@@ -14,7 +14,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const report = (message, stack) => {
             if (sent >= 5 || !message) return; sent++;
             try {
-                // /api/client-error is auth-gated → carry the CSRF token like every other write.
+                // /api/client-error is auth-gated → carry a CSRF token. The cookie's, not the page's own
+                // (sessionToken): an error during start has none yet, and this only writes a log line.
                 fetch('/api/client-error', {
                     method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': getCookie('parkrr_csrf') }, keepalive: true,
                     body: JSON.stringify({ message: String(message).slice(0, 500), stack: String(stack || '').slice(0, 4000), url: location.pathname, version: APP_VERSION }),
@@ -226,7 +227,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (reach.down) scheduleReachProbe(Math.min(reach.delay * 1.5, 30000));
     }
     const api = createAPI({
-        getCookie,
+        sessionToken,
         handle: (response, path, sequence) => handle(response, path, sequence),
         nextSequence: () => ++reqSeq,
         offlineMessage: t('offline.action'),
@@ -265,6 +266,54 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Anmelde-/2FA-/Abmelde-Endpunkte liefern 401 als reguläre Antwort (falsches
     // Passwort, Code nötig) — das ist kein Sitzungsablauf.
     const isAuthFlowPath = (path) => /^\/auth\/(login|logout|passkey\/login)(\/|$|\?)/.test(path || '');
+
+    // Eine geladene Seite gehört EINEM Konto. Die Cookies dagegen gehören dem ganzen Browser: Meldet
+    // sich in einem anderen Tab jemand an, gelten sie auch hier, und was diese Seite noch speichert
+    // oder löscht, liefe unter dessen Namen, auch eine Löschung, deren Hinweis noch steht. Darum
+    // schickt sie den Schlüssel der eigenen Anmeldung mit, nie den gerade vorgefundenen: Der Server
+    // nimmt ihn nur zu der Sitzung an, aus der er berechnet ist.
+    let session = null, asking = null; // session: { id, name, token, other }, die eigene Anmeldung
+    const paintBanner = () => { if (reach.onChange) reach.onChange(); };
+    // Abgelehnt wie vom Server, nur ist gar nichts gesendet. Ohne Status hielten es die Aufrufer für
+    // eine verlorene Antwort, nach der offen ist, ob etwas ausgeführt wurde.
+    const refusal = (message, status, more) => Object.assign(new Error(message), { status }, more);
+    // token: nur, wenn feststeht, dass er zu diesem Konto gehört. Sonst klärt es die erste Anfrage;
+    // zwischen einer Anmeldung und dem Lesen des Cookies könnte er schon einem anderen gehören.
+    function signedIn(user, token = null) {
+        // Ein anderes Konto beginnt mit einer frischen Seite. Sonst liefe unter seinem Namen weiter,
+        // was das vorige noch angefangen hat, etwa das zweite von mehreren Fotos.
+        if (session && session.id !== user.id) { $('#login-view').hidden = true; location.reload(); return; }
+        session = { id: user.id, name: user.username, token, other: '' };
+        paintBanner();
+        state.user = user;
+        showApp();
+    }
+    // Der Schlüssel für eine Anfrage. Lehnt ab, wenn hier inzwischen ein anderes Konto angemeldet ist.
+    async function sessionToken(path, write = true) {
+        const now = getCookie('parkrr_csrf');
+        if (!state.user && write && !isAuthFlowPath(path)) throw refusal('Nicht ausgeführt: Hier ist niemand mehr angemeldet', 401);
+        if (!session || (!state.user && path !== '/auth/logout')) return now; // vor und bei der Anmeldung
+        if (now !== session.token) await (asking = asking || confirmSession().finally(() => { asking = null; }));
+        return session.token;
+    }
+    // Der Browser hat eine andere Sitzung als diese Seite: dasselbe Konto (Passwort geändert, neu
+    // angemeldet), ein anderes oder keines mehr?
+    async function confirmSession() {
+        const token = getCookie('parkrr_csrf');
+        let status = 0, user = null;
+        try {
+            const res = await fetch('/api/auth/me', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' } });
+            status = res.status;
+            if (res.ok) user = await res.json();
+        } catch { /* keine Antwort: das meldet gleich die Anfrage selbst */ }
+        if (token !== getCookie('parkrr_csrf')) return confirmSession(); // die Antwort galt der Sitzung davor
+        // Sagt der Server es gerade nicht, bleibt der eigene, und zu einer fremden Sitzung lehnt er ihn ab.
+        if (!user && status !== 401) return;
+        session.other = user && user.id !== session.id ? 'In diesem Browser ist jetzt „' + user.username + '“ angemeldet, nicht mehr „' + session.name + '“' : '';
+        paintBanner();
+        if (session.other) throw refusal(session.other + ', bitte die Seite neu laden', 412, { otherAccount: true, reloadRequired: true });
+        session.token = token; // bei 401 der einer beendeten Sitzung: Mit ihm lässt sich nur noch abmelden
+    }
 
     async function handle(res, path, seq = 0) {
         if (res.ok && seq > okSeq) okSeq = seq;
@@ -7136,13 +7185,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // XHR statt fetch: nur XMLHttpRequest liefert Upload-FORTSCHRITT (Hundert 50) —
     // auf einer Hof-Verbindung ist der Unterschied zwischen "lädt seit 20 Sekunden"
     // und "78 %" der Unterschied zwischen Abbruch und Geduld.
-    function uploadWithProgress(path, fd, onProgress) {
+    async function uploadWithProgress(path, fd, onProgress) {
+        const token = await sessionToken(path);
         return new Promise((resolve, reject) => {
             // Kein Vorab-Nein bei navigator.onLine === false: die Angabe irrt in beide
             // Richtungen. Der Versuch entscheidet; scheitert er, sagt es der error-Zweig.
             const xhr = new XMLHttpRequest();
             xhr.open('POST', '/api' + path);
-            xhr.setRequestHeader('X-CSRF-Token', getCookie('parkrr_csrf'));
+            xhr.setRequestHeader('X-CSRF-Token', token);
             xhr.upload.addEventListener('progress', (e) => { if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total); });
             xhr.addEventListener('load', () => {
                 let data = null; try { data = JSON.parse(xhr.responseText); } catch (e) { /* leer */ }
@@ -8337,7 +8387,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         try {
             const res = await fetch('/api/backup', {
                 method: 'POST',
-                headers: { 'X-CSRF-Token': getCookie('parkrr_csrf') },
+                headers: { 'X-CSRF-Token': await sessionToken() },
                 credentials: 'same-origin',
             });
             if (!res.ok) {
@@ -8774,7 +8824,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         result.textContent = 'Prüfe …';
         const fd = new FormData(); fd.append('file', fileIn.files[0]); fd.append('key', keyIn.value);
         try {
-            const res = await fetch('/api/backup/validate', { method: 'POST', headers: { 'X-CSRF-Token': getCookie('parkrr_csrf') }, credentials: 'same-origin', body: fd });
+            const res = await fetch('/api/backup/validate', { method: 'POST', headers: { 'X-CSRF-Token': await sessionToken() }, credentials: 'same-origin', body: fd });
             if (!res.ok) { const j = await res.json().catch(() => ({})); result.textContent = '✗ ' + (j.error || 'Ungültig'); restoreBtn.disabled = true; return; }
             const info = await res.json();
             restoreBtn.dataset.confirmation = info.confirmation;
@@ -8793,7 +8843,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const o = btn.textContent; btn.disabled = true; btn.textContent = 'Stelle wieder her …';
         const fd = new FormData(); fd.append('file', fileIn.files[0]); fd.append('key', keyIn.value); fd.append('confirm', expected);
         try {
-            const res = await fetch('/api/backup/restore', { method: 'POST', headers: { 'X-CSRF-Token': getCookie('parkrr_csrf') }, credentials: 'same-origin', body: fd });
+            const res = await fetch('/api/backup/restore', { method: 'POST', headers: { 'X-CSRF-Token': await sessionToken() }, credentials: 'same-origin', body: fd });
             if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.error || 'Restore fehlgeschlagen'); }
             const job = await res.json();
             await watchRestore(job, result);
@@ -8850,7 +8900,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     async function testS3Connection(btn) {
         const o = btn.textContent; btn.disabled = true; btn.textContent = 'Teste …';
         try {
-            const res = await fetch('/api/backup/s3/test', { method: 'POST', headers: { 'X-CSRF-Token': getCookie('parkrr_csrf') }, credentials: 'same-origin' });
+            const res = await fetch('/api/backup/s3/test', { method: 'POST', headers: { 'X-CSRF-Token': await sessionToken() }, credentials: 'same-origin' });
             const j = await res.json().catch(() => ({}));
             if (!res.ok) throw new Error(j.error || 'S3-Verbindung fehlgeschlagen');
             toast('S3-Verbindung ok — Bucket „' + (j.bucket || '') + '" erreichbar', 'success');
@@ -8860,7 +8910,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     async function uploadToS3(btn) {
         const o = btn.textContent; btn.disabled = true; btn.textContent = 'Lade hoch …';
         try {
-            const res = await fetch('/api/backup/s3', { method: 'POST', headers: { 'X-CSRF-Token': getCookie('parkrr_csrf') }, credentials: 'same-origin' });
+            const res = await fetch('/api/backup/s3', { method: 'POST', headers: { 'X-CSRF-Token': await sessionToken() }, credentials: 'same-origin' });
             if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.error || 'S3-Upload fehlgeschlagen'); }
             toast('In S3 gesichert', 'success'); render();
         } catch (e) { toast(e.message, 'error'); btn.disabled = false; btn.textContent = o; }
@@ -10370,18 +10420,22 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     async function logout() {
         let logoutFailed = false;
         leaveToasts(); // damit keine Löschung losläuft, während die Abmeldung unterwegs ist
-        try { sessionStorage.setItem('parkrr.logoutPending', '1'); } catch { /* storage may be unavailable */ }
+        // Mit Namen: Nach einem Neuladen beendete die Abmeldung sonst die Sitzung, die dann da ist.
+        try { sessionStorage.setItem('parkrr.logoutPending', session ? JSON.stringify({ id: session.id, name: session.name }) : '1'); } catch { /* storage may be unavailable */ }
         try {
             await api.post('/auth/logout');
-            try { sessionStorage.removeItem('parkrr.logoutPending'); } catch { /* storage may be unavailable */ }
-        } catch { logoutFailed = true; }
+        } catch (e) {
+            // Hier ist inzwischen ein anderes Konto angemeldet (das sagt der Hinweisstreifen). Dessen
+            // Sitzung bleibt, und die eigene gibt es in diesem Browser nicht mehr.
+            logoutFailed = !e.otherAccount;
+        }
+        if (!logoutFailed) { try { sessionStorage.removeItem('parkrr.logoutPending'); } catch { /* storage may be unavailable */ } }
         state.user = null;
         leaveToasts(); // was in dieser Zeit noch dazukam
-        // Die Oberfläche wird beim Abmelden NICHT neu geladen — die Anwendung bleibt
-        // dieselbe Seite. Ohne das Zurücksetzen erbte der nächste Anmeldende am selben
-        // Rechner die Ansichtszustände des vorigen: dessen getippte Suchbegriffe
-        // (oft Kundennamen) standen wieder im Suchfeld, die Liste war stumm
-        // vorgefiltert, und die Mehrfachauswahl trug noch fremde Gefährte und Posten.
+        // Die Oberfläche wird beim Abmelden NICHT neu geladen, erst wenn sich danach ein anderes
+        // Konto anmeldet (signedIn). Was hier getippt und gewählt war, geht trotzdem gleich:
+        // Suchbegriffe (oft Kundennamen) und Vorfilter, dazu die Mehrfachauswahl der Gefährte
+        // und Posten. Auch dasselbe Konto beginnt nach dem Anmelden von vorn.
         listState.clear();
         // Ebenso die Filter der Register neben Person, Gefährt und Rechnung.
         for (const kind of Object.keys(registerQuery)) delete registerQuery[kind];
@@ -10459,7 +10513,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             pk.challenge = b64uToBuf(pk.challenge);
             if (pk.allowCredentials) pk.allowCredentials.forEach((c) => { c.id = b64uToBuf(c.id); });
             const cred = await navigator.credentials.get({ publicKey: pk });
-            state.user = await api.post('/auth/passkey/login/finish', {
+            signedIn(await api.post('/auth/passkey/login/finish', {
                 id: cred.id, rawId: bufToB64u(cred.rawId), type: cred.type,
                 response: {
                     authenticatorData: bufToB64u(cred.response.authenticatorData),
@@ -10468,8 +10522,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                     userHandle: cred.response.userHandle ? bufToB64u(cred.response.userHandle) : null,
                 },
                 clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
-            });
-            showApp();
+            }));
         } catch (e) {
             if (e && e.name === 'NotAllowedError') return; // user cancelled
             errEl.textContent = e.message || 'Passkey-Anmeldung fehlgeschlagen';
@@ -10556,9 +10609,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             const totp = getTotpValue();
             if (totp) body.totp_code = totp;
             try {
-                state.user = await api.post('/auth/login', body);
+                const user = await api.post('/auth/login', body);
                 $('#login-password').value = ''; clearTotp();
-                showApp();
+                signedIn(user);
             } catch (err) {
                 if (err.data && err.data.totp_required) {
                     $('#login-totp-wrap').hidden = false;
@@ -10639,22 +10692,31 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         try { ev.prompt(); await ev.userChoice; } catch { /* vom Browser verworfen */ }
     }
     const canInstall = () => !!deferredInstall;
-    // Offline indicator: a banner plus a body class while the network is down.
+    // Offline indicator: a banner plus a body class while the network is down. The same banner says
+    // when another account is signed in in this browser by now (confirmSession).
     function setupOfflineIndicator() {
         const banner = el('div', { class: 'offline-banner', role: 'status', 'aria-live': 'polite', hidden: true }, t('offline.banner'));
         document.body.append(banner);
         const update = () => {
-            const off = navigator.onLine === false;
-            banner.textContent = t(off ? 'offline.banner' : 'offline.server');
-            banner.hidden = !(off || reach.down);
-            document.body.classList.toggle('is-offline', off || reach.down);
+            const off = navigator.onLine === false, down = off || reach.down, other = !down && session && session.other;
+            banner.replaceChildren(other ? other + '.' : t(off ? 'offline.banner' : 'offline.server'));
+            // Der Knopf, weil die installierte App keinen eigenen zum Neuladen hat.
+            if (other) banner.append(' ', el('button', { class: 'btn btn-sm', type: 'button', onclick: reloadPage }, 'Neu laden'));
+            banner.hidden = !(down || other);
+            document.body.classList.toggle('is-offline', down);
         };
         reach.onChange = update;
         // Zurück im Netz oder zurück in der App: sofort nachfragen statt den Takt abzuwarten.
         const recheck = () => { if (reach.down) scheduleReachProbe(0); };
         window.addEventListener('online', () => { update(); recheck(); });
         window.addEventListener('offline', update);
-        document.addEventListener('visibilitychange', () => { if (!document.hidden) recheck(); });
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) return;
+            recheck();
+            // Zurück in diesem Tab, und in einem anderen hat die Sitzung gewechselt: gleich klären,
+            // nicht erst, wenn hier etwas eingegeben ist.
+            if (state.user && getCookie('parkrr_csrf') !== session.token) api.get('/auth/me').catch(() => { /* sagt der Streifen oder die Anmeldung */ });
+        });
         update();
     }
 
@@ -11326,12 +11388,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         setupInstallPrompt();
         setupOfflineIndicator();
         try { state.capabilities = await api.get('/auth/capabilities'); } catch { state.capabilities = {}; }
-        let logoutPending = false;
-        try { logoutPending = sessionStorage.getItem('parkrr.logoutPending') === '1'; } catch { /* storage may be unavailable */ }
-        if (logoutPending) {
+        let pending = null; // wessen Abmeldung noch aussteht; 1 schrieb eine ältere Version
+        try { pending = JSON.parse(sessionStorage.getItem('parkrr.logoutPending')); } catch { /* storage may be unavailable */ }
+        if (pending) {
+            if (pending.id) session = { id: pending.id, name: pending.name, token: null, other: '' };
             await logout(); // Reload must not silently reopen an unconfirmed logout.
         } else {
-            try { state.user = await api.get('/auth/me'); showApp(); }
+            // Der Schlüssel VOR der Frage: Wechselt die Sitzung dazwischen, passt er nicht mehr, und
+            // die nächste Anfrage klärt es.
+            const token = getCookie('parkrr_csrf');
+            try { signedIn(await api.get('/auth/me'), token); }
             catch { showLogin(); }
         }
         // View steht (synchron in showApp/showLogin gesetzt) — Blaupause freigeben.

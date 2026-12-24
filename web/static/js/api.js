@@ -1,6 +1,6 @@
 // Small, dependency-injected HTTP client. Application-specific session handling
 // remains in app.js; this module owns only request construction and transport.
-export function createAPI({ getCookie, handle, nextSequence, offlineMessage, unreachableMessage, onUnreachable, onReached }) {
+export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, unreachableMessage, onUnreachable, onReached }) {
     const offline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
     // fetch rejects only when no response arrived at all (no network, server down,
     // connection reset). navigator.onLine misses most of these: a phone with bars
@@ -45,6 +45,8 @@ export function createAPI({ getCookie, handle, nextSequence, offlineMessage, unr
     const api = {
         async request(method, path, body, headers = {}, rawJSON = false, signal = undefined) {
             if (method !== 'GET' && offline()) throw new Error(offlineMessage);
+            // Rejects when another account than this page's is signed in by now: nothing is sent then.
+            const token = await sessionToken(path, method !== 'GET');
             const options = {
                 method,
                 headers: { Accept: 'application/json', ...headers },
@@ -54,7 +56,7 @@ export function createAPI({ getCookie, handle, nextSequence, offlineMessage, unr
                 options.headers['Content-Type'] = 'application/json';
                 options.body = rawJSON ? body : JSON.stringify(body);
             }
-            if (method !== 'GET') options.headers['X-CSRF-Token'] = getCookie('parkrr_csrf');
+            if (method !== 'GET') options.headers['X-CSRF-Token'] = token;
             if (signal) options.signal = signal;
             const sequence = nextSequence();
             return handle(await send('/api' + path, options), path, sequence);
@@ -62,12 +64,13 @@ export function createAPI({ getCookie, handle, nextSequence, offlineMessage, unr
         async upload(path, formData, method = 'POST') {
             // No veto on navigator.onLine here: the flag can be wrong while a route to the
             // server exists, and an upload that cannot leave fails below with a sentence.
+            const token = await sessionToken(path);
             const sequence = nextSequence();
             const response = await send('/api' + path, {
                 method,
                 body: formData,
                 credentials: 'same-origin',
-                headers: { 'X-CSRF-Token': getCookie('parkrr_csrf') },
+                headers: { 'X-CSRF-Token': token },
             });
             return handle(response, path, sequence);
         },

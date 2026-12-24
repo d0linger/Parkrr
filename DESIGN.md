@@ -326,6 +326,8 @@ Pill toasts at the bottom (top on phones). Destructive actions ask first and the
 
 When the session ends, by signing out or because it expired, the toasts with a button go with it. A delete whose toast has not expired by then is not carried out, and a toast names it: nobody signed in next in the same tab should run or undo what someone else did.
 
+A page belongs to the account that signed in on it. Once another account signs in in another tab of the same browser, the page neither saves nor loads anything. The strip at the bottom that otherwise reports a lost connection then says who is signed in and offers "Neu laden", and an action that is refused says the same. An open form keeps its input; a view that would be built again says why it was not loaded. When another account signs in on the page itself, the page is loaded anew.
+
 Ctrl+Z and the button take back what the visible toast names. A new "Rückgängig" therefore replaces an older one at once, so the newest change goes back first. The older one returns when nothing new is waiting and its time is not up. Once back, it also gives way to an error, such as that the newer step could not be taken back. The server still checks that undo and may refuse it. Three toasts are not replaced: an offer other than "Rückgängig" (such as "Im Plan platzieren"), one someone is touching, until they let go, and one whose delete runs when it expires. Deletes run in the order they were asked for, since one may depend on the one before (the last vehicle of a tariff, then the tariff); of those waiting, only the first may replace a toast.
 
 ### Hall planner (signature)

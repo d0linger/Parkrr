@@ -716,6 +716,86 @@ for (const wall of [false, true]) test('several at once: a layout published duri
   await expect(page.locator('.hv-unarrange')).toHaveCount(wall ? 0 : 1);
 });
 
+// In einem anderen Tab hat sich ein anderes Konto angemeldet: eine neue Sitzung, und der Server nennt
+// es. Diese Seite schickt dann nichts mehr und sagt, wer angemeldet ist; der Plan bleibt stehen.
+const TAKEN = 'In diesem Browser ist jetzt „berta“ angemeldet, nicht mehr „Demo“, bitte die Seite neu laden';
+function accounts(page, w) {
+  let me = { id: 1, username: 'Demo', role: 'admin', is_admin: true }, n = 0;
+  w.asked = 0;
+  w.overrides['/auth/me'] = (route) => { w.asked++; return w.json(route, 200, me); };
+  return async (id, username) => { me = { ...me, id, username }; await page.context().addCookies([{ name: 'parkrr_csrf', value: username + '-' + ++n, url: origin }]); };
+}
+
+test('another account signed in meanwhile: the plan stays as it is, and no outage is claimed', async ({ page }) => {
+  const w = world(), signIn = accounts(page, w), toast = page.locator('#toast'), banner = page.locator('.offline-banner');
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await signIn(2, 'berta');
+  await page.evaluate(() => { window.dispatchEvent(new Event('online')); });
+  await expect(banner).toHaveText('In diesem Browser ist jetzt „berta“ angemeldet, nicht mehr „Demo“. Neu laden');
+  await expect(page.locator('.hv-offline')).toBeHidden();
+  await expect(page.locator('.pl-veh')).toHaveCount(2);
+  await page.locator('.hv-act-remove').click();
+  await expect(toast).toHaveText(TAKEN);
+  await expect(page.locator('.hv-offline')).toBeHidden();
+  expect(w.writes).toEqual([]);
+  // Das eigene Konto ist wieder da: Es geht auf derselben Seite weiter.
+  await signIn(1, 'Demo');
+  await page.locator('.hv-act-remove').click();
+  await expect(page.locator('.pl-veh')).toHaveCount(1);
+  expect(w.writes.map((x) => x.slice(0, 2))).toEqual([['remove', 11]]);
+  await expect(banner).toBeHidden();
+});
+
+test('another account signed in meanwhile: placing all stops there and says how far it came', async ({ page }) => {
+  const w = world(), signIn = accounts(page, w), toast = page.locator('#toast');
+  w.unplaced.push(extra(4, 'Demo MG'), extra(5, 'Demo Mini'));
+  const place = w.overrides['/halls/1/placements'];
+  w.overrides['/halls/1/placements'] = async (route) => { await signIn(2, 'berta'); return place(route); };
+  await open(page, w);
+  const asked = w.asked;
+  await runAll(page, 3);
+  await expect(toast).toHaveText(TAKEN + '. 1 von 3 Gefährten eingestellt – der Plan konnte nicht neu geladen werden');
+  expect(w.writes.filter((x) => x[0] === 'place').map((x) => x[1].vehicle_id)).toHaveLength(1);
+  // Gefragt wird für den zweiten und für den Plan danach, nicht für jedes weitere Gefährt.
+  expect(w.asked - asked).toBeLessThanOrEqual(2);
+});
+
+test('another account signed in meanwhile: an open question about the last change waits for the own one', async ({ page }) => {
+  const w = world(), signIn = accounts(page, w), toast = page.locator('#toast');
+  let settled = 0, lose = false;
+  w.overrides['/halls/1/spots/geometry'] = (route) => {
+    if (lose) return route.abort();
+    const b = route.request().postDataJSON();
+    b.spots.forEach((x) => { w.spots.find((s) => s.id === x.id).geometry = x.geometry; });
+    return w.json(route, 200, { versions: Object.fromEntries(b.spots.map((x) => [x.id, V1])) });
+  };
+  await open(page, w);
+  await page.route('**/spots/batches/**', (route) => { settled++; return route.abort(); });
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-row', { hasText: 'Demo Knaus' }).click({ modifiers: ['Shift'] });
+  await page.locator('.hv-group-move').click();
+  await page.keyboard.press('ArrowRight');
+  await page.locator('.hv-mode-ok').click();
+  const back = page.locator('.hv-unarrange');
+  await expect(back).toBeEnabled();
+  // Das Zurücknehmen bleibt ohne Antwort. Ob es ausgeführt ist, weiß nur der Server.
+  lose = true;
+  await toast.getByRole('button', { name: 'Rückgängig' }).click();
+  await expect(toast).toContainText('Keine Antwort vom Server. Ob die Änderung gespeichert ist, zeigt der Plan');
+  await expect(back).toBeEnabled();
+  const before = settled;
+  await signIn(2, 'berta');
+  await back.click();
+  await expect(toast).toHaveText(TAKEN + '. Es wurde nichts geändert.');
+  expect(settled, 'nicht unter dem anderen Konto gefragt').toBe(before);
+  await expect(back).toBeEnabled();
+  await signIn(1, 'Demo');
+  await back.click();
+  await expect(toast).toHaveText('Keine Antwort vom Server. Es wurde nichts geändert.');
+  expect(settled).toBeGreaterThan(before);
+});
+
 test('several at once on a phone: "Mehrere wählen" makes a tap add', async ({ page }) => {
   await open(page, world(), { width: 390, height: 800 });
   await page.getByRole('button', { name: 'Mehrere wählen' }).click();

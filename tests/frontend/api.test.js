@@ -7,23 +7,30 @@ const vm = require('node:vm');
 
 // Execute the shipped transport with isolated browser dependencies, not a copy.
 const source = fs.readFileSync(path.join(__dirname, '../../web/static/js/api.js'), 'utf8');
-function harness({ online = true, failure } = {}) {
+function harness({ online = true, failure, refused } = {}) {
     const calls = [];
     const handled = [];
     const reach = [];
+    const steps = [];
     let sequence = 0;
     const response = { ok: true, status: 200 };
     const createAPI = vm.runInNewContext(source.replace('export function createAPI', 'function createAPI') + '\ncreateAPI;', {
         navigator: { onLine: online },
         fetch: async (url, options) => {
             calls.push({ url, options });
+            steps.push('sent');
             if (failure) throw failure;
             return response;
         },
     });
     const api = createAPI({
-        getCookie: name => name === 'parkrr_csrf' ? 'synthetic-csrf-token' : '',
-        nextSequence: () => ++sequence,
+        sessionToken: async (requestPath, write) => {
+            steps.push([requestPath, write]);
+            await null; // may ask the server first
+            if (refused) throw refused;
+            return 'synthetic-csrf-token';
+        },
+        nextSequence: () => { steps.push('numbered'); return ++sequence; },
         handle: (result, requestPath, requestSequence) => {
             handled.push({ result, requestPath, requestSequence });
             return { preview: true, persisted: false };
@@ -33,8 +40,37 @@ function harness({ online = true, failure } = {}) {
         onUnreachable: () => reach.push('down'),
         onReached: () => reach.push('up'),
     });
-    return { api, calls, handled, response, reach };
+    return { api, calls, handled, response, reach, steps };
 }
+
+test('every request asks for its sign-in first, a read and a write told apart, and is numbered only then', async () => {
+    const { api, steps } = harness();
+    await api.get('/persons');
+    assert.deepEqual(steps, [['/persons', false], 'numbered', 'sent']);
+    for (const [send, sent] of [
+        [() => api.post('/persons', {}), '/persons'], [() => api.put('/persons/1', {}), '/persons/1'], [() => api.del('/persons/1'), '/persons/1'],
+        [() => api.postJSONText('/reports/tax-import/preview', '{}'), '/reports/tax-import/preview'], [() => api.upload('/bank-import', {}), '/bank-import'],
+    ]) {
+        steps.length = 0;
+        await send();
+        assert.equal(steps[0][0], sent);
+        assert.notEqual(steps[0][1], false, 'a write, or not said: ' + sent);
+        assert.deepEqual(steps.slice(1), ['numbered', 'sent']);
+    }
+});
+
+test('a request whose sign-in is refused is not sent at all, whatever it is', async () => {
+    const refused = Object.assign(new Error('synthetic other account'), { status: 412 });
+    const { api, calls, handled, reach, steps } = harness({ refused });
+    for (const send of [() => api.get('/persons'), () => api.post('/persons', {}), () => api.put('/persons/1', {}), () => api.del('/persons/1'),
+        () => api.postJSONText('/reports/tax-import/preview', '{}'), () => api.upload('/bank-import', {})]) {
+        await assert.rejects(send(), error => error === refused);
+    }
+    assert.equal(calls.length, 0);
+    assert.equal(handled.length, 0);
+    assert.ok(!steps.includes('numbered'), 'no number is used up');
+    assert.deepEqual(reach, [], 'says nothing about the server');
+});
 
 test('raw JSON preview preserves duplicate keys, whitespace and Unicode without serialization', async () => {
     const { api, calls, handled, response } = harness();

@@ -40,6 +40,11 @@ der Implementierung („neue Spalte in export.go").
   Der Eintrag blieb bestehen. Jetzt läuft die Zeit nach dem Loslassen weiter.
 - Endet die Sitzung, bevor eine bestätigte Löschung ausgeführt ist, entfällt sie, und
   Parkrr sagt das. Bisher konnte sie unter der nächsten Anmeldung im selben Tab laufen.
+- Meldet sich in einem anderen Tab desselben Browsers ein anderes Konto an, speichert und
+  löscht die noch offene Seite nichts mehr; bisher lief das unter dem anderen Konto. Ein
+  Streifen sagt, wer jetzt angemeldet ist, und ein offenes Formular behält seine Eingaben.
+  „Abmelden“ beendet dort nicht mehr die Sitzung des anderen Kontos. Meldet sich ein anderes
+  Konto im selben Tab an, beginnt es mit einer frisch geladenen Seite.
 - Es entfallen die Wahl des Wandmaterials (gespeicherte Angaben bleiben), die Fläche
   je Raum und „Zuparken erlaubt“.
 

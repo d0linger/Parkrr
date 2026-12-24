@@ -193,12 +193,13 @@ test('Eine Löschvorschau, die erst nach dem Ende der Sitzung ankommt, fragt nic
   await expect(page.locator('#confirm')).toBeHidden();
 });
 
-// Abmelden, und im selben Tab meldet sich jemand anderes an. Was ein Hinweis mit Knopf noch vorhat,
-// gehört zur ersten Sitzung und geht mit ihr.
-const second = { '/auth/logout': { status: 'ok' }, '/auth/login': { id: 9, username: 'zweite', role: 'editor', is_admin: false } };
+// Abmelden und im selben Tab wieder anmelden. Was ein Hinweis mit Knopf noch vorhat, gehört zur
+// ersten Sitzung und geht mit ihr. Hier ist es dasselbe Konto: Einem anderen gehört danach eine
+// frische Seite (page-account.spec.js), auf der ohnehin nichts davon übrig ist.
+const again = { '/auth/logout': { status: 'ok' }, '/auth/login': { id: 1, username: 'Demo', role: 'editor', is_admin: false } };
 const signOut = async page => { await page.locator('#menu-btn').click(); await page.locator('.menu-item', { hasText: 'Abmelden' }).click(); };
 const signIn = async page => {
-  await page.locator('#login-username').fill('zweite');
+  await page.locator('#login-username').fill('Demo');
   await page.locator('#login-password').fill('x');
   await page.locator('#login-form button[type="submit"]').click();
   await expect(page.locator('#app-view')).toBeVisible();
@@ -215,7 +216,7 @@ for (const expired of [false, true]) test('Bestätigte Löschungen gehen mit der
   const [a, b, c] = overrides['/vehicles'], deleted = [], toast = page.locator('#toast');
   let over = false;
   await page.clock.install();
-  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...second, ...deletable([a, b], deleted), ['/vehicles/' + c.id + '/paid']: { status: 'ok' } } });
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...again, ...deletable([a, b], deleted), ['/vehicles/' + c.id + '/paid']: { status: 'ok' } } });
   await page.route('**/api/**', route => (over && !/\/auth\//.test(route.request().url()) ? json({ error: 'not authenticated' }, 401)(route) : route.fallback()));
   await open(page, 'vehicles');
   await page.clock.pauseAt(Date.now() + 60000); // ab hier vergeht Zeit nur mit runFor
@@ -244,7 +245,7 @@ test('Während die Abmeldung unterwegs ist, läuft keine Löschung los, auch nic
   let release;
   const held = new Promise(resolve => { release = resolve; });
   await page.clock.install();
-  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...second, ...deletable([a, b], deleted),
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...again, ...deletable([a, b], deleted),
     '/auth/logout': async route => { await held; return json({ status: 'ok' })(route); } } });
   await open(page, 'vehicles');
   await page.clock.pauseAt(Date.now() + 60000);
@@ -265,12 +266,12 @@ test('Während die Abmeldung unterwegs ist, läuft keine Löschung los, auch nic
   expect(deleted).toEqual([]);
 });
 
-test('Ein „Rückgängig“ geht mit der Sitzung: Strg+Z der nächsten Person nimmt die Änderung davor nicht zurück', async ({ page }) => {
+test('Ein „Rückgängig“ geht mit der Sitzung: Strg+Z nach der nächsten Anmeldung nimmt die Änderung davor nicht zurück', async ({ page }) => {
   const paid = overrides['/vehicles'].filter(v => v.paid).slice(0, 3), toast = page.locator('#toast');
   let release;
   const held = new Promise(resolve => { release = resolve; }), late = paid.pop();
   await page.clock.install();
-  const requests = await mockUI(page, { role: 'editor', overrides: { ...overrides, ...second, ...Object.fromEntries(paid.map(v => ['/vehicles/' + v.id + '/paid', { status: 'ok' }])),
+  const requests = await mockUI(page, { role: 'editor', overrides: { ...overrides, ...again, ...Object.fromEntries(paid.map(v => ['/vehicles/' + v.id + '/paid', { status: 'ok' }])),
     ['/vehicles/' + late.id + '/paid']: async route => { await held; return json({ status: 'ok' })(route); } } });
   const mark = v => page.getByRole('radiogroup', { name: 'Zahlstatus · ' + v.label, exact: true }).getByRole('radio', { name: 'Zahlung offen' }).click();
   const posts = () => requests.filter(r => /\/paid$/.test(r.path)).map(r => r.path), lists = () => requests.filter(r => r.method === 'GET' && r.path === '/vehicles').length;
@@ -300,7 +301,7 @@ test('Ein „Rückgängig“ geht mit der Sitzung: Strg+Z der nächsten Person n
 
 test('Die Mehrfachauswahl der Zusatzkosten geht mit der Sitzung', async ({ page }) => {
   const charge = (id, description) => ({ id, person_id: 1, person_name: 'Demo Berger 1', description, amount: 45, quantity: 1, total: 45, charged_on: '2026-09-02', paid: false });
-  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...second, '/charges': [charge(1, 'Innenreinigung'), charge(2, 'Batterie laden')] } });
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...again, '/charges': [charge(1, 'Innenreinigung'), charge(2, 'Batterie laden')] } });
   const pick = page.getByRole('button', { name: 'Mehrfachauswahl' }), bar = page.locator('.bulk-bar');
   await open(page, 'finance');
   await pick.click();

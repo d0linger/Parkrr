@@ -1343,6 +1343,7 @@ div.empty .big svg { width: 30px; height: 30px; }
     font-size: var(--text-base); font-weight: 600;
     background: var(--warning); color: var(--on-warning);
 }
+.offline-banner .btn { margin-left: 0.75rem; }
 
 /* ---------- 2FA backup codes ---------- */
 .backup-codes { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; margin-top: 0.8rem; }

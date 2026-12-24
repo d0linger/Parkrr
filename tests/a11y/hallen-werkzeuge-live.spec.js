@@ -206,6 +206,7 @@ const says = (page, text) => expect(page.locator('#toast')).toContainText(text, 
 // ihre Anfrage geschickt hat: ist bis dahin nichts entfernt, kam sie nicht an. Sonst weiß es niemand.
 for (const old of [false, true]) {
   test('the server has removed old results: ' + (old ? 'of an old step nobody can tell' : 'a step of today can be taken back again'), async ({ page, context }) => {
+    test.slow(); // wartet mehrere Meldungen ab, die je 7 s stehen
     await withHall(page, context, [[1, 1], [7, 1]], async ({ hall, where }) => {
       let lose = false;
       await page.route('**/spots/geometry', async (route) => {
@@ -271,6 +272,7 @@ test('a new epoch comes with its own number of results', async ({ page, context 
 });
 
 test('the server goes back a version before it says what became of a step: the page says so and goes on', async ({ page, context }) => {
+  test.slow(); // wartet mehrere Meldungen ab, die je 7 s stehen
   await withHall(page, context, [[1, 1], [7, 1]], async ({ hall, where }) => {
     const state = { older: false, lose: false }, move = async (key) => {
       if (!await page.locator('.hv-group-move').isVisible()) await chooseBoth(page);
@@ -355,14 +357,15 @@ test('a plan read before a lost arrangement was carried out is loaded again', as
   });
 });
 
-test('the way back belongs to whoever arranged: the next user on the same page is not offered it', async ({ page, context }) => {
+test('the way back belongs to whoever arranged: it outlasts signing out and in again, and is gone with another account', async ({ page, context }) => {
   await withHall(page, context, SPREAD, async ({ hall }) => {
     await openHall(page, hall.id);
     await page.locator('.hv-arrange').click();
     await page.locator('#confirm-ok').click();
     await expect(page.locator('.hv-unarrange')).toBeVisible();
-    // Ab- und wieder anmelden, ohne die Seite neu zu laden; der Server nennt dann jemand anderen.
-    let other = true;
+    // Ab- und wieder anmelden, ohne die Seite neu zu laden. Nennt der Server dann jemand anderen,
+    // beginnt für den eine frische Seite.
+    let other = false;
     const as = (path) => page.route(path, async (route) => { const res = await route.fetch(); if (!other || !res.ok()) return route.fulfill({ response: res }); const b = await res.json(), u = b.user || b; if (u.id) u.id += 100000; await route.fulfill({ response: res, json: b }); });
     const login = async () => {
       await page.evaluate(() => { location.hash = '#/dashboard'; });
@@ -379,10 +382,10 @@ test('the way back belongs to whoever arranged: the next user on the same page i
     };
     await as('**/api/auth/login'); await as('**/api/auth/me');
     await login();
-    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
-    other = false;
-    await login();
     await expect(page.locator('.hv-unarrange')).toBeVisible();
+    other = true;
+    await login();
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
   });
 });
 
@@ -708,7 +711,7 @@ test('with another account signed in meanwhile, a request on its way is not call
       // Auch geschickt wird nichts unter dem anderen Konto; der Schritt bleibt, bis das eigene zurück ist.
       await signIn(name, password);
       await page.locator('.hv-unarrange').click();
-      await expect(page.locator('#toast')).toContainText('In diesem Browser ist inzwischen ein anderes Konto angemeldet. Es wurde nichts geändert');
+      await expect(page.locator('#toast')).toContainText('In diesem Browser ist jetzt „' + name + '“ angemeldet, nicht mehr „' + (process.env.PARKRR_E2E_USER || 'admin') + '“, bitte die Seite neu laden. Es wurde nichts geändert');
       await own();
       expect(await where()).toEqual(after);
       await takeBack(page, where, before);
