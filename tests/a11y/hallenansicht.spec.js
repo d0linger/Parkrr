@@ -719,6 +719,7 @@ for (const wall of [false, true]) test('several at once: a layout published duri
 // In einem anderen Tab hat sich ein anderes Konto angemeldet: eine neue Sitzung, und der Server nennt
 // es. Diese Seite schickt dann nichts mehr und sagt, wer angemeldet ist; der Plan bleibt stehen.
 const TAKEN = 'In diesem Browser ist jetzt „berta“ angemeldet, nicht mehr „Demo“, bitte die Seite neu laden';
+const CHANGED = 'Die Anmeldung in diesem Browser hat sich gerade geändert, bitte erneut versuchen';
 function accounts(page, w) {
   let me = { id: 1, username: 'Demo', role: 'admin', is_admin: true }, n = 0;
   w.asked = 0;
@@ -832,6 +833,29 @@ test('another account signed in meanwhile: an open question about the last chang
   await back.click();
   await expect(toast).toHaveText('Keine Antwort vom Server. Es wurde nichts geändert.');
   expect(settled).toBeGreaterThan(before);
+  // Meldet sich das eigene Konto währenddessen neu an, lehnt der Server ab. Geantwortet hat er.
+  await page.route('**/spots/batches/**', async (route) => { await signIn(1, 'Demo'); return w.json(route, 403, { error: 'invalid CSRF token' }); });
+  await back.click();
+  await expect(toast).toHaveText('Nicht ausgeführt: ' + CHANGED + '. Es wurde nichts geändert.');
+});
+
+test('the own account signed in anew while the plan is loaded again: that is what the plan says, not that the server is away', async ({ page }) => {
+  const w = world(), signIn = accounts(page, w), note = page.locator('.hv-offline'), plan = w.overrides['/halls/1/plan'];
+  let anew = false;
+  // Abgelehnt ist es noch für die vorige Sitzung. Bis die Antwort da ist, hat der Browser die nächste.
+  w.overrides['/halls/1/plan'] = async (route) => {
+    if (!anew) return plan(route);
+    anew = false;
+    await signIn(1, 'Demo');
+    return w.json(route, 401, { error: 'not authenticated', code: 'no_session' });
+  };
+  await open(page, w);
+  anew = true;
+  await reloaded(page);
+  await expect(note).toContainText(CHANGED + '. Der Plan zeigt den Stand von ');
+  await expect(page.locator('.pl-veh')).toHaveCount(2);
+  await note.getByRole('button', { name: 'Erneut laden' }).click();
+  await expect(note).toBeHidden();
 });
 
 test('several at once on a phone: "Mehrere wählen" makes a tap add', async ({ page }) => {

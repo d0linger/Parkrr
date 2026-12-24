@@ -202,10 +202,11 @@ der Hallenansicht gibt es für frühere Schritte dann nicht mehr; von Hand lasse
 die Gefährte weiter umstellen.
 Steht auf einer Seite „Abmeldung nicht bestätigt“, dort vor dem Schließen „Abmeldung
 erneut versuchen“ drücken, bis der Hinweis verschwindet. Gelingt das nicht, den Tab
-trotzdem schließen und die Sitzung später in den Einstellungen unter „Aktive Sitzungen“
-beenden. Würde ein solcher Tab nur neu geladen, holte eine ältere Version die Abmeldung
-nach, ohne zu prüfen, wessen Sitzung der Browser gerade hat, und könnte so eine andere
-beenden als die gemeinte.
+trotzdem schließen: Dieser Browser ist dann noch angemeldet, und nach dem nächsten Öffnen
+beendet das übliche „Abmelden“ die Sitzung. Von einem anderen Gerät aus geht es in den
+Einstellungen unter „Aktive Sitzungen“. Würde ein solcher Tab nur neu geladen, holte eine
+ältere Version die Abmeldung nach, ohne zu prüfen, wessen Sitzung der Browser gerade hat,
+und könnte so eine andere beenden als die gemeinte.
 Baupläne beim Rollback: Ältere Versionen liefern den Bauplan einer Halle an jedes
 angemeldete Konto aus, auch an Hallendienst und Buchhaltung, nicht nur an
 Administrator und Bearbeiter. Soll ihn sonst niemand sehen, vor dem Rückweg in jeder
@@ -518,7 +519,8 @@ Rolle getestet.
 
 - **Saisonwechsel** (Gefährte): stellt abgeholte Gefährte der letzten zwölf
   Monate in einem Zug neu ein, wahlweise zum aktuellen Tarif und als Reservierung
-  ab dem neuen Beginn. Jede Kopie merkt sich ihren Vorgänger.
+  ab dem neuen Beginn. Jede Kopie merkt sich ihren Vorgänger. Was schon wieder
+  eingestellt ist, fehlt in der Auswahl.
 - **Warteliste** (Personen → Warteliste): Interessenten ohne freien Platz; nur
   mit Einwilligung, Löschung nach zwölf Monaten.
 - **Abholzeitfenster** (Einstellungen): Wochenfenster, aus denen Kunden im Portal

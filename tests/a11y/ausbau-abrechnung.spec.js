@@ -68,6 +68,135 @@ test('Rechnungsliste: Überfällige erinnern schickt in Paketen und nennt Fehler
   expect(posted).toEqual([10, 2]);
 });
 
+// Zwölf überfällige Rechnungen, geführt wie auf dem Server: Wer erinnert ist, steht danach mit der nächsten
+// Stufe da. fails: bei wem es nicht geht. posted: was gesendet werden sollte. lists: wie oft die Liste geladen ist.
+async function overdue(page, { fails, hold = null }) {
+  const list = Array.from({ length: 12 }, (_, i) => ({ ...invoice, id: 100 + i, number: '2026-' + (100 + i), person_name: 'Demo Gruber ' + i, reminder_count: 0 }));
+  const server = { fails, posted: [], lists: 0 };
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...mailOn,
+    '/invoices': route => { server.lists++; return json(list)(route); },
+    '/invoices/remind': async route => {
+      const ids = JSON.parse(route.request().postData()).ids;
+      server.posted.push(ids);
+      await hold;
+      const results = ids.map(id => (server.fails.includes(id) ? { invoice_id: id, sent: false, error: 'E-Mail konnte nicht gesendet werden' } : { invoice_id: id, sent: true }));
+      for (const { invoice_id: id } of results.filter(r => r.sent)) Object.assign(list[id - 100], { reminder_count: list[id - 100].reminder_count + 1, last_reminded_at: '2026-10-16T09:59:00Z' });
+      return json({ sent: results.filter(r => r.sent).length, results })(route);
+    } } });
+  await open(page, 'invoices');
+  return { server, dlg: page.locator('#modal'), remind: page.getByRole('button', { name: 'Überfällige erinnern' }), send: page.locator('#modal').getByRole('button', { name: 'Senden' }) };
+}
+const reloaded = async (page, server, before) => { await expect.poll(() => server.lists).toBe(before + 1); await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false'); };
+
+// Was verschickt ist, holt niemand zurück. Auf keinem Weg hinaus darf die Liste danach noch die alte sein: Sie
+// böte dieselben Rechnungen gleich wieder an, und wer nur die eine nachholen will, mahnte alle.
+for (const [way, leave] of Object.entries({
+  '„Fertig“': dlg => dlg.getByRole('button', { name: 'Fertig' }).click(),
+  '„Schließen“': dlg => dlg.locator('#modal-cancel').click(),
+  'das X': dlg => dlg.locator('#modal-close').click(),
+  'Escape': dlg => dlg.page().keyboard.press('Escape'),
+  'einen Tipp daneben': dlg => dlg.page().mouse.click(4, 4),
+})) test('Überfällige erinnern: Geschlossen über ' + way + ', holt ein zweites Senden nur nach, was nicht ging', async ({ page }) => {
+  const { server, dlg, remind, send } = await overdue(page, { fails: [101] });
+  await remind.click();
+  await send.click();
+  await expect(dlg.locator('.remind-out')).toContainText('11 von 12 versendet.');
+  const before = server.lists;
+  await leave(dlg);
+  await expect(dlg).toBeHidden();
+  await reloaded(page, server, before);
+  expect(server.posted.map(ids => ids.length), 'nichts ein zweites Mal').toEqual([10, 2]);
+  server.fails = [];
+  await remind.click();
+  await expect(dlg.locator('.remind-row').nth(0)).toContainText('1. Mahnung · heute schon erinnert');
+  await expect(dlg.locator('.remind-row').nth(1)).toContainText(/Zahlungserinnerung$/);
+  await expect(dlg.locator('.remind-row input:checked')).toHaveCount(1);
+  await send.click();
+  await expect(dlg.locator('.remind-out')).toHaveText('1 von 1 versendet.');
+  expect(server.posted.at(-1)).toEqual([101]);
+});
+
+test('Überfällige erinnern: Am Telefon ist zu sehen, was herauskam, auch unter einer langen Liste', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 667 });
+  const { dlg, remind, send } = await overdue(page, { fails: [101] });
+  await remind.click();
+  await send.click();
+  await expect(dlg.locator('.remind-out li')).toBeInViewport({ ratio: 1 });
+});
+
+test('Überfällige erinnern: Ohne Auswahl wird nichts gesendet, und der Dialog bleibt, wie er war', async ({ page }) => {
+  const { server, dlg, remind, send } = await overdue(page, { fails: [] });
+  await remind.click();
+  for (const box of await dlg.locator('.remind-row input').all()) await box.uncheck();
+  await send.click();
+  await expect(dlg.locator('.remind-out')).toHaveText('Keine Rechnung gewählt.');
+  const before = server.lists;
+  await dlg.locator('#modal-cancel').click();
+  await expect(dlg).toBeHidden();
+  expect([server.posted, server.lists]).toEqual([[], before]);
+});
+
+// Während gesendet wird, ist der Dialog wie ein Formular beim Speichern. Ganz aufhalten lässt sich das Schließen
+// nicht, etwa mit der Zurück-Geste am Telefon; hier schließt ihn das Skript.
+test('Überfällige erinnern: Geht der Dialog mitten im Senden zu, sagt ein Hinweis, was herauskam, und erst dann öffnet er sich wieder', async ({ page }) => {
+  let release;
+  const { server, dlg, remind, send } = await overdue(page, { fails: [101, 103, 104, 105], hold: new Promise(resolve => { release = resolve; }) });
+  const toast = page.locator('#toast');
+  await remind.click();
+  await send.click();
+  await expect(dlg.locator('.remind-out')).toHaveText('Sende 10 von 12 …');
+  for (const button of ['#modal-cancel', '#modal-close']) await expect(dlg.locator(button)).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await page.mouse.click(4, 4);
+  await expect(dlg).toBeVisible();
+  await dlg.evaluate(d => d.close());
+  await remind.click();
+  await expect(toast).toHaveText('„Überfällige erinnern“ läuft noch, das Ergebnis kommt als Hinweis');
+  await expect(dlg).toBeHidden();
+  const before = server.lists;
+  release();
+  await expect(toast).toHaveText('Überfällige erinnern: 8 von 12 versendet. Nicht: 2026-101, 2026-103, 2026-104 und 1 weitere', { timeout: 15000 });
+  await reloaded(page, server, before);
+  await remind.click();
+  await expect(dlg.locator('.remind-row input:checked')).toHaveCount(4);
+  for (const button of ['#modal-cancel', '#modal-close']) await expect(dlg.locator(button)).toBeEnabled();
+  expect(server.posted.map(ids => ids.length)).toEqual([10, 2]);
+});
+
+test('Überfällige erinnern: Wer inzwischen auf einer anderen Seite ist, bekommt den Hinweis, und die Seite bleibt, wie sie ist', async ({ page }) => {
+  let release;
+  const { dlg, remind, send } = await overdue(page, { fails: [], hold: new Promise(resolve => { release = resolve; }) });
+  await remind.click();
+  await send.click();
+  await expect(dlg.locator('.remind-out')).toHaveText('Sende 10 von 12 …');
+  await dlg.evaluate(d => d.close());
+  await page.evaluate(() => { location.hash = '#/persons'; });
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+  const view = page.locator('.route-view');
+  await expect(view).toContainText('Personen');
+  await view.evaluate(v => { v.dataset.seen = 'yes'; });
+  release();
+  await expect(page.locator('#toast')).toHaveText('Überfällige erinnern: 12 von 12 versendet.');
+  await expect(view).toHaveAttribute('data-seen', 'yes');
+});
+
+test('Nach einem gespeicherten Formular lässt sich der nächste Dialog mit „Schließen“ und mit dem X schließen', async ({ page }) => {
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...mailOn, '/invoices': [{ ...invoice, id: 100, number: '2026-100' }],
+    '/garages': route => (route.request().method() === 'POST' ? json({ id: 77, name: 'Neu' }, 201)(route) : json([])(route)) } });
+  await open(page, 'garages');
+  const dlg = page.locator('#modal');
+  await page.getByRole('button', { name: '+ Garage' }).click();
+  await dlg.locator('input').first().fill('Neu');
+  await dlg.locator('#modal-submit').click();
+  await expect(dlg).toBeHidden();
+  await open(page, 'invoices');
+  for (const button of ['#modal-cancel', '#modal-close']) {
+    await page.getByRole('button', { name: 'Überfällige erinnern' }).click();
+    await dlg.locator(button).click();
+    await expect(dlg).toBeHidden();
+  }
+});
+
 test('Rechnungsliste: Vorschau Rechnungslauf zeigt Beträge und Hinweise', async ({ page }) => {
   await mockUI(page, { role: 'editor', overrides: { ...overrides,
     '/invoices/preview': json({ count: 2, total: 765.5, as_of: '2026-10-16T10:00:00Z', persons: [
@@ -102,4 +231,33 @@ test('Einstellungen: Mail-Automatik speichern; Person: nicht automatisch mahnen'
   await page.getByText('Nicht automatisch mahnen').click();
   await expect.poll(() => puts.length).toBe(2);
   expect(puts[1]).toEqual({ person: { no_dunning: true } });
+});
+
+// Gespeichert wird die ganze Einstellung. Mit leeren Werten gezeigt, schaltete „Speichern“ die Automatik aus.
+test('Einstellungen: Eine Mail-Automatik, die nicht geladen werden konnte, lässt sich nicht überschreiben', async ({ page, browserErrors }) => {
+  const saved = { auto_send_invoices: true, auto_dunning: true, dunning_days: 21, end_reminder_days: 7 }, puts = [];
+  let down = true;
+  await mockUI(page, { role: 'admin', overrides: { ...overrides, ...mailOn,
+    '/mail-automation': route => {
+      if (route.request().method() === 'PUT') { puts.push(JSON.parse(route.request().postData())); return json(puts.at(-1))(route); }
+      return down ? json({ error: 'synthetic' }, 503)(route) : json(saved)(route);
+    } } });
+  await open(page, 'billing');
+  const card = page.locator('.mail-automation'), save = card.getByRole('button', { name: 'Mail-Automatik speichern' }), again = card.getByRole('button', { name: 'Erneut versuchen' });
+  await expect(card).toContainText('Die Einstellung konnte nicht geladen werden. Ändern geht erst, wenn sie da ist.');
+  await expect(save).toHaveCount(0);
+  expect((await new AxeBuilder({ page }).include('.mail-automation').analyze()).violations.map(v => v.id)).toEqual([]);
+  const failed = page.waitForResponse(r => r.url().endsWith('/api/mail-automation'));
+  await again.click();
+  await failed;
+  await expect(again).toBeVisible();
+  down = false;
+  await again.click();
+  await expect(card.locator('#ma_send')).toBeChecked();
+  await save.click();
+  await expect(card.locator('.mail-feedback')).toHaveText('Gespeichert.');
+  expect(puts).toEqual([saved]);
+  const logged = browserErrors.splice(0); // die beiden 503 schreibt der Browser selbst ins Protokoll
+  expect(logged.filter(line => !/status of 503/.test(line))).toEqual([]);
+  expect(logged).toHaveLength(2);
 });

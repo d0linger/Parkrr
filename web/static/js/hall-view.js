@@ -262,7 +262,7 @@ export function mountHallView(page, ctx) {
             if (err && (err.status === 401 || err.otherAccount)) return false;
             // There is no plan left to keep on screen. The page is built anew and says why.
             if (isGone(err)) { app.rebuild(); return false; }
-            stale = { at: stale ? stale.at : new Date(), lost: noAnswer(err) };
+            stale = { at: stale ? stale.at : new Date(), why: err && err.status === 412 ? err.message + '.' : noAnswer(err) ? 'Keine Verbindung.' : 'Der Server meldet einen Fehler.' };
             paintOffline();
             if (!quiet) toast('Der Plan konnte nicht neu geladen werden', 'error');
             return false;
@@ -301,7 +301,7 @@ export function mountHallView(page, ctx) {
         offline.hidden = !stale;
         if (!stale) return;
         offline.replaceChildren(
-            el('span', {}, (stale.lost ? 'Keine Verbindung.' : 'Der Server meldet einen Fehler.') + ' Der Plan zeigt den Stand von ' + stale.at.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) + ' Uhr.'),
+            el('span', {}, stale.why + ' Der Plan zeigt den Stand von ' + stale.at.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) + ' Uhr.'),
             el('button', { type: 'button', class: 'btn btn-sm', onclick: () => reload({}) }, 'Erneut laden'));
     }
     // One write, then the truth from the server. `fn` returns a promise.
@@ -932,8 +932,8 @@ export function mountHallView(page, ctx) {
                 try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' }, hall_rev: rev, spots_seen, expect_size: sizeOf(v) }); if (r && r.id) made.push({ id: r.id, v, version: r.version }); }
                 catch (err) {
                     // Any conflict means the plan is no longer the one this run was worked out for:
-                    // the rest of it is void. The code only chooses the words. 412: not sent, since the
-                    // sign-in is another account's or was not confirmed; so it would be with the rest.
+                    // the rest of it is void. The code only chooses the words. 412: not carried out, since the
+                    // sign-in is another account's, another one or was not confirmed; so it would be with the rest.
                     if (err && (err.status === 409 || err.status === 412)) { stopped = conflictText(err) || (err.status === 412 ? err.message : 'Der Plan wurde inzwischen geändert'); break; }
                     // No answer or an error of the server: it may have stored this placement all the same. The
                     // run stops here. Which write put a vehicle where the plan then shows it cannot
@@ -1071,7 +1071,7 @@ export function mountHallView(page, ctx) {
     async function askBatch(op) {
         silent = 'Keine Antwort vom Server';
         try { return heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', { user_id: app.userId, after_seq: sentAfter.get(op) || 0 })); }
-        catch (err) { if (!err || ![404, 405].includes(err.status)) { silent = conflictText(err) || (err && err.otherAccount ? err.message : silent); return null; } }
+        catch (err) { if (!err || ![404, 405].includes(err.status)) { silent = conflictText(err) || (err && err.status === 412 ? err.message : silent); return null; } }
         // That says an older version, but also a proxy or a maintenance page in its place. The
         // plan tells them apart: only the server has one, and an older one's has no batch_epoch.
         try { const plan = await api.get('/halls/' + hallId + '/plan'); return plan && plan.hall && plan.batch_epoch == null ? { unknown: true } : null; }

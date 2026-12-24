@@ -864,6 +864,7 @@ export function mountHallEditor(page, ctx) {
     }
     function showReview() {
         const rv = review();
+        const title = 'Entwurf übernehmen?', holds = app.askedNow(title); // counts in the session it was asked in
         const dlg = el('dialog', { class: 'he-dialog', 'aria-labelledby': 'he-dlg-title' });
         const close = () => { dlg.close(); dlg.remove(); };
         const ok = el('button', { type: 'button', class: 'btn btn-primary he-apply-ok' }, 'Jetzt übernehmen');
@@ -872,7 +873,10 @@ export function mountHallEditor(page, ctx) {
         ok.disabled = rv.errors.length > 0;
         ok.addEventListener('click', async () => {
             if (busy) return;
-            ok.disabled = true; back.disabled = true; msg.hidden = true; setBusy(true);
+            ok.disabled = true; back.disabled = true; msg.hidden = true;
+            // Before anything is stopped: the draft goes on being saved if the answer no longer counts.
+            if (!await holds()) { close(); return; }
+            setBusy(true);
             let stored = false;
             try {
                 // First the draft, then the live layout: no write is left in flight that
@@ -938,7 +942,7 @@ export function mountHallEditor(page, ctx) {
         msg.hidden = true;
         const lst = (cls, title, items) => (items.length ? el('div', { class: 'he-rv ' + cls }, el('h4', {}, title), el('ul', {}, ...items.map((t) => el('li', {}, t)))) : null);
         dlg.append(...[
-            el('h3', { id: 'he-dlg-title' }, 'Entwurf übernehmen?'),
+            el('h3', { id: 'he-dlg-title' }, title),
             el('p', {}, 'Der Entwurf ersetzt den gültigen Grundriss von „' + m.name + '“. Alle Benutzer sehen ihn danach sofort.'),
             lst('bad', 'Das muss vorher behoben werden', rv.errors), lst('warn', 'Bitte beachten', rv.warns), lst('', 'Was sich ändert', rv.notes), msg,
             el('div', { class: 'he-dlg-acts' }, back, ok),

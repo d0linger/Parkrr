@@ -41,13 +41,23 @@ der Implementierung („neue Spalte in export.go").
 - Endet die Sitzung, bevor eine bestätigte Löschung ausgeführt ist, entfällt sie, und
   Parkrr sagt das. Bisher konnte sie unter der nächsten Anmeldung im selben Tab laufen.
   Auch eine Rückfrage, die noch offen steht, gilt nicht für die nächste Anmeldung.
+- „Überfällige erinnern“ und „Saisonwechsel“ laufen nur noch einmal. Bisher wiederholte
+  „Fertig“ alles: Jeder bekam sofort die nächste Mahnstufe, und Gefährte wurden doppelt
+  eingestellt. Auch wer den Dialog anders schloss und wieder öffnete, bekam dieselbe
+  Auswahl noch einmal; jetzt lädt die Liste danach neu. Wer heute schon erinnert ist, steht
+  dort ohne Haken: Ein zweites Senden holt nur nach, was nicht ging.
+- „Schließen“ und das X gehen in solchen Dialogen auch, wenn vorher ein Formular
+  gespeichert wurde, und ebenso bei „Nicht importierte Zeilen“.
+- Abholzeitfenster und Mail-Automatik lassen sich erst speichern, wenn sie geladen sind.
+  Bisher überschrieb „Speichern“ sie nach einer Störung mit leeren Werten.
 - Wer sein Passwort ändert oder sich neu anmeldet, während ein anderer Tab noch etwas
-  lädt, bleibt angemeldet. Bisher konnte dieser Tab die neue Sitzung gleich beenden.
+  lädt, bleibt in aller Regel angemeldet. Bisher beendete dieser Tab die neue Sitzung oft gleich.
 - Antwortet die Datenbank kurz nicht, bleibt eine offene Seite stehen, und Parkrr sagt das.
   Bisher führte es zurück zur Anmeldung, und was dort getippt war, ging verloren.
 - Meldet sich in einem anderen Tab desselben Browsers ein anderes Konto an, speichert und
   löscht die noch offene Seite nichts mehr; bisher lief das unter dem anderen Konto. Ein
-  Streifen sagt, wer jetzt angemeldet ist, und ein offenes Formular behält seine Eingaben.
+  Streifen sagt, wer jetzt angemeldet ist, und ein offenes Formular behält seine Eingaben;
+  nur eines mit roter Warnung schließt beim Absenden wie eine Rückfrage.
   „Abmelden“ beendet dort nicht mehr die Sitzung des anderen Kontos. Meldet sich ein anderes
   Konto im selben Tab an, beginnt es mit einer frisch geladenen Seite.
 - Es entfallen die Wahl des Wandmaterials (gespeicherte Angaben bleiben), die Fläche

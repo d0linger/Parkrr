@@ -596,7 +596,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // wartet (leaveQuestions). Und zu der Sitzung, in der sie gestellt wurde: Hat sich seither jemand neu
     // angemeldet, auch mit demselben Konto, gilt ein Ja nicht mehr, und ein Hinweis sagt es.
     // anySession (in den Optionen): Es gilt trotzdem, weil die Antwort nichts absendet oder weil auch
-    // ein Nein etwas tut.
+    // ein Nein etwas tut. Mit askedNow gilt dasselbe für Dialoge, die selbst ausführen, was sich nicht
+    // zurücknehmen lässt: Formulare mit roter Warnung (danger), die Sammel-Erinnerung und „Entwurf übernehmen?“.
     let leftPages = 0;
     const openQuestions = new Set(); // je offener Rückfrage, womit sie abgelehnt wird
     function leaveQuestions() { leftPages++; for (const decline of [...openQuestions]) decline(); }
@@ -799,6 +800,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Kundendaten der beendeten Sitzung.
     function formModal({ title, fields, submitLabel = 'Speichern', onRender = null, save = null, danger = null, guardDiscard = true }) {
         if (!state.user) return Promise.resolve(null);
+        const holds = danger ? askedNow(title) : null; // mit roter Warnung ist es eine Rückfrage
         return new Promise((resolve) => {
             const dlg = $('#modal');
             dlg.classList.remove('modal-booking');
@@ -1087,6 +1089,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                     });
                 }
                 if (firstInvalid) { revealFormField(firstInvalid); firstInvalid.focus(); return; }
+                if (holds) {
+                    setPending(true);
+                    const yes = await holds();
+                    if (settled) return; // inzwischen mit der Seite geschlossen
+                    setPending(false);
+                    if (!yes) { cleanup(); settle(null); dlg.close(); return; }
+                }
                 // settle() before dlg.close() so the close-event's settle(null) is a
                 // no-op and callers still receive the submitted data.
                 if (!save) { cleanup(); settle(data); dlg.close(); return; }
@@ -1095,8 +1104,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 setPending(true);
                 try {
                     await save(data);
+                    if (settled) return; // inzwischen mit der Sitzung geschlossen; hier kann schon ein anderes stehen
                     cleanup(); settle(data); dlg.close();
                 } catch (err) {
+                    if (settled) return;
                     formErr.textContent = err.message || 'Speichern fehlgeschlagen';
                     formErr.hidden = false;
                     setPending(false);
@@ -1126,42 +1137,90 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // canClose: optional predicate; while it returns false the dialog cannot be
     // dismissed (cancel/close buttons, Escape, backdrop) — used to force an
     // acknowledgement before one-time content (e.g. backup codes) disappears.
-    function contentModal(title, buildBody, { closeLabel = 'Schließen', canClose = null, hideCancel = false } = {}) {
+    // onClose: läuft genau einmal, wenn dieser Dialog zu ist, auf welchem Weg auch immer.
+    function contentModal(title, buildBody, { closeLabel = 'Schließen', canClose = null, hideCancel = false, onClose = null } = {}) {
         const dlg = $('#modal');
-        if (!state.user) return dlg; // siehe formModal
+        if (!state.user) { if (onClose) onClose(); return dlg; } // siehe formModal
         dlg.classList.remove('modal-booking');
         dlg.classList.remove('modal-wide');
         $('#modal-title').textContent = title;
         $('#modal-submit').style.display = 'none';
         $('#modal-cancel').textContent = closeLabel;
         $('#modal-cancel').style.display = hideCancel ? 'none' : '';
+        $('#modal-cancel').disabled = false; $('#modal-close').disabled = false; // ein gespeichertes Formular lässt sie gesperrt zurück
         const body = $('#modal-body');
         body.innerHTML = '';
-        // Consulted by the shared backdrop-click handler. Set fresh on every modal
-        // open (contentModal here, formModal to null), so it is never stale while a
-        // dialog is actually open.
-        dlg._canClose = canClose;
-        function onDismiss() { if (!canClose || canClose()) dlg.close(); }
-        function onCancel(e) { if (canClose && !canClose()) e.preventDefault(); } // Escape
+        // Consulted by the shared backdrop-click handler. Own function per invocation, as in
+        // formModal, so it also tells whose dialog is on the shared element right now.
+        const mayClose = () => !canClose || canClose();
+        dlg._canClose = mayClose;
+        // Ist gerade DIESER Dialog zu sehen? Nach einem Warten kann er zu sein und schon ein anderer an
+        // seiner Stelle stehen. Das close-Ereignis sagt es zu spät: Es kommt erst mit dem nächsten
+        // gezeichneten Bild, in einem Tab im Hintergrund also gar nicht.
+        const shown = () => dlg.open && dlg._canClose === mayClose;
+        const close = () => { if (shown()) dlg.close(); }; // nie seinen Nachfolger
+        function onDismiss() { if (mayClose()) close(); }
+        function onCancel(e) { if (!mayClose()) e.preventDefault(); } // Escape
         function onClosed() {
-            // Detach only THIS invocation's own listeners (per-invocation closures),
-            // so a stale close event can neither remove the active modal's listeners
-            // nor clobber its guard. The dialog's close event is async and can fire
-            // after a newer modal has opened on the same element (e.g. setup2FA
-            // closes then synchronously opens showBackupCodes); leaving _canClose
-            // untouched keeps that newer modal's gate intact.
+            // The dialog's close event is async: it can be the one of an earlier dialog while this
+            // one is open already (a form that closes and opens this one in the same turn). Then it
+            // is none of this one's business. The other way round, with a newer one open already
+            // (setup2FA closes, then synchronously opens showBackupCodes), this one detaches its own
+            // listeners, or its buttons would go on working there, and leaves the newer one's gate.
+            if (shown()) return;
             $('#modal-cancel').removeEventListener('click', onDismiss);
             $('#modal-close').removeEventListener('click', onDismiss);
             dlg.removeEventListener('cancel', onCancel);
             dlg.removeEventListener('close', onClosed);
+            if (onClose) onClose();
         }
-        buildBody(body, () => dlg.close());
+        buildBody(body, close, shown);
         $('#modal-cancel').addEventListener('click', onDismiss);
         $('#modal-close').addEventListener('click', onDismiss);
         dlg.addEventListener('cancel', onCancel);
         dlg.addEventListener('close', onClosed);
         dlg.showModal();
         return dlg;
+    }
+
+    // Ein Dialog, der eine Auswahl abarbeitet. Das tut er EINMAL: Danach heißt sein Knopf „Fertig“ und
+    // schließt nur noch. Auf welchem Weg er dann auch zugeht, die Seite lädt neu; sie zeigt sonst noch den
+    // Stand davor und böte dieselbe Arbeit gleich wieder an. Solange er arbeitet, bleibt er offen wie ein
+    // Formular beim Speichern. Geht er doch zu (ein zweites Escape und die Zurück-Geste hält der Browser
+    // nicht auf), läuft die Arbeit zu Ende, ein Hinweis sagt, was sie ergab, und erst dann öffnet er
+    // sich wieder.
+    // build füllt ihn und gibt die Arbeit zurück: work(say) sagt mit say, wie weit sie ist, und am Ende
+    // { text, failed: [{ name, error }] }, oder null, wenn nichts getan ist.
+    const jobsRunning = new Set(); // Titel
+    function jobModal(title, label, build) {
+        if (jobsRunning.has(title)) { toast('„' + title + '“ läuft noch, das Ergebnis kommt als Hinweis'); return; }
+        const at = parseHash().name;
+        let running = false, ran = false;
+        const reload = () => { if (state.user && parseHash().name === at) render(); }; // nur die eigene Seite
+        contentModal(title, (body, close, shown) => {
+            const work = build(body, close);
+            const out = el('div', { class: 'remind-out', role: 'status', 'aria-live': 'polite' });
+            const show = (...what) => { out.replaceChildren(...what); out.scrollIntoView({ block: 'nearest' }); }; // am Telefon stünde es sonst unter dem Rand
+            const go = el('button', { class: 'btn btn-primary', type: 'button', onclick: async () => {
+                if (ran) { close(); return; }
+                const busy = (on) => { running = on; if (shown()) [go, $('#modal-cancel'), $('#modal-close')].forEach((b) => { b.disabled = on; }); };
+                let done = null;
+                busy(true); jobsRunning.add(title);
+                try { done = await work(show); }
+                finally { jobsRunning.delete(title); busy(false); }
+                if (!done) return;
+                const { text, failed } = done;
+                if (!shown()) {
+                    const names = state.user ? failed.map((f) => f.name) : []; // über der Anmeldung steht nichts aus der beendeten Sitzung
+                    toast(title + ': ' + text + (names.length ? ' Nicht: ' + names.slice(0, 3).join(', ') + (names.length > 3 ? ' und ' + (names.length - 3) + ' weitere' : '') : ''), failed.length ? 'warn' : 'success');
+                    reload();
+                    return;
+                }
+                ran = true; go.textContent = 'Fertig';
+                show(el('p', {}, text), ...(failed.length ? [el('ul', { class: 'import-errors' }, ...failed.map((f) => el('li', {}, el('b', {}, f.name + ': '), f.error || 'fehlgeschlagen')))] : []));
+            } }, label);
+            body.append(el('div', { class: 'btn-row', style: 'margin-top:.8rem' }, go), out);
+        }, { canClose: () => !running, onClose: () => { if (ran) reload(); } });
     }
 
     // ---------- charts (pure SVG, interactive) ----------
@@ -4150,41 +4209,40 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const due = items.filter(invOverdue);
         if (!due.length) { toast('Keine überfälligen Rechnungen'); return; }
         const levelName = (n) => n === 1 ? 'Zahlungserinnerung' : n === 2 ? '1. Mahnung' : '2. Mahnung';
-        contentModal('Überfällige erinnern', (body, close) => {
+        const title = 'Überfällige erinnern', holds = askedNow(title); // was verschickt ist, holt niemand zurück
+        jobModal(title, 'Senden', (body, close) => {
             const boxes = new Map();
             body.append(el('p', { class: 'card-meta', style: 'margin-top:0' }, 'Jede Rechnung bekommt ihre nächste Stufe, genau wie über den Knopf an der Rechnung. Ohne hinterlegte Adresse wird übersprungen.'));
             const list = el('div', { class: 'remind-list' });
             due.forEach((iv) => {
-                const cb = el('input', { type: 'checkbox', id: 'rm_' + iv.id, checked: true });
+                // Ohne Haken, wer heute schon erinnert ist: Ging es bei einigen nicht, meint ein zweites
+                // Senden diese, nicht die nächste Stufe für alle anderen.
+                const already = !!iv.last_reminded_at && localYMD(new Date(iv.last_reminded_at)) === today();
+                const cb = el('input', { type: 'checkbox', id: 'rm_' + iv.id, checked: !already });
                 boxes.set(iv.id, cb);
                 list.append(el('label', { class: 'remind-row', for: 'rm_' + iv.id }, cb,
                     el('span', {}, el('strong', {}, esc(iv.person_name || '') + ' · ' + esc(iv.number)),
-                        el('span', { class: 'card-meta' }, eur(iv.open_amount) + ' offen · ' + levelName(Math.min((iv.reminder_count || 0) + 1, 3))))));
+                        el('span', { class: 'card-meta' }, eur(iv.open_amount) + ' offen · ' + levelName(Math.min((iv.reminder_count || 0) + 1, 3)) + (already ? ' · heute schon erinnert' : '')))));
             });
-            const out = el('div', { class: 'remind-out', role: 'status', 'aria-live': 'polite' });
-            const go = el('button', { class: 'btn btn-primary', type: 'button' }, 'Senden');
-            go.addEventListener('click', async () => {
+            body.append(list);
+            return async (say) => {
                 const ids = [...boxes].filter(([, cb]) => cb.checked).map(([id]) => id);
-                if (!ids.length) { out.textContent = 'Keine Rechnung gewählt.'; return; }
-                go.disabled = true; let sent = 0; const failed = [];
+                if (!ids.length) { say('Keine Rechnung gewählt.'); return null; }
+                if (!await holds()) { close(); return null; }
+                let sent = 0; const failed = [];
                 for (let i = 0; i < ids.length; i += 10) {
-                    out.textContent = 'Sende ' + Math.min(i + 10, ids.length) + ' von ' + ids.length + ' …';
+                    say('Sende ' + Math.min(i + 10, ids.length) + ' von ' + ids.length + ' …');
                     try {
                         const res = await api.post('/invoices/remind', { ids: ids.slice(i, i + 10) });
                         sent += res.sent || 0;
                         (res.results || []).filter((x) => !x.sent).forEach((x) => failed.push(x));
                     } catch (e) { ids.slice(i, i + 10).forEach((id) => failed.push({ invoice_id: id, error: e.message })); }
                 }
-                out.textContent = '';
-                out.append(el('p', {}, sent + ' von ' + ids.length + ' versendet.'));
-                if (failed.length) out.append(el('ul', { class: 'import-errors' }, ...failed.map((x) => {
+                return { text: sent + ' von ' + ids.length + ' versendet.', failed: failed.map((x) => {
                     const iv = due.find((d) => d.id === x.invoice_id);
-                    return el('li', {}, el('b', {}, (iv ? iv.number : '#' + x.invoice_id) + ': '), x.error || 'fehlgeschlagen');
-                })));
-                go.textContent = 'Fertig'; go.disabled = false;
-                go.onclick = () => { close(); render(); };
-            });
-            body.append(list, el('div', { class: 'btn-row', style: 'margin-top:.8rem;gap:.5rem' }, go), out);
+                    return { name: iv ? iv.number : '#' + x.invoice_id, error: x.error };
+                }) };
+            };
         });
     }
 
@@ -4731,10 +4789,20 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         page.append(await mailAutomationCard());
     };
 
+    // Steht statt einer Einstellung, die nicht geladen werden konnte. Mit leeren Werten gezeigt, schriebe
+    // „Speichern“ die über die echten.
+    const notLoaded = (what, retry) => el('div', { class: 'load-notice', role: 'status' }, el('span', {}, what + ' Ändern geht erst, wenn sie da ist.'),
+        el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: retry }, 'Erneut versuchen'));
+
     // Mail-Automatik (Ausbau 19 und 20): beides aus, bis es bewusst eingeschaltet wird.
     async function mailAutomationCard() {
-        let m = { auto_send_invoices: false, auto_dunning: false, dunning_days: 14, end_reminder_days: 0 };
-        try { m = (await api.get('/mail-automation')) || m; } catch (e) { /* Standard zeigen */ }
+        let m;
+        try { m = await api.get('/mail-automation'); }
+        catch (e) {
+            const card = el('section', { class: 'card mail-automation', 'aria-labelledby': 'ma-title' }, el('h3', { id: 'ma-title' }, 'Mail-Automatik'),
+                notLoaded('Die Einstellung konnte nicht geladen werden.', async () => card.replaceWith(await mailAutomationCard())));
+            return card;
+        }
         const send = el('input', { type: 'checkbox', id: 'ma_send' }); send.checked = !!m.auto_send_invoices;
         const dun = el('input', { type: 'checkbox', id: 'ma_dunning' }); dun.checked = !!m.auto_dunning;
         const days = el('input', { type: 'number', id: 'ma_days', min: '3', max: '90', value: m.dunning_days || 14, 'aria-describedby': 'ma_days_help' });
@@ -4837,7 +4905,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const now = new Date();
         const defStart = (now.getMonth() >= 10 ? now.getFullYear() + 1 : now.getFullYear()) + '-11-01';
         const catPrice = (v) => { const c = state.categories.find((x) => x.id === v.category_id); return c ? (v.billing_period === 'yearly' ? c.default_yearly_cost : c.default_monthly_cost) : null; };
-        contentModal('Saisonwechsel', (body, close) => {
+        jobModal('Saisonwechsel', 'Einstellen', (body) => {
             const startIn = el('input', { type: 'date', id: 'sr_start', value: defStart });
             const tariff = el('input', { type: 'checkbox', id: 'sr_tariff' });
             const reserve = el('input', { type: 'checkbox', id: 'sr_reserve', checked: defStart > t });
@@ -4857,24 +4925,18 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                         el('span', { class: 'card-meta' }, 'abgeholt ' + fmtDate(v.end_date) + ' · bisher ' + now$
                             + (cat$ != null && Math.abs(cat$ - v.effective_rate) > 0.005 ? ', Tarif heute ' + eur(cat$) : '')))));
             });
-            const out = el('div', { class: 'remind-out', role: 'status', 'aria-live': 'polite' });
-            const go = el('button', { class: 'btn btn-primary', type: 'button' }, 'Einstellen');
-            go.addEventListener('click', async () => {
+            body.append(list);
+            return async (say) => {
                 const ids = [...boxes].filter(([, cb]) => cb.checked).map(([id]) => id);
-                if (!ids.length || !startIn.value) { out.textContent = 'Gefährte und Beginn wählen.'; return; }
-                go.disabled = true; let ok = 0; const failed = [];
+                if (!ids.length || !startIn.value) { say('Gefährte und Beginn wählen.'); return null; }
+                let ok = 0; const failed = [];
                 for (const id of ids) {
-                    out.textContent = 'Stelle ' + (ok + failed.length + 1) + ' von ' + ids.length + ' ein …';
+                    say('Stelle ' + (ok + failed.length + 1) + ' von ' + ids.length + ' ein …');
                     try { await api.post('/vehicles/' + id + '/duplicate', { start_date: startIn.value, current_tariff: tariff.checked, reserve: reserve.checked }); ok++; }
-                    catch (e) { failed.push({ id, error: e.message }); }
+                    catch (e) { failed.push({ name: esc(vehicleTitle(candidates.find((v) => v.id === id) || {}) || 'Gefährt'), error: e.message }); }
                 }
-                out.textContent = '';
-                out.append(el('p', {}, ok + ' von ' + ids.length + ' eingestellt.'));
-                if (failed.length) out.append(el('ul', { class: 'import-errors' }, ...failed.map((f) => el('li', {}, el('b', {}, esc(vehicleTitle(candidates.find((v) => v.id === f.id) || {}) || 'Gefährt') + ': '), f.error || 'fehlgeschlagen'))));
-                go.textContent = 'Fertig'; go.disabled = false;
-                go.onclick = () => { close(); render(); };
-            });
-            body.append(list, el('div', { class: 'btn-row', style: 'margin-top:.8rem' }, go), out);
+                return { text: ok + ' von ' + ids.length + ' eingestellt.', failed };
+            };
         });
     }
 
@@ -6270,10 +6332,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const g = (one, many) => (count === 1 ? one : many);
         const title = 'Pauschale löschen?', holds = askedNow(title);
         const choice = await new Promise((resolve) => {
-            let done = false;
-            const leave = () => dlg.close(); // sie geht mit der Seite wie jede Rückfrage
-            const finish = (v) => { if (!done) { done = true; openQuestions.delete(leave); resolve(v); } };
-            const dlg = contentModal(title, (body, close) => {
+            let leave = null;
+            const finish = (v) => { openQuestions.delete(leave); resolve(v); }; // es zählt die erste Antwort
+            contentModal(title, (body, close) => {
+                leave = close; openQuestions.add(leave); // sie geht mit der Seite wie jede Rückfrage
                 body.append(el('p', { class: 'danger-note' }, icon('alert', 16),
                     el('span', {}, `Der Pauschaleintrag wird entfernt. ${count} ${g('Gefährt ist', 'Gefährte sind')} zugeordnet.`)));
                 const keep = el('button', { class: 'btn btn-ghost btn-block', style: 'margin-top:.7rem' }, 'Nur Pauschale löschen · Gefährte behalten');
@@ -6281,9 +6343,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 keep.addEventListener('click', () => { finish('keep'); close(); });
                 del.addEventListener('click', () => { finish('delete'); close(); });
                 body.append(keep, del);
-            }, { closeLabel: 'Abbrechen' });
-            dlg.addEventListener('close', () => finish(null), { once: true });
-            openQuestions.add(leave);
+            }, { closeLabel: 'Abbrechen', onClose: () => finish(null) });
         });
         return choice && await holds() ? choice : null;
     }
@@ -9389,16 +9449,21 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                     el('button', { class: 'btn btn-ghost btn-sm', type: 'button', 'aria-label': 'Fenster entfernen', onclick: () => { rows.splice(i, 1); draw(); } }, icon('trash', 15))));
             });
         };
-        const save = el('button', { class: 'btn btn-primary btn-sm', type: 'button' }, 'Fenster speichern');
+        // Gespeichert wird die ganze Liste. Beide Knöpfe warten deshalb auf die vorhandenen Fenster.
+        const add = el('button', { class: 'btn btn-ghost btn-sm', type: 'button', disabled: true, onclick: () => { rows.push({ weekday: 6, start_min: 540, end_min: 720, slot_min: 30, capacity: 2 }); draw(); } }, '+ Fenster');
+        const save = el('button', { class: 'btn btn-primary btn-sm', type: 'button', disabled: true }, 'Fenster speichern');
         save.addEventListener('click', async () => {
             save.disabled = true; fb.textContent = '';
             try { rows = (await api.put('/pickup-windows', rows)) || []; draw(); fb.textContent = 'Gespeichert.'; toast('Abholzeitfenster gespeichert', 'success'); }
             catch (e) { fb.textContent = 'Nicht gespeichert: ' + e.message; }
             finally { save.disabled = false; }
         });
-        card.append(list, el('div', { class: 'btn-row', style: 'gap:.5rem;flex-wrap:wrap;margin-top:.5rem' },
-            el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { rows.push({ weekday: 6, start_min: 540, end_min: 720, slot_min: 30, capacity: 2 }); draw(); } }, '+ Fenster'), save), fb);
-        api.get('/pickup-windows').then((l) => { rows = l || []; draw(); }).catch(() => { list.append(el('p', { class: 'muted' }, 'Fenster konnten nicht geladen werden.')); });
+        card.append(list, el('div', { class: 'btn-row', style: 'gap:.5rem;flex-wrap:wrap;margin-top:.5rem' }, add, save), fb);
+        const load = async () => {
+            try { rows = (await api.get('/pickup-windows')) || []; draw(); add.disabled = false; save.disabled = false; }
+            catch (e) { list.replaceChildren(notLoaded('Die Liste konnte nicht geladen werden.', load)); }
+        };
+        load();
         return card;
     }
 
@@ -9990,7 +10055,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // erst an, nachdem eine neuere Route übernommen hat, wird sofort aufgeräumt statt
     // es an die neue Seite zu hängen.
     const hallApp = (seq) => ({
-        el, api, toast, toastAction, confirmDialog, formModal, navigate, canManage, canHall, catFoot, fmtDate, today,
+        el, api, toast, toastAction, confirmDialog, askedNow, formModal, navigate, canManage, canHall, catFoot, fmtDate, today,
         userId: state.user ? state.user.id : null, vehIcon: hallVehIcon, symbols: SYMBOLS, symbolOptions, withSymbol, handoverForm, pauseSheet, iconsDialog: plannerIconsDialog,
         setCleanup: (fn) => { if (seq !== renderSeq) { fn(); return; } const prev = routeLayoutCleanup; routeLayoutCleanup = () => { if (prev) prev(); fn(); }; },
         onReload: (fn) => { if (seq === renderSeq) routeReload = { fn, at: location.hash }; },

@@ -100,12 +100,17 @@ test('Gefährte-Import: fehlerhafte Zeilen stehen mit Zeilennummer da', async ({
   await mockUI(page, { role: 'editor', overrides: { ...overrides,
     '/import/vehicles': json({ imported: 3, skipped: 1, failed: 2, errors: [{ row: 4, message: 'Tarif „Boot“ gibt es nicht' }, { row: 6, message: 'Beginn fehlt oder ist kein Datum (TT.MM.JJJJ)' }] }) } });
   await open(page, 'vehicles');
-  await page.getByRole('button', { name: 'Import' }).click();
-  await expect(page.locator('#modal-title')).toHaveText('Gefährte importieren');
-  await expect(page.getByRole('link', { name: /Beispiel-Datei/ })).toHaveAttribute('href', '/api/import/vehicles/template');
-  await page.locator('#modal input[type=file]').setInputFiles({ name: 'g.csv', mimeType: 'text/csv', buffer: Buffer.from('email;kategorie;beginn\n') });
-  await expect(page.locator('#modal-title')).toHaveText('Nicht importierte Zeilen');
-  await expect(page.locator('.import-errors li')).toHaveText([/Zeile 4: Tarif „Boot“ gibt es nicht/, /Zeile 6: Beginn fehlt/]);
+  // Die Liste öffnet in dem Zug, in dem das Formular schließt. Dessen close-Ereignis kommt erst danach und gilt nicht ihr.
+  for (const button of ['#modal-cancel', '#modal-close']) {
+    await page.getByRole('button', { name: 'Import' }).click();
+    await expect(page.locator('#modal-title')).toHaveText('Gefährte importieren');
+    await expect(page.getByRole('link', { name: /Beispiel-Datei/ })).toHaveAttribute('href', '/api/import/vehicles/template');
+    await page.locator('#modal input[type=file]').setInputFiles({ name: 'g.csv', mimeType: 'text/csv', buffer: Buffer.from('email;kategorie;beginn\n') });
+    await expect(page.locator('#modal-title')).toHaveText('Nicht importierte Zeilen');
+    await expect(page.locator('.import-errors li')).toHaveText([/Zeile 4: Tarif „Boot“ gibt es nicht/, /Zeile 6: Beginn fehlt/]);
+    await page.locator(button).click();
+    await expect(page.locator('#modal')).toBeHidden();
+  }
 });
 
 test('Schnellpreis: rechnet wie die Abrechnung und übernimmt die Werte ins Gefährt', async ({ page }) => {

@@ -1,7 +1,7 @@
 const { test: base, expect } = require('@playwright/test');
 const AxeBuilder = require('@axe-core/playwright').default;
 const { mockUI, origin } = require('./helpers/ui-fixture');
-const { overrides } = require('./helpers/overhaul-fixture');
+const { overrides, invoice } = require('./helpers/overhaul-fixture');
 
 // Eine geladene Seite gehört einem Konto, die Anmeldung dagegen dem ganzen Browser. Meldet sich
 // in einem anderen Tab jemand anderes an, läuft hier nichts mehr unter dessen Namen.
@@ -157,47 +157,55 @@ test('Eine bestätigte Löschung geht auf keine neue Sitzung über, auch nicht a
 });
 
 // Bis zur Antwort steht eine Rückfrage da, so lange man will. Ein Ja gilt für die Sitzung, in der gefragt
-// wurde, bei allem, was danach an den Server geht.
+// wurde, bei allem, was danach an den Server geht. Ebenso in einem Dialog, der selbst ausführt, was sich
+// nicht zurücknehmen lässt.
 const flat = { id: 5, person_id: 1, amount: 100, period: 'monthly', start_date: '2026-01-01', end_date: null, vehicle_ids: [1], accrued: 100, paid: 0 };
-for (const [what, { route, ask, name, call, dialog = '#confirm', yes = '#confirm-ok' }] of Object.entries({
+for (const [what, { route, ask, name, call, dialog = '#confirm', yes = '#confirm-ok', fill = async () => {}, done = async () => {} }] of Object.entries({
   'zu einer Pauschale mit Gefährten': { route: 'persons/1', name: 'Pauschale löschen', call: ['DELETE', '/agreements/5'], dialog: '#modal', yes: 'button.btn-danger',
     ask: page => page.getByRole('button', { name: /^Pauschale ab .+ löschen$/ }) },
   'zu einer Löschung': { route: 'vehicles', name: 'Gefährt löschen', call: ['DELETE', '/vehicles/' + overrides['/vehicles'][0].id],
     ask: page => page.locator('#page').getByRole('button', { name: overrides['/vehicles'][0].label + ' löschen', exact: true }) },
   'zu etwas anderem': { route: 'settings', name: 'Andere Sitzungen abmelden', call: ['POST', '/auth/sessions/revoke-others'],
     ask: page => page.getByRole('button', { name: 'Andere abmelden' }) },
+  'zu den Erinnerungen an alle': { route: 'invoices', name: 'Überfällige erinnern', call: ['POST', '/invoices/remind'], dialog: '#modal', yes: '.btn-row .btn-primary',
+    ask: page => page.getByRole('button', { name: 'Überfällige erinnern' }), done: opened => opened.getByRole('button', { name: 'Fertig' }).click() },
+  'mit roter Warnung im Formular': { route: 'settings', name: '2FA deaktivieren', call: ['POST', '/auth/2fa/disable'], dialog: '#modal', yes: '#modal-submit',
+    ask: page => page.getByRole('button', { name: /^2FA deaktivieren/ }), fill: opened => opened.getByLabel(/^Passwort zur Bestätigung/).fill('synthetic') },
 })) test('Eine offene Rückfrage gilt nur in der Sitzung, in der sie gestellt wurde: ' + what, async ({ page }) => {
-  const v = overrides['/vehicles'][0], confirm = page.locator(dialog), toast = page.locator('#toast');
+  const v = overrides['/vehicles'][0], confirm = page.locator(dialog), toast = page.locator('#toast'), own = { ...anna, totp_enabled: true };
   await page.clock.install();
   const server = await serve(page, { ['/vehicles/' + v.id + '/delete-check']: { deletable: true }, ['/vehicles/' + v.id]: json({ status: 'deleted' }), '/auth/sessions/revoke-others': json({ status: 'ok' }),
-    '/persons/1/stats': { ...overrides['/persons/1/stats'], agreements: [flat] }, '/agreements/5': json({ status: 'deleted' }) });
+    '/persons/1/stats': { ...overrides['/persons/1/stats'], agreements: [flat] }, '/agreements/5': json({ status: 'deleted' }), '/auth/capabilities': { mail: true }, '/invoices': [invoice],
+    '/invoices/remind': json({ sent: 1, results: [{ invoice_id: invoice.id, sent: true }] }), '/auth/2fa/disable': json({ status: 'ok' }) }, own);
   const sent = () => server.sent.filter(([, , path]) => !path.endsWith('/delete-check')); // ändert nichts
   await open(page, route);
   const answer = async () => {
+    await fill(confirm);
     await confirm.locator(yes).click();
-    await expect(confirm).toBeHidden();
     await page.mouse.move(0, 0); // auf dem Hinweis hielte sie seine Zeit an
   };
-  await ask(page).click();
-  await expect(confirm).toBeVisible();
-  await server.signIn(anna); // dasselbe Konto, in einem anderen Tab neu angemeldet
-  await answer();
-  await expect(toast).toHaveText('Nicht ausgeführt, weil die Sitzung vorher endete: ' + name);
-  await expect(ask(page)).toBeVisible(); // auch der Eintrag steht noch da
-  await page.clock.runFor(20000);
-  // Noch einmal gefragt, gilt es in dieser Sitzung.
+  // Während sie offen steht, meldet sich in einem anderen Tab dasselbe Konto neu an, danach ein anderes.
+  for (const [next, says] of [[own, 'Nicht ausgeführt, weil die Sitzung vorher endete: ' + name], [berta, SAID + ', bitte die Seite neu laden']]) {
+    await ask(page).click();
+    await expect(confirm).toBeVisible();
+    await server.signIn(next);
+    await answer();
+    await expect(confirm).toBeHidden();
+    await expect(toast).toHaveText(says);
+    await expect(ask(page)).toBeVisible(); // auch der Eintrag steht noch da
+    await page.clock.runFor(20000);
+    expect([sent(), server.refused]).toEqual([[], []]);
+  }
+  // Noch einmal gefragt, gilt es in dieser Sitzung, und es läuft einmal.
+  await server.signIn(own);
   await ask(page).click();
   await answer();
   await page.clock.runFor(5000);
   await expect.poll(sent).toEqual([['anna', ...call]]);
+  await done(confirm);
+  await expect(confirm).toBeHidden();
   await page.clock.runFor(20000);
   await settled(page);
-  await ask(page).click();
-  await expect(confirm).toBeVisible();
-  await server.signIn(berta);
-  await answer();
-  await expect(toast).toHaveText(SAID + ', bitte die Seite neu laden');
-  await page.clock.runFor(20000);
   expect([sent(), server.refused]).toEqual([[['anna', ...call]], []]);
 });
 
@@ -346,17 +354,21 @@ test('Was der Server ablehnt, weil sich eben ein anderes Konto angemeldet hat, s
 });
 
 // Ein Foto geht auf einem eigenen Weg hinaus, weil es seinen Fortschritt zeigt. Die Antwort ist eine wie jede andere.
-test('Auch ein Foto, das der Server deshalb ablehnt, sagt, wer angemeldet ist, und geht danach mit dem eigenen Konto', async ({ page }) => {
+for (const [who, user, says] of [
+  ['ein anderes Konto', berta, SAID + ', bitte die Seite neu laden'],
+  ['dasselbe Konto neu', anna, 'Nicht ausgeführt: Die Anmeldung in diesem Browser hat sich gerade geändert, bitte erneut versuchen'],
+]) test('Auch ein Foto, das der Server ablehnt, weil sich eben ' + who + ' angemeldet hat, sagt das und geht danach mit dem eigenen Konto', async ({ page }) => {
   const server = await serve(page, { '/vehicles/1/photos': route => (route.request().method() === 'POST' ? json({ id: 900 }, 201)(route) : json([])(route)) });
   await open(page, 'vehicles/1');
   const pick = page.locator('#page input[type=file][accept="image/jpeg,image/png"]').first(), toast = page.locator('#toast');
   const send = () => pick.setInputFiles({ name: 'a.png', mimeType: 'image/png', buffer: Buffer.from('synthetic') });
-  server.arrives = async call => { if (call === 'POST /vehicles/1/photos') await server.signIn(berta); };
+  server.arrives = async call => { if (call === 'POST /vehicles/1/photos') await server.signIn(user); };
   await send();
-  await expect(toast).toHaveText(SAID + ', bitte die Seite neu laden');
-  expect([server.sent, server.refused]).toEqual([[], [['berta', 'POST', '/vehicles/1/photos']]]);
+  await expect(toast).toHaveText(says);
+  await expect(page.locator('#app-view')).toBeVisible();
+  expect([server.sent, server.refused]).toEqual([[], [[user.username, 'POST', '/vehicles/1/photos']]]);
   server.arrives = null;
-  await server.signIn(anna);
+  if (user !== anna) await server.signIn(anna);
   await send();
   await expect(toast).toHaveText('Foto hochgeladen');
   expect(server.sent).toEqual([['anna', 'POST', '/vehicles/1/photos']]);
@@ -445,7 +457,16 @@ test('Was aus mehreren Schritten besteht, hört auf, sobald ein anderes Konto an
   expect(server.refused).toEqual([]);
 });
 
-test('Endet die Sitzung mitten darin, läuft der Rest auch unter der nächsten Anmeldung auf dieser Seite nicht', async ({ page }) => {
+test('Was aus mehreren Schritten besteht, geht weiter, wenn sich dasselbe Konto inzwischen neu angemeldet hat', async ({ page }) => {
+  const { server, release, steps } = await protocol(page);
+  await server.signIn(anna); // etwa ein neues Passwort in einem anderen Tab
+  release();
+  await expect.poll(() => server.sent).toEqual([...steps, ['anna', 'POST', '/handovers/77/photos'], ['anna', 'POST', '/access-media/6/return']]);
+  expect(server.refused).toEqual([]);
+});
+
+// Niemand ist mehr angemeldet, bis der nächste Schritt käme, oder auf dieser Seite schon ein anderes Konto.
+test('Endet die Sitzung mitten darin, unterbleibt der Rest, und die nächste Anmeldung holt ihn nicht nach', async ({ page }) => {
   for (const next of ['anna', 'berta']) {
     const { server, release, steps } = await protocol(page);
     await mark(page);
@@ -463,6 +484,79 @@ test('Endet die Sitzung mitten darin, läuft der Rest auch unter der nächsten A
     await page.unrouteAll({ behavior: 'ignoreErrors' });
     await page.goto('about:blank');
   }
+});
+
+// Ob ein „Senden“ noch gilt, sagt der Server. Steht bis dahin schon ein anderer Dialog da, schließt nicht dieser.
+test('Gilt ein „Senden“ nicht mehr, schließt das keinen anderen Dialog, der inzwischen offen ist', async ({ page }) => {
+  let answer = null;
+  const server = await serve(page, { '/auth/capabilities': { mail: true }, '/invoices': [invoice] });
+  await open(page, 'invoices');
+  await page.getByRole('button', { name: 'Überfällige erinnern' }).click();
+  server.check = route => new Promise(resolve => { answer = () => { server.check = null; resolve(json(anna)(route)); }; });
+  await server.signIn(anna);
+  await page.locator('#modal').getByRole('button', { name: 'Senden' }).click();
+  await expect.poll(() => !!answer).toBe(true);
+  await page.locator('#modal').evaluate(dlg => dlg.close()); // wie die Zurück-Geste am Telefon
+  await expect(page.locator('#modal')).toBeHidden();
+  await page.keyboard.press('?');
+  await expect(page.locator('#modal-title')).toHaveText('Tastaturkürzel');
+  answer();
+  await expect(page.locator('#toast')).toHaveText('Nicht ausgeführt, weil die Sitzung vorher endete: Überfällige erinnern');
+  await expect(page.locator('#modal')).toBeVisible();
+  await expect(page.locator('#modal-title')).toHaveText('Tastaturkürzel');
+  expect([server.sent, server.refused]).toEqual([[], []]);
+});
+
+// Mit der Sitzung schließt auch ein Formular, das gerade speichert. Kommt die Antwort erst, wenn nach der
+// neuen Anmeldung schon das nächste offen ist, betrifft sie dieses nicht.
+for (const [what, late] of [['gespeichert', json({ id: 901 }, 201)], ['abgelehnt', json({ error: 'synthetic' }, 500)]])
+test('Eine Antwort für ein Formular der vorigen Sitzung lässt das nächste, wie es ist: ' + what, async ({ page }) => {
+  const held = [], server = await serve(page, { '/charges': route => (route.request().method() === 'POST' ? new Promise(done => held.push(answer => done(answer(route)))) : json([])(route)) });
+  await open(page, 'persons/1');
+  const save = page.locator('#modal-submit');
+  await newCharge(page);
+  await save.click();
+  await expect.poll(() => held.length).toBe(1);
+  await server.signIn(null);
+  await comeBack(page);
+  await expect(page.locator('#login-view')).toBeVisible();
+  await signInHere(page, 'anna');
+  await settled(page);
+  const dlg = await newCharge(page);
+  await save.click();
+  await expect.poll(() => held.length).toBe(2);
+  await Promise.all([page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/charges')), held[0](late)]);
+  await page.waitForTimeout(100); // was die Seite daraufhin täte, hat sie dann getan
+  await expect(dlg).toBeVisible();
+  await expect(dlg.locator('#f_description')).toHaveValue('Innenreinigung');
+  await expect(save).toBeDisabled(); // es speichert noch
+  await held[1](json({ id: 902 }, 201));
+  await expect(dlg).toBeHidden();
+});
+
+// Die Sammel-Erinnerung sagt auch dann, wie weit sie kam. Über der Anmeldung nennt sie keine Rechnungen.
+for (const [what, inBackground] of [['ein Tab im Hintergrund', true], ['erst die nächste Anfrage bemerkt es', false]])
+test('Endet die Sitzung, während Erinnerungen hinausgehen, sagt ein Hinweis nur noch, wie viele es waren: ' + what, async ({ page }) => {
+  let release, started;
+  const held = new Promise(resolve => { release = resolve; }), first = new Promise(resolve => { started = resolve; });
+  const server = await serve(page, { '/auth/capabilities': { mail: true }, '/invoices': Array.from({ length: 12 }, (_, i) => ({ ...invoice, id: 100 + i, number: '2026-' + (100 + i) })),
+    '/invoices/remind': async route => { const { ids } = route.request().postDataJSON(); started(); await held; return json({ sent: ids.length, results: ids.map(id => ({ invoice_id: id, sent: true })) })(route); } });
+  await open(page, 'invoices');
+  await page.getByRole('button', { name: 'Überfällige erinnern' }).click();
+  await page.locator('#modal').getByRole('button', { name: 'Senden' }).click();
+  await first;
+  await server.signIn(null);
+  if (inBackground) {
+    // Dort zeichnet der Browser nichts, und das close-Ereignis eines Dialogs kommt erst mit dem nächsten Bild.
+    await page.evaluate(() => document.addEventListener('close', e => e.stopImmediatePropagation(), true));
+    await comeBack(page);
+    await expect(page.locator('#login-view')).toBeVisible();
+  }
+  release();
+  await expect(page.locator('#login-view')).toBeVisible();
+  await expect(page.locator('#modal')).toBeHidden();
+  await expect(page.locator('#toast')).toHaveText('Überfällige erinnern: 10 von 12 versendet.', { timeout: 15000 });
+  expect(server.sent).toEqual([['anna', 'POST', '/invoices/remind']]);
 });
 
 test('Was eine Ansicht beim Abmelden noch laden wollte, holt sie nicht unter dem nächsten Konto', async ({ page }) => {

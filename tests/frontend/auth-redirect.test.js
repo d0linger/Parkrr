@@ -246,6 +246,18 @@ for (const [what, { changes = [], me = user(1, 'anna'), answered = true, look, y
     assert.equal(await page.confirmDialog('Rechnung stornieren?', 'synthetic', 'Stornieren'), true);
 });
 
+test('a question that waits behind another one belongs to the session it was asked in, not to the one it is shown in', async () => {
+    const page = signIn({ me: [user(1, 'anna')] });
+    page.signedIn(user(1, 'anna'), 'first');
+    let answerFirst;
+    page.seen.ask = title => (title === 'Eingaben verwerfen?' ? new Promise(resolve => { answerFirst = resolve; }) : true);
+    const open = page.confirmDialog('Eingaben verwerfen?', 'synthetic', 'Verwerfen', { anySession: true });
+    const waiting = page.confirmDialog('Rechnung stornieren?', 'synthetic', 'Stornieren');
+    page.jar.cookie = 'second';
+    answerFirst(false);
+    assert.deepEqual([await open, await waiting, page.seen.undone], [false, false, ['Rechnung stornieren']]);
+});
+
 test('a delete whose question was still open when the session changed does not start', async () => {
     const page = signIn({ me: [user(1, 'anna')] }), entry = { hidden: false };
     page.signedIn(user(1, 'anna'), 'first');

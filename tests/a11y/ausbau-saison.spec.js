@@ -33,8 +33,8 @@ test('Saisonwechsel: nur abgeholte, noch nicht wieder eingestellte; Optionen geh
     { ...base, id: 23, label: 'Knaus neu', license_plate: 'S-2', status: 'stored', end_date: null }, // S-2 ist schon wieder da
   ];
   const posted = [];
-  await mockUI(page, { role: 'editor', overrides: { ...overrides, '/vehicles': fleet,
-    '/vehicles/21/duplicate': route => { posted.push(bodyOf(route)); return json({ id: 99 }, 201)(route); } } });
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, '/vehicles': route => json(fleet)(route),
+    '/vehicles/21/duplicate': route => { posted.push(bodyOf(route)); fleet.push({ ...fleet[0], id: 99, status: 'reserved', end_date: null, archived: false }); return json({ id: 99 }, 201)(route); } } });
   await open(page, 'vehicles');
   await page.getByRole('button', { name: 'Saisonwechsel' }).click();
   const dlg = page.locator('#modal');
@@ -46,6 +46,15 @@ test('Saisonwechsel: nur abgeholte, noch nicht wieder eingestellte; Optionen geh
   await dlg.getByRole('button', { name: 'Einstellen' }).click();
   await expect(dlg.locator('.remind-out')).toContainText('1 von 1 eingestellt.');
   expect(posted).toEqual([{ start_date: '2026-11-01', current_tariff: true, reserve: true }]);
+  // Danach ist es wieder da und fehlt in der Auswahl, auch wenn der Dialog nicht über „Fertig“ zugeht. Sonst stünde es doppelt da.
+  await dlg.locator('#modal-close').click();
+  await expect(dlg).toBeHidden();
+  await expect(page.locator('#page')).toContainText('Eriba alt');
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+  await page.getByRole('button', { name: 'Saisonwechsel' }).click();
+  await expect(page.locator('#toast')).toContainText('Keine abgeholten Gefährte der letzten zwölf Monate');
+  await expect(dlg).toBeHidden();
+  expect(posted).toHaveLength(1);
 });
 
 test('Einstellungen: Abholzeitfenster anlegen und speichern', async ({ page }) => {
@@ -65,6 +74,32 @@ test('Einstellungen: Abholzeitfenster anlegen und speichern', async ({ page }) =
   await expect(card.locator('.mail-feedback')).toHaveText('Gespeichert.');
   expect(saved).toEqual([{ weekday: 6, start_min: 540, end_min: 720, slot_min: 30, capacity: 3 }]);
   expect((await new AxeBuilder({ page }).include('.pickup-windows').analyze()).violations.map(v => v.id)).toEqual([]);
+});
+
+// Gespeichert wird die ganze Liste. Ohne die vorhandenen Fenster löschte „Fenster speichern“ sie alle.
+test('Einstellungen: Abholzeitfenster, die nicht geladen werden konnten, lassen sich nicht überschreiben', async ({ page, browserErrors }) => {
+  const kept = { id: 1, weekday: 3, start_min: 600, end_min: 660, slot_min: 15, capacity: 2 }, puts = [];
+  let down = true;
+  await mockUI(page, { role: 'editor', overrides: { ...overrides,
+    '/pickup-windows': route => {
+      if (route.request().method() === 'PUT') { puts.push(bodyOf(route)); return json(puts.at(-1))(route); }
+      return down ? json({ error: 'synthetic' }, 503)(route) : json([kept])(route);
+    } } });
+  await open(page, 'settings');
+  const card = page.locator('.pickup-windows'), add = card.getByRole('button', { name: '+ Fenster' }), save = card.getByRole('button', { name: 'Fenster speichern' });
+  await expect(card).toContainText('Die Liste konnte nicht geladen werden. Ändern geht erst, wenn sie da ist.');
+  for (const button of [add, save]) await expect(button).toBeDisabled();
+  expect((await new AxeBuilder({ page }).include('.pickup-windows').analyze()).violations.map(v => v.id)).toEqual([]);
+  down = false;
+  await card.getByRole('button', { name: 'Erneut versuchen' }).click();
+  await expect(card.locator('.pw-row')).toHaveCount(1);
+  await add.click();
+  await save.click();
+  await expect(card.locator('.mail-feedback')).toHaveText('Gespeichert.');
+  expect(puts).toEqual([[kept, { weekday: 6, start_min: 540, end_min: 720, slot_min: 30, capacity: 2 }]]);
+  const logged = browserErrors.splice(0); // das 503 schreibt der Browser selbst ins Protokoll
+  expect(logged.filter(line => !/status of 503/.test(line))).toEqual([]);
+  expect(logged).toHaveLength(1);
 });
 
 test('Portal: Termin aus den freien Zeitpunkten, Verlängerung für ein eigenes Gefährt', async ({ page }) => {

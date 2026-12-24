@@ -937,6 +937,32 @@ test('keeping an outdated draft counts, even if the same account signed in anew 
   expect([w.dels, w.drafts]).toEqual([[], []]);
 });
 
+// Übernehmen ersetzt für alle den gültigen Grundriss. Das Ja gilt darum nur in der Sitzung, in der gefragt wurde.
+test('publishing counts only in the session its review was opened in; the draft stays and can be published then', async ({ page }) => {
+  const w = world(), dlg = page.locator('.he-dialog');
+  await open(page, w);
+  await ready(page);
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  await page.locator('.he-apply').click();
+  await expect(dlg).toContainText('Flächen: 1 → 2');
+  await signInAgain(page);
+  await dlg.locator('.he-apply-ok').click();
+  await expect(dlg).toHaveCount(0);
+  await expect(page.locator('#toast')).toHaveText('Nicht ausgeführt, weil die Sitzung vorher endete: Entwurf übernehmen');
+  expect(w.applied).toEqual([]);
+  // Der Editor geht weiter: Auch eine weitere Änderung wird gespeichert, und neu gefragt gilt es.
+  const n = w.drafts.length;
+  await zone(page, 'Fahrstraße', [0.5, 9], [6.5, 11]);
+  await expect.poll(() => w.drafts.length).toBeGreaterThan(n);
+  await saved(page);
+  await page.locator('.he-apply').click();
+  await expect(dlg).toContainText('Flächen: 1 → 3');
+  await dlg.locator('.he-apply-ok').click();
+  await expect.poll(() => w.applied.length).toBe(1);
+  await expect(page.locator('.hv')).toBeVisible();
+});
+
 test('declining an outdated draft that cannot be discarded keeps the editor closed and offers to try again', async ({ page }) => {
   const draftGeom = { Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 4.2, load: 5, excl: [] };
   const w = world({ draft: { geometry: draftGeom, draft: { by_id: 1, by_name: 'Demo', at: '2026-12-09T08:00:00Z', base_rev: 2 }, rev: 3 } });
