@@ -29,7 +29,7 @@ const nobody = json({ error: 'not authenticated', code: 'no_session' }, 401);
 async function serve(page, extra = {}, me = anna) {
   const server = { user: null, token: '', count: 0, sent: [], refused: [], read: [], asked: 0, check: null, me };
   server.signIn = async user => {
-    Object.assign(server, { user, token: user ? user.username + '-' + ++server.count : '' });
+    Object.assign(server, { user, token: user ? user.username + '-' + ++server.count + '-synthetic' : '' });
     await page.context().addCookies([{ name: 'parkrr_csrf', value: server.token || 'x', url: origin, expires: server.token ? -1 : 1 }]);
   };
   const who = route => { server.asked++; return (server.check || (server.user ? json(server.user) : nobody))(route); };
@@ -394,8 +394,9 @@ test('Abmelden ohne klare Antwort bleibt offen, auch nach dem Neuladen, und gilt
   server.check = AWAY; server.read.length = 0;
   await signOut(page);
   await expect(page.locator('#logout-pending')).toBeVisible();
-  // Die 1 allein, wie sie auch eine ältere Version versteht; wessen Abmeldung es ist, steht daneben.
-  expect(await stored()).toEqual(['1', JSON.stringify({ id: 1, name: 'anna' })]);
+  // Die 1 allein, wie sie auch eine ältere Version versteht; wessen Abmeldung es ist, steht daneben,
+  // und welcher Sitzung sie gilt, nur am Anfang des Schlüssels.
+  expect(await stored()).toEqual(['1', JSON.stringify({ id: 1, name: 'anna', of: 'berta-2-' })]);
   // Ein 401 ohne Begründung sagt nicht, dass es keine Sitzung gibt: so antwortet eine ältere Version auch, wenn sie nicht nachsehen konnte.
   for (const answer of [AWAY, json({ error: 'not authenticated' }, 401)]) {
     server.check = answer;
@@ -434,21 +435,20 @@ test('Eine Anmeldung ohne den verlangten zweiten Faktor führt zurück zur Anmel
 // Die Abmeldung kam nicht durch, und die Seite wird neu geladen: Sie versucht es noch einmal, solange
 // der Browser die Sitzung noch hat, die enden sollte. Hat sich seither jemand neu angemeldet, findet die
 // nächste Seite nichts mehr vor: Eine ältere Version (nach einem Rollback) beendete sonst die neue Sitzung.
+// Stürzt der Tab ab, steht der Vermerk noch da, gilt aber ebenso nur der Sitzung, für die er war.
 const PENDING = 'parkrr.logoutPending', WHOSE = 'parkrr.logoutAccount';
-for (const [next, { change = () => {}, found = '1', stays = null, says = false }] of Object.entries({
+const crash = async page => page.addInitScript(left => {
+  if (sessionStorage.getItem('crashed')) return;
+  for (const [key, value] of [['crashed', '1'], ...left]) sessionStorage.setItem(key, value);
+}, await page.evaluate(keys => keys.map(key => [key, sessionStorage.getItem(key)]), [PENDING, WHOSE]));
+for (const [next, { change = () => {}, found = '1', stays = null }] of Object.entries({
   'die Sitzung ist noch da': {},
   'niemand ist mehr angemeldet': { change: ({ server }) => server.signIn(null) },
   'eine ältere Version hat nicht vermerkt, wessen sie war': { change: ({ page }) => page.evaluate(key => sessionStorage.removeItem(key), WHOSE) },
   'ein anderes Konto hat sich angemeldet': { change: ({ server }) => server.signIn(berta), found: null, stays: berta },
   'dasselbe Konto hat sich neu angemeldet': { change: ({ server }) => server.signIn(anna), found: null, stays: anna },
-  // Nach einem Absturz des Tabs steht der Vermerk noch da. Dann entscheidet, wessen Sitzung es ist.
-  'ein anderes Konto hat sich angemeldet, und der Tab ist abgestürzt': { change: async ({ server, page }) => {
-    await server.signIn(berta);
-    await page.addInitScript(([pending, whose]) => {
-      if (sessionStorage.getItem('crashed')) return;
-      for (const [key, value] of [['crashed', '1'], [pending, '1'], [whose, '{"id":1,"name":"anna"}']]) sessionStorage.setItem(key, value);
-    }, [PENDING, WHOSE]);
-  }, stays: berta, says: true },
+  'ein anderes Konto hat sich angemeldet, und der Tab ist abgestürzt': { change: async ({ server, page }) => { await server.signIn(berta); await crash(page); }, stays: berta },
+  'dasselbe Konto hat sich neu angemeldet, und der Tab ist abgestürzt': { change: async ({ server, page }) => { await server.signIn(anna); await crash(page); }, stays: anna },
 })) test('Eine ausstehende Abmeldung gilt nach dem Neuladen nur ihrer Sitzung: ' + next, async ({ page }) => {
   let lost = true;
   const server = await serve(page, { '/auth/logout': async route => { if (lost) return route.abort('failed'); await server.signIn(null); return json({ status: 'ok' })(route); } });
@@ -459,20 +459,15 @@ for (const [next, { change = () => {}, found = '1', stays = null, says = false }
   await change({ server, page });
   await page.addInitScript(key => { window.found = sessionStorage.getItem(key); }, PENDING);
   await page.reload();
-  const opened = !!stays && !says;
-  await expect(page.locator(opened ? '#app-view' : '#login-form')).toBeVisible();
-  if (opened) await settled(page);
+  await expect(page.locator(stays ? '#app-view' : '#login-form')).toBeVisible();
+  if (stays) await settled(page);
   expect(await page.evaluate(() => window.found), 'was die nächste Seite vorfindet').toBe(found);
   await expect(page.locator('#logout-pending')).toHaveCount(0);
-  await expect(page.locator('#login-view')).toBeVisible({ visible: !opened });
+  await expect(page.locator('#login-view')).toBeVisible({ visible: !stays });
   expect(server.refused).toEqual([]);
   expect(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('parkrr.logout')))).toEqual([]);
   expect(server.user).toBe(stays);
   if (stays) expect(server.sent).toEqual([]);
-  if (!says) { await expect(banner(page)).toBeHidden(); return; }
-  await expect(banner(page)).toHaveText(SAID + '. Neu laden');
-  await banner(page).getByRole('button', { name: 'Neu laden' }).click();
-  await settled(page);
   await expect(banner(page)).toBeHidden();
 });
 

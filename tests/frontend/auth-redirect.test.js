@@ -29,9 +29,10 @@ const transport = fs.readFileSync(path.join(__dirname, '../../web/static/js/api.
 // The page's sign-in on the shipped transport, with a cookie jar and a server of its own. me: what
 // that says about the session the browser has, in order; the last one stays. Each entry is a user,
 // [status, body], or a function that is run for it and may throw (no answer).
-function signIn({ cookie = 'first', me = [], limits = true } = {}) {
+// stored: what the page before left in the tab.
+function signIn({ cookie = 'first', me = [], limits = true, stored = new Map() } = {}) {
     const seen = { asked: 0, limits: [], bounded: 0, sent: [], shown: [], reloads: 0, painted: 0, toasts: [], notices: [], undone: [], login: [], down: 0, leave: null, reply: null };
-    const state = { user: null }, jar = { cookie }, login = { hidden: false }, stored = new Map();
+    const state = { user: null }, jar = { cookie }, login = { hidden: false };
     let page;
     const createAPI = vm.runInNewContext(transport + '\ncreateAPI;', { navigator: { onLine: true }, fetch: async (url, options) => {
         // Without a method: the page asks whose session it is. Everything else is a request of the app.
@@ -49,7 +50,7 @@ function signIn({ cookie = 'first', me = [], limits = true } = {}) {
         reach: { onChange: () => { seen.painted++; } },
         $: () => login, location: { reload: () => { seen.reloads++; } }, navigate() {},
         showApp: () => seen.shown.push(state.user && state.user.username),
-        sessionStorage: { setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) },
+        sessionStorage: { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) },
         leaveToasts() {}, toast: message => seen.toasts.push(message), leftUndone: what => seen.undone.push(what),
         confirmDialog: async () => true, toastAction: (text, label, undo, ms, onShow, expire) => seen.notices.push({ undo, expire }),
         window: { addEventListener: (type, listener) => { assert.equal(type, 'pagehide'); seen.leave = listener; } },
@@ -59,7 +60,7 @@ function signIn({ cookie = 'first', me = [], limits = true } = {}) {
     page = vm.runInNewContext(
         section('    let twoFARedirected =', '    // ---------- state ----------') +
         signOutSection + section('    async function deleteWithUndo(', '    // ---------- form modal ----------') +
-        '\n({ signedIn, sessionToken, handle, logout, deleteWithUndo, next: () => ++reqSeq, banner: () => (session ? session.other : null) });', sandbox);
+        '\n({ signedIn, sessionToken, handle, logout, logoutPending, deleteWithUndo, next: () => ++reqSeq, banner: () => (session ? session.other : null) });', sandbox);
     return { ...sandbox, ...page };
 }
 
@@ -107,7 +108,7 @@ for (const [who, says, { fails = null, leaves = null, unclear = false, signOut }
         assert.deepEqual(page.seen.login, [signOut === 'locked']);
         assert.equal(page.state.user, null);
         // The mark is the one an older version reads too; whose sign-out it is stands beside it.
-        assert.deepEqual([...page.stored], signOut === 'locked' ? [['parkrr.logoutPending', '1'], ['parkrr.logoutAccount', '{"id":1,"name":"anna"}']] : []);
+        assert.deepEqual([...page.stored], signOut === 'locked' ? [['parkrr.logoutPending', '1'], ['parkrr.logoutAccount', '{"id":1,"name":"anna","of":"second"}']] : []);
     }
 });
 
@@ -336,6 +337,42 @@ test('a pending sign-out leaves its mark to the next page only while nobody else
     page.api.post = post;
     await page.logout();
     assert.deepEqual(leaving(page), []);
+});
+
+// What the next page does with a mark it finds: also one left by a tab that crashed, where nothing could take it away.
+test('a pending sign-out is tried again only in the session it was meant for', async () => {
+    const LONG = '0123456789abcdef', first = signIn({ cookie: LONG, me: [noAnswer] });
+    first.signedIn(user(1, 'anna'), 'the token of an earlier session');
+    await first.logout();
+    const left = [...first.stored];
+    assert.deepEqual(left, [['parkrr.logoutPending', '1'], ['parkrr.logoutAccount', JSON.stringify({ id: 1, name: 'anna', of: '01234567' })]]);
+    for (const [cookie, me, pending, sent] of [
+        [LONG, user(1, 'anna'), true, [['POST', '/auth/logout', LONG]]],
+        [LONG, user(2, 'berta'), true, []], // the browser already had that session when the server could not say whose it was
+        ['', NOBODY, true, []],
+        ['another session of anna', user(1, 'anna'), false, []],
+        ['a session of berta', user(2, 'berta'), false, []],
+    ]) {
+        const next = signIn({ cookie, me: [me], stored: new Map(left) });
+        assert.equal(next.logoutPending(), pending, cookie);
+        assert.equal(next.stored.size, pending ? 2 : 0);
+        if (pending) await next.logout();
+        assert.deepEqual([next.seen.sent, next.seen.login, next.stored.size], [sent, pending ? [false] : [], 0], cookie);
+        // With a session of its own from here on, it leaves nothing behind.
+        next.signedIn(user(3, 'carla'), 'later');
+        next.jar.cookie = 'later still';
+        next.stored.set('parkrr.logoutPending', '1');
+        next.seen.leave();
+        assert.equal(next.stored.size, 1);
+    }
+    // Without a mark nothing is pending. An older version does not say whose it is: then it is about the session that is there.
+    assert.equal(signIn().logoutPending(), false);
+    for (const whose of [null, 'not JSON']) {
+        const next = signIn({ cookie: 'whichever', stored: new Map([['parkrr.logoutPending', '1'], ...(whose ? [['parkrr.logoutAccount', whose]] : [])]) });
+        assert.equal(next.logoutPending(), true);
+        await next.logout();
+        assert.deepEqual([next.seen.sent, next.stored.size], [[['POST', '/auth/logout', 'whichever']], 0]);
+    }
 });
 
 test('the same account signs in again on the page, another one starts with a fresh page', async () => {

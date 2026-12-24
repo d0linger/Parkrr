@@ -10457,25 +10457,39 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             retry.focus();
         }
     }
-    // Die Sitzung, der eine offene Abmeldung gilt: der Schlüssel, den der Browser beim ersten Versuch
-    // hatte. Hat er seither eine andere (neu angemeldet, neues Passwort), kann er die gemeinte nicht mehr
-    // beenden, und der Vermerk geht mit der Seite. Eine ältere Version (nach einem Rollback) fragt
-    // nicht, wessen Sitzung da ist, und beendete sonst die neue.
+    // Die Sitzung, der eine offene Abmeldung gilt: die, die der Browser beim ersten Versuch hatte. Zu
+    // erkennen ist sie am Anfang ihres Schlüssels; damit allein kann niemand etwas anfangen. Hat der
+    // Browser seither eine andere (neu angemeldet, neues Passwort), kann er die gemeinte nicht mehr
+    // beenden, und der Vermerk gilt nicht mehr.
     let unconfirmed = null;
+    const sessionMark = () => getCookie('parkrr_csrf').slice(0, 8);
+    const replaced = () => unconfirmed !== null && ![unconfirmed, ''].includes(sessionMark());
     const forgetLogout = () => { try { sessionStorage.removeItem('parkrr.logoutPending'); sessionStorage.removeItem('parkrr.logoutAccount'); } catch { /* storage may be unavailable */ } };
-    window.addEventListener('pagehide', () => {
-        const now = getCookie('parkrr_csrf');
-        if (unconfirmed !== null && now && now !== unconfirmed) forgetLogout();
-    });
+    // Schon mit der Seite: Eine ältere Version (nach einem Rollback) prüft das nicht und beendete die neue.
+    window.addEventListener('pagehide', () => { if (replaced()) forgetLogout(); });
+    // Beim Laden: ob hier noch eine Abmeldung offen ist, die der Sitzung dieses Browsers gilt. Nach
+    // einem Absturz des Tabs steht der Vermerk auch da, wenn er nicht mehr gilt.
+    function logoutPending() {
+        let pending = false;
+        try {
+            pending = sessionStorage.getItem('parkrr.logoutPending') === '1';
+            // Wessen sie ist. Fehlt das (eine ältere Version hat es nicht vermerkt), gilt sie der Sitzung, die da ist.
+            const whose = pending && JSON.parse(sessionStorage.getItem('parkrr.logoutAccount'));
+            if (whose) unconfirmed = whose.of;
+            if (replaced()) { unconfirmed = null; forgetLogout(); return false; }
+            if (whose) session = { id: whose.id, name: whose.name, token: null, other: '' };
+        } catch { /* storage may be unavailable */ }
+        return pending;
+    }
     async function logout() {
         let logoutFailed = false;
-        if (unconfirmed === null) unconfirmed = getCookie('parkrr_csrf');
+        if (unconfirmed === null) unconfirmed = sessionMark();
         leaveToasts(); // damit keine Löschung losläuft, während die Abmeldung unterwegs ist
         try {
             sessionStorage.setItem('parkrr.logoutPending', '1');
             // Und wessen: Nach einem Neuladen beendete sie sonst die Sitzung, die dann da ist. Ein eigener
             // Eintrag, weil eine ältere Version (nach einem Rollback) nur die 1 kennt.
-            if (session) sessionStorage.setItem('parkrr.logoutAccount', JSON.stringify({ id: session.id, name: session.name }));
+            if (session) sessionStorage.setItem('parkrr.logoutAccount', JSON.stringify({ id: session.id, name: session.name, of: unconfirmed }));
         } catch { /* storage may be unavailable */ }
         try {
             await api.post('/auth/logout');
@@ -11443,16 +11457,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         setupInstallPrompt();
         setupOfflineIndicator();
         try { state.capabilities = await api.get('/auth/capabilities'); } catch { state.capabilities = {}; }
-        let logoutPending = false;
-        try { logoutPending = sessionStorage.getItem('parkrr.logoutPending') === '1'; } catch { /* storage may be unavailable */ }
-        if (logoutPending) {
-            // Wessen sie ist. Fehlt das (eine ältere Version hat es nicht vermerkt), gilt sie der Sitzung, die da ist.
-            try {
-                const { id, name } = JSON.parse(sessionStorage.getItem('parkrr.logoutAccount'));
-                if (id) session = { id, name, token: null, other: '' };
-            } catch { /* nicht vermerkt */ }
-            await logout(); // Reload must not silently reopen an unconfirmed logout.
-        } else {
+        if (logoutPending()) await logout(); // Reload must not silently reopen an unconfirmed logout.
+        else {
             // Der Schlüssel VOR der Frage: Wechselt die Sitzung dazwischen, passt er nicht mehr, und
             // die nächste Anfrage klärt es.
             const token = getCookie('parkrr_csrf');
