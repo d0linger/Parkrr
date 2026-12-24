@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -156,6 +157,63 @@ func TestRequireAuth(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Errorf("authed POST with CSRF: want 200, got %d", rec.Code)
+	}
+}
+
+// Only a lookup that worked can say that nobody is signed in. The app leaves the page on
+// 401, so a database that is away for a moment must answer something else.
+func TestRequireAuthFailedLookupIsNoSignOut(t *testing.T) {
+	m, pool := testAuthManager(t)
+	cookies := sessionCookies(t, m, mkAuthUser(t, pool, "editor", false))
+	unknown := []*http.Cookie{{Name: SessionCookie, Value: "nobody-was-ever-given-this"}}
+	expired := sessionCookies(t, m, mkAuthUser(t, pool, "reader", false))
+	for _, c := range expired {
+		if c.Name == SessionCookie {
+			if _, err := pool.Exec(t.Context(), `UPDATE sessions SET expires_at = now() - interval '1 minute' WHERE token = $1`, hashToken(c.Value)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	away, err := pgxpool.NewWithConfig(t.Context(), pool.Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	away.Close()
+	broken, err := NewManager(away, SessionConfig{MaxAge: 3600}, false, false, "a-sufficiently-long-test-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		m       *Manager
+		cookies []*http.Cookie
+		want    int
+		cause   bool
+	}{
+		{"signed in", m, cookies, http.StatusOK, false},
+		{"no cookie", m, nil, http.StatusUnauthorized, false},
+		{"unknown session", m, unknown, http.StatusUnauthorized, false},
+		{"expired session", m, expired, http.StatusUnauthorized, false},
+		{"signed in, database away", broken, cookies, http.StatusServiceUnavailable, true},
+		{"no cookie, database away", broken, nil, http.StatusUnauthorized, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reached := false
+			h := tc.m.RequireAuth(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+			req := withCookies(httptest.NewRequest(http.MethodGet, "/api/auth/me", nil), tc.cookies)
+			req = req.WithContext(WithRequestLog(req.Context()))
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.want || reached != (tc.want == http.StatusOK) {
+				t.Errorf("status %d (want %d), handler reached: %v", rec.Code, tc.want, reached)
+			}
+			if said := strings.Contains(rec.Body.String(), `"code":"no_session"`); said != (tc.want == http.StatusUnauthorized) {
+				t.Errorf("says for certain that nobody is signed in: %v, body %s", said, rec.Body)
+			}
+			if err := RequestError(req.Context()); (err != nil) != tc.cause {
+				t.Errorf("cause for the log: %v", err)
+			}
+		})
 	}
 }
 

@@ -722,7 +722,8 @@ const TAKEN = 'In diesem Browser ist jetzt „berta“ angemeldet, nicht mehr �
 function accounts(page, w) {
   let me = { id: 1, username: 'Demo', role: 'admin', is_admin: true }, n = 0;
   w.asked = 0;
-  w.overrides['/auth/me'] = (route) => { w.asked++; return w.json(route, 200, me); };
+  w.check = null; // was statt des Servers antwortet, wenn die Seite fragt, wer angemeldet ist
+  w.overrides['/auth/me'] = (route) => { w.asked++; return w.check ? w.check(route) : w.json(route, 200, me); };
   return async (id, username) => { me = { ...me, id, username }; await page.context().addCookies([{ name: 'parkrr_csrf', value: username + '-' + ++n, url: origin }]); };
 }
 
@@ -759,6 +760,43 @@ test('another account signed in meanwhile: placing all stops there and says how 
   expect(w.writes.filter((x) => x[0] === 'place').map((x) => x[1].vehicle_id)).toHaveLength(1);
   // Gefragt wird für den zweiten und für den Plan danach, nicht für jedes weitere Gefährt.
   expect(w.asked - asked).toBeLessThanOrEqual(2);
+});
+
+// Wer angemeldet ist, sagt der Server gerade nicht: Dann ist nichts gesendet, und das steht fest.
+const UNSURE = 'Nicht ausgeführt: Der Server hat die Anmeldung gerade nicht bestätigt, bitte erneut versuchen';
+for (const [who, body, strip] of [
+  ['the server itself', { error: 'Die Datenbank antwortet gerade nicht, bitte gleich erneut versuchen' }, 'Der Server meldet einen Fehler.'],
+  ['a gateway', null, 'Keine Verbindung.'],
+]) test('a sign-in that cannot be confirmed (503 of ' + who + '): nothing is sent or loaded until it is', async ({ page }) => {
+  const w = world(), signIn = accounts(page, w), stale = page.locator('.hv-offline');
+  await open(page, w);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await signIn(1, 'Demo');
+  w.check = (route) => (body ? w.json(route, 503, body) : route.fulfill({ status: 503, contentType: 'text/html', body: '<h1>Service Unavailable</h1>' }));
+  await page.locator('.hv-act-remove').click();
+  await expect(page.locator('#toast')).toHaveText(UNSURE);
+  await page.evaluate(() => { window.dispatchEvent(new Event('online')); });
+  await expect(stale).toContainText(strip + ' Der Plan zeigt den Stand von ');
+  await expect(page.locator('.pl-veh')).toHaveCount(2);
+  expect(w.writes).toEqual([]);
+  w.check = null;
+  await page.locator('.hv-act-remove').click();
+  await expect(page.locator('.pl-veh')).toHaveCount(1);
+  await expect(stale).toBeHidden();
+  expect(w.writes.map((x) => x[0])).toEqual(['remove']);
+});
+
+test('a sign-in that cannot be confirmed: placing all stops there and does not call it perhaps stored', async ({ page }) => {
+  const w = world(), signIn = accounts(page, w);
+  w.unplaced.push(extra(4, 'Demo MG'), extra(5, 'Demo Mini'));
+  const place = w.overrides['/halls/1/placements'];
+  w.overrides['/halls/1/placements'] = async (route) => { await signIn(1, 'Demo'); w.check = (r) => w.json(r, 503, { error: 'nicht erreichbar' }); return place(route); };
+  await open(page, w);
+  const asked = w.asked;
+  await runAll(page, 3);
+  await expect(page.locator('#toast')).toHaveText(UNSURE + '. 1 von 3 Gefährten eingestellt – der Plan konnte nicht neu geladen werden');
+  expect(w.writes.map((x) => x[0])).toEqual(['place']);
+  expect(w.asked - asked, 'nicht für jedes weitere Gefährt').toBeLessThanOrEqual(2);
 });
 
 test('another account signed in meanwhile: an open question about the last change waits for the own one', async ({ page }) => {
@@ -1741,7 +1779,8 @@ async function fakeCamera(page, values) {
     const canvas = document.createElement('canvas'); canvas.width = 64; canvas.height = 48; canvas.getContext('2d').fillRect(0, 0, 64, 48);
     Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: async () => canvas.captureStream(5) } });
     let i = 0;
-    window.BarcodeDetector = class { async detect() { const v = values[Math.min(i++, values.length - 1)]; return v ? [{ rawValue: v }] : []; } };
+    window.nextCode = () => { i++; }; // was die Kamera sieht, wechselt erst, wenn der Test so weit ist
+    window.BarcodeDetector = class { async detect() { return values[i] ? [{ rawValue: values[i] }] : []; } };
   }, values);
 }
 test('scanner: a foreign code is refused, a vehicle label selects the vehicle, a place sign shows the place', async ({ page }) => {
@@ -1750,6 +1789,7 @@ test('scanner: a foreign code is refused, a vehicle label selects the vehicle, a
   await open(page, w);
   await page.locator('.hv-scan-btn').click();
   await expect(page.locator('.hv-scan')).toContainText('Dieser Code gehört nicht zu Parkrr.');
+  await page.evaluate(() => window.nextCode());
   await expect(page.locator('.hv-detail h3')).toHaveText('Demo Knaus');
   await expect(page.locator('.hv-scan')).toHaveCount(0);
   expect(page.url()).toContain('#/hall/1');

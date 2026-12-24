@@ -221,7 +221,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (!reach.down) return;
         try {
             // Mit Frist: ein Abruf, der hängt (Empfang ohne Route), darf die Nachfrage nicht anhalten.
-            const res = await fetch('/healthz', { cache: 'no-store', credentials: 'omit', signal: AbortSignal.timeout(8000) });
+            const res = await fetch('/healthz', { cache: 'no-store', credentials: 'omit', signal: AbortSignal.timeout?.(8000) });
             if (res.ok) { setServerDown(false); return; }
         } catch { /* weiter nicht erreichbar */ }
         if (reach.down) scheduleReachProbe(Math.min(reach.delay * 1.5, 30000));
@@ -266,12 +266,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Anmelde-/2FA-/Abmelde-Endpunkte liefern 401 als reguläre Antwort (falsches
     // Passwort, Code nötig) — das ist kein Sitzungsablauf.
     const isAuthFlowPath = (path) => /^\/auth\/(login|logout|passkey\/login)(\/|$|\?)/.test(path || '');
+    // Was auch dann hinausgeht, wenn hier niemand angemeldet ist: das eben, und womit die Seite beginnt.
+    const needsNoUser = (path, write) => isAuthFlowPath(path) || (!write && /^\/auth\/(me|capabilities)$/.test(path));
 
     // Eine geladene Seite gehört EINEM Konto. Die Cookies dagegen gehören dem ganzen Browser: Meldet
     // sich in einem anderen Tab jemand an, gelten sie auch hier, und was diese Seite noch speichert
     // oder löscht, liefe unter dessen Namen, auch eine Löschung, deren Hinweis noch steht. Darum
-    // schickt sie den Schlüssel der eigenen Anmeldung mit, nie den gerade vorgefundenen: Der Server
-    // nimmt ihn nur zu der Sitzung an, aus der er berechnet ist.
+    // schickt sie den Schlüssel der eigenen Anmeldung mit, nicht den gerade vorgefundenen: Der Server
+    // nimmt ihn nur zu der Sitzung an, aus der er berechnet ist. (Die eine Ausnahme beim Abmelden
+    // steht in sessionToken.)
     let session = null, asking = null; // session: { id, name, token, other }, die eigene Anmeldung
     const paintBanner = () => { if (reach.onChange) reach.onChange(); };
     // Abgelehnt wie vom Server, nur ist gar nichts gesendet. Ohne Status hielten es die Aufrufer für
@@ -288,31 +291,49 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         state.user = user;
         showApp();
     }
-    // Der Schlüssel für eine Anfrage. Lehnt ab, wenn hier inzwischen ein anderes Konto angemeldet ist.
+    // Der Schlüssel für eine Anfrage, oder ein Fehler: Dann geht sie nicht hinaus, auch keine, die nur
+    // liest. Hat der Browser eine andere Sitzung als diese Seite, gilt sie nur, wenn der Server eben
+    // gesagt hat, dass sie demselben Konto gehört (Passwort geändert, neu angemeldet).
     async function sessionToken(path, write = true) {
-        const now = getCookie('parkrr_csrf');
-        if (!state.user && write && !isAuthFlowPath(path)) throw refusal('Nicht ausgeführt: Hier ist niemand mehr angemeldet', 401);
-        if (!session || (!state.user && path !== '/auth/logout')) return now; // vor und bei der Anmeldung
-        if (now !== session.token) await (asking = asking || confirmSession().finally(() => { asking = null; }));
-        return session.token;
+        const now = getCookie('parkrr_csrf'), signOut = path === '/auth/logout';
+        if (!state.user && !needsNoUser(path, write)) throw refusal((write ? 'Nicht ausgeführt: ' : '') + 'Hier ist niemand mehr angemeldet', 401);
+        if (!session || (!state.user && !signOut)) return now; // vor und bei der Anmeldung
+        if (now === session.token) return now;
+        const { status, data, token, error } = await (asking = asking || confirmSession().finally(() => { asking = null; }));
+        if (error && error.otherAccount) throw error;
+        if (status === 200 && !error) return token;
+        // Einer Sitzung ohne den verlangten zweiten Faktor bleibt nur das Abmelden, gleich wem sie gehört.
+        if (signOut && lacksFactor(status, data)) return token;
+        // Nichts zu beenden gibt es nur, wenn das feststeht. Ein 401 ohne den Code kann von einem Gateway
+        // sein, oder von einer älteren Version, die auch so antwortet, wenn sie nicht nachsehen konnte.
+        if (signOut && status === 401 && (!token || (data && data.code === 'no_session'))) throw refusal('Hier ist niemand mehr angemeldet', 401, { nobody: true });
+        // Der Server hat es nicht gesagt: Für alles, was etwas ändert, steht fest, dass es nicht gesendet ist.
+        const ended = status === 401 || lacksFactor(status, data);
+        if (write && !ended) throw refusal('Nicht ausgeführt: Der Server hat die Anmeldung gerade nicht bestätigt, bitte erneut versuchen', 412);
+        // Sonst ist es auch die Antwort auf diese Anfrage: zurück zur Anmeldung, oder die Ansicht fehlt.
+        throw error || await refused(status, data, path, ++reqSeq);
     }
-    // Der Browser hat eine andere Sitzung als diese Seite: dasselbe Konto (Passwort geändert, neu
-    // angemeldet), ein anderes oder keines mehr?
-    async function confirmSession() {
+    // Wessen Sitzung hat der Browser gerade? Alle, die darauf warten, fragen gemeinsam, und mit einer
+    // Frist für alles, denn bis zur Antwort geht hier nichts hinaus. (Safari 15 kann sie nicht setzen.)
+    async function confirmSession(limit = AbortSignal.timeout?.(8000)) {
         const token = getCookie('parkrr_csrf');
-        let status = 0, user = null;
+        let status = 0, data = null, error = null;
         try {
-            const res = await fetch('/api/auth/me', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' } });
+            const res = await api.send('/api/auth/me', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' }, signal: limit });
             status = res.status;
-            if (res.ok) user = await res.json();
-        } catch { /* keine Antwort: das meldet gleich die Anfrage selbst */ }
-        if (token !== getCookie('parkrr_csrf')) return confirmSession(); // die Antwort galt der Sitzung davor
-        // Sagt der Server es gerade nicht, bleibt der eigene, und zu einer fremden Sitzung lehnt er ihn ab.
-        if (!user && status !== 401) return;
-        session.other = user && user.id !== session.id ? 'In diesem Browser ist jetzt „' + user.username + '“ angemeldet, nicht mehr „' + session.name + '“' : '';
+            data = await res.json().catch(() => null);
+        } catch (e) { error = e; }
+        if (token !== getCookie('parkrr_csrf')) return confirmSession(limit); // die Antwort galt der Sitzung davor
+        if (status === 200 && data && data.id) {
+            const same = data.id === session.id;
+            session.other = same ? '' : 'In diesem Browser ist jetzt „' + data.username + '“ angemeldet, nicht mehr „' + session.name + '“';
+            if (same) session.token = token;
+            else error = refusal(session.other + ', bitte die Seite neu laden', 412, { otherAccount: true, reloadRequired: true });
+        } else if (status === 200) { // nicht vom Server, etwa die Anmeldeseite eines WLANs
+            error = Object.assign(new Error(t('offline.unreachable')), { network: true });
+        } else if (status === 401 || lacksFactor(status, data)) session.other = '';
         paintBanner();
-        if (session.other) throw refusal(session.other + ', bitte die Seite neu laden', 412, { otherAccount: true, reloadRequired: true });
-        session.token = token; // bei 401 der einer beendeten Sitzung: Mit ihm lässt sich nur noch abmelden
+        return { status, data, token, error };
     }
 
     async function handle(res, path, seq = 0) {
@@ -326,31 +347,34 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             if (Number.isFinite(n)) totalCounts.set(path, n);
         }
         if (ct.includes('application/json')) data = await res.json();
-        if (!res.ok) {
-            if (res.status === 401 && state.user && !sessionLoggingOut && !twoFALoggingOut && !isAuthFlowPath(path)
-                && seq > authFloor && seq >= okSeq) {
-                sessionLoggingOut = true;
-                await logout();
-                toast('Sitzung abgelaufen – bitte erneut anmelden.', 'warn');
-            }
-            if (res.status === 403 && data && data.error === '2fa_authentication_required') {
-                if (state.user && !twoFALoggingOut) {
-                    twoFALoggingOut = true;
-                    await logout();
-                    toast('Bitte erneut mit Passkey oder Zwei-Faktor-Code anmelden.', 'warn');
-                }
-            }
-            if (res.status === 403 && data && data.error === '2fa_enrollment_required' && !twoFARedirected) {
-                twoFARedirected = true;
-                toast('Dieser Betrieb verlangt einen zweiten Faktor — bitte jetzt einrichten.', 'warn');
-                navigate('settings');
-            }
-            const err = new Error((data && data.error) || 'HTTP ' + res.status);
-            err.status = res.status;
-            err.data = data;
-            throw err;
-        }
+        if (!res.ok) throw await refused(res.status, data, path, seq);
         return data;
+    }
+    const lacksFactor = (status, data) => status === 403 && !!data && data.error === '2fa_authentication_required';
+    // Was eine Ablehnung für die ganze Seite heißt. Zurück kommt der Fehler für den Aufrufer.
+    async function refused(status, data, path, seq) {
+        if (status === 401 && state.user && !sessionLoggingOut && !twoFALoggingOut && !isAuthFlowPath(path)
+            && seq > authFloor && seq >= okSeq) {
+            sessionLoggingOut = true;
+            await logout();
+            toast('Sitzung abgelaufen – bitte erneut anmelden.', 'warn');
+        }
+        if (lacksFactor(status, data)) {
+            if (state.user && !twoFALoggingOut) {
+                twoFALoggingOut = true;
+                await logout();
+                toast('Bitte erneut mit Passkey oder Zwei-Faktor-Code anmelden.', 'warn');
+            }
+        }
+        if (status === 403 && data && data.error === '2fa_enrollment_required' && !twoFARedirected) {
+            twoFARedirected = true;
+            toast('Dieser Betrieb verlangt einen zweiten Faktor — bitte jetzt einrichten.', 'warn');
+            navigate('settings');
+        }
+        const err = new Error((data && data.error) || 'HTTP ' + status);
+        err.status = status;
+        err.data = data;
+        return err;
     }
 
     // ---------- state ----------
@@ -10420,16 +10444,22 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     async function logout() {
         let logoutFailed = false;
         leaveToasts(); // damit keine Löschung losläuft, während die Abmeldung unterwegs ist
-        // Mit Namen: Nach einem Neuladen beendete die Abmeldung sonst die Sitzung, die dann da ist.
-        try { sessionStorage.setItem('parkrr.logoutPending', session ? JSON.stringify({ id: session.id, name: session.name }) : '1'); } catch { /* storage may be unavailable */ }
+        try {
+            sessionStorage.setItem('parkrr.logoutPending', '1');
+            // Und wessen: Nach einem Neuladen beendete sie sonst die Sitzung, die dann da ist. Ein eigener
+            // Eintrag, weil eine ältere Version (nach einem Rollback) nur die 1 kennt.
+            if (session) sessionStorage.setItem('parkrr.logoutAccount', JSON.stringify({ id: session.id, name: session.name }));
+        } catch { /* storage may be unavailable */ }
         try {
             await api.post('/auth/logout');
         } catch (e) {
-            // Hier ist inzwischen ein anderes Konto angemeldet (das sagt der Hinweisstreifen). Dessen
-            // Sitzung bleibt, und die eigene gibt es in diesem Browser nicht mehr.
-            logoutFailed = !e.otherAccount;
+            // Die eigene Sitzung gibt es in diesem Browser nicht mehr: Angemeldet ist niemand oder ein
+            // anderes Konto. Dessen Sitzung bleibt, und der Hinweisstreifen sagt es.
+            logoutFailed = !(e.otherAccount || e.nobody);
         }
-        if (!logoutFailed) { try { sessionStorage.removeItem('parkrr.logoutPending'); } catch { /* storage may be unavailable */ } }
+        if (!logoutFailed) {
+            try { sessionStorage.removeItem('parkrr.logoutPending'); sessionStorage.removeItem('parkrr.logoutAccount'); } catch { /* storage may be unavailable */ }
+        }
         state.user = null;
         leaveToasts(); // was in dieser Zeit noch dazukam
         // Die Oberfläche wird beim Abmelden NICHT neu geladen, erst wenn sich danach ein anderes
@@ -11388,10 +11418,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         setupInstallPrompt();
         setupOfflineIndicator();
         try { state.capabilities = await api.get('/auth/capabilities'); } catch { state.capabilities = {}; }
-        let pending = null; // wessen Abmeldung noch aussteht; 1 schrieb eine ältere Version
-        try { pending = JSON.parse(sessionStorage.getItem('parkrr.logoutPending')); } catch { /* storage may be unavailable */ }
-        if (pending) {
-            if (pending.id) session = { id: pending.id, name: pending.name, token: null, other: '' };
+        let logoutPending = false;
+        try { logoutPending = sessionStorage.getItem('parkrr.logoutPending') === '1'; } catch { /* storage may be unavailable */ }
+        if (logoutPending) {
+            // Wessen sie ist. Fehlt das (eine ältere Version hat es nicht vermerkt), gilt sie der Sitzung, die da ist.
+            try {
+                const { id, name } = JSON.parse(sessionStorage.getItem('parkrr.logoutAccount'));
+                if (id) session = { id, name, token: null, other: '' };
+            } catch { /* nicht vermerkt */ }
             await logout(); // Reload must not silently reopen an unconfirmed logout.
         } else {
             // Der Schlüssel VOR der Frage: Wechselt die Sitzung dazwischen, passt er nicht mehr, und

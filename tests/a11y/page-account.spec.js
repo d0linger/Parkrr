@@ -20,23 +20,27 @@ const anna = account(1, 'anna'), berta = account(2, 'berta');
 const SAID = 'In diesem Browser ist jetzt „berta“ angemeldet, nicht mehr „anna“';
 const json = (body, status = 200) => route => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 
+const nobody = json({ error: 'not authenticated', code: 'no_session' }, 401);
+
 // Ein Server mit Sitzungen: Wie der echte führt er nur aus, was den Schlüssel der laufenden Sitzung
-// mitbringt; abmelden geht auch, wenn sie schon beendet ist. sent: was er ausführt, [Konto, Methode, Pfad]. refused: was ankommt und abgelehnt wird.
+// mitbringt; abmelden geht auch, wenn sie schon beendet ist. sent: was er ausführt, [Konto, Methode, Pfad].
+// refused: was ankommt und abgelehnt wird. read: was er zu lesen gibt, [Konto, Pfad]; dafür verlangt er
+// keinen Schlüssel. check: was statt seiner auf die Frage antwortet, wer angemeldet ist.
 async function serve(page, extra = {}, me = anna) {
-  const server = { user: null, token: '', count: 0, sent: [], refused: [], asked: 0, me };
+  const server = { user: null, token: '', count: 0, sent: [], refused: [], read: [], asked: 0, check: null, me };
   server.signIn = async user => {
     Object.assign(server, { user, token: user ? user.username + '-' + ++server.count : '' });
     await page.context().addCookies([{ name: 'parkrr_csrf', value: server.token || 'x', url: origin, expires: server.token ? -1 : 1 }]);
   };
-  const who = route => { server.asked++; return server.user ? json(server.user)(route) : json({ error: 'not authenticated' }, 401)(route); };
+  const who = route => { server.asked++; return (server.check || (server.user ? json(server.user) : nobody))(route); };
   await mockUI(page, { overrides: { ...overrides, '/auth/me': who,
     '/auth/login': async route => { await server.signIn([anna, berta].find(u => u.username === route.request().postDataJSON().username)); return json(server.user)(route); },
     '/auth/logout': async route => { await server.signIn(null); return json({ status: 'ok' })(route); }, ...extra } });
   await page.route('**/api/**', route => {
     const request = route.request(), path = new URL(request.url()).pathname.slice(4);
     if (/^\/auth\/(me|login|capabilities)/.test(path) || (path === '/auth/logout' && !server.user)) return route.fallback();
-    if (!server.user) return json({ error: 'not authenticated' }, 401)(route);
-    if (request.method() === 'GET') return route.fallback();
+    if (!server.user) return nobody(route);
+    if (request.method() === 'GET') { server.read.push([server.user.username, path]); return route.fallback(); }
     const call = [server.user.username, request.method(), path];
     if (request.headers()['x-csrf-token'] !== server.token) { server.refused.push(call); return json({ error: 'invalid CSRF token' }, 403)(route); }
     server.sent.push(call);
@@ -85,6 +89,7 @@ test('Eine hier bestätigte Löschung läuft nicht unter dem Konto, das sich inz
   await page.clock.runFor(5000);
   await expect(toast).toHaveText(SAID + ', bitte die Seite neu laden');
   await expect(banner(page)).toHaveText(SAID + '. Neu laden');
+  await settled(page); // sonst verginge die Minute auch für eine Anfrage, die noch auf Antwort wartet
   await page.clock.runFor(60000);
   expect([server.sent, server.refused]).toEqual([[], []]);
   // Nach dem Neuladen gehört die Seite dem Konto, das angemeldet ist, und das Gefährt steht noch da.
@@ -95,6 +100,69 @@ test('Eine hier bestätigte Löschung läuft nicht unter dem Konto, das sich inz
   await openMenu(page);
   await expect(page.locator('.menu-sheet, #menu')).toContainText('berta');
   expect([server.sent, server.refused]).toEqual([[], []]);
+});
+
+// Wem die Sitzung gehört, kann nur der Server sagen. Bis er es sagt, geht nichts hinaus: weder was
+// speichert, noch was nur liest, denn auch das käme unter dem anderen Konto zurück.
+const UNSURE = 'Nicht ausgeführt: Der Server hat die Anmeldung gerade nicht bestätigt, bitte erneut versuchen';
+const AWAY = json({ error: 'Die Datenbank antwortet gerade nicht, bitte gleich erneut versuchen' }, 503);
+for (const [why, answer, says] of [
+  ['die Datenbank ist weg', AWAY, 'Die Datenbank antwortet gerade nicht'],
+  ['es kommt keine Antwort', route => route.abort('failed'), 'Keine Verbindung zum Server'],
+  ['die Antwort lässt auf sich warten', () => {}, 'Keine Verbindung zum Server'],
+]) test('Solange nicht feststeht, wer angemeldet ist, wird nichts geladen und nichts gespeichert: ' + why, async ({ page }) => {
+  // Statt acht Sekunden, sonst dauert es hier nur länger.
+  await page.addInitScript(() => { const limit = AbortSignal.timeout.bind(AbortSignal); AbortSignal.timeout = ms => limit(ms / 20); });
+  const server = await serve(page, { '/charges': route => (route.request().method() === 'POST' ? json({ id: 99 }, 201)(route) : json([])(route)) });
+  await open(page, 'persons/1');
+  await mark(page);
+  const dlg = await newCharge(page);
+  await server.signIn(berta);
+  server.check = answer; server.read.length = 0;
+  await dlg.getByRole('button', { name: 'Speichern' }).click();
+  await expect(dlg.locator('#modal-form-error')).toContainText(UNSURE);
+  await expect(dlg.locator('#f_description')).toHaveValue('Innenreinigung');
+  await dlg.getByRole('button', { name: 'Abbrechen' }).click();
+  await page.locator('.tab[data-route="vehicles"]').click();
+  await expect(page.locator('.route-error')).toContainText(says);
+  await expect(banner(page)).not.toContainText('berta'); // nichts behauptet, was niemand gesagt hat
+  expect([server.read, server.sent, server.refused]).toEqual([[], [], []]);
+  // Sobald er es sagt, steht es da; und mit dem eigenen Konto geht es auf derselben Seite weiter.
+  server.check = null;
+  await page.locator('.route-error').getByRole('button', { name: 'Erneut versuchen' }).click();
+  await expect(page.locator('.route-error')).toContainText(SAID);
+  expect([server.read, server.sent, server.refused]).toEqual([[], [], []]);
+  await server.signIn(anna);
+  await comeBack(page);
+  await page.locator('.tab[data-route="persons"]').click();
+  await settled(page);
+  await expect(page.locator('.route-error')).toHaveCount(0);
+  await expect(banner(page)).toBeHidden();
+  expect(new Set(server.read.map(([name]) => name))).toEqual(new Set(['anna']));
+  expect(await same(page)).toBe(true);
+});
+
+test('Die Vorschau einer Löschung wartet nicht länger als vier Sekunden und fragt danach nicht mehr', async ({ page }) => {
+  const v = overrides['/vehicles'][0], preview = '/vehicles/' + v.id + '/delete-check';
+  await page.clock.install();
+  const server = await serve(page, { [preview]: { deletable: false, reasons: [{ code: 'invoices', count: 1 }] } });
+  await open(page, 'vehicles');
+  let answer;
+  await server.signIn(anna);
+  server.check = route => new Promise(resolve => { answer = () => resolve(json(anna)(route)); });
+  await page.locator('#page').getByRole('button', { name: v.label + ' löschen', exact: true }).click();
+  await expect.poll(() => !!answer).toBe(true);
+  await page.clock.runFor(4000);
+  await expect(page.locator('#confirm-ok')).toHaveText('Löschen'); // ohne Vorschau, der Server entscheidet
+  server.check = null;
+  await answer();
+  await page.locator('#confirm-cancel').click();
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  expect(server.sent).toEqual([]);
+  // Mit der Antwort steht der Schlüssel fest, und die nächste Vorschau kommt durch.
+  await page.locator('#page').getByRole('button', { name: v.label + ' löschen', exact: true }).click();
+  await expect(page.locator('#confirm-ok')).toHaveText('Verstanden');
+  expect(server.sent).toEqual([['anna', 'POST', preview]]);
 });
 
 test('Ein offenes Formular behält seine Eingaben und speichert erst wieder unter dem eigenen Konto', async ({ page }) => {
@@ -231,6 +299,23 @@ test('Endet die Sitzung mitten darin, läuft der Rest auch unter der nächsten A
   }
 });
 
+test('Was eine Ansicht beim Abmelden noch laden wollte, holt sie nicht unter dem nächsten Konto', async ({ page }) => {
+  let release, started;
+  const held = new Promise(resolve => { release = resolve; }), first = new Promise(resolve => { started = resolve; });
+  const server = await serve(page, { '/vehicles/1': async route => { started(); await held; return json(overrides['/vehicles'][0])(route); } });
+  await open(page, 'persons');
+  await page.evaluate(() => { location.hash = '#/vehicles/1'; });
+  await first;
+  await signOut(page);
+  await expect(page.locator('#login-form')).toBeVisible();
+  await server.signIn(berta);
+  server.read.length = 0;
+  release();
+  await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 300)));
+  expect(server.read).toEqual([]);
+  await expect(page.locator('#login-form')).toBeVisible();
+});
+
 test('Abmelden beendet nur die eigene Sitzung, nicht die des anderen Kontos', async ({ page }) => {
   const server = await serve(page);
   await open(page, 'persons');
@@ -254,6 +339,51 @@ test('Abmelden beendet nur die eigene Sitzung, nicht die des anderen Kontos', as
   expect(server.sent).toEqual([['anna', 'POST', '/auth/logout']]);
 });
 
+test('Abmelden ohne klare Antwort bleibt offen, auch nach dem Neuladen, und gilt dann nur dem eigenen Konto', async ({ page }) => {
+  const server = await serve(page), again = page.locator('#logout-pending').getByRole('button');
+  const stored = () => page.evaluate(() => ['parkrr.logoutPending', 'parkrr.logoutAccount'].map(key => sessionStorage.getItem(key)));
+  await open(page, 'persons');
+  await server.signIn(berta);
+  server.check = AWAY; server.read.length = 0;
+  await signOut(page);
+  await expect(page.locator('#logout-pending')).toBeVisible();
+  // Die 1 allein, wie sie auch eine ältere Version versteht; wessen Abmeldung es ist, steht daneben.
+  expect(await stored()).toEqual(['1', JSON.stringify({ id: 1, name: 'anna' })]);
+  // Ein 401 ohne Begründung sagt nicht, dass es keine Sitzung gibt: so antwortet eine ältere Version auch, wenn sie nicht nachsehen konnte.
+  for (const answer of [AWAY, json({ error: 'not authenticated' }, 401)]) {
+    server.check = answer;
+    await page.reload();
+    await expect(page.locator('#logout-pending')).toBeVisible();
+    await again.click();
+    await expect(again).toBeEnabled();
+  }
+  expect([server.read, server.sent, server.refused]).toEqual([[], [], []]);
+  server.check = null;
+  await again.click();
+  await expect(page.locator('#login-form')).toBeVisible();
+  await expect(page.locator('#logout-pending')).toHaveCount(0);
+  await expect(banner(page)).toHaveText(SAID + '. Neu laden');
+  expect(await stored()).toEqual([null, null]);
+  expect([server.read, server.sent, server.refused, server.user]).toEqual([[], [], [], berta]);
+});
+
+// Der Betrieb verlangt einen zweiten Faktor, das Konto hat einen Passkey, angemeldet wurde mit dem
+// Passwort: Diese Sitzung kann nur noch abgemeldet werden.
+test('Eine Anmeldung ohne den verlangten zweiten Faktor führt zurück zur Anmeldung', async ({ page }) => {
+  const server = await serve(page);
+  const half = json({ error: '2fa_authentication_required' }, 403);
+  await server.signIn(null);
+  await page.route('**/api/**', route => (server.user && !/\/auth\//.test(route.request().url()) ? half(route) : route.fallback()));
+  await page.goto(origin + '/');
+  await expect(page.locator('#login-form')).toBeVisible();
+  server.check = route => (server.user ? half : nobody)(route);
+  await signInHere(page, 'anna');
+  await expect(page.locator('#toast')).toHaveText('Bitte erneut mit Passkey oder Zwei-Faktor-Code anmelden.');
+  await expect(page.locator('#login-form')).toBeVisible();
+  await expect(page.locator('#logout-pending')).toHaveCount(0);
+  expect([server.sent, server.refused, server.user]).toEqual([[['anna', 'POST', '/auth/logout']], [], null]);
+});
+
 // Die Abmeldung kam nicht durch, und die Seite wird neu geladen: Sie versucht es noch einmal. Steht
 // der Browser inzwischen auf einem anderen Konto, ist das nicht mehr die Sitzung, die enden sollte.
 for (const next of ['anna', 'berta', 'niemand', 'eine ältere Version']) test('Eine ausstehende Abmeldung gilt nach dem Neuladen nur dem eigenen Konto: ' + next, async ({ page }) => {
@@ -265,13 +395,13 @@ for (const next of ['anna', 'berta', 'niemand', 'eine ältere Version']) test('E
   lost = false; server.sent.length = 0;
   if (next === 'berta') await server.signIn(berta);
   if (next === 'niemand') await server.signIn(null);
-  if (next === 'eine ältere Version') await page.evaluate(() => sessionStorage.setItem('parkrr.logoutPending', '1'));
+  if (next === 'eine ältere Version') await page.evaluate(() => sessionStorage.removeItem('parkrr.logoutAccount')); // das vermerkte sie nicht
   await page.reload();
   await expect(page.locator('#login-form')).toBeVisible();
   await expect(page.locator('#logout-pending')).toHaveCount(0);
   await expect(page.locator('#app-view')).toBeHidden();
   expect(server.refused).toEqual([]);
-  expect(await page.evaluate(() => sessionStorage.getItem('parkrr.logoutPending'))).toBeNull();
+  expect(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('parkrr.logout')))).toEqual([]);
   if (next !== 'berta') { expect(server.user).toBe(null); await expect(banner(page)).toBeHidden(); return; }
   expect(server.user).toBe(berta);
   expect(server.sent).toEqual([]);

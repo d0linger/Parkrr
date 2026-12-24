@@ -40,6 +40,8 @@ der Implementierung („neue Spalte in export.go").
   Der Eintrag blieb bestehen. Jetzt läuft die Zeit nach dem Loslassen weiter.
 - Endet die Sitzung, bevor eine bestätigte Löschung ausgeführt ist, entfällt sie, und
   Parkrr sagt das. Bisher konnte sie unter der nächsten Anmeldung im selben Tab laufen.
+- Antwortet die Datenbank kurz nicht, bleibt eine offene Seite stehen, und Parkrr sagt das.
+  Bisher führte es zurück zur Anmeldung, und was dort getippt war, ging verloren.
 - Meldet sich in einem anderen Tab desselben Browsers ein anderes Konto an, speichert und
   löscht die noch offene Seite nichts mehr; bisher lief das unter dem anderen Konto. Ein
   Streifen sagt, wer jetzt angemeldet ist, und ein offenes Formular behält seine Eingaben.

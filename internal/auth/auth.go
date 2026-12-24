@@ -553,11 +553,15 @@ func (m *Manager) clearCookie(w http.ResponseWriter, name string) {
 	})
 }
 
+// errNoSession is the answer that nobody is signed in with this cookie. Any other
+// error of userFromRequest is a failed lookup, which says nothing about the session.
+var errNoSession = errors.New("no valid session")
+
 // userFromRequest looks up the user for the request's session cookie.
 func (m *Manager) userFromRequest(ctx context.Context, r *http.Request) (*models.User, error) {
 	c, err := r.Cookie(SessionCookie)
 	if err != nil || c.Value == "" {
-		return nil, errors.New("no session")
+		return nil, fmt.Errorf("%w: no cookie", errNoSession)
 	}
 	tokenHash := hashToken(c.Value)
 	var u models.User
@@ -572,18 +576,18 @@ func (m *Manager) userFromRequest(ctx context.Context, r *http.Request) (*models
 		&u.TOTPSecret, &u.TOTPEnabled, &u.Disabled, &u.CreatedAt, &u.UpdatedAt, &expires, &u.HasPasskey, &u.FactorVerified)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, errors.New("invalid session")
+			return nil, fmt.Errorf("%w: unknown", errNoSession)
 		}
 		return nil, err
 	}
 	// Die Sitzung wird pro Request aufgelöst, also greift eine Deaktivierung SOFORT
 	// und nicht erst mit dem Ablauf der Sitzung (API-31).
 	if u.Disabled {
-		return nil, errors.New("account disabled")
+		return nil, fmt.Errorf("%w: account disabled", errNoSession)
 	}
 	if time.Now().After(expires) {
 		_, _ = m.pool.Exec(ctx, `DELETE FROM sessions WHERE token = $1`, tokenHash)
-		return nil, errors.New("session expired")
+		return nil, fmt.Errorf("%w: expired", errNoSession)
 	}
 	// Touch last_seen at most once a minute: the WHERE guard lets Postgres skip
 	// the write entirely on a non-match (no dirty page / WAL), turning a
@@ -653,8 +657,17 @@ func (m *Manager) RequireLogout(next http.Handler) http.Handler {
 func (m *Manager) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, err := m.userFromRequest(r.Context(), r)
+		if errors.Is(err, errNoSession) {
+			// The code tells the app that this is certain. A 401 without it may come from a
+			// gateway, or from an older version, which also said so when its lookup failed.
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "not authenticated", "code": "no_session"})
+			return
+		}
 		if err != nil {
-			writeJSONError(w, http.StatusUnauthorized, "not authenticated")
+			// Not 401: the app takes that for the end of the session and leaves the page,
+			// with everything typed there, while the database is only away for a moment.
+			SetRequestError(r.Context(), fmt.Errorf("resolve session: %w", err))
+			writeJSONError(w, http.StatusServiceUnavailable, "Die Datenbank antwortet gerade nicht, bitte gleich erneut versuchen")
 			return
 		}
 		// Record who this request belongs to for the access log.

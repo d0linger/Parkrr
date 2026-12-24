@@ -50,10 +50,10 @@ const refusedText = (err, older) => {
 };
 const conflictText = (err) => (err && err.status === 409 && err.data && CONFLICT[err.data.code]) || null;
 
-// What an error says about the write: no answer at all (a gateway's 502 to 504 is none either,
-// nor a 404 or 405 without the JSON the server gives its own), or one of the server itself, which can come after everything was stored. Either way only the
-// server knows what became of it.
-const noAnswer = (err) => !err || !err.status || [502, 503, 504].includes(err.status) || ([404, 405].includes(err.status) && !(err.data && err.data.error));
+// What an error says about the write: no answer at all (a gateway's 404, 405 or 502 to 504 is none
+// either; the server gives its own as JSON), or one of the server itself, which can come after
+// everything was stored. Either way only the server knows what became of it.
+const noAnswer = (err) => !err || !err.status || ([404, 405, 502, 503, 504].includes(err.status) && !(err.data && err.data.error));
 const unclear = (err) => noAnswer(err) || err.status >= 500;
 
 export function mountHallView(page, ctx) {
@@ -932,9 +932,9 @@ export function mountHallView(page, ctx) {
                 try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' }, hall_rev: rev, spots_seen, expect_size: sizeOf(v) }); if (r && r.id) made.push({ id: r.id, v, version: r.version }); }
                 catch (err) {
                     // Any conflict means the plan is no longer the one this run was worked out for:
-                    // the rest of it is void. The code only chooses the words. With another account
-                    // signed in by now, the rest would be refused just the same.
-                    if (err && (err.status === 409 || err.otherAccount)) { stopped = conflictText(err) || (err.otherAccount ? err.message : 'Der Plan wurde inzwischen geändert'); break; }
+                    // the rest of it is void. The code only chooses the words. 412: not sent, since the
+                    // sign-in is another account's or was not confirmed; so it would be with the rest.
+                    if (err && (err.status === 409 || err.status === 412)) { stopped = conflictText(err) || (err.status === 412 ? err.message : 'Der Plan wurde inzwischen geändert'); break; }
                     // No answer or an error of the server: it may have stored this placement all the same. The
                     // run stops here. Which write put a vehicle where the plan then shows it cannot
                     // be told, so it is not counted and never Undo's to delete.

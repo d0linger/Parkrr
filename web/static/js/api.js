@@ -42,11 +42,18 @@ export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, 
         }
         return response;
     };
+    // A caller that gives up stops waiting at once, also while the sign-in is still being looked up.
+    // Others may wait for the same answer, so the lookup itself goes on.
+    const orAborted = (promise, signal) => (!signal ? promise : new Promise((resolve, reject) => {
+        const stop = () => reject(signal.reason);
+        if (signal.aborted) stop(); else signal.addEventListener('abort', stop, { once: true });
+        promise.then(resolve, reject);
+    }));
     const api = {
         async request(method, path, body, headers = {}, rawJSON = false, signal = undefined) {
             if (method !== 'GET' && offline()) throw new Error(offlineMessage);
-            // Rejects when another account than this page's is signed in by now: nothing is sent then.
-            const token = await sessionToken(path, method !== 'GET');
+            // Rejects unless this page's account is the one signed in: nothing is sent then.
+            const token = await orAborted(sessionToken(path, method !== 'GET'), signal);
             const options = {
                 method,
                 headers: { Accept: 'application/json', ...headers },
@@ -75,6 +82,8 @@ export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, 
             return handle(response, path, sequence);
         },
     };
+    // Transport alone, without a token: how sessionToken asks the server whose session this is.
+    api.send = send;
     api.get = (path) => api.request('GET', path);
     api.post = (path, body, headers) => api.request('POST', path, body, headers);
     // Keep imported JSON intact so server validation can detect duplicate keys.

@@ -7,7 +7,7 @@ const vm = require('node:vm');
 
 // Execute the shipped transport with isolated browser dependencies, not a copy.
 const source = fs.readFileSync(path.join(__dirname, '../../web/static/js/api.js'), 'utf8');
-function harness({ online = true, failure, refused } = {}) {
+function harness({ online = true, failure, refused, lookup = null } = {}) {
     const calls = [];
     const handled = [];
     const reach = [];
@@ -26,7 +26,7 @@ function harness({ online = true, failure, refused } = {}) {
     const api = createAPI({
         sessionToken: async (requestPath, write) => {
             steps.push([requestPath, write]);
-            await null; // may ask the server first
+            await lookup; // may ask the server first
             if (refused) throw refused;
             return 'synthetic-csrf-token';
         },
@@ -70,6 +70,22 @@ test('a request whose sign-in is refused is not sent at all, whatever it is', as
     assert.equal(handled.length, 0);
     assert.ok(!steps.includes('numbered'), 'no number is used up');
     assert.deepEqual(reach, [], 'says nothing about the server');
+});
+
+test('a caller that gives up stops waiting for the sign-in at once and sends nothing; the others wait on', async () => {
+    let found;
+    const { api, calls } = harness({ lookup: new Promise(resolve => { found = resolve; }) });
+    const ask = signal => api.request('POST', '/vehicles/1/delete-check', {}, {}, false, signal);
+    const mine = new AbortController(), theirs = new AbortController();
+    const given = ask(mine.signal), waiting = ask(theirs.signal), plain = api.get('/persons');
+    mine.abort(new Error('synthetic deadline'));
+    await assert.rejects(given, /synthetic deadline/);
+    assert.equal(calls.length, 0, 'nobody is through yet');
+    found();
+    await Promise.all([waiting, plain]);
+    assert.deepEqual(calls.map(call => [call.url, call.options.signal]), [['/api/vehicles/1/delete-check', theirs.signal], ['/api/persons', undefined]]);
+    await assert.rejects(ask(mine.signal), /synthetic deadline/, 'given up before it asked');
+    assert.equal(calls.length, 2);
 });
 
 test('raw JSON preview preserves duplicate keys, whitespace and Unicode without serialization', async () => {
@@ -182,7 +198,7 @@ test('a connection that breaks while the body is read counts as unreachable, bad
 test('an aborted request is the caller\'s deadline, not an unreachable server', async () => {
     const abort = Object.assign(new Error('synthetic abort'), { name: 'AbortError' });
     const { api, calls, reach } = harness({ failure: abort });
-    const signal = { aborted: false };
+    const { signal } = new AbortController();
     await assert.rejects(api.request('POST', '/vehicles/1/delete-check', {}, {}, false, signal), error => error === abort);
     assert.equal(calls[0].options.signal, signal);
     assert.deepEqual(reach, []);

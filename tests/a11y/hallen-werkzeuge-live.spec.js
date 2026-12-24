@@ -6,6 +6,9 @@ const fs = require('node:fs');
 const { randomInt } = require('node:crypto');
 
 test.use({ serviceWorkers: 'block' });
+// Jeder Test richtet sich über den Server seine eigene Halle ein und räumt sie wieder ab. Unter Last
+// reichen 30 s dafür nicht.
+test.setTimeout(60000);
 test.beforeEach(async ({ page }) => { await page.setViewportSize({ width: 1440, height: 900 }); await page.emulateMedia({ reducedMotion: 'reduce' }); });
 
 // Halle 20 × 12 m mit Fahrstraße und den Gefährten an den genannten Stellen. fn bekommt

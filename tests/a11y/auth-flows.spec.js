@@ -235,11 +235,8 @@ test('Passkey: registrieren, abmelden, per Passkey anmelden', async ({ page }) =
   const addBtn = page.getByRole('button', { name: /\+ Passkey/ });
   await expect(addBtn.first()).toBeVisible({ timeout: 15000 });
   await addBtn.first().click();
-  // Erfolg: die Liste zeigt einen Eintrag (virtueller Authenticator bestätigt automatisch).
-  await expect(page.locator('#page')).toContainText(/Passkey/, { timeout: 15000 });
-  await page.waitForTimeout(800);
-  const pkList = await apiCall(page, 'GET', '/passkeys');
-  expect((pkList.data || []).length, 'Passkey wurde nicht registriert').toBeGreaterThan(0);
+  // Erfolg: Der Server führt ihn. Der virtuelle Authenticator bestätigt von selbst, das Speichern dauert unter Last.
+  await expect.poll(async () => ((await apiCall(page, 'GET', '/passkeys')).data || []).length, { message: 'Passkey wurde nicht registriert', timeout: 15000 }).toBeGreaterThan(0);
   await apiCall(page, 'POST', '/auth/logout');
 
   // Login NUR per Passkey.
