@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,6 +32,8 @@ const (
 	CSRFCookie = "parkrr_csrf"
 	// CSRFHeader is the request header carrying the CSRF token.
 	CSRFHeader = "X-CSRF-Token"
+	// AccountHeader names, on every answer to a signed-in request, the account it is for.
+	AccountHeader = "X-Parkrr-Account"
 )
 
 // ctxKey is a private type for context keys to avoid collisions.
@@ -672,6 +675,9 @@ func (m *Manager) RequireAuth(next http.Handler) http.Handler {
 		}
 		// Record who this request belongs to for the access log.
 		setRequestLogUser(r.Context(), u.Username, u.ID)
+		// Every answer says whose it is, a refusal too. A sign-in in another tab can replace the
+		// cookie after the page looked at it; a page drops what is not for its own account.
+		w.Header().Set(AccountHeader, strconv.FormatInt(u.ID, 10))
 		if m.require2FA {
 			enrolled := u.TOTPEnabled || u.HasPasskey
 			if !enrolled && !twoFAExempt(r.URL.Path) {

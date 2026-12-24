@@ -21,8 +21,9 @@ function forbidden(error) {
 
 const user = (id, username) => ({ id, username });
 // An answer as fetch gives it. A body of undefined is none in JSON, such as a gateway's own page.
-function answer(status, body) {
-    return { status, ok: status < 300, headers: new Map([['content-type', body === undefined ? 'text/html' : 'application/json']]),
+// whose: the account the server says it is for.
+function answer(status, body, whose = null) {
+    return { status, ok: status < 300, headers: new Map([['content-type', body === undefined ? 'text/html' : 'application/json'], ['X-Total-Count', '7'], ['X-Parkrr-Account', whose]]),
         json: async () => { if (body === undefined) throw new SyntaxError('synthetic page'); return body; } };
 }
 const transport = fs.readFileSync(path.join(__dirname, '../../web/static/js/api.js'), 'utf8').replace('export function createAPI', 'function createAPI');
@@ -31,12 +32,12 @@ const transport = fs.readFileSync(path.join(__dirname, '../../web/static/js/api.
 // [status, body], or a function that is run for it and may throw (no answer).
 // stored: what the page before left in the tab.
 function signIn({ cookie = 'first', me = [], limits = true, stored = new Map() } = {}) {
-    const seen = { asked: 0, limits: [], bounded: 0, sent: [], shown: [], reloads: 0, painted: 0, toasts: [], notices: [], undone: [], login: [], down: 0, leave: null, reply: null };
+    const seen = { asked: 0, limits: [], bounded: 0, sent: [], shown: [], reloads: 0, painted: 0, toasts: [], notices: [], undone: [], login: [], down: 0, leave: null, reply: null, ask: async () => true };
     const state = { user: null }, jar = { cookie }, login = { hidden: false };
     let page;
     const createAPI = vm.runInNewContext(transport + '\ncreateAPI;', { navigator: { onLine: true }, fetch: async (url, options) => {
         // Without a method: the page asks whose session it is. Everything else is a request of the app.
-        if (options.method) { seen.sent.push([options.method, url.slice(4), options.headers['X-CSRF-Token']]); return seen.reply ? seen.reply(options.method) : answer(200, { status: 'ok' }); }
+        if (options.method) { seen.sent.push([options.method, url.slice(4), options.headers['X-CSRF-Token']]); return seen.reply ? seen.reply(options.method, url.slice(4)) : answer(200, { status: 'ok' }); }
         assert.equal(url, '/api/auth/me');
         if (options.signal && options.signal.reason.name === 'TimeoutError') seen.bounded++;
         const next = me[Math.min(seen.asked++, me.length - 1)], now = typeof next === 'function' ? await next(options) : next;
@@ -52,15 +53,16 @@ function signIn({ cookie = 'first', me = [], limits = true, stored = new Map() }
         showApp: () => seen.shown.push(state.user && state.user.username),
         sessionStorage: { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) },
         leaveToasts() {}, toast: message => seen.toasts.push(message), leftUndone: what => seen.undone.push(what),
-        confirmDialog: async () => true, toastAction: (text, label, undo, ms, onShow, expire) => seen.notices.push({ undo, expire }),
+        confirmNow: (title, message, ok, look) => seen.ask(title, look), toastAction: (text, label, undo, ms, onShow, expire) => seen.notices.push({ undo, expire }),
         window: { addEventListener: (type, listener) => { assert.equal(type, 'pagehide'); seen.leave = listener; } },
         totalCounts: new Map(), listState: new Map(), registerQuery: {}, bulkSel: new Set(), bulkMode: false,
         chargeSel: new Set(), chargeBulkMode: false, dashYear: null, calMonth: null,
         document: { querySelectorAll: () => [] }, showLogin: failed => seen.login.push(failed) };
     page = vm.runInNewContext(
         section('    let twoFARedirected =', '    // ---------- state ----------') +
+        section('    const sayUndone', '\n') + '\n' + section('    let confirmTail = null;', '    function confirmNow(') +
         signOutSection + section('    async function deleteWithUndo(', '    // ---------- form modal ----------') +
-        '\n({ signedIn, sessionToken, handle, logout, logoutPending, deleteWithUndo, next: () => ++reqSeq, banner: () => (session ? session.other : null) });', sandbox);
+        '\n({ signedIn, sessionToken, handle, logout, logoutPending, confirmDialog, deleteWithUndo, next: () => ++reqSeq, banner: () => (session ? session.other : null) });', sandbox);
     return { ...sandbox, ...page };
 }
 
@@ -215,6 +217,120 @@ test('the same account with a new session goes on unnoticed', async () => {
     assert.equal(page.seen.asked, 2, 'asked once per change');
 });
 
+const SAID = 'In diesem Browser ist jetzt „berta“ angemeldet, nicht mehr „anna“, bitte die Seite neu laden';
+const CHANGED = 'Die Anmeldung in diesem Browser hat sich gerade geändert, bitte erneut versuchen';
+const UNCLEAR = 'Nicht ausgeführt: Der Server hat die Anmeldung gerade nicht bestätigt, bitte erneut versuchen';
+
+// A question belongs to the session it was asked in, whatever it is about: until the answer the browser
+// can get another one, also of the same account, and the page may have noticed that by then or not.
+for (const [what, { changes = [], me = user(1, 'anna'), answered = true, look, yes = false, undone = !yes, toasts = [], asked = 1 }] of Object.entries({
+    'its session goes on': { yes: true, asked: 0 },
+    'the answer is no': { changes: ['second'], answered: false, undone: false, asked: 0 },
+    'the same account signed in again': { changes: ['second'] },
+    'the same account signed in again, and the page knows': { changes: ['second', 'ask'] },
+    'another account came in between': { changes: ['second', 'third'] },
+    'another account is signed in': { changes: ['second'], me: user(2, 'berta'), undone: false, toasts: [SAID] },
+    'nobody is signed in any more': { changes: [''], me: NOBODY, toasts: [EXPIRED], asked: 2 }, // once more for the sign-out
+    'the server does not say': { changes: ['second'], me: [503, { error: 'synthetic' }], undone: false, toasts: [UNCLEAR] },
+    'the answer sends nothing, or a no does something too': { changes: ['second'], look: { anySession: true }, yes: true, asked: 0 },
+    'there is nothing to choose': { changes: ['second'], look: { single: true }, yes: true, asked: 0 },
+})) test('a yes counts in the session the question was asked in: ' + what, async () => {
+    const page = signIn({ me: [me] });
+    page.signedIn(user(1, 'anna'), 'first');
+    page.seen.ask = async () => { for (const step of changes) { if (step === 'ask') await page.sessionToken('/persons', false); else page.jar.cookie = step; } return answered; };
+    assert.equal(await page.confirmDialog('Rechnung stornieren?', 'synthetic', 'Stornieren', look), yes);
+    assert.deepEqual([page.seen.undone, page.seen.toasts, page.seen.asked], [undone ? ['Rechnung stornieren'] : [], toasts, asked]);
+    // The next question starts from the session there is by then.
+    if (me.id !== 1) return;
+    page.seen.ask = async () => true;
+    assert.equal(await page.confirmDialog('Rechnung stornieren?', 'synthetic', 'Stornieren'), true);
+});
+
+test('a delete whose question was still open when the session changed does not start', async () => {
+    const page = signIn({ me: [user(1, 'anna')] }), entry = { hidden: false };
+    page.signedIn(user(1, 'anna'), 'first');
+    page.seen.ask = async () => { page.jar.cookie = 'second'; return true; };
+    assert.equal(await page.deleteWithUndo('Gefährt löschen?', 'synthetic', '/vehicles/1', assert.fail, entry), undefined);
+    assert.deepEqual([entry.hidden, page.seen.notices, page.seen.sent, page.seen.undone], [false, [], [], ['Gefährt löschen']]);
+});
+
+// Which questions do not belong to a session: two that send nothing, and two of the editor where a no
+// drops the draft or the unsaved change.
+test('only a question whose yes changes nothing on the server, or whose no does, counts in any session', () => {
+    const found = ['app.js', 'hall-view.js', 'hall-editor.js'].flatMap(name =>
+        fs.readFileSync(path.join(__dirname, '../../web/static/js', name), 'utf8').split('\n').filter(line => /anySession: true/.test(line)))
+        .map(line => /confirmDialog\('([^']+)'/.exec(line)?.[1]);
+    assert.deepEqual(found.sort(), ['Ansicht entfernen?', 'Eingaben verwerfen?', 'Grundriss inzwischen geändert', 'Nicht gespeicherte Änderung wiederherstellen?']);
+});
+
+// Between the look at the cookie and the request another account can sign in. The server answers for the
+// session it gets and says whose it is; what is for another account is not used in any way.
+for (const [what, { whose = null, status = 200, body = ['synthetic'], cookie = 'first', me = user(2, 'berta'), send = api => api.get('/vehicles'), fails = null }] of Object.entries({
+    'for its own account': { whose: '1' },
+    'from an older server, which does not say': {},
+    'for another account': { whose: '2', cookie: 'second', fails: { status: 412, otherAccount: true, reloadRequired: true, message: SAID } },
+    'for another account, which was gone again by then': { whose: '2', fails: { status: 412, message: CHANGED } },
+    'for another account, and the server does not say who is there now': { whose: '2', cookie: 'second', me: [503, { error: 'synthetic' }], fails: { status: 503, message: 'synthetic' } },
+    'a refusal of another account that lacks its second factor': { whose: '2', cookie: 'second', status: 403, body: { error: '2fa_authentication_required' }, fails: { status: 412, otherAccount: true, message: SAID } },
+    // The server carries out nothing for a session the token does not belong to, so that much is certain.
+    ...Object.fromEntries(Object.entries({ 'a change': api => api.post('/vehicles', {}), 'an upload': api => api.upload('/vehicles/1/photos', null) }).flatMap(([kind, send]) => [
+        [kind + ' refused by the session of another account', { whose: '2', cookie: 'second', status: 403, body: { error: 'invalid CSRF token' }, send, fails: { status: 412, otherAccount: true, message: SAID } }],
+        [kind + ' refused by a session that was gone again by then', { whose: '2', status: 403, body: { error: 'invalid CSRF token' }, send, fails: { status: 412, message: 'Nicht ausgeführt: ' + CHANGED } }],
+        [kind + ' refused, and the server does not say who is there now', { whose: '2', cookie: 'second', status: 403, body: { error: 'invalid CSRF token' }, send, me: [503, { error: 'synthetic' }], fails: { status: 412, message: UNCLEAR } }],
+    ])),
+})) test('whom an answer is for: ' + what, async () => {
+    const page = signIn({ me: [me] });
+    page.signedIn(user(1, 'anna'), 'first');
+    page.seen.reply = () => { page.jar.cookie = cookie; return answer(status, body, whose); };
+    const sent = send(page.api);
+    if (!fails) { assert.deepEqual(await sent, body); assert.equal(page.totalCounts.get('/vehicles'), 7); return; }
+    await assert.rejects(sent, error => { for (const [key, value] of Object.entries(fails)) assert.equal(error[key], value, key); return true; });
+    assert.equal(page.totalCounts.size, 0);
+    assert.deepEqual([page.state.user.username, page.seen.login], ['anna', []], 'the page stays as it is');
+});
+
+// A refusal is about the session its request was sent with. When the browser has another one by the time it
+// arrives, such as after a new password in another tab, it says nothing about that one, let alone ends it.
+for (const [what, { by = 'second', me = user(1, 'anna'), refusal = NOBODY, send = api => api.get('/vehicles'), fails, leaves = false, sent = [] }] of Object.entries({
+    'a read': { fails: { status: 412, message: CHANGED } },
+    'a read, for want of a second factor': { refusal: [403, { error: '2fa_authentication_required' }], fails: { status: 412, message: CHANGED } },
+    'a change': { send: api => api.post('/vehicles', {}), fails: { status: 412, message: 'Nicht ausgeführt: ' + CHANGED } },
+    'a change, for its token': { refusal: [403, { error: 'invalid CSRF token' }], send: api => api.post('/vehicles', {}), fails: { status: 412, message: 'Nicht ausgeführt: ' + CHANGED } },
+    'an upload': { send: api => api.upload('/vehicles/1/photos', null), fails: { status: 412, message: 'Nicht ausgeführt: ' + CHANGED } },
+    'another account is there by now': { me: user(2, 'berta'), fails: { status: 412, otherAccount: true, message: SAID } },
+    'nobody is there any more': { by: '', me: NOBODY, fails: { status: 401 }, leaves: true },
+    'the session is the same': { by: 'first', fails: { status: 401, message: 'not authenticated' }, leaves: true, sent: [['POST', '/auth/logout', 'first']] },
+})) test('a refusal does not end a session it is not about: ' + what, async () => {
+    const page = signIn({ me: [me] });
+    page.signedIn(user(1, 'anna'), 'first');
+    page.seen.reply = (method, path) => { if (path === '/auth/logout') return answer(200, { status: 'ok' }); page.jar.cookie = by; return answer(...refusal); };
+    await assert.rejects(send(page.api), error => { for (const [key, value] of Object.entries(fails)) assert.equal(error[key], value, key); return true; });
+    assert.deepEqual(page.seen.sent.slice(1), sent, 'what goes out after it');
+    assert.deepEqual([!!page.state.user, page.seen.login], leaves ? [false, [false]] : [true, []]);
+    if (leaves || me.id !== 1) return;
+    page.seen.reply = null;
+    await page.api.get('/vehicles'); // the same account goes on
+    assert.equal(page.seen.asked, 1);
+});
+
+test('a refused sign-in says why, also when the browser has got a session meanwhile', async () => {
+    const page = signIn({ cookie: '' });
+    page.seen.reply = () => { page.jar.cookie = 'second'; return answer(401, { error: 'synthetic: wrong password' }); };
+    await assert.rejects(page.api.post('/auth/login', {}), { status: 401, message: 'synthetic: wrong password' });
+    assert.equal(page.seen.asked, 0);
+});
+
+test('an answer for another account does not say that the session of this page goes on', async () => {
+    const page = signIn();
+    // Before anybody has signed in on the page there is nothing to compare: that answer says who it is.
+    assert.deepEqual(await page.handle(answer(200, user(2, 'berta'), '2'), '/auth/me', 1), user(2, 'berta'));
+    page.signedIn(user(1, 'anna'), 'first');
+    await assert.rejects(page.handle(answer(200, [], '2'), '/vehicles', 5));
+    // An older request comes back: nobody is signed in. That counts, since nothing newer was for this page.
+    await assert.rejects(page.handle(answer(...NOBODY, null), '/persons', 4));
+    assert.equal(page.state.user, null);
+});
+
 // A delete waits until its notice expires. Meanwhile the browser can get another session, also one of
 // the same account, and the page may have noticed that by then or not.
 for (const [what, { confirmed = 'first', later = [], me = user(1, 'anna'), sent = null, undone = !sent, toasts = [] }] of Object.entries({
@@ -223,11 +339,11 @@ for (const [what, { confirmed = 'first', later = [], me = user(1, 'anna'), sent 
     'the same account signed in again, and the page knows': { later: ['second', 'ask'] },
     'the same account signed in again before, and the page did not know': { confirmed: 'second', sent: 'second', toasts: ['Gelöscht'] },
     'another account came in between': { later: ['second', 'third'] },
-    'another account is signed in': { later: ['second'], me: user(2, 'berta'), undone: false, toasts: ['In diesem Browser ist jetzt „berta“ angemeldet, nicht mehr „anna“, bitte die Seite neu laden'] },
+    'another account is signed in': { later: ['second'], me: user(2, 'berta'), undone: false, toasts: [SAID] },
     'nobody is signed in any more': { later: [''], me: NOBODY, toasts: [EXPIRED] },
     'nobody was signed in when it was confirmed': { confirmed: '', later: ['second'] },
     'the new session lacks its second factor': { later: ['second'], me: [403, { error: '2fa_authentication_required' }], toasts: [FACTOR] },
-    'the server does not say': { later: ['second'], me: [503, { error: 'synthetic' }], undone: false, toasts: ['Nicht ausgeführt: Der Server hat die Anmeldung gerade nicht bestätigt, bitte erneut versuchen'] },
+    'the server does not say': { later: ['second'], me: [503, { error: 'synthetic' }], undone: false, toasts: [UNCLEAR] },
 })) test('a confirmed delete runs in the session it was confirmed in, or not at all: ' + what, async () => {
     const page = signIn({ cookie: confirmed, me: [me] }), entry = { hidden: false };
     page.signedIn(user(1, 'anna'), 'first');
@@ -307,6 +423,24 @@ test('a second try of a sign-out that failed does not end the session of another
     assert.deepEqual(page.seen.login, [true, false]);
 });
 
+// Nor a newer session of its own account: from here the one that was meant can no longer be ended. The page
+// then opens with the newer one, the same as when it is loaded again.
+test('a sign-out does not go over to a session that the same account started since', async () => {
+    const again = signIn({ me: [user(1, 'anna')] }), post = again.api.post;
+    again.signedIn(user(1, 'anna'), 'first');
+    again.api.post = async () => { throw new Error('synthetic network failure'); };
+    await again.logout();
+    again.api.post = post;
+    again.jar.cookie = 'second';
+    await again.logout();
+    assert.deepEqual([again.seen.sent, again.seen.login, again.seen.reloads, again.stored.size], [[], [true], 1, 0]);
+    // The new sign-in comes while the server is asked whose session it is.
+    const during = signIn({ cookie: 'second', me: [() => { during.jar.cookie = 'third'; return user(1, 'anna'); }, user(1, 'anna')] });
+    during.signedIn(user(1, 'anna'), 'first');
+    await during.logout();
+    assert.deepEqual([during.seen.sent, during.seen.login, during.seen.reloads, during.stored.size], [[], [], 1, 0]);
+});
+
 // The mark is what the next page in this tab goes by. An older version (after a rollback) ends whatever
 // session it finds because of it, so it may stay only while that is the one the sign-out was meant for.
 test('a pending sign-out leaves its mark to the next page only while nobody else has signed in', async () => {
@@ -367,8 +501,8 @@ test('a pending sign-out is tried again only in the session it was meant for', a
     }
     // Without a mark nothing is pending. An older version does not say whose it is: then it is about the session that is there.
     assert.equal(signIn().logoutPending(), false);
-    for (const whose of [null, 'not JSON']) {
-        const next = signIn({ cookie: 'whichever', stored: new Map([['parkrr.logoutPending', '1'], ...(whose ? [['parkrr.logoutAccount', whose]] : [])]) });
+    for (const whose of [null, 'not JSON', '{"id":1,"name":"anna"}']) {
+        const next = signIn({ cookie: 'whichever', me: [user(1, 'anna')], stored: new Map([['parkrr.logoutPending', '1'], ...(whose ? [['parkrr.logoutAccount', whose]] : [])]) });
         assert.equal(next.logoutPending(), true);
         await next.logout();
         assert.deepEqual([next.seen.sent, next.stored.size], [[['POST', '/auth/logout', 'whichever']], 0]);

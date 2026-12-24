@@ -1244,7 +1244,7 @@ export function mountHallEditor(page, ctx) {
             }
             let use = true;
             if (info.base_rev !== liveRev) {
-                use = await app.confirmDialog('Grundriss inzwischen geändert', 'Der gültige Grundriss wurde geändert, nachdem dieser Entwurf begonnen wurde. Arbeitest du am Entwurf weiter, ersetzt er beim Übernehmen auch diese Änderung. Sonst wird der Entwurf verworfen und du beginnst mit dem gültigen Stand.', 'Am Entwurf weiterarbeiten', { valid: here });
+                use = await app.confirmDialog('Grundriss inzwischen geändert', 'Der gültige Grundriss wurde geändert, nachdem dieser Entwurf begonnen wurde. Arbeitest du am Entwurf weiter, ersetzt er beim Übernehmen auch diese Änderung. Sonst wird der Entwurf verworfen und du beginnst mit dem gültigen Stand.', 'Am Entwurf weiterarbeiten', { valid: here, anySession: true });
                 if (!alive) return;
                 // A foreign draft cannot be deleted; the first save takes it over instead.
                 if (!use && mine) {
@@ -1290,7 +1290,7 @@ export function mountHallEditor(page, ctx) {
                     const pick = await askNewer(stored, kept.rev !== liveRev);
                     if (!alive) return;
                     yes = pick === 'mine'; drop = pick !== null;
-                } else yes = await app.confirmDialog('Nicht gespeicherte Änderung wiederherstellen?', 'Als du den Editor zuletzt verlassen hast, ließ sich die letzte Änderung nicht speichern. Sie ist in diesem Fenster noch vorhanden und wird jetzt erneut gespeichert. Sonst geht sie verloren.' + (kept.rev !== liveRev ? ' Der gültige Grundriss wurde seither geändert; beim Übernehmen ersetzt der Entwurf auch diese Änderung.' : ''), 'Wiederherstellen', { tone: 'neutral', valid: here });
+                } else yes = await app.confirmDialog('Nicht gespeicherte Änderung wiederherstellen?', 'Als du den Editor zuletzt verlassen hast, ließ sich die letzte Änderung nicht speichern. Sie ist in diesem Fenster noch vorhanden und wird jetzt erneut gespeichert. Sonst geht sie verloren.' + (kept.rev !== liveRev ? ' Der gültige Grundriss wurde seither geändert; beim Übernehmen ersetzt der Entwurf auch diese Änderung.' : ''), 'Wiederherstellen', { tone: 'neutral', valid: here, anySession: true });
                 if (!alive) return;
                 if (yes) { restore(kept.snap); hist.push(snapshot()); hpos = 1; opClash = opClashes(); dirty = true; }
             }

@@ -922,6 +922,21 @@ test('leaving the page while an outdated draft is asked about keeps the draft', 
   await expect(confirm).toContainText('Grundriss inzwischen geändert');
 });
 
+// Für jede andere Rückfrage gälte ein Ja dann nicht mehr. Hier hieße das, den Entwurf zu verwerfen.
+const signInAgain = (page) => page.context().addCookies([{ name: 'parkrr_csrf', value: 'noch-eine-synthetic', url: origin }]);
+test('keeping an outdated draft counts, even if the same account signed in anew while the question was open', async ({ page }) => {
+  const draftGeom = { Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 4.2, load: 5, excl: [] };
+  const w = world({ draft: { geometry: draftGeom, draft: { by_id: 1, by_name: 'Demo', at: '2026-12-09T08:00:00Z', base_rev: 2 }, rev: 3 } });
+  await open(page, w);
+  await expect(page.locator('#confirm')).toContainText('Grundriss inzwischen geändert');
+  await signInAgain(page);
+  await page.locator('#confirm-ok').click();
+  await loaded(page);
+  await expect(page.locator('.he-insp .he-num').first()).toHaveValue('4.2');
+  await expect(page.locator('#toast')).toBeHidden();
+  expect([w.dels, w.drafts]).toEqual([[], []]);
+});
+
 test('declining an outdated draft that cannot be discarded keeps the editor closed and offers to try again', async ({ page }) => {
   const draftGeom = { Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 4.2, load: 5, excl: [] };
   const w = world({ draft: { geometry: draftGeom, draft: { by_id: 1, by_name: 'Demo', at: '2026-12-09T08:00:00Z', base_rev: 2 }, rev: 3 } });
@@ -1150,6 +1165,7 @@ test('a last save that fails on leaving keeps the change; reopening offers it an
   await expect(confirm).toContainText('Nicht gespeicherte Änderung wiederherstellen?');
   // Bis zur Antwort ist der gespeicherte Entwurf zu sehen und nichts bedienbar.
   await expect(page.locator('.he')).toHaveAttribute('aria-busy', 'true');
+  await signInAgain(page); // Ein Nein verwürfe die Änderung, also gilt das Ja auch in der neuen Sitzung.
   await page.locator('#confirm-ok').click();
   await loaded(page);
   await expect(page.locator('.pl-zone')).toHaveCount(3);

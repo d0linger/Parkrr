@@ -228,7 +228,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     }
     const api = createAPI({
         sessionToken,
-        handle: (response, path, sequence) => handle(response, path, sequence),
+        handle,
         nextSequence: () => ++reqSeq,
         offlineMessage: t('offline.action'),
         unreachableMessage: t('offline.unreachable'),
@@ -291,12 +291,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         state.user = user;
         showApp();
     }
+    // Woran eine Sitzung wiederzuerkennen ist: am Anfang ihres Schlüssels. Damit allein kann niemand etwas anfangen.
+    const markOf = (token) => token.slice(0, 8);
+    const sessionMark = () => markOf(getCookie('parkrr_csrf'));
     // Der Schlüssel für eine Anfrage, oder ein Fehler: Dann geht sie nicht hinaus, auch keine, die nur
-    // liest. within: der Schlüssel der einen Sitzung, für die sie gilt. Was vor dem Senden noch wartet,
-    // eine bestätigte Löschung, geht nicht auf eine neue Sitzung über, auch nicht desselben Kontos.
+    // liest. within: die eine Sitzung (sessionMark), für die sie gilt. Eine Rückfrage, die Löschung
+    // danach und das Abmelden gehen nicht auf eine neue Sitzung über, auch nicht desselben Kontos.
     async function sessionToken(path, write = true, within = undefined) {
         const token = await ownToken(path, write);
-        if (within !== undefined && token !== within) throw refusal('Nicht ausgeführt, weil die Sitzung vorher endete', 412, { ended: true });
+        if (within !== undefined && markOf(token) !== within) throw refusal('Nicht ausgeführt, weil die Sitzung vorher endete', 412, { ended: true });
         return token;
     }
     // Hat der Browser eine andere Sitzung als diese Seite, gilt sie nur, wenn der Server eben gesagt
@@ -343,7 +346,19 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         return { status, data, token, error };
     }
 
-    async function handle(res, path, seq = 0) {
+    // write: ob die Anfrage etwas ändern sollte. token: der Schlüssel, mit dem sie hinausging.
+    async function handle(res, path, seq = 0, { write = false, token } = {}) {
+        // Nach dem Blick auf den Schlüssel kann sich in einem anderen Tab jemand anmelden. Dann ist die
+        // Antwort für ein anderes Konto (das sagt der Server dazu, eine ältere Version nicht), oder abgelehnt
+        // hat eine Sitzung, die der Browser nicht mehr hat. Beides sagt nichts über die Sitzung von jetzt.
+        // Ausgeführt ist davon nichts: Dazu hätte der Schlüssel zur Sitzung passen müssen.
+        const whose = res.headers.get('X-Parkrr-Account');
+        const foreign = session && whose && whose !== String(session.id);
+        const past = state.user && [401, 403].includes(res.status) && token !== undefined && token !== getCookie('parkrr_csrf');
+        if (foreign || past) {
+            await ownToken(path, write);
+            throw refusal((write ? 'Nicht ausgeführt: ' : '') + 'Die Anmeldung in diesem Browser hat sich gerade geändert, bitte erneut versuchen', 412);
+        }
         if (res.ok && seq > okSeq) okSeq = seq;
         if (res.status === 204) return null;
         let data = null;
@@ -458,6 +473,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (left.size) leftUndone([...left].map(([what, n]) => (n > 1 ? what + ' (' + n + ' ×)' : what)).join(', '));
     }
     const leftUndone = (what) => toast('Nicht ausgeführt, weil die Sitzung vorher endete: ' + what, 'warn');
+    // Nur, wo es feststeht: Ohne Antwort oder nach einem Fehler des Servers kann es ausgeführt sein.
+    const sayUndone = (e, what) => { if (e.ended || e.status === 401 || lacksFactor(e.status, e.data)) leftUndone(what); else toast(e.message, 'error'); };
     function armToast(ms) { clearTimeout(toastTimer); toastDeadline = Date.now() + ms; toastTimer = setTimeout(expireToast, ms); }
     // Lesezeit statt fester Dauer: ~60 ms pro Zeichen, nie unter der vom Aufrufer
     // verlangten Mindestdauer.
@@ -576,17 +593,29 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // wurde ersetzt), erscheint sie nicht und gilt als abgelehnt.
     // Für jede gilt: Sie gehört zu der Seite, auf der sie gestellt wurde. Wer die verlässt (etwa
     // mit „Zurück“ oder weil die Sitzung endet), lehnt sie ab, ob sie schon offen ist oder noch
-    // wartet (leaveQuestions).
+    // wartet (leaveQuestions). Und zu der Sitzung, in der sie gestellt wurde: Hat sich seither jemand neu
+    // angemeldet, auch mit demselben Konto, gilt ein Ja nicht mehr, und ein Hinweis sagt es.
+    // anySession (in den Optionen): Es gilt trotzdem, weil die Antwort nichts absendet oder weil auch
+    // ein Nein etwas tut.
     let leftPages = 0;
     const openQuestions = new Set(); // je offener Rückfrage, womit sie abgelehnt wird
     function leaveQuestions() { leftPages++; for (const decline of [...openQuestions]) decline(); }
-    function confirmDialog(...args) {
-        const valid = args[3] && args[3].valid, page = leftPages;
-        const open = () => (!state.user || page !== leftPages || (valid && !valid()) ? false : confirmNow(...args));
+    // Gerufen, wenn sie gestellt wird. Das Ergebnis sagt nach einem Ja, ob es noch gilt.
+    function askedNow(title) {
+        const within = sessionMark();
+        return async () => {
+            if (sessionMark() === within) return true;
+            try { await sessionToken('', true, within); return true; }
+            catch (e) { sayUndone(e, title.replace('?', '')); return false; }
+        };
+    }
+    function confirmDialog(title, message, okLabel, { valid = null, anySession = false, ...look } = {}) {
+        const page = leftPages, holds = askedNow(title);
+        const open = () => (!state.user || page !== leftPages || (valid && !valid()) ? false : confirmNow(title, message, okLabel, look));
         const mine = confirmTail ? confirmTail.then(open) : Promise.resolve(open());
         confirmTail = mine;
         mine.then(() => { if (confirmTail === mine) confirmTail = null; });
-        return mine;
+        return anySession || look.single ? mine : mine.then((yes) => yes && holds());
     }
     function confirmNow(title, message, okLabel = 'Löschen', { tone = 'danger', single = false } = {}) {
         return new Promise((resolve) => {
@@ -701,8 +730,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         confirmDialog(title, who + '\n\n' + reason, 'Verstanden', { tone: 'neutral', single: true, valid });
     // path, body: was gelöscht wird. onDone(deleted) baut danach die Ansicht neu, auch wenn es nicht ging.
     async function deleteWithUndo(title, message, path, onDone, node, { confirm = 'Löschen', valid = null, body = undefined } = {}) {
+        const within = sessionMark(); // Sie gehört zu der Sitzung, in der gefragt wurde.
         if (!await confirmDialog(title, message, confirm, { valid })) return;
-        const within = getCookie('parkrr_csrf'); // Sie gilt in der Sitzung, in der sie bestätigt wurde.
         let cancelled = false;
         // "Person löschen?" -> "Person wird gelöscht …": der Hinweis sagt, WAS gerade geht.
         const what = /^(.+) (löschen|stornieren)\?$/.exec(title);
@@ -721,8 +750,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             try { await api.del(path, body, within); deleted = true; toast(verb === 'storniert' ? 'Storniert' : 'Gelöscht', 'success'); }
             catch (e) {
                 if (node) node.hidden = false;
-                // Nur, wo es feststeht: Ohne Antwort oder nach einem Fehler des Servers kann es ausgeführt sein.
-                if (e.ended || e.status === 401 || lacksFactor(e.status, e.data)) leftUndone(name); else toast(e.message, 'error');
+                sayUndone(e, name);
             }
             if (onDone) onDone(deleted);
         };
@@ -819,7 +847,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 if (asking) return $('#confirm').open ? askP : askP.then(discardAndClose);
                 asking = true;
                 askP = (async () => {
-                    const ok = await confirmDialog('Eingaben verwerfen?', 'Die Änderungen in diesem Formular sind noch nicht gespeichert.', 'Verwerfen');
+                    const ok = await confirmDialog('Eingaben verwerfen?', 'Die Änderungen in diesem Formular sind noch nicht gespeichert.', 'Verwerfen', { anySession: true });
                     asking = false;
                     if (ok && !settled && !pending) { cleanup(); settle(null); dlg.close(); }
                 })();
@@ -1684,7 +1712,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 return;
             }
             if (v === 'del' && match) {
-                if (!await confirmDialog('Ansicht entfernen?', '„' + match.name + '“ wird aus diesem Browser entfernt. Die Daten bleiben unverändert.', 'Entfernen', { tone: 'danger' })) return;
+                if (!await confirmDialog('Ansicht entfernen?', '„' + match.name + '“ wird aus diesem Browser entfernt. Die Daten bleiben unverändert.', 'Entfernen', { anySession: true })) return;
                 storeViews(listKey, loadViews(listKey).filter((x) => x.name !== match.name));
                 toast('Ansicht entfernt', 'success'); render();
             }
@@ -6237,13 +6265,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     }
     // Ask what to do with a Pauschale's bound vehicles on delete: keep them (they
     // become individually billed) or delete them too. Resolves 'keep' | 'delete' | null.
-    function agreementDeleteChoice(count) {
+    // Eine Rückfrage mit eigenem Dialog: Auch sie gilt nur in der Sitzung, in der sie gestellt wurde.
+    async function agreementDeleteChoice(count) {
         const g = (one, many) => (count === 1 ? one : many);
-        return new Promise((resolve) => {
+        const title = 'Pauschale löschen?', holds = askedNow(title);
+        const choice = await new Promise((resolve) => {
             let done = false;
             const leave = () => dlg.close(); // sie geht mit der Seite wie jede Rückfrage
             const finish = (v) => { if (!done) { done = true; openQuestions.delete(leave); resolve(v); } };
-            const dlg = contentModal('Pauschale löschen?', (body, close) => {
+            const dlg = contentModal(title, (body, close) => {
                 body.append(el('p', { class: 'danger-note' }, icon('alert', 16),
                     el('span', {}, `Der Pauschaleintrag wird entfernt. ${count} ${g('Gefährt ist', 'Gefährte sind')} zugeordnet.`)));
                 const keep = el('button', { class: 'btn btn-ghost btn-block', style: 'margin-top:.7rem' }, 'Nur Pauschale löschen · Gefährte behalten');
@@ -6255,6 +6285,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             dlg.addEventListener('close', () => finish(null), { once: true });
             openQuestions.add(leave);
         });
+        return choice && await holds() ? choice : null;
     }
     // Unified Pauschale dialog: edit the agreement terms AND manage its
     // subordinate vehicles (add new from a Tarif, bind an existing one, edit
@@ -7226,7 +7257,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // auf einer Hof-Verbindung ist der Unterschied zwischen "lädt seit 20 Sekunden"
     // und "78 %" der Unterschied zwischen Abbruch und Geduld.
     async function uploadWithProgress(path, fd, onProgress) {
-        const token = await sessionToken(path);
+        const token = await sessionToken(path), sequence = ++reqSeq;
         return new Promise((resolve, reject) => {
             // Kein Vorab-Nein bei navigator.onLine === false: die Angabe irrt in beide
             // Richtungen. Der Versuch entscheidet; scheitert er, sagt es der error-Zweig.
@@ -7234,11 +7265,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             xhr.open('POST', '/api' + path);
             xhr.setRequestHeader('X-CSRF-Token', token);
             xhr.upload.addEventListener('progress', (e) => { if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total); });
-            xhr.addEventListener('load', () => {
-                let data = null; try { data = JSON.parse(xhr.responseText); } catch (e) { /* leer */ }
-                if (xhr.status >= 200 && xhr.status < 300) resolve(data);
-                else reject(new Error((data && data.error) || 'HTTP ' + xhr.status));
-            });
+            // Die Antwort ist eine wie jede andere, auch eine Ablehnung.
+            xhr.addEventListener('load', () => resolve(handle({ status: xhr.status, ok: xhr.status >= 200 && xhr.status < 300,
+                headers: { get: (name) => xhr.getResponseHeader(name) }, json: async () => JSON.parse(xhr.responseText) }, path, sequence, { write: true, token })));
             xhr.addEventListener('error', () => { setServerDown(true); reject(new Error('Netzwerkfehler beim Hochladen – bitte erneut versuchen.')); });
             xhr.send(fd);
         });
@@ -10457,12 +10486,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             retry.focus();
         }
     }
-    // Die Sitzung, der eine offene Abmeldung gilt: die, die der Browser beim ersten Versuch hatte. Zu
-    // erkennen ist sie am Anfang ihres Schlüssels; damit allein kann niemand etwas anfangen. Hat der
-    // Browser seither eine andere (neu angemeldet, neues Passwort), kann er die gemeinte nicht mehr
-    // beenden, und der Vermerk gilt nicht mehr.
+    // Die Sitzung, der eine offene Abmeldung gilt: die, die der Browser beim ersten Versuch hatte. Hat er
+    // seither eine andere (neu angemeldet, neues Passwort), kann er die gemeinte nicht mehr beenden, und
+    // der Vermerk gilt nicht mehr.
     let unconfirmed = null;
-    const sessionMark = () => getCookie('parkrr_csrf').slice(0, 8);
     const replaced = () => unconfirmed !== null && ![unconfirmed, ''].includes(sessionMark());
     const forgetLogout = () => { try { sessionStorage.removeItem('parkrr.logoutPending'); sessionStorage.removeItem('parkrr.logoutAccount'); } catch { /* storage may be unavailable */ } };
     // Schon mit der Seite: Eine ältere Version (nach einem Rollback) prüft das nicht und beendete die neue.
@@ -10475,7 +10502,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             pending = sessionStorage.getItem('parkrr.logoutPending') === '1';
             // Wessen sie ist. Fehlt das (eine ältere Version hat es nicht vermerkt), gilt sie der Sitzung, die da ist.
             const whose = pending && JSON.parse(sessionStorage.getItem('parkrr.logoutAccount'));
-            if (whose) unconfirmed = whose.of;
+            if (whose) unconfirmed = whose.of ?? null;
             if (replaced()) { unconfirmed = null; forgetLogout(); return false; }
             if (whose) session = { id: whose.id, name: whose.name, token: null, other: '' };
         } catch { /* storage may be unavailable */ }
@@ -10492,8 +10519,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             if (session) sessionStorage.setItem('parkrr.logoutAccount', JSON.stringify({ id: session.id, name: session.name, of: unconfirmed }));
         } catch { /* storage may be unavailable */ }
         try {
-            await api.post('/auth/logout');
+            await api.post('/auth/logout', undefined, {}, unconfirmed);
         } catch (e) {
+            // Dasselbe Konto hat sich seither neu angemeldet. Diese Sitzung bleibt, und die Seite öffnet
+            // sich mit ihr, wie wenn sie neu geladen wird, solange die Abmeldung noch offen ist.
+            if (e.ended) { unconfirmed = null; forgetLogout(); location.reload(); return; }
             // Die eigene Sitzung gibt es in diesem Browser nicht mehr: Angemeldet ist niemand oder ein
             // anderes Konto. Dessen Sitzung bleibt, und der Hinweisstreifen sagt es.
             logoutFailed = !(e.otherAccount || e.nobody);

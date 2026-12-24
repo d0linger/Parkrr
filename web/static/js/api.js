@@ -53,7 +53,8 @@ export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, 
         async request(method, path, body, headers = {}, rawJSON = false, signal = undefined, within = undefined) {
             if (method !== 'GET' && offline()) throw new Error(offlineMessage);
             // Rejects unless this page's account is the one signed in, and with within unless that very
-            // session goes on: nothing is sent then.
+            // session goes on: nothing is sent then. Whether an answer is for this page is checked in
+            // handle, which therefore gets the token the request went out with.
             const token = await orAborted(sessionToken(path, method !== 'GET', within), signal);
             const options = {
                 method,
@@ -67,7 +68,7 @@ export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, 
             if (method !== 'GET') options.headers['X-CSRF-Token'] = token;
             if (signal) options.signal = signal;
             const sequence = nextSequence();
-            return handle(await send('/api' + path, options), path, sequence);
+            return handle(await send('/api' + path, options), path, sequence, { write: method !== 'GET', token });
         },
         async upload(path, formData, method = 'POST') {
             // No veto on navigator.onLine here: the flag can be wrong while a route to the
@@ -80,13 +81,13 @@ export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, 
                 credentials: 'same-origin',
                 headers: { 'X-CSRF-Token': token },
             });
-            return handle(response, path, sequence);
+            return handle(response, path, sequence, { write: true, token });
         },
     };
     // Transport alone, without a token: how sessionToken asks the server whose session this is.
     api.send = send;
     api.get = (path) => api.request('GET', path);
-    api.post = (path, body, headers) => api.request('POST', path, body, headers);
+    api.post = (path, body, headers, within) => api.request('POST', path, body, headers, false, undefined, within);
     // Keep imported JSON intact so server validation can detect duplicate keys.
     api.postJSONText = (path, text) => api.request('POST', path, text, {}, true);
     api.put = (path, body) => api.request('PUT', path, body);

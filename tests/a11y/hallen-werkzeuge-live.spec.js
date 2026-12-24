@@ -361,34 +361,41 @@ test('a plan read before a lost arrangement was carried out is loaded again', as
 });
 
 test('the way back belongs to whoever arranged: it outlasts signing out and in again, and is gone with another account', async ({ page, context }) => {
-  await withHall(page, context, SPREAD, async ({ hall }) => {
-    await openHall(page, hall.id);
-    await page.locator('.hv-arrange').click();
-    await page.locator('#confirm-ok').click();
-    await expect(page.locator('.hv-unarrange')).toBeVisible();
-    // Ab- und wieder anmelden, ohne die Seite neu zu laden. Nennt der Server dann jemand anderen,
-    // beginnt für den eine frische Seite.
-    let other = false;
-    const as = (path) => page.route(path, async (route) => { const res = await route.fetch(); if (!other || !res.ok()) return route.fulfill({ response: res }); const b = await res.json(), u = b.user || b; if (u.id) u.id += 100000; await route.fulfill({ response: res, json: b }); });
-    const login = async () => {
+  await withHall(page, context, SPREAD, async ({ call, hall, tag }) => {
+    const own = [process.env.PARKRR_E2E_USER || 'admin', process.env.PARKRR_E2E_PASS || 'ci-a11y-admin-password'], other = ['halle-' + tag, 'e2e-bearbeiter-' + tag];
+    const user = await call('POST', '/users', { username: other[0], email: other[0] + '@example.com', role: 'editor', password: other[1] });
+    // Ab- und wieder anmelden, wie man es von Hand macht: niemand lädt dabei die Seite neu.
+    const signInAs = async ([name, password]) => {
       await page.evaluate(() => { location.hash = '#/dashboard'; });
       await expect(page.locator('.hv')).toHaveCount(0);
       await page.getByRole('button', { name: 'Menü', exact: true }).click();
       await page.getByRole('button', { name: 'Abmelden', exact: true }).click();
-      await page.locator('#login-username').fill(process.env.PARKRR_E2E_USER || 'admin');
-      await page.locator('#login-password').fill(process.env.PARKRR_E2E_PASS || 'ci-a11y-admin-password');
+      await page.locator('#login-username').fill(name);
+      await page.locator('#login-password').fill(password);
       await page.locator('#login-form button[type="submit"]').click();
       await expect(page.locator('#app-view')).toBeVisible();
       await page.evaluate((id) => { location.hash = '#/hall/' + id; }, hall.id);
       await expect(page.locator('.hv')).toBeVisible();
       await expect(page.locator('.hv-arrange')).toBeVisible();
     };
-    await as('**/api/auth/login'); await as('**/api/auth/me');
-    await login();
-    await expect(page.locator('.hv-unarrange')).toBeVisible();
-    other = true;
-    await login();
-    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    const samePage = () => page.evaluate(() => 'kept' in window);
+    try {
+      await openHall(page, hall.id);
+      await page.locator('.hv-arrange').click();
+      await page.locator('#confirm-ok').click();
+      await expect(page.locator('.hv-unarrange')).toBeVisible();
+      await page.evaluate(() => { window['kept'] = true; });
+      await signInAs(own);
+      expect(await samePage()).toBe(true);
+      await expect(page.locator('.hv-unarrange')).toBeVisible();
+      // Für ein anderes Konto beginnt eine frische Seite.
+      await signInAs(other);
+      expect(await samePage()).toBe(false);
+      await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    } finally {
+      expect((await context.request.post('/api/auth/login', { data: { username: own[0], password: own[1] } })).status()).toBe(200);
+      await call('DELETE', '/users/' + user.id);
+    }
   });
 });
 

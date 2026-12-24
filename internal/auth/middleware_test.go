@@ -143,11 +143,14 @@ func TestRequireAuth(t *testing.T) {
 		t.Errorf("authed GET: want 200, got %d", rec.Code)
 	}
 
-	// State-changing without CSRF header → 403.
+	// State-changing without CSRF header → 403, which says whose session refused it.
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, withCookies(httptest.NewRequest(http.MethodPost, "/api/x", nil), cookies))
 	if rec.Code != http.StatusForbidden {
 		t.Errorf("authed POST without CSRF: want 403, got %d", rec.Code)
+	}
+	if got := rec.Header().Get(AccountHeader); got != strconv.FormatInt(uid, 10) {
+		t.Errorf("authed POST without CSRF: for account %q, want %d", got, uid)
 	}
 
 	// State-changing WITH matching CSRF header → 200.
@@ -164,7 +167,8 @@ func TestRequireAuth(t *testing.T) {
 // 401, so a database that is away for a moment must answer something else.
 func TestRequireAuthFailedLookupIsNoSignOut(t *testing.T) {
 	m, pool := testAuthManager(t)
-	cookies := sessionCookies(t, m, mkAuthUser(t, pool, "editor", false))
+	editor := mkAuthUser(t, pool, "editor", false)
+	cookies := sessionCookies(t, m, editor)
 	unknown := []*http.Cookie{{Name: SessionCookie, Value: "nobody-was-ever-given-this"}}
 	expired := sessionCookies(t, m, mkAuthUser(t, pool, "reader", false))
 	for _, c := range expired {
@@ -209,6 +213,13 @@ func TestRequireAuthFailedLookupIsNoSignOut(t *testing.T) {
 			}
 			if said := strings.Contains(rec.Body.String(), `"code":"no_session"`); said != (tc.want == http.StatusUnauthorized) {
 				t.Errorf("says for certain that nobody is signed in: %v, body %s", said, rec.Body)
+			}
+			whose := ""
+			if tc.want == http.StatusOK {
+				whose = strconv.FormatInt(editor, 10)
+			}
+			if got := rec.Header().Get(AccountHeader); got != whose {
+				t.Errorf("for account %q, want %q", got, whose)
 			}
 			if err := RequestError(req.Context()); (err != nil) != tc.cause {
 				t.Errorf("cause for the log: %v", err)
