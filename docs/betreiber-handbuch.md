@@ -200,9 +200,10 @@ In jedem Fall danach offene Browser neu laden. Die Knöpfe „… rückgängig�
 Hallenansicht gibt es für frühere Schritte dann nicht mehr; von Hand lassen sich
 die Gefährte weiter umstellen.
 Steht auf einer Seite „Abmeldung nicht bestätigt“, dort zuerst „Abmeldung erneut
-versuchen“ drücken und erst neu laden, wenn die Anmeldung erscheint. Ältere Versionen
-holen die Abmeldung nach dem Neuladen nach, ohne zu prüfen, wessen Sitzung der Browser
-gerade hat, und könnten so die eines anderen Kontos beenden.
+versuchen“ drücken und erst neu laden, wenn die Anmeldung erscheint oder in diesem
+Browser sonst niemand mehr angemeldet ist. Ältere Versionen holen die Abmeldung nach
+dem Neuladen nach, ohne zu prüfen, wessen Sitzung der Browser gerade hat, und könnten
+so die eines anderen Kontos beenden.
 Baupläne beim Rollback: Ältere Versionen liefern den Bauplan einer Halle an jedes
 angemeldete Konto aus, auch an Hallendienst und Buchhaltung, nicht nur an
 Administrator und Bearbeiter. Soll ihn sonst niemand sehen, vor dem Rückweg in jeder
