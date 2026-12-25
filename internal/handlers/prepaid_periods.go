@@ -31,8 +31,11 @@ type prepaidPeriod struct {
 // skipped counts periods whose tax year is closed. A period that fails is reported
 // in err and does not hold up the others.
 func (h *Handler) BookPrepaidPeriods(ctx context.Context) (booked, skipped int, err error) {
+	// In another order each time: periods that stay candidates (inherited flags, closed
+	// tax years) must not take the time of a run that is cut short from the same ones.
 	rows, err := h.Pool.Query(ctx,
-		`SELECT f.person_id, f.id, 'agreement', pp.period_key
+		`SELECT * FROM (
+		 SELECT f.person_id, f.id, 'agreement', pp.period_key
 		   FROM flat_rate_period_payments pp JOIN flat_rate_periods f ON f.id = pp.period_id
 		  WHERE pp.amount IS NULL
 		    AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.settles_kind='agreement' AND p.settles_ref=f.id AND p.settles_period=pp.period_key)
@@ -40,7 +43,7 @@ func (h *Handler) BookPrepaidPeriods(ctx context.Context) (booked, skipped int, 
 		 SELECT rc.person_id, rc.id, 'recurring', k.key
 		   FROM recurring_charges rc CROSS JOIN LATERAL unnest(rc.paid_periods) AS k(key)
 		  WHERE NOT EXISTS (SELECT 1 FROM payments p WHERE p.settles_kind='recurring' AND p.settles_ref=rc.id AND p.settles_period=k.key)
-		  ORDER BY 1, 3, 2, 4`)
+		 ) AS candidates ORDER BY random()`)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -161,30 +164,33 @@ func markedWhileRunning(ctx context.Context, tx pgx.Tx, c prepaidPeriod, p model
 }
 
 // markedPaidAt returns the business day on which, and by whom, the current "paid"
-// mark of the period was set. The audit trail is the evidence: it is written in the
+// mark of the period was set: the latest one, since entries are written in the order
+// in which the requests got the person lock. The day is the one on which the request
+// was accepted (marked_on; entries from before it existed have only the start of their
+// transaction). The audit trail is the evidence: it is written in the
 // marking's own transaction and kept forever for both kinds. pgx.ErrNoRows means
 // nobody marked this very period, e.g. a flag written when a master switch was
 // split into periods.
 func markedPaidAt(ctx context.Context, tx pgx.Tx, c prepaidPeriod) (on time.Time, by *int64, err error) {
 	if c.kind == "agreement" {
-		// The first mark since the period was last opened, and not before its flag. The
-		// flag is older than its mark if it came from the old master switch and the
-		// period was then marked by hand, or if the request had to wait for its turn.
+		// Not before its flag: that one may come from the old master switch, long after
+		// a mark that no longer counts. It is older than its mark if the period was
+		// marked by hand after that.
 		err = tx.QueryRow(ctx,
-			`SELECT a.created_at::date, a.user_id
+			`SELECT COALESCE((a.changes->'marked_on'->>'new')::date, a.created_at::date), a.user_id
 			   FROM audit_log a JOIN flat_rate_period_payments pp ON pp.period_id=$1 AND pp.period_key=$2 AND pp.created_at<=a.created_at
 			  WHERE a.entity='flatrate' AND a.entity_id=$1
 			    AND a.changes->'period'->>'new'=$2 AND a.changes->'paid'->>'new'='true'
 			    AND a.id > COALESCE((SELECT max(o.id) FROM audit_log o
 			          WHERE o.entity='flatrate' AND o.entity_id=$1
 			            AND o.changes->'period'->>'new'=$2 AND o.changes->'paid'->>'new'='false'), 0)
-			  ORDER BY a.id LIMIT 1`, c.refID, c.key).Scan(&on, &by)
+			  ORDER BY a.id DESC LIMIT 1`, c.refID, c.key).Scan(&on, &by)
 		return on, by, err
 	}
-	// Nebenkosten keep no timestamp per period: take the first "paid" since the last
-	// time the period, or the whole charge, was set back to open.
+	// Nebenkosten keep no timestamp per period: only a mark since the last time the
+	// period, or the whole charge, was set back to open.
 	err = tx.QueryRow(ctx,
-		`SELECT a.created_at::date, a.user_id
+		`SELECT COALESCE((a.changes->'marked_on'->>'new')::date, a.created_at::date), a.user_id
 		   FROM audit_log a
 		  WHERE a.entity='recurring_charge' AND a.entity_id=$1
 		    AND a.changes->'period'->>'new'=$2 AND a.changes->'paid'->>'new'='true'
@@ -192,6 +198,6 @@ func markedPaidAt(ctx context.Context, tx pgx.Tx, c prepaidPeriod) (on time.Time
 		          WHERE o.entity='recurring_charge' AND o.entity_id=$1
 		            AND (o.summary='recurring marked open'
 		                 OR (o.changes->'period'->>'new'=$2 AND o.changes->'paid'->>'new'='false'))), 0)
-		  ORDER BY a.id LIMIT 1`, c.refID, c.key).Scan(&on, &by)
+		  ORDER BY a.id DESC LIMIT 1`, c.refID, c.key).Scan(&on, &by)
 	return on, by, err
 }

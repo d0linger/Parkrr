@@ -268,3 +268,56 @@ func TestPrepaidMarkBeforeStartIsNotBooked(t *testing.T) {
 		t.Errorf("booked %+v, want nothing", r)
 	}
 }
+
+// Opening the whole Pauschale again leaves no entry that names the period. The mark
+// made after it still is the one that counts.
+func TestPrepaidMarkAfterWholeAgreementReopened(t *testing.T) {
+	h := testHandler(t)
+	start := firstOfMonthMonthsAgo(0)
+	key := start.Format("2006-01")
+	id := mkAgreement(t, h, createIntegrationPerson(t, h), 30, "monthly", start.Format(dateLayout))
+	if _, err := h.Pool.Exec(t.Context(), `INSERT INTO audit_log (action, entity, entity_id, summary, changes, created_at)
+		VALUES ('update','flatrate',$1,'Pauschale',
+		        jsonb_build_object('period', jsonb_build_object('new',$2::text), 'paid', jsonb_build_object('new',true)),
+		        now() - interval '40 days')`, id, key); err != nil {
+		t.Fatal(err)
+	}
+	if w := periodHistoryRequest(t, h.SetAgreementPaid, id, map[string]any{"paid": false}); w.Code != http.StatusOK {
+		t.Fatalf("reopen: %d %s", w.Code, w.Body.String())
+	}
+	setPeriodPaid(t, h, "agreement", id, key, true)
+	if _, err := h.Pool.Exec(t.Context(), `UPDATE flat_rate_period_payments SET created_at=now() - interval '41 days' WHERE period_id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	h.Now = func() time.Time { return start.AddDate(0, 1, 2) }
+	bookPrepaid(t, h)
+	if r := prepaidPayments(t, h, "agreement", id); r.n != 1 || r.paidOn != time.Now().Format(dateLayout) {
+		t.Errorf("booked %+v, want one payment dated today", r)
+	}
+}
+
+// A request that waits past midnight is accepted on the new day although its
+// transaction began on the old one. The day it was accepted counts.
+func TestPrepaidMarkCountsOnTheDayItWasAccepted(t *testing.T) {
+	for _, kind := range []string{"agreement", "recurring"} {
+		t.Run(kind, func(t *testing.T) {
+			h := testHandler(t)
+			pid := createIntegrationPerson(t, h)
+			accepted := time.Now().AddDate(0, 0, 1)
+			start := accepted.Format(dateLayout)
+			var id int64
+			if kind == "agreement" {
+				id = mkAgreement(t, h, pid, 30, "monthly", start)
+			} else {
+				id = mkRecurring(t, h, pid, 30, start)
+			}
+			h.Now = func() time.Time { return accepted }
+			setPeriodPaid(t, h, kind, id, accepted.Format("2006-01"), true)
+			h.Now = func() time.Time { return firstOfMonthMonthsAgo(0).AddDate(0, 2, 2) }
+			bookPrepaid(t, h)
+			if r := prepaidPayments(t, h, kind, id); r.n != 1 || r.paidOn != start {
+				t.Errorf("booked %+v, want one payment dated %s", r, start)
+			}
+		})
+	}
+}

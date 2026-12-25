@@ -828,16 +828,17 @@ func (h *Handler) SetRecurringChargePeriodPaid(w http.ResponseWriter, r *http.Re
 		if rc, err = scanRecurring(tx.QueryRow(r.Context(), recurringSelect+` WHERE rc.id=$1 FOR UPDATE OF rc`, id)); err != nil {
 			return err
 		}
+		now := h.now() // after the lock: the day on which the request is accepted
 		p := rc.AsPeriod()
 		// Only periods that have begun can be paid (guards against bogus keys).
-		if !slices.Contains(p.ElapsedPeriodKeys(h.now()), req.PeriodKey) {
+		if !slices.Contains(p.ElapsedPeriodKeys(now), req.PeriodKey) {
 			return &badPeriodError{"invalid period"}
 		}
 		// Cap a fixed partial at the period's cost (see the agreement path) — a mistyped
 		// Teilbetrag must not become a silent overpayment; a real prepayment is a regular
 		// Zahlung.
 		if req.Paid && req.Amount != nil {
-			if cost, ok := periodCostForKey(p, req.PeriodKey, h.now()); ok && *req.Amount > cost+0.005 {
+			if cost, ok := periodCostForKey(p, req.PeriodKey, now); ok && *req.Amount > cost+0.005 {
 				return &badPeriodError{"Teilbetrag übersteigt die Periodenkosten – für eine Vorauszahlung eine reguläre Zahlung erfassen"}
 			}
 		}
@@ -877,7 +878,7 @@ func (h *Handler) SetRecurringChargePeriodPaid(w http.ResponseWriter, r *http.Re
 		// skips periods with such a payment,
 		// so the balance never double-counts.
 		if req.Paid {
-			if amt, ok := periodPaymentAmount(rc.AsPeriod(), req.PeriodKey, req.Amount, h.now()); ok {
+			if amt, ok := periodPaymentAmount(rc.AsPeriod(), req.PeriodKey, req.Amount, now); ok {
 				if err := recordPeriodPaymentTx(r.Context(), tx, rc.PersonID, "recurring", id, req.PeriodKey, amt, createdByFrom(r.Context())); err != nil {
 					return err
 				}
@@ -889,7 +890,7 @@ func (h *Handler) SetRecurringChargePeriodPaid(w http.ResponseWriter, r *http.Re
 		}
 		return h.auditChangeTx(r.Context(), tx, r, "update", "recurring_charge", id,
 			"Nebenkosten-Periode "+req.PeriodKey+": "+periodPaidAuditState(req.Paid, req.Amount),
-			auditSnapshot(map[string]any{"period": req.PeriodKey, "paid": req.Paid}))
+			auditSnapshot(map[string]any{"period": req.PeriodKey, "paid": req.Paid, "marked_on": now.Format(dateLayout)}))
 	})
 	var bad *badPeriodError
 	if errors.As(txErr, &bad) {

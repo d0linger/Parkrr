@@ -1384,13 +1384,14 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	now := h.now() // after the lock: the day on which the request is accepted
 	// The key must be one of the agreement's elapsed sub-periods — checked before
 	// EITHER mutation path. On mark, a bad key would store a payment row that
 	// PaidCentsInRange never counts (money recorded, balance unchanged); on
 	// unmark, a bad key on a master-paid agreement would still materialize the
 	// elapsed rows and clear the master flag — state changed by garbage input.
 	valid := false
-	for _, k := range a.ElapsedPeriodKeys(h.now()) {
+	for _, k := range a.ElapsedPeriodKeys(now) {
 		if k == key {
 			valid = true
 			break
@@ -1400,7 +1401,7 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 	// would otherwise become a real overpayment and inflate the Guthaben. A genuine
 	// prepayment is entered as a regular Zahlung (which correctly becomes credit).
 	if valid && req.Amount != nil {
-		if cost, ok := periodCostForKey(a, key, h.now()); ok && *req.Amount > cost+0.005 {
+		if cost, ok := periodCostForKey(a, key, now); ok && *req.Amount > cost+0.005 {
 			writeError(w, http.StatusBadRequest, "Teilbetrag übersteigt die Periodenkosten – für eine Vorauszahlung eine reguläre Zahlung erfassen")
 			return
 		}
@@ -1445,7 +1446,7 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 		// Book the real Zahlungseingang mirroring this off-book settlement (Fix 1): a
 		// completed whole period or an explicit partial. A still-running whole period
 		// stays off-book (its cost isn't final); its payment is booked once complete.
-		if amt, ok := periodPaymentAmount(a, key, req.Amount, h.now()); ok {
+		if amt, ok := periodPaymentAmount(a, key, req.Amount, now); ok {
 			if err := recordPeriodPaymentTx(r.Context(), tx, a.PersonID, "agreement", id, key, amt, createdByFrom(r.Context())); err != nil {
 				if writeSettlementConflict(w, err) {
 					return
@@ -1465,7 +1466,7 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 			if _, err := tx.Exec(r.Context(),
 				`INSERT INTO flat_rate_period_payments (period_id, period_key)
 				 SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING`,
-				id, a.ElapsedPeriodKeys(h.now())); err != nil {
+				id, a.ElapsedPeriodKeys(now)); err != nil {
 				writeError(w, http.StatusInternalServerError, "could not update payment")
 				return
 			}
@@ -1498,6 +1499,7 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 		auditSnapshot(map[string]any{
 			"period":            key,
 			"paid":              req.Paid,
+			"marked_on":         now.Format(dateLayout),
 			"settlement_locked": settlementLocked || req.Paid,
 		})); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not update payment")
