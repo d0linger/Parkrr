@@ -758,6 +758,7 @@ func (h *Handler) saveAgreement(r *http.Request, id, personID int64, a models.Fl
 		var oCat int64
 		var oLabel, oPlate string
 		var oRate float64
+		var oOverride *float64
 		rate, override, err := rateKeptOverTariffTx(ctx, tx, ev.ID, personID, ev.CategoryID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue // foreign id — silently ignored
@@ -766,11 +767,12 @@ func (h *Handler) saveAgreement(r *http.Request, id, personID int64, a models.Fl
 			return err
 		}
 		err = tx.QueryRow(ctx,
-			`WITH prev AS (SELECT category_id, label, license_plate, rate FROM vehicles WHERE id=$4 AND person_id=$5)
+			`WITH prev AS (SELECT category_id, label, license_plate, rate, cost_override FROM vehicles WHERE id=$4 AND person_id=$5)
 			 UPDATE vehicles SET category_id=$1, label=$2, license_plate=$3, rate=$6, cost_override=$7, updated_at=now()
 			 WHERE id=$4 AND person_id=$5
-			 RETURNING (SELECT category_id FROM prev), (SELECT label FROM prev), (SELECT license_plate FROM prev), (SELECT rate FROM prev)`,
-			ev.CategoryID, trim(ev.Label), trim(ev.LicensePlate), ev.ID, personID, rate, override).Scan(&oCat, &oLabel, &oPlate, &oRate)
+			 RETURNING (SELECT category_id FROM prev), (SELECT label FROM prev), (SELECT license_plate FROM prev), (SELECT rate FROM prev),
+			           (SELECT cost_override FROM prev)`,
+			ev.CategoryID, trim(ev.Label), trim(ev.LicensePlate), ev.ID, personID, rate, override).Scan(&oCat, &oLabel, &oPlate, &oRate, &oOverride)
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue // foreign id — silently ignored, as before
 		}
@@ -780,8 +782,8 @@ func (h *Handler) saveAgreement(r *http.Request, id, personID int64, a models.Fl
 		if err := h.auditChangeTx(ctx, tx, r, "update", "vehicle", ev.ID,
 			"Gefährt über Pauschale geändert "+vehicleLabel(trim(ev.Label), trim(ev.LicensePlate)),
 			diffFields(
-				map[string]any{"category_id": oCat, "label": oLabel, "license_plate": oPlate, "rate": oRate},
-				map[string]any{"category_id": ev.CategoryID, "label": trim(ev.Label), "license_plate": trim(ev.LicensePlate), "rate": rate},
+				map[string]any{"category_id": oCat, "label": oLabel, "license_plate": oPlate, "rate": oRate, "cost_override": oOverride},
+				map[string]any{"category_id": ev.CategoryID, "label": trim(ev.Label), "license_plate": trim(ev.LicensePlate), "rate": rate, "cost_override": override},
 			)); err != nil {
 			return err
 		}
