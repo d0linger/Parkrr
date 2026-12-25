@@ -67,13 +67,31 @@ func invoicedDays(start time.Time, end *time.Time, key string, issued time.Time)
 	return from, until
 }
 
+// mergeDays joins overlapping and adjacent ranges, so a day two invoices name (the
+// first part of a month and later its rest, or an undated old position) counts once.
+func mergeDays(ranges []models.DayRange) []models.DayRange {
+	sorted := slices.Clone(ranges)
+	slices.SortFunc(sorted, func(a, b models.DayRange) int { return a.From.Compare(b.From) })
+	var out []models.DayRange
+	for _, d := range sorted {
+		if n := len(out); n > 0 && !d.From.After(out[n-1].Until) {
+			if d.Until.After(out[n-1].Until) {
+				out[n-1].Until = d.Until
+			}
+			continue
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
 // invoicedOwnRent is the rent a vehicle still owes itself although it belongs to a
 // Pauschale: the days that were invoiced as its own rent and that no Pauschale
 // covers. Without it the balance would forget an issued invoice, and paying that
 // invoice would turn into a credit. Days that were never invoiced stay free — the
 // Pauschale is the vehicle's only other charge (ownership model).
 func invoicedOwnRent(v *models.Vehicle, cat models.Category, covering []models.FlatRatePeriod) []models.FlatRatePeriod {
-	open := slices.Clone(v.InvoicedRent)
+	open := mergeDays(v.InvoicedRent)
 	for i := range covering {
 		var rest []models.DayRange
 		for _, d := range open {

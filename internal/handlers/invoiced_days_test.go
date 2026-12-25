@@ -26,6 +26,8 @@ func TestInvoicedOwnRentOutsidePauschale(t *testing.T) {
 		want     float64
 	}{
 		{"starts after the invoiced months", fall, []models.FlatRatePeriod{{StartDate: d("2026-12-01")}}, 180},
+		{"same days on two invoices", []models.DayRange{month("2026-09-01", "2026-10-01"), month("2026-09-01", "2026-09-16")},
+			[]models.FlatRatePeriod{{StartDate: d("2026-12-01")}}, 60},
 		{"never invoiced", nil, []models.FlatRatePeriod{{StartDate: d("2026-12-01")}}, 0},
 		{"covers the invoiced months", fall, []models.FlatRatePeriod{{StartDate: d("2026-09-01")}}, 0},
 		{"starts within an invoiced month", fall, []models.FlatRatePeriod{{StartDate: d("2026-11-16")}}, 150},
@@ -51,5 +53,32 @@ func TestInvoicedOwnRentOutsidePauschale(t *testing.T) {
 				t.Errorf("own rent = %.2f, want %.2f", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestInvoicedDays(t *testing.T) {
+	d := func(s string) time.Time {
+		v, err := time.Parse(dateLayout, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	left := d("2026-10-20")
+	for _, tc := range []struct {
+		name, key   string
+		end         *time.Time
+		from, until string
+	}{
+		{"month", "2026-09", nil, "2026-09-01", "2026-10-01"},
+		{"first month starts with the stay", "2026-03", nil, "2026-03-10", "2026-04-01"},
+		{"last month ends with the stay", "2026-10", &left, "2026-10-01", "2026-10-21"},
+		{"year", "2026", nil, "2026-03-10", "2027-01-01"},
+		{"old position without a period", "", nil, "2026-03-10", "2026-08-16"},
+	} {
+		from, until := invoicedDays(d("2026-03-10"), tc.end, tc.key, d("2026-08-15"))
+		if !from.Equal(d(tc.from)) || !until.Equal(d(tc.until)) {
+			t.Errorf("%s: %s to %s, want %s to %s", tc.name, from.Format(dateLayout), until.Format(dateLayout), tc.from, tc.until)
+		}
 	}
 }
