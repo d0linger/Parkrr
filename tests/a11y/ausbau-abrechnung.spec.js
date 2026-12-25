@@ -236,11 +236,15 @@ test('Einstellungen: Mail-Automatik speichern; Person: nicht automatisch mahnen'
 // Gespeichert wird die ganze Einstellung. Mit leeren Werten gezeigt, schaltete „Speichern“ die Automatik aus.
 test('Einstellungen: Eine Mail-Automatik, die nicht geladen werden konnte, lässt sich nicht überschreiben', async ({ page, browserErrors }) => {
   const saved = { auto_send_invoices: true, auto_dunning: true, dunning_days: 21, end_reminder_days: 7 }, puts = [];
-  let down = true;
+  let down = true, gets = 0, release;
+  const held = new Promise(resolve => { release = resolve; });
   await mockUI(page, { role: 'admin', overrides: { ...overrides, ...mailOn,
-    '/mail-automation': route => {
+    '/mail-automation': async route => {
       if (route.request().method() === 'PUT') { puts.push(JSON.parse(route.request().postData())); return json(puts.at(-1))(route); }
-      return down ? json({ error: 'synthetic' }, 503)(route) : json(saved)(route);
+      gets++;
+      if (down) return json({ error: 'synthetic' }, 503)(route);
+      await held;
+      return json(saved)(route);
     } } });
   await open(page, 'billing');
   const card = page.locator('.mail-automation'), save = card.getByRole('button', { name: 'Mail-Automatik speichern' }), again = card.getByRole('button', { name: 'Erneut versuchen' });
@@ -252,8 +256,11 @@ test('Einstellungen: Eine Mail-Automatik, die nicht geladen werden konnte, läss
   await failed;
   await expect(again).toBeVisible();
   down = false;
-  await again.click();
+  await again.dblclick();
+  await expect(again).toBeDisabled();
+  release();
   await expect(card.locator('#ma_send')).toBeChecked();
+  expect(gets).toBe(3); // beim Öffnen, der vergebliche Versuch und dieser eine
   await save.click();
   await expect(card.locator('.mail-feedback')).toHaveText('Gespeichert.');
   expect(puts).toEqual([saved]);

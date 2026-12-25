@@ -701,17 +701,22 @@ test('with another account signed in meanwhile, a request on its way is not call
     const mine = await playwright.request.newContext({ baseURL: base, storageState: await context.storageState() });
     try {
       await openHall(page, hall.id);
-      let late = null;
+      let again = null;
       await page.route('**/spots/geometry', async (route) => {
-        if (late) return route.fallback();
-        late = { url: new URL(route.request().url()).pathname, data: route.request().postDataJSON(), headers: { 'X-CSRF-Token': route.request().headers()['x-csrf-token'] } };
+        if (again) return route.fallback();
+        const url = new URL(route.request().url()).pathname, data = route.request().postDataJSON(), headers = { 'X-CSRF-Token': route.request().headers()['x-csrf-token'] };
+        again = () => mine.put(url, { data, headers }).then((r) => r.status());
+        expect(await again()).toBe(200); // der Server hat sie ausgeführt, die Antwort kommt nicht mehr an
         await signIn(name, password);
         await route.abort();
       });
+      const unanswered = page.waitForEvent('requestfailed', (r) => r.url().endsWith('/spots/geometry'));
       await page.locator('.hv-arrange').click();
       await page.locator('#confirm-ok').click();
+      await unanswered; // ausführen und neu anmelden dauert auf einem ausgelasteten Rechner Sekunden
       await expect(page.locator('#toast')).toContainText('Ob die Änderung gespeichert ist, zeigt der Plan');
-      expect((await mine.put(late.url, { data: late.data, headers: late.headers })).status()).toBe(200);
+      // Die neue Anmeldung hat die Sitzung, die sie in diesem Browser ablöst, auch auf dem Server beendet.
+      expect(await again()).toBe(401);
       await own();
       const after = await where();
       expect(after).not.toEqual(before);

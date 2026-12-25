@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -82,12 +83,20 @@ func TestLogoutRouteIntegration(t *testing.T) {
 		}
 		return found
 	}
-	confirmed := func(t *testing.T, rec *httptest.ResponseRecorder) {
+	// ended: there was a session to end. Only then are the cookies cleared: otherwise the
+	// browser may have those of a new sign-in by the time the answer arrives.
+	confirmed := func(t *testing.T, rec *httptest.ResponseRecorder, ended bool) {
 		t.Helper()
 		if rec.Code != http.StatusOK || rec.Body.String() != "{\"status\":\"ok\"}\n" {
 			t.Fatalf("logout not confirmed: status=%d body=%s", rec.Code, rec.Body.String())
 		}
 		cookies := rec.Result().Cookies()
+		if !ended {
+			if len(cookies) != 0 {
+				t.Fatalf("%d cookies written although no session ended", len(cookies))
+			}
+			return
+		}
 		if len(cookies) != 2 {
 			t.Fatalf("want only two clearing cookies (no sliding), got %d", len(cookies))
 		}
@@ -107,7 +116,7 @@ func TestLogoutRouteIntegration(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel() // No credential means no DB operation is needed even here.
-			confirmed(t, serve(request(tc.cookies).WithContext(ctx)))
+			confirmed(t, serve(request(tc.cookies).WithContext(ctx)), false)
 		})
 	}
 	for _, tc := range []struct {
@@ -160,8 +169,8 @@ func TestLogoutRouteIntegration(t *testing.T) {
 				t.Fatalf("status=%d want=%d: %s", rec.Code, tc.want, rec.Body.String())
 			}
 			if tc.want == http.StatusOK {
-				confirmed(t, rec)
-				confirmed(t, serve(request(cookies))) // Repeat with the old cookies.
+				confirmed(t, rec, tc.state != "deleted")
+				confirmed(t, serve(request(cookies)), false) // Repeat with the old cookies.
 				if tc.state == "disabled" {
 					if _, err := pool.Exec(t.Context(), `UPDATE users SET disabled=false WHERE id=$1`, id); err != nil {
 						t.Fatal(err)
@@ -194,6 +203,46 @@ func TestLogoutRouteIntegration(t *testing.T) {
 			}
 		})
 	}
+	// Signing in anew ends the session this browser had, whoever's it is. A refused try does not.
+	t.Run("sign-in where a session was left open", func(t *testing.T) {
+		_, cookies := newSession(t)
+		id, elsewhere := newSession(t)
+		password := "replaces-a-session-password"
+		hash, err := auth.HashPassword(password)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var username string
+		if err := pool.QueryRow(t.Context(), `UPDATE users SET password_hash=$1 WHERE id=$2 RETURNING username`, hash, id).Scan(&username); err != nil {
+			t.Fatal(err)
+		}
+		signIn := func(password string, want int) *httptest.ResponseRecorder {
+			t.Helper()
+			req := httptest.NewRequest(http.MethodPost, "/api/auth/login",
+				strings.NewReader(fmt.Sprintf(`{"username":%q,"password":%q}`, username, password)))
+			req.Header.Set("Content-Type", "application/json")
+			for _, c := range cookies {
+				req.AddCookie(c)
+			}
+			rec := serve(req)
+			if rec.Code != want {
+				t.Fatalf("sign-in: status=%d want=%d: %s", rec.Code, want, rec.Body.String())
+			}
+			return rec
+		}
+		signIn("not-"+password, http.StatusUnauthorized)
+		if !exists(t, cookies) {
+			t.Fatal("a refused sign-in ended the session")
+		}
+		rec := signIn(password, http.StatusOK)
+		if exists(t, cookies) {
+			t.Error("the replaced session is still valid on the server")
+		}
+		confirmed(t, serve(request(cookies)), false) // A page that has not noticed yet signs out.
+		if !exists(t, elsewhere) || !exists(t, rec.Result().Cookies()) {
+			t.Error("the account's session on another device or the new one is gone")
+		}
+	})
 	t.Run("lookup failure retains session and retry cookies", func(t *testing.T) {
 		_, cookies := newSession(t)
 		ctx, cancel := context.WithCancel(t.Context())
@@ -202,7 +251,7 @@ func TestLogoutRouteIntegration(t *testing.T) {
 		if rec.Code != http.StatusInternalServerError || len(rec.Result().Cookies()) != 0 || !exists(t, cookies) {
 			t.Fatal("failed lookup was treated as confirmed logout")
 		}
-		confirmed(t, serve(request(cookies)))
+		confirmed(t, serve(request(cookies)), true)
 	})
 	t.Run("delete failure after successful lookup retains session", func(t *testing.T) {
 		id, cookies := newSession(t)
@@ -226,6 +275,6 @@ func TestLogoutRouteIntegration(t *testing.T) {
 		if auth.RequestError(logCtx) == nil {
 			t.Fatal("DELETE failure was not attached to the request log")
 		}
-		confirmed(t, serve(request(cookies)))
+		confirmed(t, serve(request(cookies)), true)
 	})
 }

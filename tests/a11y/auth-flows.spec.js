@@ -377,6 +377,33 @@ test('Zwei Tabs, zwei Konten: jede Seite handelt nur unter ihrem eigenen', async
   }
 });
 
+// Im anderen Tab meldet sich jemand neu an (oder ändert sein Passwort): Der Server hat die neue Sitzung
+// schon, ihre Cookies sind noch unterwegs. Was diese Seite gerade lädt, lehnt er ab, und sie meldet sich ab.
+// Bis die Antwort darauf da ist, hat der Browser die neuen Cookies. Sie bleiben.
+test('Zwei Tabs: Abgemeldet im Moment einer neuen Anmeldung, nimmt eine Seite deren Sitzung nicht mit', async ({ page, context, playwright, baseURL }) => {
+  await loginAs(page, ADMIN, APASS);
+  await page.waitForSelector('#app-view:not([hidden])', { timeout: 15000 });
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false', { timeout: 15000 }); // ihre Anmeldung steht fest
+  const other = await playwright.request.newContext({ baseURL, storageState: await context.storageState() });
+  try {
+    expect((await other.post('/api/auth/login', { data: { username: ADMIN, password: APASS } })).status()).toBe(200);
+    const { cookies } = await other.storageState();
+    let signOuts = 0;
+    await page.route('**/api/auth/logout', async (route) => {
+      signOuts++;
+      const response = await route.fetch();
+      await context.addCookies(cookies);
+      await route.fulfill({ response });
+    });
+    await page.locator('.tab[data-route="persons"]').click();
+    await page.waitForSelector('#login-view:not([hidden])', { timeout: 15000 });
+    expect(signOuts).toBe(1);
+    expect(await whoIs(context)).toBe(ADMIN);
+    await page.reload();
+    await page.waitForSelector('#app-view:not([hidden])', { timeout: 15000 });
+  } finally { await other.dispose(); }
+});
+
 // Ein neues Passwort beendet jede Sitzung des Kontos und beginnt eine neue. Der andere Tab gehört
 // demselben Konto und arbeitet damit weiter.
 test('Zwei Tabs, ein Konto: nach einer Passwortänderung im einen speichert der andere weiter', async ({ page, context }) => {

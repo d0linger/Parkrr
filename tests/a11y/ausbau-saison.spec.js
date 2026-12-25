@@ -79,11 +79,15 @@ test('Einstellungen: Abholzeitfenster anlegen und speichern', async ({ page }) =
 // Gespeichert wird die ganze Liste. Ohne die vorhandenen Fenster löschte „Fenster speichern“ sie alle.
 test('Einstellungen: Abholzeitfenster, die nicht geladen werden konnten, lassen sich nicht überschreiben', async ({ page, browserErrors }) => {
   const kept = { id: 1, weekday: 3, start_min: 600, end_min: 660, slot_min: 15, capacity: 2 }, puts = [];
-  let down = true;
+  let down = true, gets = 0, release;
+  const held = new Promise(resolve => { release = resolve; });
   await mockUI(page, { role: 'editor', overrides: { ...overrides,
-    '/pickup-windows': route => {
+    '/pickup-windows': async route => {
       if (route.request().method() === 'PUT') { puts.push(bodyOf(route)); return json(puts.at(-1))(route); }
-      return down ? json({ error: 'synthetic' }, 503)(route) : json([kept])(route);
+      gets++;
+      if (down) return json({ error: 'synthetic' }, 503)(route);
+      await held;
+      return json([kept])(route);
     } } });
   await open(page, 'settings');
   const card = page.locator('.pickup-windows'), add = card.getByRole('button', { name: '+ Fenster' }), save = card.getByRole('button', { name: 'Fenster speichern' });
@@ -91,8 +95,12 @@ test('Einstellungen: Abholzeitfenster, die nicht geladen werden konnten, lassen 
   for (const button of [add, save]) await expect(button).toBeDisabled();
   expect((await new AxeBuilder({ page }).include('.pickup-windows').analyze()).violations.map(v => v.id)).toEqual([]);
   down = false;
-  await card.getByRole('button', { name: 'Erneut versuchen' }).click();
+  const again = card.getByRole('button', { name: 'Erneut versuchen' });
+  await again.dblclick();
+  await expect(again).toBeDisabled(); // eine zweite Antwort überschriebe, was nach der ersten geändert ist
+  release();
   await expect(card.locator('.pw-row')).toHaveCount(1);
+  expect(gets).toBe(2);
   await add.click();
   await save.click();
   await expect(card.locator('.mail-feedback')).toHaveText('Gespeichert.');

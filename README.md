@@ -279,9 +279,9 @@ authorship on invoices, payments and handovers survives.
   (WebAuthn, public keys only), TOTP with an encrypted secret and single-use
   recovery codes, and optional 2FA-required or passkey-only modes.
 - **Sessions:** a password change rotates the session and signs out other
-  devices, optional sliding sessions, and per-device or everywhere sign-out.
-  Admins can reset a user's 2FA on device loss. New passwords can be checked
-  against HIBP.
+  devices, a new sign-in ends the session it replaces in that browser, optional
+  sliding sessions, and per-device or everywhere sign-out. Admins can reset a
+  user's 2FA on device loss. New passwords can be checked against HIBP.
 - **Limits:** login lockout and a general per-IP throttle. The counters are
   in-memory and per instance, so with several replicas add a shared limit at the
   reverse proxy.

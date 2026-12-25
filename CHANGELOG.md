@@ -52,6 +52,8 @@ der Implementierung („neue Spalte in export.go").
   Bisher überschrieb „Speichern“ sie nach einer Störung mit leeren Werten.
 - Wer sein Passwort ändert oder sich neu anmeldet, während ein anderer Tab noch etwas
   lädt, bleibt in aller Regel angemeldet. Bisher beendete dieser Tab die neue Sitzung oft gleich.
+- Eine neue Anmeldung beendet die Sitzung, die dieser Browser bis dahin hatte, auch auf dem
+  Server. Bisher blieb sie dort gültig, bis sie ablief.
 - Antwortet die Datenbank kurz nicht, bleibt eine offene Seite stehen, und Parkrr sagt das.
   Bisher führte es zurück zur Anmeldung, und was dort getippt war, ging verloren.
 - Meldet sich in einem anderen Tab desselben Browsers ein anderes Konto an, speichert und

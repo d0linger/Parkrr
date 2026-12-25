@@ -4790,9 +4790,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     };
 
     // Steht statt einer Einstellung, die nicht geladen werden konnte. Mit leeren Werten gezeigt, schriebe
-    // „Speichern“ die über die echten.
-    const notLoaded = (what, retry) => el('div', { class: 'load-notice', role: 'status' }, el('span', {}, what + ' Ändern geht erst, wenn sie da ist.'),
-        el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: retry }, 'Erneut versuchen'));
+    // „Speichern“ die über die echten. Eine Anfrage zur Zeit: Käme danach noch eine zweite Antwort,
+    // überschriebe sie, was inzwischen geändert ist.
+    function notLoaded(what, retry) {
+        const again = el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: async () => {
+            again.disabled = true;
+            try { await retry(); } finally { again.disabled = false; }
+        } }, 'Erneut versuchen');
+        return el('div', { class: 'load-notice', role: 'status' }, el('span', {}, what + ' Ändern geht erst, wenn sie da ist.'), again);
+    }
 
     // Mail-Automatik (Ausbau 19 und 20): beides aus, bis es bewusst eingeschaltet wird.
     async function mailAutomationCard() {
