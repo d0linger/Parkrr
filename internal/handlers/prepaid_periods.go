@@ -28,7 +28,8 @@ type prepaidPeriod struct {
 // switch are off-book on purpose and stay that way (see markedPaidAt).
 //
 // Safe to repeat: a period that has a payment, even a reversed one, is skipped.
-// skipped counts periods whose tax year is closed.
+// skipped counts periods whose tax year is closed. A period that fails is reported
+// in err and does not hold up the others.
 func (h *Handler) BookPrepaidPeriods(ctx context.Context) (booked, skipped int, err error) {
 	rows, err := h.Pool.Query(ctx,
 		`SELECT f.person_id, f.id, 'agreement', pp.period_key
@@ -51,6 +52,7 @@ func (h *Handler) BookPrepaidPeriods(ctx context.Context) (booked, skipped int, 
 		return 0, 0, err
 	}
 	now := h.now()
+	var failed []error
 	for _, c := range candidates {
 		var ok bool
 		err := pgx.BeginFunc(ctx, h.Pool, func(tx pgx.Tx) (err error) {
@@ -62,12 +64,15 @@ func (h *Handler) BookPrepaidPeriods(ctx context.Context) (booked, skipped int, 
 		case errors.As(err, &conflict):
 			skipped++
 		case err != nil:
-			return booked, skipped, fmt.Errorf("book prepaid %s %d %s: %w", c.kind, c.refID, c.key, err)
+			failed = append(failed, fmt.Errorf("book prepaid %s %d %s: %w", c.kind, c.refID, c.key, err))
+			if ctx.Err() != nil {
+				return booked, skipped, errors.Join(failed...)
+			}
 		case ok:
 			booked++
 		}
 	}
-	return booked, skipped, nil
+	return booked, skipped, errors.Join(failed...)
 }
 
 // bookPrepaidPeriodTx decides and books one candidate under the person lock that
@@ -92,16 +97,9 @@ func bookPrepaidPeriodTx(ctx context.Context, tx pgx.Tx, c prepaidPeriod, now ti
 	if invoiced, err := periodInvoicedTx(ctx, tx, c.kind, c.refID, c.key); err != nil || invoiced {
 		return false, err
 	}
-	markedOn, markedBy, err := markedPaidAt(ctx, tx, c)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
+	markedOn, markedBy, prepaid, err := markedWhileRunning(ctx, tx, c, p)
+	if err != nil || !prepaid {
 		return false, err
-	}
-	// Marked after completion: the toggle booked it then, or it is an old off-book flag.
-	if _, wasComplete := periodPaymentAmount(p, c.key, nil, markedOn); wasComplete {
-		return false, nil
 	}
 	ruleYear := time.Date(taxRuleYear(markedOn, c.kind, c.key), 1, 1, 0, 0, 0, 0, time.UTC)
 	if err := protectPaymentChangesTx(ctx, tx, nil, markedOn, ruleYear); err != nil {
@@ -142,6 +140,22 @@ func prepaidSourceTx(ctx context.Context, tx pgx.Tx, c prepaidPeriod) (p models.
 	return p, err == nil, err
 }
 
+// markedWhileRunning reports whether the period was marked paid in full before it
+// was complete, and if so when and by whom. Such a period belongs to
+// BookPrepaidPeriods; BackfillPeriodPayments, which does not know the date, asks here
+// too and leaves it alone. Marked after completion, the toggle booked it itself.
+func markedWhileRunning(ctx context.Context, tx pgx.Tx, c prepaidPeriod, p models.FlatRatePeriod) (on time.Time, by *int64, yes bool, err error) {
+	on, by, err = markedPaidAt(ctx, tx, c)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return on, nil, false, nil
+	}
+	if err != nil {
+		return on, nil, false, err
+	}
+	_, wasComplete := periodPaymentAmount(p, c.key, nil, on)
+	return on, by, !wasComplete, nil
+}
+
 // markedPaidAt returns the business day on which, and by whom, the current "paid"
 // mark of the period was set. The audit trail is the evidence: it is written in the
 // marking's own transaction and kept forever for both kinds. pgx.ErrNoRows means
@@ -149,10 +163,12 @@ func prepaidSourceTx(ctx context.Context, tx pgx.Tx, c prepaidPeriod) (p models.
 // split into periods.
 func markedPaidAt(ctx context.Context, tx pgx.Tx, c prepaidPeriod) (on time.Time, by *int64, err error) {
 	if c.kind == "agreement" {
-		// Same transaction, same now(): the flag row and its audit entry match exactly.
+		// Setting a period back to open deletes its flag, so every mark since the flag
+		// was made is about this one. It is older than its first mark if it came from
+		// the old master switch and the period was then marked by hand.
 		err = tx.QueryRow(ctx,
 			`SELECT a.created_at::date, a.user_id
-			   FROM audit_log a JOIN flat_rate_period_payments pp ON pp.period_id=$1 AND pp.period_key=$2 AND pp.created_at=a.created_at
+			   FROM audit_log a JOIN flat_rate_period_payments pp ON pp.period_id=$1 AND pp.period_key=$2 AND pp.created_at<=a.created_at
 			  WHERE a.entity='flatrate' AND a.entity_id=$1
 			    AND a.changes->'period'->>'new'=$2 AND a.changes->'paid'->>'new'='true'
 			  ORDER BY a.id LIMIT 1`, c.refID, c.key).Scan(&on, &by)

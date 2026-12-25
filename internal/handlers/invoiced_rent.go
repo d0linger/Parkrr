@@ -9,6 +9,19 @@ import (
 	"github.com/preining/parkrr/internal/models"
 )
 
+// billedEndSQL is the vehicle's end date as an invoice position (s, i, v) saw it. A
+// position with a period names its days, and guardInvoicedPartialExtension and
+// endDateRetractsBelowInvoiced keep the end date from moving within them, so today's
+// date will do. An old position without a period billed up to the end date of that
+// time; the first change after the invoice still has it in the audit log. Once that
+// entry has aged out (PARKRR_AUDIT_RETENTION_DAYS, 7 years), today's date is used.
+const billedEndSQL = `CASE WHEN s.period_key = '' AND EXISTS (SELECT 1 ` + endChangedSinceSQL + `)
+	THEN (SELECT left(a.changes->'end_date'->>'old', 10)::date ` + endChangedSinceSQL + ` ORDER BY a.id LIMIT 1)
+	ELSE v.end_date END`
+
+const endChangedSinceSQL = `FROM audit_log a WHERE a.entity = 'vehicle' AND a.entity_id = v.id
+	AND a.created_at > i.created_at AND a.changes->'end_date' IS NOT NULL`
+
 // setInvoicedRent fills InvoicedRent: the days whose rent an active invoice bills to
 // the vehicle itself. Only a person with a Pauschale needs it (see invoicedOwnRent),
 // so the query skips everybody else.
@@ -23,7 +36,7 @@ func setInvoicedRent(ctx context.Context, q dbQuerier, vehicles []models.Vehicle
 		ids = append(ids, vehicles[i].ID)
 	}
 	rows, err := q.Query(ctx,
-		`SELECT s.ref_id, s.period_key, i.issued_on
+		`SELECT s.ref_id, s.period_key, i.issued_on, `+billedEndSQL+`
 		   FROM invoice_source s
 		   JOIN invoices i ON i.id = s.invoice_id
 		   JOIN vehicles v ON v.id = s.ref_id
@@ -38,11 +51,12 @@ func setInvoicedRent(ctx context.Context, q dbQuerier, vehicles []models.Vehicle
 		var id int64
 		var key string
 		var issued time.Time
-		if err := rows.Scan(&id, &key, &issued); err != nil {
+		var end *time.Time
+		if err := rows.Scan(&id, &key, &issued, &end); err != nil {
 			return fmt.Errorf("scan invoiced rent: %w", err)
 		}
 		if v := byID[id]; v != nil {
-			from, until := invoicedDays(v.StartDate, v.EndDate, key, issued)
+			from, until := invoicedDays(v.StartDate, end, key, issued)
 			if from.Before(until) {
 				v.InvoicedRent = append(v.InvoicedRent, models.DayRange{From: from, Until: until})
 			}
@@ -52,8 +66,9 @@ func setInvoicedRent(ctx context.Context, q dbQuerier, vehicles []models.Vehicle
 }
 
 // invoicedDays returns the days [from, until) an invoice position bills to a vehicle:
-// the position's period, cut to the vehicle's own stay. Positions from before
-// migration 029 have no period; they billed the whole rent up to the invoice.
+// the position's period, cut to the vehicle's stay as billed (billedEndSQL). Positions
+// from before vehicles were invoiced per period have none; they billed the whole rent
+// up to the invoice.
 func invoicedDays(start time.Time, end *time.Time, key string, issued time.Time) (from, until time.Time) {
 	from, until = start, periodKeyEnd(key)
 	if key == "" {

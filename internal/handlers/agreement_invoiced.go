@@ -36,7 +36,7 @@ func agreementOverInvoicedRentTx(ctx context.Context, tx pgx.Tx, personID, id in
 		}
 	}
 	rows, err := tx.Query(ctx,
-		`SELECT v.id, COALESCE(NULLIF(v.label,''), NULLIF(v.license_plate,''), 'Gefährt'), v.start_date, v.end_date,
+		`SELECT v.id, COALESCE(NULLIF(v.label,''), NULLIF(v.license_plate,''), 'Gefährt'), v.start_date, `+billedEndSQL+`,
 		        s.period_key, i.number, i.issued_on
 		   FROM invoice_source s
 		   JOIN invoices i ON i.id = s.invoice_id

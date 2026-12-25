@@ -18,14 +18,10 @@ import (
 // by NOT EXISTS on the (kind, ref, period) identity) and safe to run on every start:
 // only still-running whole periods and the standing master "paid" flag stay off-book
 // (no final money yet), matching the live toggle path. A reversed period payment is
-// left reversed — the guard sees the existing row and skips it.
+// left reversed — the guard sees the existing row and skips it. A period marked paid
+// while it was running is left to BookPrepaidPeriods, which dates it correctly.
 func (h *Handler) BackfillPeriodPayments(ctx context.Context) error {
 	now := h.now()
-	// Prepaid periods first: they carry their real payment date, which the generic
-	// booking below does not know.
-	if _, _, err := h.BookPrepaidPeriods(ctx); err != nil {
-		return err
-	}
 	agByPerson, err := h.loadAllAgreements(ctx, 0)
 	if err != nil {
 		return err
@@ -77,6 +73,12 @@ func (h *Handler) backfillAccrualPayments(ctx context.Context, personID int64, k
 			}
 			if exists {
 				return nil
+			}
+			if amount == nil {
+				_, _, prepaid, err := markedWhileRunning(ctx, tx, prepaidPeriod{personID: personID, refID: refID, kind: kind, key: key}, p)
+				if err != nil || prepaid {
+					return err
+				}
 			}
 			if err := protectCurrentReceiptTx(ctx, tx, kind, key); err != nil {
 				return err
