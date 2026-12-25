@@ -241,11 +241,13 @@ export function mountHallView(page, ctx) {
     }
     // Somebody else placed it meanwhile, or it was collected: there is nothing left to place.
     // Standing in this hall, it is shown where it stands.
+    const spotWith = (v) => m.spots.find((s) => s.vehId === v.id);
+    const notToPlace = (v) => v.label + (spotWith(v) ? ' steht inzwischen schon im Plan' : ' kann nicht mehr eingestellt werden');
     function placedElsewhere(v) {
         leave();
-        const s = m.spots.find((x) => x.vehId === v.id);
+        const s = spotWith(v);
         if (s) { tab = 'plan'; paintTabs(); paintList(); select(s.id); }
-        toast(v.label + (s ? ' steht inzwischen schon im Plan' : ' kann nicht mehr eingestellt werden'), '');
+        toast(notToPlace(v), '');
     }
     // Only the newest reload counts: an older one that answers late (started before a
     // write, say) must neither put the old plan back nor report a failure. Its caller
@@ -658,13 +660,20 @@ export function mountHallView(page, ctx) {
     async function pickForPlace(p) {
         const fitting = unplaced.filter((v) => { const f = app.catFoot(v.type); return fitInZone(p.zone, v.length_m || f[0], v.width_m || f[1]).fits; });
         const pool = fitting.length ? fitting : unplaced;
-        let chosen = null;
+        let go = null;
         await app.formModal({
             title: 'Platz ' + p.name + ' belegen', submitLabel: 'Weiter',
             fields: [{ name: 'veh', label: fitting.length ? 'Gefährt (passt auf den Platz)' : 'Gefährt (keines passt genau)', type: 'select', value: String(pool[0].id), options: pool.map((v) => ({ value: String(v.id), label: v.label + (v.person_name ? ' · ' + v.person_name : '') })) }],
-            save: async (d) => { chosen = unplaced.find((v) => String(v.id) === d.veh); },
+            // The plan may have been loaded again while the form was open: vehicle and place count
+            // as they are now. If it cannot be done any more, the form stays and says so.
+            save: async (d) => {
+                const is = (v) => String(v.id) === d.veh, v = unplaced.find(is), now = places(m).list.find((x) => x.name === p.name);
+                if (!v) throw new Error(notToPlace(pool.find(is)));
+                if (!now || now.spots.length) throw new Error('Platz ' + p.name + (now ? ' ist inzwischen belegt' : ' gibt es nicht mehr'));
+                go = () => startPlace(v, now);
+            },
         });
-        if (chosen) startPlace(chosen, p);
+        if (go) go();
     }
 
     // ---------- modes: einstellen, umsetzen, aus anderer Halle ----------

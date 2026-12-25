@@ -1727,6 +1727,51 @@ test('placing: the suggestions follow the plan loaded again, the position chosen
 });
 
 // Zwischen Drücken und Loslassen kommt der Plan neu, und mit ihm die Liste der Vorschläge.
+// „Platz … belegen“: Was sich ändert, während das Formular offen ist, zählt beim „Weiter“.
+async function fillA2(page, w) {
+  w.unplaced.push(extra(4, 'Demo MG'));
+  const requests = await open(page, w), form = page.locator('dialog[open]');
+  await page.locator('.hv-tab', { hasText: 'Plätze' }).click();
+  await page.locator('.hv-row-place', { hasText: 'A2' }).click();
+  await page.getByRole('button', { name: 'Gefährt hier einstellen' }).click();
+  await expect(form).toContainText('Platz A2 belegen');
+  await form.getByLabel(/^Gefährt/).selectOption({ label: 'Demo Käfer · Demo Person 3' });
+  return { requests, form, next: () => form.getByRole('button', { name: 'Weiter' }).click(),
+    again: async () => { const plan = page.waitForResponse((r) => r.url().endsWith('/halls/1/plan')); await reloaded(page); await (await plan).finished(); } };
+}
+for (const here of [true, false]) test('filling a place: the vehicle ' + (here ? 'was placed' : 'was collected') + ' meanwhile, the form says so and takes another one', async ({ page }) => {
+  const w = world(), { requests, form, next, again } = await fillA2(page, w);
+  w.unplaced = w.unplaced.filter((v) => v.id !== 3);
+  if (here) w.spots.push(spot(30, 3, 'Demo Käfer', 13, 1, { length_m: 4.2, width_m: 1.7 }));
+  await again();
+  await expect(page.locator('.pl-veh')).toHaveCount(here ? 3 : 2);
+  await next();
+  await expect(form).toContainText('Demo Käfer ' + (here ? 'steht inzwischen schon im Plan' : 'kann nicht mehr eingestellt werden'));
+  await form.getByLabel(/^Gefährt/).selectOption({ label: 'Demo MG · Demo Person 4' });
+  await next();
+  await expect(form).toHaveCount(0);
+  await expect(page.locator('.hv-detail h3')).toHaveText('Demo MG einstellen');
+  await expect(page.locator('.hv-mode-why')).toHaveText('Platz A2');
+  expect(writesOf(requests)).toEqual([]);
+});
+for (const [what, change, says] of [
+  ['was filled', (w) => { w.spots.push(spot(30, 9, 'Demo Fremd', 9.5, 8.4)); }, 'Platz A2 ist inzwischen belegt'],
+  ['is gone', (w) => { w.hall.geometry.excl.pop(); w.hall.rev = 4; }, 'Platz A2 gibt es nicht mehr'],
+  ['was moved', (w) => { w.hall.geometry.excl[3].x = 12.5; w.hall.rev = 4; }, null],
+]) test('filling a place: the place ' + what + ' meanwhile, ' + (says ? 'and the form says so' : 'and the vehicle goes to where it is now'), async ({ page }) => {
+  const w = world(), { requests, form, next, again } = await fillA2(page, w);
+  change(w);
+  await again();
+  await page.evaluate(() => new Promise((r) => { requestAnimationFrame(() => requestAnimationFrame(r)); }));
+  await next();
+  if (says) { await expect(form).toContainText(says); await expect(page.locator('.pl-ghost')).toHaveCount(0); }
+  else {
+    await expect(page.locator('.hv-mode-why')).toHaveText('Platz A2');
+    await expect(page.locator('.pl-ghost')).toHaveAttribute('transform', 'translate(16 9.5) rotate(0)');
+  }
+  expect(writesOf(requests)).toEqual([]);
+});
+
 for (const [i, stays] of [[1, true], [0, false]]) {
   test('placing: pressed while the plan is loaded again, ' + (stays ? 'the suggestion under the finger is taken' : 'a suggestion taken by then does not pass the press on to another'), async ({ page }) => {
     const w = world();
