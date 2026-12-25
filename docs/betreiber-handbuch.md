@@ -268,6 +268,12 @@ Bereits abgeschlossene Steuerjahre bleiben gesperrt und schützen weiterhin
 auch normale Zahlungskorrekturen. Zum Entsperren ist die bewusste Aktivierung
 der Steuer-Schreibfunktionen nötig; der Lesemodus umgeht diesen Schutz nicht.
 
+**Vor dem Sperren eines Jahres:** Eine im Voraus bezahlte Periode wird erst gebucht,
+wenn sie vorbei ist, dann aber mit dem Tag der Markierung. Ist dessen Jahr bis dahin
+gesperrt, fehlt die Zahlung in diesem Jahr; das betrifft vor allem Jahresbeträge, die im
+Folgejahr enden. Solche Zahlungen vor dem Sperren prüfen. Ist das Jahr schon gesperrt:
+entsperren, die nächste Buchung abwarten (stündlich), wieder sperren.
+
 Die Aktivierung ist keine steuerliche Abnahme. E1b bleibt eine Vorschau,
 KU-Voraussetzungen und maßgebliche Jahres-/Vorjahresumsätze müssen fachlich
 geprüft werden. Eine Importvorschau für externe AfA-/Jahreskorrekturen ist vorhanden;

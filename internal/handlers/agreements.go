@@ -659,6 +659,27 @@ func (h *Handler) persistAgreement(w http.ResponseWriter, r *http.Request, id, p
 	h.writeAgreements(w, r, pid)
 }
 
+// rateKeptOverTariffTx returns the price fields to store when a vehicle gets another
+// tariff in the Pauschale dialog, which shows no price. An old booking without a price
+// of its own takes it from the tariff; as in UpdateVehicle it keeps the amount it had,
+// or invoiced days would be worth something else. pgx.ErrNoRows: not this person's.
+func rateKeptOverTariffTx(ctx context.Context, tx pgx.Tx, vehicleID, personID, newCategory int64) (rate float64, override *float64, err error) {
+	var category int64
+	var period string
+	if err := tx.QueryRow(ctx,
+		`SELECT category_id, billing_period, rate, cost_override FROM vehicles WHERE id=$1 AND person_id=$2 FOR UPDATE`,
+		vehicleID, personID).Scan(&category, &period, &rate, &override); err != nil {
+		return 0, nil, err
+	}
+	if category == newCategory || rate != 0 || override != nil {
+		return rate, override, nil
+	}
+	if rate, err = categoryDefaultRate(ctx, tx, category, period); err != nil {
+		return 0, nil, fmt.Errorf("resolve vehicle price: %w", err)
+	}
+	return rate, markZeroRate(rate, nil), nil
+}
+
 // saveAgreement inserts (id==0) or updates an agreement and replaces its covered
 // vehicles, in one transaction. news creates inline devices; edits applies
 // type/label/plate changes to already-bound vehicles (managed from the same
@@ -736,12 +757,20 @@ func (h *Handler) saveAgreement(r *http.Request, id, personID int64, a models.Fl
 		// person matches nothing, so RETURNING yields no row and nothing is logged.
 		var oCat int64
 		var oLabel, oPlate string
-		err := tx.QueryRow(ctx,
-			`WITH prev AS (SELECT category_id, label, license_plate FROM vehicles WHERE id=$4 AND person_id=$5)
-			 UPDATE vehicles SET category_id=$1, label=$2, license_plate=$3, updated_at=now()
+		var oRate float64
+		rate, override, err := rateKeptOverTariffTx(ctx, tx, ev.ID, personID, ev.CategoryID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue // foreign id — silently ignored
+		}
+		if err != nil {
+			return err
+		}
+		err = tx.QueryRow(ctx,
+			`WITH prev AS (SELECT category_id, label, license_plate, rate FROM vehicles WHERE id=$4 AND person_id=$5)
+			 UPDATE vehicles SET category_id=$1, label=$2, license_plate=$3, rate=$6, cost_override=$7, updated_at=now()
 			 WHERE id=$4 AND person_id=$5
-			 RETURNING (SELECT category_id FROM prev), (SELECT label FROM prev), (SELECT license_plate FROM prev)`,
-			ev.CategoryID, trim(ev.Label), trim(ev.LicensePlate), ev.ID, personID).Scan(&oCat, &oLabel, &oPlate)
+			 RETURNING (SELECT category_id FROM prev), (SELECT label FROM prev), (SELECT license_plate FROM prev), (SELECT rate FROM prev)`,
+			ev.CategoryID, trim(ev.Label), trim(ev.LicensePlate), ev.ID, personID, rate, override).Scan(&oCat, &oLabel, &oPlate, &oRate)
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue // foreign id — silently ignored, as before
 		}
@@ -751,8 +780,8 @@ func (h *Handler) saveAgreement(r *http.Request, id, personID int64, a models.Fl
 		if err := h.auditChangeTx(ctx, tx, r, "update", "vehicle", ev.ID,
 			"Gefährt über Pauschale geändert "+vehicleLabel(trim(ev.Label), trim(ev.LicensePlate)),
 			diffFields(
-				map[string]any{"category_id": oCat, "label": oLabel, "license_plate": oPlate},
-				map[string]any{"category_id": ev.CategoryID, "label": trim(ev.Label), "license_plate": trim(ev.LicensePlate)},
+				map[string]any{"category_id": oCat, "label": oLabel, "license_plate": oPlate, "rate": oRate},
+				map[string]any{"category_id": ev.CategoryID, "label": trim(ev.Label), "license_plate": trim(ev.LicensePlate), "rate": rate},
 			)); err != nil {
 			return err
 		}

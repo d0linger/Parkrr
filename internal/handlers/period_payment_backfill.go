@@ -75,8 +75,17 @@ func (h *Handler) backfillAccrualPayments(ctx context.Context, personID int64, k
 				return nil
 			}
 			if amount == nil {
-				_, _, prepaid, err := markedWhileRunning(ctx, tx, prepaidPeriod{personID: personID, refID: refID, kind: kind, key: key}, p)
-				if err != nil || prepaid {
+				// The app serves requests meanwhile: take the terms and the mark as they are
+				// now, under the lock, before deciding whose period it is.
+				c := prepaidPeriod{personID: personID, refID: refID, kind: kind, key: key}
+				cur, paid, err := prepaidSourceTx(ctx, tx, c)
+				if err != nil || !paid {
+					return err
+				}
+				if amt, ok = periodPaymentAmount(cur, key, nil, now); !ok || amt < 0.005 {
+					return nil
+				}
+				if _, _, prepaid, err := markedWhileRunning(ctx, tx, c, cur); err != nil || prepaid {
 					return err
 				}
 			}

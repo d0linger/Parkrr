@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/preining/parkrr/internal/models"
 )
 
 // An old invoice position without a period billed the rent up to the vehicle's end
@@ -443,7 +445,7 @@ func TestPrepaidStoredMarkAfterSplitIsBooked(t *testing.T) {
 			start := firstOfMonthMonthsAgo(0)
 			key := start.Format("2006-01")
 			id := mkAgreement(t, h, createIntegrationPerson(t, h), 30, "monthly", start.Format(dateLayout))
-			split := time.Now().Truncate(time.Microsecond)
+			split := start.AddDate(0, 0, 14)
 			if _, err := h.Pool.Exec(t.Context(), `INSERT INTO flat_rate_period_payments (period_id, period_key, created_at) VALUES ($1,$2,$3)`, id, key, split); err != nil {
 				t.Fatal(err)
 			}
@@ -468,5 +470,58 @@ func TestPrepaidStoredMarkAfterSplitIsBooked(t *testing.T) {
 				t.Errorf("booked %+v, want %d payments", r, tc.want)
 			}
 		})
+	}
+}
+
+// Changing the tariff in the Pauschale dialog must not reprice an old booking without
+// a price of its own: its invoiced days would be worth something else.
+func TestInlineTariffChangeKeepsTheInvoicedRent(t *testing.T) {
+	h := testHandler(t)
+	pid, vid := invoicedVehicleFixture(t, h)
+	if _, err := h.Pool.Exec(t.Context(), `UPDATE vehicles SET rate=0, cost_override=NULL WHERE id=$1`, vid); err != nil {
+		t.Fatal(err)
+	}
+	body := map[string]any{"amount": 200, "period": "monthly", "vehicle_ids": []int64{vid}, "start_date": firstOfMonthMonthsAgo(0).Format(dateLayout)}
+	if w := saveAgreementRaw(h, 0, pid, body); w.Code >= 300 {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	want := 3*70 + runningCost(h, 200) // the tariff's price for three invoiced months
+	assertBalance(t, h, pid, "before", want)
+	var other, agreement int64
+	if err := h.Pool.QueryRow(t.Context(), `INSERT INTO categories (name, default_monthly_cost, default_yearly_cost) VALUES ($1, 10, 100) RETURNING id`,
+		"Anders-"+itoa(vid)).Scan(&other); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Pool.QueryRow(t.Context(), `SELECT id FROM flat_rate_periods WHERE person_id=$1`, pid).Scan(&agreement); err != nil {
+		t.Fatal(err)
+	}
+	body["edit_vehicles"] = []map[string]any{{"id": vid, "category_id": other, "label": "Neu", "license_plate": ""}}
+	if w := saveAgreementRaw(h, agreement, pid, body); w.Code >= 300 {
+		t.Fatalf("update: %d %s", w.Code, w.Body.String())
+	}
+	if n := integrityCount(t, h, `SELECT count(*) FROM vehicles WHERE id=$1 AND category_id=$2 AND label='Neu'`, vid, other); n != 1 {
+		t.Fatal("the tariff was not changed")
+	}
+	assertBalance(t, h, pid, "after the change of tariff", want)
+}
+
+// The repair runs while the app serves requests. A period opened, extended and marked
+// again meanwhile is judged by its new terms, not by those read at the start.
+func TestBackfillReadsTheTermsUnderTheLock(t *testing.T) {
+	h := testHandler(t)
+	pid := createIntegrationPerson(t, h)
+	start := firstOfMonthMonthsAgo(0)
+	key := start.Format("2006-01")
+	id := mkRecurring(t, h, pid, 30, start.Format(dateLayout))
+	h.Now = func() time.Time { return start.AddDate(0, 0, 10) }
+	setPeriodPaid(t, h, "recurring", id, key, true)
+	stale := models.FlatRatePeriod{ID: id, PersonID: pid, Amount: 30, Period: "monthly", StartDate: start, PaidPeriods: []string{key}}
+	end := start.AddDate(0, 0, 4) // as read before: already over on the 10th
+	stale.EndDate = &end
+	if err := h.backfillAccrualPayments(t.Context(), pid, "recurring", id, stale, h.now()); err != nil {
+		t.Fatal(err)
+	}
+	if r := prepaidPayments(t, h, "recurring", id); r.n != 0 {
+		t.Errorf("booked under the old terms: %+v", r)
 	}
 }
