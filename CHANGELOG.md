@@ -11,6 +11,21 @@ der Implementierung („neue Spalte in export.go").
 
 ## [Unreleased]
 
+### Halle: Zurücknehmen, „Kurz weg“ und offene Dialoge · 25. Dezember 2026
+
+- „Rückgängig“ und Strg+Z nehmen in der Halle Schritt für Schritt zurück, auch wenn
+  einzeln und gemeinsam bewegte Gefährte aufeinander folgen. Bisher blieb ein rasches
+  zweites Strg+Z nach einer gemeinsamen Verschiebung ohne Wirkung und ohne Meldung. Es
+  geht auch noch, wenn die Halle schon verlassen ist; eine Meldung sagt, ob es geklappt hat.
+- Hat ein Gefährt andere Maße bekommen, während es „Kurz weg“ und sein Platz freigegeben
+  war, kommt es nicht mehr mit den alten Maßen in den Plan zurück: Der Hinweis führt zum
+  Einstellen. Der Knopf „Kurz weg“ steht nur noch dort, wo es auch geht.
+- „Gefährt hier einstellen“ bei einem nummerierten Platz sagt, wenn das Gefährt inzwischen
+  schon steht oder der Platz belegt ist. Bisher geschah dann nichts.
+- „Maße“, „Abstand“ und die anderen Formulare der Halle schließen sich mit ihrer Seite und
+  bleiben nicht mehr über der nächsten stehen. „Icons“ öffnet sofort und ist auch im hellen
+  Design lesbar.
+
 ### Geld richtig gebucht · 22. Dezember 2026
 
 - Kontobuchungen mit langem Verwendungszweck lassen sich zuordnen, eine Kaution
