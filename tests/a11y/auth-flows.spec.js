@@ -6,6 +6,8 @@
 const { test, expect } = require('@playwright/test');
 const crypto = require('crypto');
 test.setTimeout(90000);
+// Ein Klick auf etwas, das nicht da ist, scheitert dort. Sonst wartete er bis zum Ende, und gemeldet würde das Aufräumen.
+test.use({ actionTimeout: 20000 });
 
 const ADMIN = process.env.PARKRR_E2E_USER || 'admin';
 const APASS = process.env.PARKRR_E2E_PASS || 'ci-a11y-admin-password';
@@ -304,6 +306,9 @@ const signInHere = async (page, user, pass) => {
   await page.click('#login-form button[type="submit"]');
   await page.waitForSelector('#app-view:not([hidden])', { timeout: 15000 });
 };
+// Bis alles geladen ist: Erst dann ändert sich der Titel. Stellt eine Seite noch Anfragen, während im anderen
+// Tab eine neue Sitzung beginnt, kann sie danach bei der Anmeldung stehen („Abgemeldet im Moment …“ zeigt es).
+const loaded = (page, title) => expect(page.locator('#page-title')).toHaveText(title, { timeout: 15000 });
 const whoIs = async (context) => (await (await context.request.get('/api/auth/me')).json()).username;
 
 test('Zwei Tabs, zwei Konten: jede Seite handelt nur unter ihrem eigenen', async ({ page, context }) => {
@@ -348,7 +353,7 @@ test('Zwei Tabs, zwei Konten: jede Seite handelt nur unter ihrem eigenen', async
     await expect(page.locator('#logout-pending')).toHaveCount(0);
     expect(await whoIs(context)).toBe(name);
     await other.locator('.tab[data-route="persons"]').click();
-    await expect(other.locator('.route-error')).toHaveCount(0);
+    await loaded(other, 'Personen');
     await expect(other.locator('.offline-banner')).toBeHidden();
 
     // Wieder angemeldet, löscht die erste Seite selbst; jetzt ist es der zweite Tab, der nichts mehr darf.
@@ -450,6 +455,7 @@ test('Zwei Tabs, ein Konto: nach einer Passwortänderung im einen speichert der 
     await signInHere(page, name, pass);
     await other.goto('/');
     await other.waitForSelector('#app-view:not([hidden])', { timeout: 15000 });
+    await loaded(other, 'Übersicht');
     await page.goto('/#/persons');
     await page.getByRole('button', { name: '+ Person' }).first().click();
     const dlg = page.locator('#modal');
