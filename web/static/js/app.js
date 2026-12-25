@@ -343,7 +343,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             status = res.status;
             whose = res.headers.get('X-Parkrr-Account');
             data = await res.json().catch(() => null);
-        } catch (e) { error = e.name === 'AbortError' ? unreachable() : e; } // Die Frist, wenn ein älterer Browser den Grund weglässt.
+        } catch (e) { error = e.network ? e : unreachable(); } // Auch nach der Frist. Dass der Server weg ist, steht damit nicht fest (api.js).
         if (token !== getCookie('parkrr_csrf')) return confirmSession(limit); // die Antwort galt der Sitzung davor
         if (status === 200 && data && data.id) {
             const same = data.id === session.id;
@@ -10580,6 +10580,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // der Vermerk gilt nicht mehr.
     let unconfirmed = null;
     const replaced = () => unconfirmed !== null && ![unconfirmed, ''].includes(sessionMark());
+    // Ob feststeht, dass es die Sitzung dieses Kontos ist.
+    const knownOwn = () => !!session?.token && markOf(session.token) === unconfirmed;
     const logoutNoted = () => { try { return sessionStorage.getItem('parkrr.logoutPending') === '1'; } catch { return false; } /* storage may be unavailable */ };
     const forgetLogout = () => { try { sessionStorage.removeItem('parkrr.logoutPending'); sessionStorage.removeItem('parkrr.logoutAccount'); } catch { /* storage may be unavailable */ } };
     // Konten, deren Abmeldung die Seite aufgeben musste, ohne dass das Ende der Sitzung feststeht. Meist hat
@@ -10606,7 +10608,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             const whose = pending && JSON.parse(sessionStorage.getItem('parkrr.logoutAccount'));
             if (whose) unconfirmed = whose.of ?? null;
             if (replaced()) { unconfirmed = null; giveUpLogout(whose.name); return false; }
-            if (whose) session = { id: whose.id, name: whose.name, token: null, other: '' };
+            // own: Dass es die Sitzung dieses Kontos ist, stand schon fest. Hat der Browser sie noch, braucht die Seite nicht
+            // zu fragen, und die Abmeldung geht auch hinaus, wenn gerade niemand sagt, wessen Sitzung es ist.
+            if (whose) session = { id: whose.id, name: whose.name, token: (whose.own && getCookie('parkrr_csrf')) || null, other: '' };
         } catch { /* storage may be unavailable */ }
         return pending;
     }
@@ -10619,7 +10623,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             sessionStorage.setItem('parkrr.logoutPending', '1');
             // Und wessen: Nach einem Neuladen beendete sie sonst die Sitzung, die dann da ist. Ein eigener
             // Eintrag, weil eine ältere Version (nach einem Rollback) nur die 1 kennt.
-            if (session) sessionStorage.setItem('parkrr.logoutAccount', JSON.stringify({ id: session.id, name: session.name, of: unconfirmed }));
+            if (session) sessionStorage.setItem('parkrr.logoutAccount', JSON.stringify({ id: session.id, name: session.name, of: unconfirmed, own: knownOwn() || undefined }));
         } catch { /* storage may be unavailable */ }
         // Gesperrt ist die Seite sofort, nicht erst mit der Antwort: Ohne angemeldetes Konto geht außer der
         // Abmeldung nichts mehr hinaus (ownToken), und keine Rückfrage öffnet sich.
@@ -10641,7 +10645,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             logoutFailed = status !== 'ok' && status !== 'no_session';
             // Dass es die Sitzung nicht mehr gibt, sagt nur ended: Eine ältere Version antwortet auch dann „ok“,
             // wenn keine ankam. Und bei der Ausnahme in ownToken kann es die eines anderen Kontos gewesen sein.
-            proven = ended === true && !!session?.token && markOf(session.token) === unconfirmed;
+            proven = ended === true && knownOwn();
         } catch (e) {
             // Dasselbe Konto hat sich seither neu angemeldet. Diese Sitzung bleibt, und die Seite öffnet
             // sich mit ihr, wie wenn sie neu geladen wird, solange die Abmeldung noch offen ist.

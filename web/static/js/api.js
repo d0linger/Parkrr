@@ -15,12 +15,14 @@ export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, 
         return err;
     };
     const send = async (url, options) => {
+        // A request its caller has given up says nothing about the server. Its signal shows that, whatever
+        // the reason is called.
+        const gaveUp = (cause) => !!options?.signal?.aborted || cause?.name === 'AbortError';
         let response;
         try {
             response = await fetch(url, options);
         } catch (cause) {
-            // An abort is the caller's own deadline, not news about the server.
-            if (cause && cause.name === 'AbortError') throw cause;
+            if (gaveUp(cause)) throw cause;
             throw unreachable(cause);
         }
         if (onReached) onReached();
@@ -35,7 +37,7 @@ export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, 
                 try {
                     return await read.call(response);
                 } catch (cause) {
-                    if (cause && (cause.name === 'SyntaxError' || cause.name === 'AbortError')) throw cause;
+                    if (cause?.name === 'SyntaxError' || gaveUp(cause)) throw cause;
                     throw unreachable(cause);
                 }
             };

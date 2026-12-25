@@ -223,11 +223,11 @@ for (const [what, { route, ask, name, call, dialog = '#confirm', yes = '#confirm
 // speichert, noch was nur liest, denn auch das käme unter dem anderen Konto zurück.
 const UNSURE = 'Nicht ausgeführt: Der Server hat die Anmeldung gerade nicht bestätigt, bitte erneut versuchen';
 const AWAY = json({ error: 'Die Datenbank antwortet gerade nicht, bitte gleich erneut versuchen' }, 503);
-for (const [why, answer, says, safari15] of [
+for (const [why, answer, says, { cut = false, safari15 = false } = {}] of [
   ['die Datenbank ist weg', AWAY, 'Die Datenbank antwortet gerade nicht'],
-  ['es kommt keine Antwort', route => route.abort('failed'), 'Keine Verbindung zum Server'],
+  ['es kommt keine Antwort', route => route.abort('failed'), 'Keine Verbindung zum Server', { cut: true }],
   ['die Antwort lässt auf sich warten', () => {}, 'Keine Verbindung zum Server'],
-  ['die Antwort lässt auf sich warten, und der Browser kennt keine Frist (Safari 15)', () => {}, 'Keine Verbindung zum Server', true],
+  ['die Antwort lässt auf sich warten, und der Browser kennt keine Frist (Safari 15)', () => {}, 'Keine Verbindung zum Server', { safari15: true }],
 ]) test('Solange nicht feststeht, wer angemeldet ist, wird nichts geladen und nichts gespeichert: ' + why, async ({ page }) => {
   await shortLimit(page, safari15);
   const server = await serve(page, { '/charges': route => (route.request().method() === 'POST' ? json({ id: 99 }, 201)(route) : json([])(route)) });
@@ -243,6 +243,7 @@ for (const [why, answer, says, safari15] of [
   await page.locator('.tab[data-route="vehicles"]').click();
   await expect(page.locator('.route-error')).toContainText(says);
   await expect(banner(page)).not.toContainText('berta'); // nichts behauptet, was niemand gesagt hat
+  if (!cut) await expect(banner(page)).toBeHidden(); // auch nicht, dass der Server weg ist: Er kann bloß langsam sein
   expect([server.read, server.sent, server.refused]).toEqual([[], [], []]);
   // Sobald er es sagt, steht es da; und mit dem eigenen Konto geht es auf derselben Seite weiter.
   server.check = null;
@@ -704,7 +705,12 @@ for (const [next, { change = () => {}, crashed = false, found = '1', stays = nul
   'dasselbe Konto hat sich neu angemeldet, und der Tab ist abgestürzt': { change: ({ server }) => server.signIn(anna), crashed: true, stays: anna },
 })) test('Eine ausstehende Abmeldung gilt nach dem Neuladen nur ihrer Sitzung: ' + next, async ({ page }) => {
   let lost = true;
-  const server = await serve(page, { '/auth/logout': async route => { if (lost) return route.abort('failed'); await server.signIn(null); return json({ status: 'ok', ended: true })(route); } });
+  const server = await serve(page, { '/auth/logout': async route => {
+    if (lost) return route.abort('failed');
+    const ended = !!server.user; // ohne ihr Cookie gibt es nichts zu beenden
+    await server.signIn(null);
+    return json(ended ? { status: 'ok', ended } : { status: 'no_session' })(route);
+  } });
   await open(page, 'persons');
   await signOut(page);
   await expect(page.locator('#logout-pending')).toBeVisible();
@@ -729,11 +735,14 @@ for (const [next, { change = () => {}, crashed = false, found = '1', stays = nul
 });
 
 // Zuerst fragt eine geladene Seite, was der Server kann. Auch wenn er es nicht sagt, kommt die Abmeldung dran.
-for (const [why, answer, safari15] of [
-  ['die Antwort bleibt aus', () => {}],
-  ['die Antwort bleibt aus, und der Browser kennt keine Frist (Safari 15)', () => {}, true],
-  ['es antwortet eine Wartungsseite', route => route.fulfill({ contentType: 'text/html', body: '<h1>Wartung</h1>' })],
-]) test('Eine ausstehende Abmeldung wird nach dem Neuladen nachgeholt, auch wenn der Server nicht sagt, was er kann: ' + why, async ({ page }) => {
+// Und wessen Sitzung sie beendet, wusste die Seite schon vor dem Neuladen: Darauf braucht es keine Antwort.
+for (const [what, { answer = json({}), check = null, safari15 = false }] of Object.entries({
+  'was er kann: die Antwort bleibt aus': { answer: () => {} },
+  'was er kann: die Antwort bleibt aus, und der Browser kennt keine Frist (Safari 15)': { answer: () => {}, safari15: true },
+  'was er kann: es antwortet eine Wartungsseite': { answer: route => route.fulfill({ contentType: 'text/html', body: '<h1>Wartung</h1>' }) },
+  'wessen Sitzung es ist: die Datenbank ist weg': { check: AWAY },
+  'wessen Sitzung es ist: die Antwort bleibt aus': { check: () => {} },
+})) test('Eine ausstehende Abmeldung wird nach dem Neuladen nachgeholt, auch wenn der Server nicht sagt, ' + what, async ({ page }) => {
   let lost = true, can = json({});
   await shortLimit(page, safari15, 1); // Die Abmeldung selbst behält ihre acht Sekunden.
   const server = await serve(page, { '/auth/capabilities': route => can(route),
@@ -741,12 +750,13 @@ for (const [why, answer, safari15] of [
   await open(page, 'persons');
   await signOut(page);
   await expect(page.locator('#logout-pending')).toBeVisible();
-  lost = false; can = answer; server.sent.length = 0;
+  lost = false; can = answer; server.check = check; server.sent.length = 0;
   await page.reload();
   await expect(page.locator('#login-form')).toBeVisible();
   await expect(page.locator('html')).not.toHaveClass(/preboot/);
   expect([server.sent, server.refused, server.user]).toEqual([[['anna', 'POST', '/auth/logout']], [], null]);
   await expect(banner(page)).toBeHidden();
+  server.check = null;
   await signInHere(page, 'anna');
   await settled(page);
 });

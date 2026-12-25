@@ -41,7 +41,7 @@ function signIn({ cookie = 'first', me = [], limits = true, stored = new Map() }
         // Without a method: the page asks whose session it is. Everything else is a request of the app.
         if (options.method) { seen.sent.push([options.method, url.slice(4), options.headers['X-CSRF-Token']]); return seen.reply ? seen.reply(options.method, url.slice(4), options) : answer(200, ENDED); }
         assert.equal(url, '/api/auth/me');
-        if (options.signal?.reached) seen.bounded++;
+        if (options.signal?.reach) seen.bounded++;
         const next = me[Math.min(seen.asked++, me.length - 1)], now = typeof next === 'function' ? await next(options) : next;
         return Array.isArray(now) ? answer(...now) : answer(200, now);
     } });
@@ -49,8 +49,8 @@ function signIn({ cookie = 'first', me = [], limits = true, stored = new Map() }
         offlineMessage: 'offline', unreachableMessage: 'unreachable', onUnreachable: () => { seen.down++; }, onReached() {} });
     const sandbox = { state, jar, seen, stored, api, login, t: key => key,
         getCookie: name => (name === 'parkrr_csrf' ? jar.cookie : ''),
-        // reached: what it aborts with, for the answers that are to come too late.
-        AbortSignal: !limits ? {} : { timeout: ms => { seen.limits.push(ms); return Object.assign(new AbortController().signal, { reached: new DOMException('synthetic limit', 'TimeoutError') }); } },
+        // reach(): its time is up, for the answers that are to come too late.
+        AbortSignal: !limits ? {} : { timeout: ms => { seen.limits.push(ms); const own = new AbortController(); return Object.assign(own.signal, { reach: () => own.abort(new DOMException('synthetic limit', 'TimeoutError')) }); } },
         // The deadline of a sign-out is one of its own, for browsers that know no limit either. late() is when it is over.
         AbortController, setTimeout: (late, ms) => { seen.timers.push({ late, ms }); return seen.timers.length; }, clearTimeout: id => { seen.timers[id - 1].off = true; },
         reach: { onChange: () => { seen.painted++; } },
@@ -69,7 +69,7 @@ function signIn({ cookie = 'first', me = [], limits = true, stored = new Map() }
         section('    let twoFARedirected =', '    // ---------- state ----------') +
         section('    const sayUndone', '\n') + '\n' + section('    let confirmTail = null;', '    function confirmNow(') +
         signOutSection + section('    async function deleteWithUndo(', '    // ---------- form modal ----------') +
-        '\n({ signedIn, sessionToken, handle, logout, logoutPending, confirmDialog, deleteWithUndo, keepGivenUp, givenUp: () => givenUp, next: () => ++reqSeq, banner: () => (session ? session.other : null) });', sandbox);
+        '\n({ signedIn, sessionToken, handle, logout, logoutPending, confirmDialog, deleteWithUndo, keepGivenUp, timeLimit, givenUp: () => givenUp, next: () => ++reqSeq, banner: () => (session ? session.other : null) });', sandbox);
     return { ...sandbox, ...page };
 }
 
@@ -80,7 +80,7 @@ function signIn({ cookie = 'first', me = [], limits = true, stored = new Map() }
 // then says that its end is not confirmed (open).
 const PENDING = 'parkrr.logoutPending', WHOSE = 'parkrr.logoutAccount', OPEN = 'parkrr.logoutGivenUp';
 const noAnswer = () => { throw new TypeError('synthetic network failure'); };
-const tooLate = ({ signal }) => { throw signal.reached; };
+const tooLate = ({ signal }) => { signal.reach(); throw signal.reason; };
 const NOBODY = [401, { error: 'not authenticated', code: 'no_session' }];
 const EXPIRED = 'Sitzung abgelaufen – bitte erneut anmelden.', FACTOR = 'Bitte erneut mit Passkey oder Zwei-Faktor-Code anmelden.';
 for (const [who, says, { fails = null, leaves = null, unclear = false, signOut, open = false }] of [
@@ -116,7 +116,7 @@ for (const [who, says, { fails = null, leaves = null, unclear = false, signOut, 
             assert.deepEqual([page.seen.login, page.seen.toasts], leaves ? [[signOut === 'locked'], [leaves]] : [[], []]);
             assert.equal(!!page.state.user, !leaves, 'the page stays, or leaves for the sign-in');
             if (leaves && signOut !== 'locked') assert.deepEqual([...page.stored], given);
-            assert.equal(page.seen.down, [noAnswer, tooLate].includes(says) ? 1 : 0, 'the strip reports a server that does not answer');
+            assert.equal(page.seen.down, says === noAnswer ? 1 : 0, 'the strip reports a server that cannot be reached, not one that takes its time');
             assert.ok(page.seen.asked > 0 && page.seen.bounded === page.seen.asked && page.seen.limits.every(ms => ms === 8000), 'asked, with a limit');
         }
         const page = load();
@@ -178,7 +178,7 @@ for (const [what, why] of [['', null], [', nor why a request was aborted', new D
     const read = page.api.get('/persons');
     assert.deepEqual(timers.map(({ ms }) => ms), [8000]);
     timers[0].late();
-    await assert.rejects(read, error => error.network === true && error.message === (why ? 'offline.unreachable' : 'unreachable'));
+    await assert.rejects(read, { network: true, message: 'offline.unreachable' });
     // A sign-out stops waiting before the question it asked has ended. The next try joins that question and
     // ends with it, and the one after that asks anew.
     const first = page.logout();
@@ -194,6 +194,10 @@ for (const [what, why] of [['', null], [', nor why a request was aborted', new D
     assert.deepEqual([page.seen.sent, page.seen.login, [...page.stored.keys()]], [[], [true, true], [PENDING, WHOSE]]);
     await page.logout();
     assert.deepEqual([page.seen.asked, page.seen.sent, page.seen.login, page.stored.size], [3, [['POST', '/auth/logout', 'second']], [true, true, false], 0]);
+    assert.equal(page.seen.down, 0, 'the server is slow, not away');
+    const limit = page.timeLimit(8000);
+    timers.at(-1).late();
+    assert.equal(limit.reason.name, 'TimeoutError', 'it says what the browser would');
 });
 
 test('an unclear answer is no lasting refusal: the next request asks again and goes on', async () => {
@@ -549,8 +553,8 @@ test('from the moment somebody signs out nothing else goes out, not even what wa
 // The page is locked until then, so the deadline is one for everything a sign-out waits for.
 const settle = () => new Promise(resolve => { setImmediate(resolve); });
 const never = () => new Promise(() => {});
-for (const [what, { cookie = 'first', me = user(1, 'anna'), reply, sent = 1, down = 0 }] of Object.entries({
-    'the answer to the sign-out': { reply: (page, signal) => new Promise((resolve, reject) => { signal.addEventListener('abort', () => reject(signal.reason)); }), down: 1 },
+for (const [what, { cookie = 'first', me = user(1, 'anna'), reply, sent = 1 }] of Object.entries({
+    'the answer to the sign-out': { reply: (page, signal) => new Promise((resolve, reject) => { signal.addEventListener('abort', () => reject(signal.reason)); }) },
     'its body': { reply: () => ({ ...answer(200, ENDED), json: never }) },
     'the question before it, whose session it is': { cookie: 'second', me: never, sent: 0 },
     'the question after a refusal (401)': { me: never, reply: page => { page.jar.cookie = 'second'; return answer(...NOBODY); } },
@@ -565,7 +569,9 @@ for (const [what, { cookie = 'first', me = user(1, 'anna'), reply, sent = 1, dow
     assert.deepEqual([page.seen.sent.length, page.seen.login, page.seen.timers.map(({ ms, off }) => [ms, off])], [sent, [], [[8000, undefined]]], 'locked while it waits');
     page.seen.timers[0].late();
     await out;
-    assert.deepEqual([page.seen.login, [...page.stored.keys()], page.seen.down], [[true], [PENDING, WHOSE], down]);
+    await settle();
+    assert.deepEqual([page.seen.login, [...page.stored.keys()]], [[true], [PENDING, WHOSE]]);
+    assert.equal(page.seen.down, 0, 'the page gave up, the server need not be away');
     // What comes in later changes nothing any more, and nothing goes out after all.
     if (found) found();
     await settle();
@@ -671,6 +677,34 @@ test('a pending sign-out is tried again only in the session it was meant for', a
     older.jar.cookie = 'another';
     older.seen.leave();
     assert.deepEqual([older.seen.login, older.stored.size], [[true], 0]);
+});
+
+// Loaded anew, the page has forgotten its token. The mark says whether it knew that session to be its
+// account's, so nobody has to say so again. The test above has the marks of a page that did not know.
+test('a page loaded anew ends the session of its own account without asking whose it is', async () => {
+    const LONG = '0123456789abcdef', LOGOUT = ['POST', '/auth/logout', LONG], away = () => answer(503, { error: 'synthetic' });
+    let stored = new Map(), page = signIn({ cookie: LONG, stored });
+    page.signedIn(user(1, 'anna'), LONG);
+    for (let tries = 0; tries < 2; tries++) { // tried in vain after loading it anew as well, it still knows
+        page.seen.reply = away;
+        await page.logout();
+        assert.deepEqual([page.seen.sent, page.seen.asked, page.seen.login], [[LOGOUT], 0, [true]]);
+        assert.deepEqual([...stored], [[PENDING, '1'], [WHOSE, JSON.stringify({ id: 1, name: 'anna', of: '01234567', own: true })]]);
+        page = signIn({ cookie: LONG, me: [noAnswer], stored });
+        assert.equal(page.logoutPending(), true);
+    }
+    const left = [...stored];
+    await page.logout();
+    assert.deepEqual([page.seen.sent, page.seen.asked, page.seen.login, stored.size], [[LOGOUT], 0, [false], 0], 'ended, and nothing to say about it');
+    // Its cookies are gone, or it reaches the server without the one of the session: whether it has ended is open.
+    for (const [cookie, reply, sent] of [['', null, []], [LONG, () => answer(200, { status: 'no_session' }), [LOGOUT]]]) {
+        stored = new Map(left);
+        page = signIn({ cookie, me: [NOBODY], stored });
+        page.seen.reply = reply;
+        assert.equal(page.logoutPending(), true);
+        await page.logout();
+        assert.deepEqual([page.seen.sent, page.seen.login, [...stored]], [sent, [false], [[OPEN, '["anna"]']]]);
+    }
 });
 
 test('the same account signs in again on the page, another one starts with a fresh page', async () => {

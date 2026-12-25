@@ -202,4 +202,14 @@ test('an aborted request is the caller\'s deadline, not an unreachable server', 
     await assert.rejects(api.request('POST', '/vehicles/1/delete-check', {}, {}, false, signal), error => error === abort);
     assert.equal(calls[0].options.signal, signal);
     assert.deepEqual(reach, []);
+    // The signal says so, whatever the reason is called, for the request and while its body is read.
+    for (const reason of [new DOMException('synthetic limit', 'TimeoutError'), new Error('synthetic reason')]) {
+        const options = { signal: AbortSignal.abort(reason) }, late = harness({ failure: reason }), cut = harness();
+        await assert.rejects(late.api.send('/api/auth/me', options), error => error === reason);
+        assert.deepEqual(late.reach, []);
+        cut.response.json = async () => { throw reason; };
+        const answered = await cut.api.send('/api/auth/me', options);
+        await assert.rejects(answered.json(), error => error === reason);
+        assert.deepEqual(cut.reach, ['up']);
+    }
 });
