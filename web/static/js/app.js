@@ -258,6 +258,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // bekommen. Vorher meldete ein Formular nach Sitzungsablauf endlos "not
     // authenticated" inline, ohne Weg zurück zur Anmeldung.
     let sessionLoggingOut = false;
+    // Dass die Sitzung endete, meldet die Seite selbst, und zwar einmal. Fehler, die nur das besagen, tragen
+    // es dann (said), und wer sie bekommt, schweigt. Nach dem eigenen Abmelden hat sie nichts gemeldet.
+    let saidOver = false;
     // Anfragen sind durchnummeriert: ein 401 zählt nur, wenn danach keine JÜNGERE
     // Anfrage erfolgreich war (okSeq) und die Anfrage nicht aus einer früheren
     // Sitzung stammt (authFloor, beim Logout gesetzt). Sonst meldete eine späte
@@ -287,6 +290,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // was das vorige noch angefangen hat, etwa das zweite von mehreren Fotos.
         if (session && session.id !== user.id) { $('#login-view').hidden = true; location.reload(); return; }
         session = { id: user.id, name: user.username, token, other: '' };
+        saidOver = false;
         paintBanner();
         state.user = user;
         showApp();
@@ -391,17 +395,20 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         return data;
     }
     const lacksFactor = (status, data) => status === 403 && !!data && data.error === '2fa_authentication_required';
+    const sessionOver = (e) => e.status === 401 || lacksFactor(e.status, e.data);
+    // Warum etwas nicht ausgeführt ist, für einen Hinweis. Zum Ende der Sitzung hat der Server nur englische Worte.
+    const failText = (e, otherwise) => (sessionOver(e) && !e.signedOut ? 'Nicht ausgeführt, weil die Sitzung vorher endete' : e.message || otherwise);
     // Was eine Ablehnung für die ganze Seite heißt. Zurück kommt der Fehler für den Aufrufer.
     async function refused(status, data, path, seq) {
         if (status === 401 && state.user && !sessionLoggingOut && !twoFALoggingOut && !isAuthFlowPath(path)
             && seq > authFloor && seq >= okSeq) {
-            sessionLoggingOut = true;
+            sessionLoggingOut = saidOver = true;
             await logout();
             toast('Sitzung abgelaufen – bitte erneut anmelden.', 'warn');
         }
         if (lacksFactor(status, data)) {
             if (state.user && !twoFALoggingOut) {
-                twoFALoggingOut = true;
+                twoFALoggingOut = saidOver = true;
                 await logout();
                 toast('Bitte erneut mit Passkey oder Zwei-Faktor-Code anmelden.', 'warn');
             }
@@ -414,6 +421,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const err = new Error((data && data.error) || 'HTTP ' + status);
         err.status = status;
         err.data = data;
+        err.said = saidOver && sessionOver(err);
         return err;
     }
 
@@ -493,7 +501,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // signedOut: Hier wurde abgemeldet. Ob die Sitzung damit endet, sagt erst die Antwort des Servers.
     const leftUndone = (what, signedOut = false) => toast('Nicht ausgeführt, weil ' + (signedOut ? 'vorher abgemeldet wurde: ' : 'die Sitzung vorher endete: ') + what, 'warn');
     // Nur, wo es feststeht: Ohne Antwort oder nach einem Fehler des Servers kann es ausgeführt sein.
-    const sayUndone = (e, what) => { if (e.ended || e.status === 401 || lacksFactor(e.status, e.data)) leftUndone(what, e.signedOut); else toast(e.message, 'error'); };
+    const sayUndone = (e, what) => { if (e.ended || sessionOver(e)) leftUndone(what, e.signedOut); else toast(e.message, 'error'); };
     function armToast(ms) { clearTimeout(toastTimer); toastDeadline = Date.now() + ms; toastTimer = setTimeout(expireToast, ms); }
     // Lesezeit statt fester Dauer: ~60 ms pro Zeichen, nie unter der vom Aufrufer
     // verlangten Mindestdauer.
@@ -830,7 +838,6 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // speichert. Jedes andere Formular steht für sich und bleibt offen.
     function formModal({ title, fields, submitLabel = 'Speichern', onRender = null, save = null, danger = null, guardDiscard = true, ofPage = false }) {
         if (!state.user) return Promise.resolve(null);
-        const by = state.user.id;
         const holds = danger ? askedNow(title) : null; // mit roter Warnung ist es eine Rückfrage
         return new Promise((resolve) => {
             const dlg = $('#modal');
@@ -1139,10 +1146,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                     if (settled) return; // inzwischen mit der Seite oder der Sitzung geschlossen; hier kann schon ein anderes stehen
                     cleanup(); settle(data); dlg.close();
                 } catch (err) {
-                    const why = err.message || 'Speichern fehlgeschlagen';
-                    // Mit der Seite geschlossen: Was nicht gespeichert ist, sagt ein Hinweis. Endet die Sitzung, sagt sie es selbst.
-                    if (settled) { if (state.user && state.user.id === by) toast(title + ': ' + why, 'error'); return; }
-                    formErr.textContent = why;
+                    // Mit der Seite geschlossen: Was nicht gespeichert ist, sagt ein Hinweis.
+                    if (settled) { if (!err.said) toast(title + ': ' + failText(err, 'Speichern fehlgeschlagen'), 'error'); return; }
+                    formErr.textContent = err.message || 'Speichern fehlgeschlagen';
                     formErr.hidden = false;
                     setPending(false);
                 }
@@ -5643,8 +5649,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const dlg = el('dialog', { class: 'iconmodal', 'aria-labelledby': 'iconmodal-title' }), leave = () => dlg.close();
         const body = el('div', {});
         let editId = null, editName = ''; // when set, the top form renames / replaces that icon
-        // Ist der Dialog schon zu, nennt der Hinweis ihn. Nach dem Ende der Sitzung hat die App das gesagt.
-        const failed = (why) => { if (state.user) toast((dlg.open ? '' : 'Planer-Icons: ') + why, 'error'); };
+        // Ist der Dialog schon zu, nennt der Hinweis ihn.
+        const failed = (err, otherwise) => { if (!err.said) toast((dlg.open ? '' : 'Planer-Icons: ') + failText(err, otherwise), 'error'); };
         const render = async () => {
             body.innerHTML = '';
             body.append(el('h3', { id: 'iconmodal-title' }, 'Planer-Icons verwalten'));
@@ -5658,12 +5664,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                         if (!nm && !fileIn.files[0]) { toast('Name oder Datei ändern', 'error'); return; }
                         const fd = new FormData(); if (nm) fd.append('name', nm); if (fileIn.files[0]) fd.append('file', fileIn.files[0]);
                         try { await api.upload('/planner-icons/' + editId, fd, 'PUT'); toast('Icon aktualisiert', 'success'); editId = null; await render(); }
-                        catch (err) { failed(err.message || 'Speichern fehlgeschlagen'); }
+                        catch (err) { failed(err, 'Speichern fehlgeschlagen'); }
                     } else {
                         if (!nm || !fileIn.files[0]) { toast('Name und Datei nötig', 'error'); return; }
                         const fd = new FormData(); fd.append('name', nm); fd.append('file', fileIn.files[0]);
                         try { await api.upload('/planner-icons', fd); toast('Icon hochgeladen', 'success'); await render(); }
-                        catch (err) { failed(err.message || 'Upload fehlgeschlagen'); }
+                        catch (err) { failed(err, 'Upload fehlgeschlagen'); }
                     }
                 }
             }, editId ? 'Speichern' : 'Hochladen');
@@ -10114,7 +10120,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // es an die neue Seite zu hängen.
     const hallApp = (seq) => ({
         el, api, toast, toastAction, confirmDialog, askedNow, formModal: (form) => formModal({ ...form, ofPage: true }), navigate, canManage, canHall, catFoot, fmtDate, today,
-        userId: state.user ? state.user.id : null, signedIn: () => !!state.user, vehIcon: hallVehIcon, symbols: SYMBOLS, symbolOptions, withSymbol, handoverForm, mayPause, pauseSheet, iconsDialog: plannerIconsDialog,
+        userId: state.user ? state.user.id : null, failText, vehIcon: hallVehIcon, symbols: SYMBOLS, symbolOptions, withSymbol, handoverForm, mayPause, pauseSheet, iconsDialog: plannerIconsDialog,
         setCleanup: (fn) => { if (seq !== renderSeq) { fn(); return; } const prev = routeLayoutCleanup; routeLayoutCleanup = () => { if (prev) prev(); fn(); }; },
         onReload: (fn) => { if (seq === renderSeq) routeReload = { fn, at: location.hash }; },
         // Baut die Seite neu auf. Für eine Halle, die es nicht mehr gibt: Der Aufbau sagt es. Eine

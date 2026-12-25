@@ -531,25 +531,77 @@ test('Strg+Z as often as there were steps takes them back: moved together, one a
   });
 });
 
-// „Alle automatisch einstellen“ stellt jedes nicht platzierte Gefährt ein, hier nur die der eigenen Halle.
+// „Alle automatisch einstellen“ stellt jedes nicht platzierte Gefährt ein, hier nur die des Tests.
+const placeOnly = (page, vehicles) => page.route('**/api/vehicles/unassigned', async (route) => {
+  const response = await route.fetch();
+  await route.fulfill({ response, json: (await response.json()).filter((v) => vehicles.some((x) => x.id === v.id)) });
+});
+const placeBoth = async (page) => {
+  await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+  await page.locator('.hv-all').click();
+  await page.locator('dialog[open]').first().getByRole('button', { name: 'Einstellen' }).click();
+  await expect(page.locator('#toast')).toContainText('2 Gefährte eingestellt');
+};
 test('taken off together, then all placed automatically: Strg+Z takes both back, also the move before', async ({ page, context }) => {
   await withHall(page, context, [[1, 1], [7, 1]], async ({ hall, vehicles, where }) => {
-    const mine = new Set(vehicles.map((v) => v.id));
-    await page.route('**/api/vehicles/unassigned', async (route) => {
-      const response = await route.fetch();
-      await route.fulfill({ response, json: (await response.json()).filter((v) => mine.has(v.id)) });
-    });
+    await placeOnly(page, vehicles);
     await page.clock.setFixedTime(new Date());
     await openHall(page, hall.id);
-    const start = await where(), toast = page.locator('#toast');
+    const start = await where();
     await nudgeBoth(page, where);
     await removeBoth(page, where);
-    await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
-    await page.locator('.hv-all').click();
-    await page.locator('dialog[open]').first().getByRole('button', { name: 'Einstellen' }).click();
-    await expect(toast).toContainText('2 Gefährte eingestellt');
+    await placeBoth(page);
     expect(Object.keys(await where())).toHaveLength(2);
     for (let i = 0; i < 3; i++) await page.keyboard.press('Control+z');
+    await expect.poll(where).toEqual(start);
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+  });
+});
+
+// „Kurz weg“ mit freigegebenem Platz lässt den stehen: Das Gefährt kommt darauf zurück und verlässt ihn dann zum
+// zweiten Mal. Was nach dem ersten Mal kam, hier alle eingestellt und zurückgenommen, gehört nicht dazu.
+test('back from "Kurz weg" on the place it had freed, then taken off by hand: Strg+Z puts it there again', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], null], async ({ call, hall, vehicles, plan, where }) => {
+    const [away] = vehicles, start = await where(), spot = async () => ((await plan()).spots.find((s) => s.vehicle_id === away.id) || {}).id;
+    const place = await spot(), pause = await call('POST', '/vehicles/' + away.id + '/pause', { hold_spot: false });
+    await placeOnly(page, vehicles);
+    await page.clock.setFixedTime(new Date());
+    await openHall(page, hall.id);
+    await placeBoth(page);
+    expect(await spot()).not.toBe(place);
+    await page.keyboard.press('Control+z');
+    await expect.poll(spot).toBeUndefined();
+    await call('POST', '/vehicle-pauses/' + pause.id + '/return', {});
+    expect(await spot()).toBe(place);
+    await page.evaluate(() => { window.dispatchEvent(new Event('online')); }); // der Plan, neu gelesen
+    await page.locator('.hv-row', { hasText: 'W1 ' }).click();
+    await page.locator('.hv-act-remove').click();
+    await expect.poll(spot).toBeUndefined();
+    await page.keyboard.press('Control+z');
+    await expect.poll(where).toEqual(start);
+  });
+});
+
+test('taken off together in one hall and placed in another: with that taken back, the first hall puts them back', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1]], async ({ call, hall, vehicles, where, tag }) => {
+    const other = await call('POST', '/garages/' + hall.garage_id + '/halls', { name: 'Zweite ' + tag, geometry: { Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 4, load: 10, excl: [] } });
+    const there = async () => (await call('GET', '/halls/' + other.id + '/plan')).spots.length;
+    await placeOnly(page, vehicles);
+    await page.clock.setFixedTime(new Date());
+    await openHall(page, hall.id);
+    const start = await where();
+    await chooseBoth(page);
+    await removeBoth(page, where);
+    await openHall(page, other.id);
+    await expect(page.locator('.hv-name')).toHaveText('Zweite ' + tag);
+    await placeBoth(page);
+    expect(await there()).toBe(2);
+    await page.keyboard.press('Control+z');
+    await expect.poll(there).toBe(0);
+    await openHall(page, hall.id);
+    await expect(page.locator('.hv-name')).toHaveText('Werkzeug ' + tag);
+    await expect(page.locator('.hv-unarrange')).toBeEnabled();
+    await page.locator('.hv-unarrange').click();
     await expect.poll(where).toEqual(start);
     await expect(page.locator('.hv-unarrange')).toHaveCount(0);
   });
@@ -647,9 +699,11 @@ test('an undo still under way when the hall is opened again keeps the steps arou
     await page.evaluate(() => { location.hash = '#/dashboard'; });
     await expect(page.locator('.hv')).toHaveCount(0);
     await openHall(page, hall.id);
-    await nudgeBoth(page, where);
-    await takeBack(page, where, stands[1]);
+    const moved = await nudgeBoth(page, where);
+    await page.locator('.hv-unarrange').click(); // wartet, bis das erste beantwortet ist
+    expect(await where()).toEqual(moved);
     release();
+    await expect.poll(where).toEqual(stands[1]);
     await takeBack(page, where, stands[0]);
     await expect(page.locator('.hv-unarrange')).toHaveCount(0);
   });

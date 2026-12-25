@@ -171,6 +171,29 @@ test('a session that has run out, with its cookies or without them, leaves nothi
     }
 });
 
+// A refusal that means nothing but the end of the session says so (said) once the page has told its user: then
+// whoever sent the request keeps quiet. After a sign-out of the user's own nobody has told, and they report it.
+for (const [what, refusal, notice] of [
+    ['has run out', NOBODY, EXPIRED],
+    ['lacks its second factor again', [403, { error: '2fa_authentication_required' }], 'Bitte erneut mit Passkey oder Zwei-Faktor-Code anmelden.'],
+]) test('who tells that the session ' + what, async () => {
+    const page = signIn(), held = [];
+    page.seen.reply = (method, path) => (path === '/auth/logout' ? answer(200, ENDED) : new Promise(resolve => { held.push(status => resolve(status ? answer(status, { error: 'synthetic' }) : answer(...refusal))); }));
+    const send = async () => { const error = page.api.post('/vehicles', {}).then(() => null, caught => caught); await new Promise(setImmediate); return { error, reply: held.at(-1) }; };
+    page.signedIn(user(1, 'anna'), 'first');
+    const first = await send(), second = await send(), third = await send();
+    first.reply(); second.reply(); third.reply(409);
+    assert.deepEqual([(await first.error).said, (await second.error).said, (await third.error).said], [true, true, false]);
+    assert.deepEqual([page.seen.toasts, page.state.user], [[notice], null]);
+    // Signed in again: what is refused now belongs to a sign-out nobody was told of.
+    page.signedIn(user(1, 'anna'), 'first');
+    const later = await send();
+    await page.logout();
+    later.reply();
+    assert.equal((await later.error).said, false);
+    assert.equal(page.seen.toasts.length, 1);
+});
+
 // Safari 15 has no AbortSignal.timeout, and until 15.3 an aborted request does not say why.
 const hangs = why => ({ signal }) => new Promise((resolve, reject) => { signal.addEventListener('abort', () => reject(why || signal.reason)); });
 for (const [what, why] of [['', null], [', nor why a request was aborted', new DOMException('synthetic abort', 'AbortError')]]) test('a browser that knows no time limit' + what + ' waits no longer than others', async () => {
