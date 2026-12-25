@@ -2505,6 +2505,29 @@ test('rotation handle: dragging it turns the vehicle in 15° steps and the angle
   await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
   await expect(page.locator('.pl-rot-dot')).toHaveCount(1);
   await settled(page);
+for (const [what, left, answer, says] of [
+  ['refused after the hall was left, the notice names the dialog', true, [409, { error: 'icon limit reached' }], 'Planer-Icons: icon limit reached'],
+  ['that finds the session over, only that is said', false, [401, { error: 'authentication required', code: 'no_session' }], 'Sitzung abgelaufen – bitte erneut anmelden.'],
+]) test('„Icons“: an upload ' + what, async ({ page }) => {
+  const w = world(), dlg = page.locator('.iconmodal');
+  let release; const held = new Promise((r) => { release = r; });
+  w.overrides['/planner-icons'] = async (route) => { if (route.request().method() === 'GET') return w.json(route, 200, []); await held; return w.json(route, ...answer); };
+  await page.clock.install();
+  await hallFrom(page, w);
+  await page.locator('.hv-icons').click();
+  await dlg.getByLabel('Name des Icons').fill('Oldtimer');
+  await dlg.getByLabel(/^Bilddatei/).setInputFiles({ name: 'oldtimer.png', mimeType: 'image/png', buffer: Buffer.from('kein Bild') });
+  const sent = page.waitForRequest((r) => r.method() === 'POST' && r.url().endsWith('/planner-icons'));
+  await dlg.getByRole('button', { name: 'Hochladen' }).click(); await sent;
+  if (left) { await back(page); await expect(dlg).toHaveCount(0); }
+  const said = await listen(page);
+  release();
+  await expect.poll(said).toEqual([says]);
+  await expect(dlg).toHaveCount(0);
+  await page.clock.runFor(20000);
+  expect(await said()).toEqual([says]);
+});
+
   const dot = await page.locator('.pl-rot-dot').boundingBox();
   const c = await at(page, 4, 2.1);
   // Der Griff steht über der Mitte; 15° nach rechts ist die Richtung (sin 15°, −cos 15°).

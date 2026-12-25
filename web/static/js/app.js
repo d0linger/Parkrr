@@ -5643,6 +5643,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const dlg = el('dialog', { class: 'iconmodal', 'aria-labelledby': 'iconmodal-title' }), leave = () => dlg.close();
         const body = el('div', {});
         let editId = null, editName = ''; // when set, the top form renames / replaces that icon
+        // Ist der Dialog schon zu, nennt der Hinweis ihn. Nach dem Ende der Sitzung hat die App das gesagt.
+        const failed = (why) => { if (state.user) toast((dlg.open ? '' : 'Planer-Icons: ') + why, 'error'); };
         const render = async () => {
             body.innerHTML = '';
             body.append(el('h3', { id: 'iconmodal-title' }, 'Planer-Icons verwalten'));
@@ -5656,12 +5658,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                         if (!nm && !fileIn.files[0]) { toast('Name oder Datei ändern', 'error'); return; }
                         const fd = new FormData(); if (nm) fd.append('name', nm); if (fileIn.files[0]) fd.append('file', fileIn.files[0]);
                         try { await api.upload('/planner-icons/' + editId, fd, 'PUT'); toast('Icon aktualisiert', 'success'); editId = null; await render(); }
-                        catch (err) { toast(err.message || 'Speichern fehlgeschlagen', 'error'); }
+                        catch (err) { failed(err.message || 'Speichern fehlgeschlagen'); }
                     } else {
                         if (!nm || !fileIn.files[0]) { toast('Name und Datei nötig', 'error'); return; }
                         const fd = new FormData(); fd.append('name', nm); fd.append('file', fileIn.files[0]);
                         try { await api.upload('/planner-icons', fd); toast('Icon hochgeladen', 'success'); await render(); }
-                        catch (err) { toast(err.message || 'Upload fehlgeschlagen', 'error'); }
+                        catch (err) { failed(err.message || 'Upload fehlgeschlagen'); }
                     }
                 }
             }, editId ? 'Speichern' : 'Hochladen');
@@ -5897,8 +5899,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             const r = await api.post('/vehicle-pauses/' + p.id + '/return', {});
             toast(r.removed ? 'Am selben Tag zurück – keine Ruhetage' : 'Zurück' + (r.paid_through ? ' · bezahlt bis ' + fmtDate(String(r.paid_through).slice(0, 10)) : ''), 'success');
             await render();
-            // Ohne Grund antwortet ein älterer Server: dort war es immer der belegte Platz.
-            // Steht das Gefährt inzwischen woanders, ist nichts mehr zu tun.
+            // Steht das Gefährt inzwischen woanders, ist nichts mehr zu tun. Ein älterer Server nennt
+            // keinen Grund: dort war es meist der belegte Platz.
             if (!r.relinked && r.prev_spot_id && r.relink_refused !== 'elsewhere') {
                 toastAction(r.relink_refused === 'resized' ? 'Die Maße haben sich geändert, bitte neu einstellen' : 'Der alte Platz ist belegt',
                     'Im Plan platzieren', () => placeInPlan(v, r.prev_hall_id), 8000);
