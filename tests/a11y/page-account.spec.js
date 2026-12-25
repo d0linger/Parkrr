@@ -71,6 +71,14 @@ const signInHere = async (page, name) => {
   await page.locator('#login-password').fill('x');
   await page.locator('#login-form button[type="submit"]').click();
 };
+// Statt der acht Sekunden, die eine Frage höchstens dauert; sonst dauert es hier nur länger. Safari 15 kennt
+// AbortSignal.timeout nicht, dort setzt die Seite einen Zeitgeber. timers: wie viele davon je Seite kürzer sind.
+const shortLimit = (page, safari15 = false, timers = 99) => page.addInitScript(([old, left]) => {
+  const limit = AbortSignal.timeout.bind(AbortSignal), later = window.setTimeout;
+  if (!old) { AbortSignal.timeout = ms => limit(ms / 20); return; }
+  delete AbortSignal.timeout;
+  window.setTimeout = (run, ms, ...rest) => later(run, ms === 8000 && left-- > 0 ? ms / 20 : ms, ...rest);
+}, [safari15, timers]);
 // Woran zu sehen ist, dass die Seite noch dieselbe ist oder eine frische.
 const mark = page => page.evaluate(() => { window.samePage = true; });
 const same = page => page.evaluate(() => window.samePage === true);
@@ -221,13 +229,7 @@ for (const [why, answer, says, safari15] of [
   ['die Antwort lässt auf sich warten', () => {}, 'Keine Verbindung zum Server'],
   ['die Antwort lässt auf sich warten, und der Browser kennt keine Frist (Safari 15)', () => {}, 'Keine Verbindung zum Server', true],
 ]) test('Solange nicht feststeht, wer angemeldet ist, wird nichts geladen und nichts gespeichert: ' + why, async ({ page }) => {
-  // Statt acht Sekunden, sonst dauert es hier nur länger.
-  await page.addInitScript(old => {
-    const limit = AbortSignal.timeout.bind(AbortSignal), later = window.setTimeout;
-    if (!old) { AbortSignal.timeout = ms => limit(ms / 20); return; }
-    delete AbortSignal.timeout;
-    window.setTimeout = (run, ms, ...rest) => later(run, ms === 8000 ? ms / 20 : ms, ...rest);
-  }, safari15);
+  await shortLimit(page, safari15);
   const server = await serve(page, { '/charges': route => (route.request().method() === 'POST' ? json({ id: 99 }, 201)(route) : json([])(route)) });
   await open(page, 'persons/1');
   await mark(page);
@@ -724,6 +726,36 @@ for (const [next, { change = () => {}, crashed = false, found = '1', stays = nul
   expect(server.user).toBe(stays);
   if (stays) expect(server.sent).toEqual([]);
   if (said) await expect(lines(page)).toHaveText([notConfirmed('anna')]); else await expect(banner(page)).toBeHidden();
+});
+
+// Zuerst fragt eine geladene Seite, was der Server kann. Auch wenn er es nicht sagt, kommt die Abmeldung dran.
+for (const [why, answer, safari15] of [
+  ['die Antwort bleibt aus', () => {}],
+  ['die Antwort bleibt aus, und der Browser kennt keine Frist (Safari 15)', () => {}, true],
+  ['es antwortet eine Wartungsseite', route => route.fulfill({ contentType: 'text/html', body: '<h1>Wartung</h1>' })],
+]) test('Eine ausstehende Abmeldung wird nach dem Neuladen nachgeholt, auch wenn der Server nicht sagt, was er kann: ' + why, async ({ page }) => {
+  let lost = true, can = json({});
+  await shortLimit(page, safari15, 1); // Die Abmeldung selbst behält ihre acht Sekunden.
+  const server = await serve(page, { '/auth/capabilities': route => can(route),
+    '/auth/logout': async route => { if (lost) return route.abort('failed'); await server.signIn(null); return json({ status: 'ok', ended: true })(route); } });
+  await open(page, 'persons');
+  await signOut(page);
+  await expect(page.locator('#logout-pending')).toBeVisible();
+  lost = false; can = answer; server.sent.length = 0;
+  await page.reload();
+  await expect(page.locator('#login-form')).toBeVisible();
+  await expect(page.locator('html')).not.toHaveClass(/preboot/);
+  expect([server.sent, server.refused, server.user]).toEqual([[['anna', 'POST', '/auth/logout']], [], null]);
+  await expect(banner(page)).toBeHidden();
+  await signInHere(page, 'anna');
+  await settled(page);
+});
+
+test('Steht keine Abmeldung aus, wartet die Seite länger auf die Antwort, was der Server kann, und nützt sie', async ({ page }) => {
+  await shortLimit(page);
+  await serve(page, { '/auth/capabilities': async route => { await new Promise(go => setTimeout(go, 1500)); return json({ mail: true })(route); }, '/invoices': [invoice] });
+  await open(page, 'invoices');
+  await expect(page.getByRole('button', { name: 'Überfällige erinnern' })).toBeVisible();
 });
 
 // Dieselbe Seite, nicht neu geladen: Hier steht noch „Abmeldung erneut versuchen“, während sich das Konto

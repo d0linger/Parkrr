@@ -10580,6 +10580,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // der Vermerk gilt nicht mehr.
     let unconfirmed = null;
     const replaced = () => unconfirmed !== null && ![unconfirmed, ''].includes(sessionMark());
+    const logoutNoted = () => { try { return sessionStorage.getItem('parkrr.logoutPending') === '1'; } catch { return false; } /* storage may be unavailable */ };
     const forgetLogout = () => { try { sessionStorage.removeItem('parkrr.logoutPending'); sessionStorage.removeItem('parkrr.logoutAccount'); } catch { /* storage may be unavailable */ } };
     // Konten, deren Abmeldung die Seite aufgeben musste, ohne dass das Ende der Sitzung feststeht. Meist hat
     // die neue Anmeldung sie beendet, aber nicht, wenn zwei zugleich unterwegs waren: Dann brachte keine das
@@ -10599,9 +10600,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Beim Laden: ob hier noch eine Abmeldung offen ist, die der Sitzung dieses Browsers gilt. Nach
     // einem Absturz des Tabs steht der Vermerk auch da, wenn er nicht mehr gilt.
     function logoutPending() {
-        let pending = false;
+        const pending = logoutNoted();
         try {
-            pending = sessionStorage.getItem('parkrr.logoutPending') === '1';
             // Wessen sie ist. Fehlt das (eine ältere Version hat es nicht vermerkt), gilt sie der Sitzung, die da ist.
             const whose = pending && JSON.parse(sessionStorage.getItem('parkrr.logoutAccount'));
             if (whose) unconfirmed = whose.of ?? null;
@@ -11621,7 +11621,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         bindStatic();
         setupInstallPrompt();
         setupOfflineIndicator();
-        try { state.capabilities = await api.get('/auth/capabilities'); } catch { state.capabilities = {}; }
+        // Eine Abmeldung, die noch aussteht, kommt auch dann dran, wenn darauf nichts Brauchbares kommt. Sonst wartet
+        // die Seite, so lange es dauert: Ohne die Antwort fehlten bis zum nächsten Laden die Mails und der Passkey.
+        const limit = logoutNoted() ? timeLimit(8000) : undefined;
+        try { state.capabilities = await api.request('GET', '/auth/capabilities', undefined, {}, false, limit) || {}; } catch { state.capabilities = {}; }
         if (logoutPending()) await logout(); // Reload must not silently reopen an unconfirmed logout.
         else {
             // Der Schlüssel VOR der Frage: Wechselt die Sitzung dazwischen, passt er nicht mehr, und
