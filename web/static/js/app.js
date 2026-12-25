@@ -306,10 +306,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // hat, dass sie demselben Konto gehört (Passwort geändert, neu angemeldet).
     async function ownToken(path, write) {
         const now = getCookie('parkrr_csrf'), signOut = path === '/auth/logout';
-        if (!state.user && !needsNoUser(path, write)) throw refusal((write ? 'Nicht ausgeführt: ' : '') + 'Hier ist niemand mehr angemeldet', 401);
+        const signedOut = () => { if (!state.user && !needsNoUser(path, write)) throw refusal((write ? 'Nicht ausgeführt: ' : '') + 'Hier ist niemand mehr angemeldet', 401, { signedOut: true }); };
+        signedOut();
         if (!session || (!state.user && !signOut)) return now; // vor und bei der Anmeldung
         if (now === session.token) return now;
         const { status, data, token, error } = await (asking = asking || confirmSession().finally(() => { asking = null; }));
+        signedOut(); // Abgemeldet, während gefragt wurde.
         if (error && error.otherAccount) throw error;
         if (status === 200 && !error) return token;
         // Einer Sitzung ohne den verlangten zweiten Faktor bleibt nur das Abmelden, gleich wem sie gehört.
@@ -327,10 +329,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Frist für alles, denn bis zur Antwort geht hier nichts hinaus. (Safari 15 kann sie nicht setzen.)
     async function confirmSession(limit = AbortSignal.timeout?.(8000)) {
         const token = getCookie('parkrr_csrf');
-        let status = 0, data = null, error = null;
+        let status = 0, data = null, error = null, whose = null;
         try {
             const res = await api.send('/api/auth/me', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' }, signal: limit });
             status = res.status;
+            whose = res.headers.get('X-Parkrr-Account');
             data = await res.json().catch(() => null);
         } catch (e) { error = e; }
         if (token !== getCookie('parkrr_csrf')) return confirmSession(limit); // die Antwort galt der Sitzung davor
@@ -341,7 +344,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             else error = refusal(session.other + ', bitte die Seite neu laden', 412, { otherAccount: true, reloadRequired: true });
         } else if (status === 200) { // nicht vom Server, etwa die Anmeldeseite eines WLANs
             error = Object.assign(new Error(t('offline.unreachable')), { network: true });
-        } else if (status === 401 || lacksFactor(status, data)) session.other = '';
+        } else if (status === 401 || lacksFactor(status, data)) {
+            session.other = '';
+            if (whose === String(session.id)) session.token = token; // Der zweite Faktor fehlt, aber es ist dieses Konto.
+        }
         paintBanner();
         return { status, data, token, error };
     }
@@ -354,7 +360,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // Ausgeführt ist davon nichts: Dazu hätte der Schlüssel zur Sitzung passen müssen.
         const whose = res.headers.get('X-Parkrr-Account');
         const foreign = session && whose && whose !== String(session.id);
-        const past = state.user && [401, 403].includes(res.status) && token !== undefined && token !== getCookie('parkrr_csrf');
+        const past = (state.user || path === '/auth/logout') && [401, 403].includes(res.status) && token !== undefined && token !== getCookie('parkrr_csrf');
         if (foreign || past) {
             await ownToken(path, write);
             throw refusal((write ? 'Nicht ausgeführt: ' : '') + 'Die Anmeldung in diesem Browser hat sich gerade geändert, bitte erneut versuchen', 412);
@@ -470,11 +476,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (toastCur && toastCur.action) hideToast();
         const left = new Map();
         for (const q of due) { const what = q.onExpire(true); left.set(what, (left.get(what) || 0) + 1); }
-        if (left.size) leftUndone([...left].map(([what, n]) => (n > 1 ? what + ' (' + n + ' ×)' : what)).join(', '));
+        if (left.size) leftUndone([...left].map(([what, n]) => (n > 1 ? what + ' (' + n + ' ×)' : what)).join(', '), !sessionLoggingOut);
     }
-    const leftUndone = (what) => toast('Nicht ausgeführt, weil die Sitzung vorher endete: ' + what, 'warn');
+    // signedOut: Hier wurde abgemeldet. Ob die Sitzung damit endet, sagt erst die Antwort des Servers.
+    const leftUndone = (what, signedOut = false) => toast('Nicht ausgeführt, weil ' + (signedOut ? 'vorher abgemeldet wurde: ' : 'die Sitzung vorher endete: ') + what, 'warn');
     // Nur, wo es feststeht: Ohne Antwort oder nach einem Fehler des Servers kann es ausgeführt sein.
-    const sayUndone = (e, what) => { if (e.ended || e.status === 401 || lacksFactor(e.status, e.data)) leftUndone(what); else toast(e.message, 'error'); };
+    const sayUndone = (e, what) => { if (e.ended || e.status === 401 || lacksFactor(e.status, e.data)) leftUndone(what, e.signedOut); else toast(e.message, 'error'); };
     function armToast(ms) { clearTimeout(toastTimer); toastDeadline = Date.now() + ms; toastTimer = setTimeout(expireToast, ms); }
     // Lesezeit statt fester Dauer: ~60 ms pro Zeichen, nie unter der vom Aufrufer
     // verlangten Mindestdauer.
@@ -10511,7 +10518,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             box.append(cell);
         }
     }
-    function showLogin(logoutFailed = false) {
+    // leaving: Die Abmeldung ist noch unterwegs. Anmelden geht erst, wenn ihre Antwort da ist.
+    function showLogin(logoutFailed = false, leaving = false) {
         // Die Ansicht gibt es nicht mehr: was für sie noch unterwegs ist (eine Löschvorschau, ein
         // ladender Plan), öffnet und baut über der Anmeldung nichts mehr.
         renderSeq++; clearRouteLayout(); leaveQuestions();
@@ -10539,14 +10547,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             $('#login-form button[type="submit"]'),
         ].forEach((n) => { if (n) n.hidden = pkOnly; });
         if (or) or.hidden = !showPk || pkOnly;
-        if (!pkOnly) $('#login-username').focus();
-        else if (pkBtn) pkBtn.focus();
-        $('#logout-pending')?.remove();
-        $('#login-form').hidden = logoutFailed;
-        if (logoutFailed) {
-            // Local privacy lock is not proof that the server session was revoked.
+        document.querySelectorAll('#logout-pending, #logout-running').forEach((n) => n.remove());
+        $('#login-form').hidden = logoutFailed || leaving;
+        if (logoutFailed || leaving) {
             if (pkBtn) pkBtn.hidden = true;
             if (or) or.hidden = true;
+        } else if (!pkOnly) $('#login-username').focus(); // erst jetzt: In einem verborgenen Formular nimmt ihn kein Feld an.
+        else if (pkBtn) pkBtn.focus();
+        if (leaving) $('#login-form').before(el('div', { id: 'logout-running', class: 'load-notice', role: 'status' }, 'Wird abgemeldet …'));
+        if (logoutFailed) {
+            // Local privacy lock is not proof that the server session was revoked.
             const retry = el('button', { class: 'btn btn-primary', type: 'button', onclick: async () => {
                 retry.disabled = true;
                 await logout();
@@ -10563,8 +10573,21 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     let unconfirmed = null;
     const replaced = () => unconfirmed !== null && ![unconfirmed, ''].includes(sessionMark());
     const forgetLogout = () => { try { sessionStorage.removeItem('parkrr.logoutPending'); sessionStorage.removeItem('parkrr.logoutAccount'); } catch { /* storage may be unavailable */ } };
+    // Konten, deren Abmeldung die Seite aufgeben musste, ohne dass das Ende der Sitzung feststeht. Meist hat
+    // die neue Anmeldung sie beendet, aber nicht, wenn zwei zugleich unterwegs waren: Dann brachte keine das
+    // Cookie der anderen mit. Das steht im Streifen, bis es jemand wegklickt, auch nach dem Neuladen.
+    const GIVEN_UP = 'parkrr.logoutGivenUp'; // liest eine ältere Version nicht
+    let givenUp = [];
+    try { const kept = JSON.parse(sessionStorage.getItem(GIVEN_UP)); if (Array.isArray(kept)) givenUp = kept; } catch { /* storage may be unavailable */ }
+    function keepGivenUp(names) {
+        givenUp = names;
+        try { if (names.length) sessionStorage.setItem(GIVEN_UP, JSON.stringify(names)); else sessionStorage.removeItem(GIVEN_UP); } catch { /* storage may be unavailable */ }
+        paintBanner();
+    }
+    // Ohne Namen ist nicht bekannt, wessen sie war (eine ältere Version hat es nicht vermerkt).
+    const giveUpLogout = (name) => { forgetLogout(); if (name) keepGivenUp([...new Set([...givenUp, name])]); };
     // Schon mit der Seite: Eine ältere Version (nach einem Rollback) prüft das nicht und beendete die neue.
-    window.addEventListener('pagehide', () => { if (replaced()) forgetLogout(); });
+    window.addEventListener('pagehide', () => { if (replaced()) giveUpLogout(session?.name); });
     // Beim Laden: ob hier noch eine Abmeldung offen ist, die der Sitzung dieses Browsers gilt. Nach
     // einem Absturz des Tabs steht der Vermerk auch da, wenn er nicht mehr gilt.
     function logoutPending() {
@@ -10574,34 +10597,51 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             // Wessen sie ist. Fehlt das (eine ältere Version hat es nicht vermerkt), gilt sie der Sitzung, die da ist.
             const whose = pending && JSON.parse(sessionStorage.getItem('parkrr.logoutAccount'));
             if (whose) unconfirmed = whose.of ?? null;
-            if (replaced()) { unconfirmed = null; forgetLogout(); return false; }
+            if (replaced()) { unconfirmed = null; giveUpLogout(whose.name); return false; }
             if (whose) session = { id: whose.id, name: whose.name, token: null, other: '' };
         } catch { /* storage may be unavailable */ }
         return pending;
     }
     async function logout() {
-        let logoutFailed = false;
+        let logoutFailed = false, proven = false; // proven: Die gemeinte Sitzung ist beendet, das steht fest.
         if (unconfirmed === null) unconfirmed = sessionMark();
-        leaveToasts(); // damit keine Löschung losläuft, während die Abmeldung unterwegs ist
+        leaveToasts(); // Eine Löschung, die noch wartet, unterbleibt.
         try {
             sessionStorage.setItem('parkrr.logoutPending', '1');
             // Und wessen: Nach einem Neuladen beendete sie sonst die Sitzung, die dann da ist. Ein eigener
             // Eintrag, weil eine ältere Version (nach einem Rollback) nur die 1 kennt.
             if (session) sessionStorage.setItem('parkrr.logoutAccount', JSON.stringify({ id: session.id, name: session.name, of: unconfirmed }));
         } catch { /* storage may be unavailable */ }
+        // Gesperrt ist die Seite sofort, nicht erst mit der Antwort: Ohne angemeldetes Konto geht außer der
+        // Abmeldung nichts mehr hinaus (ownToken), und keine Rückfrage öffnet sich.
+        state.user = null;
+        // Ein offener Dialog (z. B. ein Formular, dessen Speichern an der
+        // abgelaufenen Sitzung scheiterte) läge sonst modal über der Anmeldung.
+        document.querySelectorAll('dialog[open]').forEach((d) => d.close());
+        showLogin(false, true);
         try {
-            await api.post('/auth/logout', undefined, {}, unconfirmed);
+            // Mit einer Frist, denn bis zur Antwort geht hier gar nichts. (Safari 15 kann sie nicht setzen.)
+            const { status } = await api.post('/auth/logout', undefined, {}, unconfirmed, AbortSignal.timeout?.(8000)) || {};
+            // no_session: Unterwegs war das Cookie weg, und der Server hatte nichts zu beenden. Alles andere
+            // ist nicht von ihm, etwa die Anmeldeseite eines WLANs.
+            logoutFailed = status !== 'ok' && status !== 'no_session';
+            // Bei der Ausnahme in ownToken kann eine beendet sein, die einem anderen Konto gehörte.
+            proven = status === 'ok' && !!session?.token && markOf(session.token) === unconfirmed;
         } catch (e) {
             // Dasselbe Konto hat sich seither neu angemeldet. Diese Sitzung bleibt, und die Seite öffnet
             // sich mit ihr, wie wenn sie neu geladen wird, solange die Abmeldung noch offen ist.
-            if (e.ended) { unconfirmed = null; forgetLogout(); location.reload(); return; }
+            if (e.ended) { unconfirmed = null; giveUpLogout(session?.name); location.reload(); return; }
             // Die eigene Sitzung gibt es in diesem Browser nicht mehr: Angemeldet ist niemand oder ein
             // anderes Konto. Dessen Sitzung bleibt, und der Hinweisstreifen sagt es.
             logoutFailed = !(e.otherAccount || e.nobody);
+            // Beendet ist sie sicher, wenn der Server das von eben dieser sagt.
+            proven = !!e.nobody && sessionMark() === unconfirmed;
         }
-        if (!logoutFailed) { unconfirmed = null; forgetLogout(); }
-        state.user = null;
-        leaveToasts(); // was in dieser Zeit noch dazukam
+        if (!logoutFailed) {
+            unconfirmed = null; forgetLogout();
+            if (!proven) giveUpLogout(session?.name);
+        }
+        leaveToasts(); // was in dieser Zeit noch dazukam, etwa von einem Speichern, das schon unterwegs war
         // Die Oberfläche wird beim Abmelden NICHT neu geladen, erst wenn sich danach ein anderes
         // Konto anmeldet (signedIn). Was hier getippt und gewählt war, geht trotzdem gleich:
         // Suchbegriffe (oft Kundennamen) und Vorfilter, dazu die Mehrfachauswahl der Gefährte
@@ -10625,9 +10665,6 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         sessionLoggingOut = false;
         authFloor = reqSeq;
         totalCounts.clear();
-        // Ein offener Dialog (z. B. ein Formular, dessen Speichern an der
-        // abgelaufenen Sitzung scheiterte) läge sonst modal über der Anmeldung.
-        document.querySelectorAll('dialog[open]').forEach((d) => d.close());
         showLogin(logoutFailed);
     }
 
@@ -10867,12 +10904,23 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     function setupOfflineIndicator() {
         const banner = el('div', { class: 'offline-banner', role: 'status', 'aria-live': 'polite', hidden: true }, t('offline.banner'));
         document.body.append(banner);
+        let shown = '';
+        const line = (text, label, onclick) => el('div', {}, text + ' ', el('button', { class: 'btn btn-sm', type: 'button', onclick }, label));
         const update = () => {
-            const off = navigator.onLine === false, down = off || reach.down, other = !down && session && session.other;
-            banner.replaceChildren(other ? other + '.' : t(off ? 'offline.banner' : 'offline.server'));
+            const off = navigator.onLine === false, down = off || reach.down, other = (!down && session && session.other) || '';
+            // Nur neu gebaut, wenn sich etwas ändert: Sonst läse ein Screenreader es jedes Mal wieder vor, und der Knopf verlöre den Fokus.
+            const now = JSON.stringify([down, off, other, givenUp]);
+            if (now === shown) return;
+            shown = now;
+            const lines = down ? [t(off ? 'offline.banner' : 'offline.server')] : [];
             // Der Knopf, weil die installierte App keinen eigenen zum Neuladen hat.
-            if (other) banner.append(' ', el('button', { class: 'btn btn-sm', type: 'button', onclick: reloadPage }, 'Neu laden'));
-            banner.hidden = !(down || other);
+            if (other) lines.push(line(other + '.', 'Neu laden', reloadPage));
+            for (const name of givenUp) {
+                lines.push(line('Die Abmeldung von „' + name + '“ ist nicht bestätigt. Ob die Sitzung beendet ist, zeigt „Aktive Sitzungen“ in den Einstellungen dieses Kontos.',
+                    'Verstanden', () => keepGivenUp(givenUp.filter((n) => n !== name))));
+            }
+            banner.replaceChildren(...lines);
+            banner.hidden = !lines.length;
             document.body.classList.toggle('is-offline', down);
         };
         reach.onChange = update;

@@ -40,7 +40,7 @@ async function serve(page, extra = {}, me = anna) {
   const who = route => { server.asked++; return (server.check || (server.user ? json(server.user) : nobody))(route); };
   await mockUI(page, { overrides: { ...overrides, '/auth/me': who,
     '/auth/login': async route => { await server.signIn([anna, berta].find(u => u.username === route.request().postDataJSON().username)); return json(server.user)(route); },
-    '/auth/logout': async route => { await server.signIn(null); return json({ status: 'ok' })(route); }, ...extra } });
+    '/auth/logout': async route => { const ended = !!server.user; await server.signIn(null); return json({ status: ended ? 'ok' : 'no_session' })(route); }, ...extra } });
   await page.route('**/api/**', async route => {
     const request = route.request(), path = new URL(request.url()).pathname.slice(4);
     if (server.arrives) await server.arrives(request.method() + ' ' + path);
@@ -61,7 +61,9 @@ async function open(page, route) {
   await settled(page);
 }
 const settled = async page => { await expect(page.locator('#app-view')).toBeVisible(); await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false'); };
-const banner = page => page.locator('.offline-banner');
+const banner = page => page.locator('.offline-banner'), lines = page => banner(page).locator('div');
+// Was der Streifen sagt, wenn eine Abmeldung aufgegeben ist und nicht feststeht, ob die Sitzung beendet ist.
+const notConfirmed = name => 'Die Abmeldung von „' + name + '“ ist nicht bestätigt. Ob die Sitzung beendet ist, zeigt „Aktive Sitzungen“ in den Einstellungen dieses Kontos. Verstanden';
 const openMenu = page => page.locator('#menu-btn').click();
 const signOut = async page => { await openMenu(page); await page.locator('.menu-item', { hasText: 'Abmelden' }).click(); };
 const signInHere = async (page, name) => {
@@ -582,26 +584,56 @@ test('Abmelden beendet nur die eigene Sitzung, nicht die des anderen Kontos', as
   await mark(page);
   await server.signIn(berta);
   await signOut(page);
-  await expect(page.locator('#login-view')).toBeVisible();
-  await expect(page.locator('#logout-pending')).toHaveCount(0); // es gibt nichts zu wiederholen
   await expect(page.locator('#login-form')).toBeVisible();
-  await expect(banner(page)).toHaveText(SAID + '. Neu laden');
+  await expect(page.locator('#logout-pending')).toHaveCount(0); // es gibt nichts zu wiederholen
+  await expect(lines(page)).toHaveText([SAID + '. Neu laden', notConfirmed('anna')]);
   expect([server.sent, server.refused]).toEqual([[], []]);
   expect(server.user).toBe(berta);
   // Hier wieder angemeldet, gehört auch die Anmeldung wieder dem ersten Konto.
   await signInHere(page, 'anna');
   await settled(page);
+  await expect(lines(page)).toHaveText([notConfirmed('anna')]);
+  await banner(page).getByRole('button', { name: 'Verstanden' }).click();
   await expect(banner(page)).toBeHidden();
   expect(await same(page)).toBe(true);
-  // Jetzt ist es die eigene Sitzung, und Abmelden beendet sie.
+  // Jetzt ist es die eigene Sitzung, und Abmelden beendet sie. Bestätigt, gibt es dazu nichts zu sagen.
   await signOut(page);
-  await expect(page.locator('#login-view')).toBeVisible();
+  await expect(page.locator('#login-form')).toBeVisible();
   expect(server.sent).toEqual([['anna', 'POST', '/auth/logout']]);
+  await expect(banner(page)).toBeHidden();
+});
+
+// Zwischen dem Blick auf den Schlüssel und der Anfrage verschwindet das Cookie. Der Server hat dann nichts
+// zu beenden. Er antwortet trotzdem ohne Fehler, und die Sitzung, die enden sollte, besteht vielleicht noch.
+test('Kommt eine Abmeldung ohne die Sitzung beim Server an, steht das da, bis es jemand gelesen hat', async ({ page }) => {
+  const server = await serve(page), read = banner(page).getByRole('button', { name: 'Verstanden' });
+  await open(page, 'persons');
+  server.arrives = async call => { if (call === 'POST /auth/logout') { server.arrives = null; await server.signIn(null); } };
+  await signOut(page);
+  await expect(page.locator('#login-form')).toBeVisible();
+  await expect(page.locator('#logout-pending')).toHaveCount(0); // ohne das Cookie kann ein zweiter Versuch sie auch nicht beenden
+  await expect(lines(page)).toHaveText([notConfirmed('anna')]);
+  // Es übersteht das Neuladen und die nächste Anmeldung.
+  await page.reload();
+  await expect(lines(page)).toHaveText([notConfirmed('anna')]);
+  await signInHere(page, 'berta');
+  await settled(page);
+  await expect(lines(page)).toHaveText([notConfirmed('anna')]);
+  // Ändert sich am Streifen nichts, behält sein Knopf den Fokus.
+  await read.focus();
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(read).toBeFocused();
+  await read.press('Enter');
+  await expect(banner(page)).toBeHidden();
+  await page.reload();
+  await settled(page);
+  await expect(banner(page)).toBeHidden();
+  expect(server.refused).toEqual([]);
 });
 
 test('Abmelden ohne klare Antwort bleibt offen, auch nach dem Neuladen, und gilt dann nur dem eigenen Konto', async ({ page }) => {
   const server = await serve(page), again = page.locator('#logout-pending').getByRole('button');
-  const stored = () => page.evaluate(() => ['parkrr.logoutPending', 'parkrr.logoutAccount'].map(key => sessionStorage.getItem(key)));
+  const stored = () => page.evaluate(() => ['parkrr.logoutPending', 'parkrr.logoutAccount', 'parkrr.logoutGivenUp'].map(key => sessionStorage.getItem(key)));
   await open(page, 'persons');
   await server.signIn(berta);
   server.check = AWAY; server.read.length = 0;
@@ -609,7 +641,7 @@ test('Abmelden ohne klare Antwort bleibt offen, auch nach dem Neuladen, und gilt
   await expect(page.locator('#logout-pending')).toBeVisible();
   // Die 1 allein, wie sie auch eine ältere Version versteht; wessen Abmeldung es ist, steht daneben,
   // und welcher Sitzung sie gilt, nur am Anfang des Schlüssels.
-  expect(await stored()).toEqual(['1', JSON.stringify({ id: 1, name: 'anna', of: 'berta-2-' })]);
+  expect(await stored()).toEqual(['1', JSON.stringify({ id: 1, name: 'anna', of: 'berta-2-' }), null]);
   // Ein 401 ohne Begründung sagt nicht, dass es keine Sitzung gibt: so antwortet eine ältere Version auch, wenn sie nicht nachsehen konnte.
   for (const answer of [AWAY, json({ error: 'not authenticated' }, 401)]) {
     server.check = answer;
@@ -623,8 +655,8 @@ test('Abmelden ohne klare Antwort bleibt offen, auch nach dem Neuladen, und gilt
   await again.click();
   await expect(page.locator('#login-form')).toBeVisible();
   await expect(page.locator('#logout-pending')).toHaveCount(0);
-  await expect(banner(page)).toHaveText(SAID + '. Neu laden');
-  expect(await stored()).toEqual([null, null]);
+  await expect(lines(page)).toHaveText([SAID + '. Neu laden', notConfirmed('anna')]);
+  expect(await stored()).toEqual([null, null, '["anna"]']);
   expect([server.read, server.sent, server.refused, server.user]).toEqual([[], [], [], berta]);
 });
 
@@ -637,11 +669,12 @@ test('Eine Anmeldung ohne den verlangten zweiten Faktor führt zurück zur Anmel
   await page.route('**/api/**', route => (server.user && !/\/auth\//.test(route.request().url()) ? half(route) : route.fallback()));
   await page.goto(origin + '/');
   await expect(page.locator('#login-form')).toBeVisible();
-  server.check = route => (server.user ? half : nobody)(route);
+  server.check = route => { if (!server.user) return nobody(route); labelled(route, server.user); return half(route); };
   await signInHere(page, 'anna');
   await expect(page.locator('#toast')).toHaveText('Bitte erneut mit Passkey oder Zwei-Faktor-Code anmelden.');
   await expect(page.locator('#login-form')).toBeVisible();
   await expect(page.locator('#logout-pending')).toHaveCount(0);
+  await expect(banner(page)).toBeHidden(); // Der Server sagt, dass es die Sitzung dieses Kontos war. Beendet ist sie.
   expect([server.sent, server.refused, server.user]).toEqual([[['anna', 'POST', '/auth/logout']], [], null]);
 });
 
@@ -649,10 +682,11 @@ test('Eine Anmeldung ohne den verlangten zweiten Faktor führt zurück zur Anmel
 // der Browser die Sitzung noch hat, die enden sollte. Hat sich seither jemand neu angemeldet, findet die
 // nächste Seite nichts mehr vor: Eine ältere Version (nach einem Rollback) beendete sonst die neue Sitzung.
 // Stürzt der Tab ab, steht der Vermerk noch da, gilt aber ebenso nur der Sitzung, für die er war.
-const PENDING = 'parkrr.logoutPending', WHOSE = 'parkrr.logoutAccount';
-for (const [next, { change = () => {}, crashed = false, found = '1', stays = null }] of Object.entries({
+// said: Mit der Sitzung, die der Browser dann hat, ist nicht zu klären, ob die gemeinte beendet ist, und das steht da.
+const PENDING = 'parkrr.logoutPending', WHOSE = 'parkrr.logoutAccount', GIVEN_UP = 'parkrr.logoutGivenUp';
+for (const [next, { change = () => {}, crashed = false, found = '1', stays = null, said = !!stays }] of Object.entries({
   'die Sitzung ist noch da': {},
-  'niemand ist mehr angemeldet': { change: ({ server }) => server.signIn(null) },
+  'niemand ist mehr angemeldet': { change: ({ server }) => server.signIn(null), said: true },
   'eine ältere Version hat nicht vermerkt, wessen sie war': { change: ({ page }) => page.evaluate(key => sessionStorage.removeItem(key), WHOSE) },
   'ein anderes Konto hat sich angemeldet': { change: ({ server }) => server.signIn(berta), found: null, stays: berta },
   'dasselbe Konto hat sich neu angemeldet': { change: ({ server }) => server.signIn(anna), found: null, stays: anna },
@@ -678,10 +712,10 @@ for (const [next, { change = () => {}, crashed = false, found = '1', stays = nul
   await expect(page.locator('#logout-pending')).toHaveCount(0);
   await expect(page.locator('#login-view')).toBeVisible({ visible: !stays });
   expect(server.refused).toEqual([]);
-  expect(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('parkrr.logout')))).toEqual([]);
+  expect(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('parkrr.logout')))).toEqual(said ? [GIVEN_UP] : []);
   expect(server.user).toBe(stays);
   if (stays) expect(server.sent).toEqual([]);
-  await expect(banner(page)).toBeHidden();
+  if (said) await expect(lines(page)).toHaveText([notConfirmed('anna')]); else await expect(banner(page)).toBeHidden();
 });
 
 // Dieselbe Seite, nicht neu geladen: Hier steht noch „Abmeldung erneut versuchen“, während sich das Konto
@@ -699,7 +733,8 @@ test('Noch einmal versucht, beendet eine Abmeldung nicht die Sitzung, die dassel
   await settled(page); // geöffnet mit dieser Sitzung, wie nach dem Neuladen
   expect(await same(page)).toBe(false);
   expect([server.sent, server.refused, server.user]).toEqual([[], [], anna]);
-  expect(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('parkrr.logout')))).toEqual([]);
+  expect(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('parkrr.logout')))).toEqual([GIVEN_UP]);
+  await expect(lines(page)).toHaveText([notConfirmed('anna')]);
   // „Abmelden“ gilt jetzt ihr.
   await signOut(page);
   await expect(page.locator('#login-form')).toBeVisible();
@@ -739,5 +774,26 @@ for (const scheme of ['light', 'dark']) test('Der Streifen ist lesbar und bedien
   const { violations } = await new AxeBuilder({ page }).include('.offline-banner').analyze();
   expect(violations.map(x => x.id)).toEqual([]);
   if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT + '-' + scheme + '.png' });
+});
+
+// Dort gibt es unten keine Leiste, über der er stehen könnte. Er steht unter der Seite statt darüber.
+for (const [width, height, count] of [[360, 740, 1], [320, 568, 2]]) test('Auf der Anmeldeseite verdeckt der Streifen nichts, höchstens muss man rollen (' + width + ' × ' + height + ', Meldungen: ' + count + ')', async ({ page }) => {
+  await page.setViewportSize({ width, height });
+  const server = await serve(page), card = page.locator('#login-form');
+  await open(page, 'persons');
+  if (count === 2) await server.signIn(account(2, 'eine-lange-anmeldung@beispielbetrieb.example'));
+  else server.arrives = async call => { if (call === 'POST /auth/logout') await server.signIn(null); };
+  await signOut(page);
+  await expect(lines(page)).toHaveCount(count);
+  await expect(card).toBeVisible();
+  const { scrollWidth, scrollHeight } = await page.evaluate(() => { const { scrollWidth, scrollHeight } = document.documentElement; return { scrollWidth, scrollHeight }; });
+  expect(scrollWidth).toBeLessThanOrEqual(width);
+  if (count === 1) expect(scrollHeight, 'passt ohne Rollen').toBeLessThanOrEqual(height);
+  await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  const [form, strip] = await Promise.all([card.boundingBox(), banner(page).boundingBox()]);
+  expect(form.y + form.height).toBeLessThanOrEqual(strip.y);
+  expect(strip.y + strip.height).toBeLessThanOrEqual(height);
+  const { violations } = await new AxeBuilder({ page }).include('.offline-banner').analyze();
+  expect(violations.map(x => x.id)).toEqual([]);
 });
 });

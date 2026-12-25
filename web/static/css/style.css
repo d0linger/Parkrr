@@ -1344,6 +1344,16 @@ div.empty .big svg { width: 30px; height: 30px; }
     background: var(--warning); color: var(--on-warning);
 }
 .offline-banner .btn { margin-left: 0.75rem; }
+.offline-banner div + div { margin-top: 0.5rem; }
+/* Auf der Anmeldeseite gibt es unten keine Leiste, und über der Seite verdeckte der Streifen auf kleinen
+   Telefonen den Knopf zum Anmelden. Er steht dort unter ihr, und sie wird um so viel niedriger. Passt
+   beides nicht hin, lässt sie sich rollen. */
+body:has(#login-view:not([hidden])):has(.offline-banner:not([hidden])) { display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
+body:has(.offline-banner:not([hidden])) .login-view { flex: 1 0 auto; min-height: 0; }
+body:has(#login-view:not([hidden])) .offline-banner { position: sticky; bottom: 0; padding-bottom: calc(0.5rem + env(safe-area-inset-bottom)); }
+/* Meist ist die Antwort auf eine Abmeldung sofort da, und der Hinweis darauf blitzte nur auf. */
+#logout-running { animation: late 0s 0.4s both; }
+@keyframes late { from { visibility: hidden; } }
 
 /* ---------- 2FA backup codes ---------- */
 .backup-codes { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; margin-top: 0.8rem; }

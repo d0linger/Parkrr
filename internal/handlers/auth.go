@@ -405,6 +405,12 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 
 // Logout ends the current session.
 func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
+	// Without a session cookie there is nothing to end. The page may have meant a session whose
+	// cookie was gone by the time the request left, and must not take this answer for its end.
+	if auth.CurrentToken(r) == "" {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "no_session"})
+		return
+	}
 	if err := h.Auth.DestroySession(r.Context(), w, r); err != nil {
 		serverError(w, r, "Abmeldung nicht bestätigt – bitte erneut versuchen", err)
 		return

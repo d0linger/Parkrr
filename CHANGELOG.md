@@ -54,6 +54,9 @@ der Implementierung („neue Spalte in export.go").
   lädt, bleibt in aller Regel angemeldet. Bisher beendete dieser Tab die neue Sitzung oft gleich.
 - Eine neue Anmeldung beendet die Sitzung, die dieser Browser bis dahin hatte, auch auf dem
   Server. Bisher blieb sie dort gültig, bis sie ablief.
+- „Abmelden“ sperrt die Seite sofort, nicht erst, wenn der Server geantwortet hat. Steht danach
+  nicht fest, ob die Sitzung beendet ist, sagt das ein Streifen, bis man ihn wegklickt oder den
+  Tab schließt.
 - Antwortet die Datenbank kurz nicht, bleibt eine offene Seite stehen, und Parkrr sagt das.
   Bisher führte es zurück zur Anmeldung, und was dort getippt war, ging verloren.
 - Meldet sich in einem anderen Tab desselben Browsers ein anderes Konto an, speichert und

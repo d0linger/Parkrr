@@ -210,7 +210,8 @@ const deletable = (vehicles, deleted) => Object.fromEntries(vehicles.flatMap(v =
   ['/vehicles/' + v.id, route => { if (route.request().method() === 'DELETE') { deleted.push(v.id); return json({ status: 'deleted' })(route); } return json(v)(route); }]]));
 const deleteButton = (page, v) => page.locator('#page').getByRole('button', { name: v.label + ' löschen', exact: true });
 const remove = async (page, v) => { await deleteButton(page, v).click(); await page.locator('#confirm-ok').click(); await expect(page.locator('#confirm')).toBeHidden(); };
-const UNDONE = 'Nicht ausgeführt, weil die Sitzung vorher endete: Gefährt löschen';
+// Nach dem Abmelden steht noch nicht fest, ob die Sitzung beendet ist, bei einer abgelaufenen schon.
+const UNDONE = 'Nicht ausgeführt, weil vorher abgemeldet wurde: Gefährt löschen', EXPIRED = 'Nicht ausgeführt, weil die Sitzung vorher endete: Gefährt löschen';
 
 for (const expired of [false, true]) test('Bestätigte Löschungen gehen mit der Sitzung (' + (expired ? 'abgelaufen' : 'abgemeldet') + '): Unter der nächsten Anmeldung wird nichts gelöscht', async ({ page }) => {
   const [a, b, c] = overrides['/vehicles'], deleted = [], toast = page.locator('#toast');
@@ -231,7 +232,7 @@ for (const expired of [false, true]) test('Bestätigte Löschungen gehen mit der
   await page.mouse.move(0, 0); // auf dem Hinweis hielte sie seine Zeit an
   if (expired) { over = true; await page.evaluate(() => { location.hash = '#/garages'; }); } else await signOut(page);
   await expect(page.locator('#login-view')).toBeVisible();
-  await expect(toast).toHaveText(UNDONE + ' (2 ×)');
+  await expect(toast).toHaveText((expired ? EXPIRED : UNDONE) + ' (2 ×)');
   if (expired) { await page.clock.runFor(1700); await expect(toast).toHaveText('Sitzung abgelaufen – bitte erneut anmelden.'); }
   over = false;
   await signIn(page);
@@ -240,30 +241,59 @@ for (const expired of [false, true]) test('Bestätigte Löschungen gehen mit der
   expect(deleted).toEqual([]);
 });
 
-test('Während die Abmeldung unterwegs ist, läuft keine Löschung los, auch nicht die, die erst dann bestätigt wird', async ({ page }) => {
-  const [a, b] = overrides['/vehicles'], deleted = [], toast = page.locator('#toast');
+// Gesperrt ist die Seite, sobald jemand „Abmelden“ wählt, nicht erst mit der Antwort. Sonst ließe sich bis
+// dahin noch etwas bestätigen, das losliefe, bevor sie da ist.
+test('Während die Abmeldung unterwegs ist, ist die Seite gesperrt, und nichts anderes geht mehr hinaus', async ({ page }) => {
+  const [a, b] = overrides['/vehicles'], deleted = [], toast = page.locator('#toast'), form = page.locator('#login-form');
   let release;
   const held = new Promise(resolve => { release = resolve; });
   await page.clock.install();
-  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...again, ...deletable([a, b], deleted),
+  const requests = await mockUI(page, { role: 'editor', overrides: { ...overrides, ...again, ...deletable([a, b], deleted),
     '/auth/logout': async route => { await held; return json({ status: 'ok' })(route); } } });
   await open(page, 'vehicles');
   await page.clock.pauseAt(Date.now() + 60000);
   await remove(page, a);
   await expect(deleteButton(page, a)).toBeHidden();
+  const before = requests.length;
   await signOut(page);
+  await expect(page.locator('#logout-running')).toHaveText('Wird abgemeldet …');
+  await expect(page.locator('#app-view')).toBeHidden();
+  await expect(form).toBeHidden(); // Angemeldet wird erst wieder, wenn die Antwort da ist.
   await expect(toast).toHaveText(UNDONE);
-  await expect(deleteButton(page, a)).toBeVisible(); // nicht gelöscht, also steht der Eintrag wieder da
-  await page.clock.runFor(10000);
-  expect(deleted).toEqual([]);
-  await remove(page, b);
-  await expect(toast).toContainText('Gefährt wird gelöscht');
+  // Auch an der Oberfläche vorbei öffnet sich keine Rückfrage, und weder Tasten noch „Zurück“ laden etwas.
+  await page.locator('#page').getByRole('button', { name: b.label + ' löschen', exact: true, includeHidden: true }).dispatchEvent('click');
+  await page.keyboard.press('Control+z');
+  await page.evaluate(() => { location.hash = '#/persons'; });
+  await page.clock.runFor(7000); // länger, als eine Löschung wartet
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  expect(requests.slice(before).map(r => r.method + ' ' + r.path)).toEqual(['POST /auth/logout']);
   release();
-  await expect(page.locator('#login-view')).toBeVisible();
-  await expect(toast).toHaveText(UNDONE);
+  await expect(form).toBeVisible();
+  await expect(page.locator('#logout-running')).toHaveCount(0);
+  await expect(page.locator('#login-username')).toBeFocused();
+  await page.evaluate(() => { location.hash = '#/vehicles'; });
   await signIn(page);
+  await expect(deleteButton(page, a)).toBeVisible(); // nicht gelöscht, also steht der Eintrag wieder da
   await page.clock.runFor(30000);
   expect(deleted).toEqual([]);
+});
+
+test('Kommt auf die Abmeldung keine Antwort, bleibt die Seite nicht ewig dabei, sondern bietet einen zweiten Versuch an', async ({ page }) => {
+  let tries = 0;
+  await page.clock.install();
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...again, '/auth/logout': route => (++tries === 1 ? new Promise(() => {}) : json({ status: 'ok' })(route)) } });
+  await open(page, 'vehicles');
+  await page.clock.pauseAt(Date.now() + 60000);
+  await signOut(page);
+  await expect(page.locator('#logout-running')).toBeVisible();
+  await expect.poll(() => tries).toBe(1);
+  await page.clock.runFor(8000);
+  await expect(page.locator('#logout-running')).toHaveCount(0);
+  await expect(page.locator('#login-form')).toBeHidden();
+  await page.getByRole('button', { name: 'Abmeldung erneut versuchen' }).press('Enter'); // der Fokus liegt schon darauf
+  await expect(page.locator('#login-form')).toBeVisible();
+  await expect(page.locator('#login-username')).toBeFocused();
+  expect(tries).toBe(2);
 });
 
 test('Ein „Rückgängig“ geht mit der Sitzung: Strg+Z nach der nächsten Anmeldung nimmt die Änderung davor nicht zurück', async ({ page }) => {

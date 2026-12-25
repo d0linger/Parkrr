@@ -87,7 +87,7 @@ export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, 
     // Transport alone, without a token: how sessionToken asks the server whose session this is.
     api.send = send;
     api.get = (path) => api.request('GET', path);
-    api.post = (path, body, headers, within) => api.request('POST', path, body, headers, false, undefined, within);
+    api.post = (path, body, headers, within, signal) => api.request('POST', path, body, headers, false, signal, within);
     // Keep imported JSON intact so server validation can detect duplicate keys.
     api.postJSONText = (path, text) => api.request('POST', path, text, {}, true);
     api.put = (path, body) => api.request('PUT', path, body);

@@ -290,8 +290,14 @@ const said = (page) => page.locator('#toast');
 const signOutHere = async (page) => {
   await page.locator('#menu-btn').click();
   await page.locator('.menu-item', { hasText: 'Abmelden' }).click();
-  await page.waitForSelector('#login-view:not([hidden])', { timeout: 15000 });
+  await signedOut(page);
 };
+// Gesperrt ist die Seite sofort. Was aus der Sitzung wurde, steht erst mit der Antwort des Servers fest.
+const signedOut = async (page) => {
+  await page.waitForSelector('#login-view:not([hidden])', { timeout: 15000 });
+  await expect(page.locator('#logout-running')).toHaveCount(0, { timeout: 15000 });
+};
+const notConfirmed = (name) => 'Die Abmeldung von „' + name + '“ ist nicht bestätigt';
 const signInHere = async (page, user, pass) => {
   await page.fill('#login-username', user);
   await page.fill('#login-password', pass);
@@ -347,6 +353,8 @@ test('Zwei Tabs, zwei Konten: jede Seite handelt nur unter ihrem eigenen', async
 
     // Wieder angemeldet, löscht die erste Seite selbst; jetzt ist es der zweite Tab, der nichts mehr darf.
     await signInHere(page, ADMIN, APASS);
+    await expect(page.locator('.offline-banner')).toContainText(notConfirmed(ADMIN)); // die eigene Sitzung war nicht mehr da
+    await page.locator('.offline-banner').getByRole('button', { name: 'Verstanden' }).click();
     await expect(page.locator('.offline-banner')).toBeHidden();
     await other.locator('.tab[data-route="vehicles"]').click();
     await expect(other.locator('.route-error')).toContainText('In diesem Browser ist jetzt „' + ADMIN + '“ angemeldet, nicht mehr „' + name + '“');
@@ -364,6 +372,7 @@ test('Zwei Tabs, zwei Konten: jede Seite handelt nur unter ihrem eigenen', async
     await page.reload();
     await page.waitForSelector('#app-view:not([hidden])', { timeout: 15000 });
     expect(await whoIs(context)).toBe(name);
+    await expect(page.locator('.offline-banner')).toContainText(notConfirmed(ADMIN));
     await page.locator('#menu-btn').click();
     await expect(page.locator('#menu')).toContainText(name);
   } finally {
@@ -396,12 +405,34 @@ test('Zwei Tabs: Abgemeldet im Moment einer neuen Anmeldung, nimmt eine Seite de
       await route.fulfill({ response });
     });
     await page.locator('.tab[data-route="persons"]').click();
-    await page.waitForSelector('#login-view:not([hidden])', { timeout: 15000 });
+    await signedOut(page);
     expect(signOuts).toBe(1);
     expect(await whoIs(context)).toBe(ADMIN);
     await page.reload();
     await page.waitForSelector('#app-view:not([hidden])', { timeout: 15000 });
   } finally { await other.dispose(); }
+});
+
+// Das Cookie verschwindet, während die Abmeldung schon unterwegs ist. Der Server hat dann nichts zu
+// beenden, und die Sitzung gilt weiter. Die Seite darf das nicht für bestätigt halten.
+test('Kommt eine Abmeldung ohne die Sitzung beim Server an, besteht diese weiter, und die Seite sagt es', async ({ page, context, playwright, baseURL }) => {
+  await loginAs(page, ADMIN, APASS);
+  await page.waitForSelector('#app-view:not([hidden])', { timeout: 15000 });
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false', { timeout: 15000 });
+  const kept = await playwright.request.newContext({ baseURL, storageState: await context.storageState() });
+  try {
+    await page.route('**/api/auth/logout', async (route) => { await context.clearCookies({ name: 'parkrr_session' }); await route.continue(); });
+    const answer = page.waitForResponse('**/api/auth/logout');
+    await signOutHere(page);
+    expect(await (await answer).json()).toEqual({ status: 'no_session' });
+    expect((await kept.get('/api/auth/me')).status(), 'die Sitzung besteht noch').toBe(200);
+    await expect(page.locator('#login-form')).toBeVisible();
+    await expect(page.locator('.offline-banner')).toContainText(notConfirmed(ADMIN));
+    // Mit ihr abgemeldet, ist sie beendet.
+    const token = (await kept.storageState()).cookies.find((c) => c.name === 'parkrr_csrf').value;
+    expect(await (await kept.post('/api/auth/logout', { headers: { 'X-CSRF-Token': token } })).json()).toEqual({ status: 'ok' });
+    expect((await kept.get('/api/auth/me')).status()).toBe(401);
+  } finally { await kept.dispose(); }
 });
 
 // Ein neues Passwort beendet jede Sitzung des Kontos und beginnt eine neue. Der andere Tab gehört
