@@ -102,7 +102,7 @@ async function captureVersion(browser, version, assets, capture) {
       // Hash-only navigation would retain the preceding app/auth/dialog state.
       await page.goto('about:blank');
       await page.goto(origin + '/#/' + surface.route);
-      const readySelector = login ? '#login-form' : surface.id === 'portal' ? '#portal-view .portal-wrap' : surface.id === 'hall-1' ? '#page .gp' : '#page h2';
+      const readySelector = login ? '#login-form' : surface.id === 'portal' ? '#portal-view .portal-wrap' : surface.id === 'hall-1' ? '#page .gp, #page .hv' : '#page h2';
       await expect(page.locator(readySelector).first(), `${version}/${surface.id} ready`).toBeVisible();
       await expect(page.locator('.route-error')).toHaveCount(0);
       await page.waitForLoadState('networkidle');

@@ -1,6 +1,6 @@
 // Small, dependency-injected HTTP client. Application-specific session handling
 // remains in app.js; this module owns only request construction and transport.
-export function createAPI({ getCookie, handle, nextSequence, offlineMessage, unreachableMessage, onUnreachable, onReached }) {
+export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, unreachableMessage, onUnreachable, onReached }) {
     const offline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
     // fetch rejects only when no response arrived at all (no network, server down,
     // connection reset). navigator.onLine misses most of these: a phone with bars
@@ -15,12 +15,14 @@ export function createAPI({ getCookie, handle, nextSequence, offlineMessage, unr
         return err;
     };
     const send = async (url, options) => {
+        // A request its caller has given up says nothing about the server. Its signal shows that, whatever
+        // the reason is called.
+        const gaveUp = (cause) => !!options?.signal?.aborted || cause?.name === 'AbortError';
         let response;
         try {
             response = await fetch(url, options);
         } catch (cause) {
-            // An abort is the caller's own deadline, not news about the server.
-            if (cause && cause.name === 'AbortError') throw cause;
+            if (gaveUp(cause)) throw cause;
             throw unreachable(cause);
         }
         if (onReached) onReached();
@@ -35,16 +37,27 @@ export function createAPI({ getCookie, handle, nextSequence, offlineMessage, unr
                 try {
                     return await read.call(response);
                 } catch (cause) {
-                    if (cause && (cause.name === 'SyntaxError' || cause.name === 'AbortError')) throw cause;
+                    if (cause?.name === 'SyntaxError' || gaveUp(cause)) throw cause;
                     throw unreachable(cause);
                 }
             };
         }
         return response;
     };
+    // A caller that gives up stops waiting at once, also while the sign-in is still being looked up.
+    // Others may wait for the same answer, so the lookup itself goes on.
+    const orAborted = (promise, signal) => (!signal ? promise : new Promise((resolve, reject) => {
+        const stop = () => reject(signal.reason);
+        if (signal.aborted) stop(); else signal.addEventListener('abort', stop, { once: true });
+        promise.then(resolve, reject);
+    }));
     const api = {
-        async request(method, path, body, headers = {}, rawJSON = false, signal = undefined) {
+        async request(method, path, body, headers = {}, rawJSON = false, signal = undefined, within = undefined) {
             if (method !== 'GET' && offline()) throw new Error(offlineMessage);
+            // Rejects unless this page's account is the one signed in, and with within unless that very
+            // session goes on: nothing is sent then. Whether an answer is for this page is checked in
+            // handle, which therefore gets the token the request went out with.
+            const token = await orAborted(sessionToken(path, method !== 'GET', within), signal);
             const options = {
                 method,
                 headers: { Accept: 'application/json', ...headers },
@@ -54,29 +67,32 @@ export function createAPI({ getCookie, handle, nextSequence, offlineMessage, unr
                 options.headers['Content-Type'] = 'application/json';
                 options.body = rawJSON ? body : JSON.stringify(body);
             }
-            if (method !== 'GET') options.headers['X-CSRF-Token'] = getCookie('parkrr_csrf');
+            if (method !== 'GET') options.headers['X-CSRF-Token'] = token;
             if (signal) options.signal = signal;
             const sequence = nextSequence();
-            return handle(await send('/api' + path, options), path, sequence);
+            return handle(await send('/api' + path, options), path, sequence, { write: method !== 'GET', token });
         },
         async upload(path, formData, method = 'POST') {
             // No veto on navigator.onLine here: the flag can be wrong while a route to the
             // server exists, and an upload that cannot leave fails below with a sentence.
+            const token = await sessionToken(path);
             const sequence = nextSequence();
             const response = await send('/api' + path, {
                 method,
                 body: formData,
                 credentials: 'same-origin',
-                headers: { 'X-CSRF-Token': getCookie('parkrr_csrf') },
+                headers: { 'X-CSRF-Token': token },
             });
-            return handle(response, path, sequence);
+            return handle(response, path, sequence, { write: true, token });
         },
     };
+    // Transport alone, without a token: how sessionToken asks the server whose session this is.
+    api.send = send;
     api.get = (path) => api.request('GET', path);
-    api.post = (path, body, headers) => api.request('POST', path, body, headers);
+    api.post = (path, body, headers, within, signal) => api.request('POST', path, body, headers, false, signal, within);
     // Keep imported JSON intact so server validation can detect duplicate keys.
     api.postJSONText = (path, text) => api.request('POST', path, text, {}, true);
     api.put = (path, body) => api.request('PUT', path, body);
-    api.del = (path, body) => api.request('DELETE', path, body);
+    api.del = (path, body, within) => api.request('DELETE', path, body, {}, false, undefined, within);
     return api;
 }

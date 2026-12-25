@@ -1,6 +1,6 @@
 const { test: base, expect } = require('@playwright/test');
 const AxeBuilder = require('@axe-core/playwright').default;
-const { mockUI, origin, classicHallView } = require('./helpers/ui-fixture');
+const { mockUI, origin } = require('./helpers/ui-fixture');
 const { overrides } = require('./helpers/overhaul-fixture');
 
 // Die zwölf offenen Punkte aus dem Vorher-Nachher-Vergleich vom 14.10.2026:
@@ -18,8 +18,6 @@ const test = base.extend({
 });
 test.use({ serviceWorkers: 'block', locale: 'de-DE', timezoneId: 'Europe/Vienna', reducedMotion: 'reduce' });
 test.beforeEach(async ({ page }) => {
-  // Diese Datei prüft den bisherigen Planer; Standard ist inzwischen die neue Hallenansicht.
-  await classicHallView(page);
   await page.clock.setFixedTime(new Date('2026-09-10T12:00:00Z'));
   await page.addInitScript(() => { localStorage.setItem('parkrr-veh', '0'); localStorage.setItem('parkrr_portal_lang', 'de'); });
 });
@@ -35,58 +33,32 @@ async function open(page, route) {
 }
 const writes = requests => requests.filter(r => !['GET', 'HEAD'].includes(r.method));
 
-test('planner on a phone: unplaced strip above the plan, rare tools behind “Mehr”', async ({ page }) => {
-  await arrange(page, 390, 'dark');
-  await open(page, 'hall/1');
-  await expect(page.locator('.gp-unplaced')).toBeVisible();
-  // In einem Schritt messen: der Planer zeichnet die Seitenleiste bei jedem draw() neu.
-  const order = await page.evaluate(() => document.querySelector('.gp-unplaced').getBoundingClientRect().top - document.querySelector('.gp-canvas').getBoundingClientRect().top);
-  expect(order, 'Nicht platziert sits above the plan').toBeLessThan(0);
-  const exportBtn = page.getByRole('button', { name: 'Als PNG / PDF / SVG / DXF exportieren' });
-  await expect(exportBtn).toBeHidden();
-  await page.getByRole('button', { name: 'Weitere Werkzeuge' }).click();
-  await expect(exportBtn).toBeVisible();
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
-});
-
-test('planner: tap a vehicle, then Enter places it at the suggested free spot', async ({ page }) => {
-  const requests = await arrange(page, 1440, 'light', { overrides: {
-    '/halls/1/placements': route => route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify({ id: 77, label: 'Demo Wohnmobil 2 #2', version: 'v77' }) }),
-  } });
-  await open(page, 'hall/1');
-  const card = page.locator('.gp-unplaced .gp-vehc').first();
-  await card.click();
-  await expect(page.locator('.gp-armbar')).toContainText('bereit');
-  await expect(page.locator('.gp-armprev')).toBeVisible();
-  await expect(page.locator('.gp-armprev')).not.toHaveClass(/bad/);
-  await page.keyboard.press('Enter');
-  await expect.poll(() => writes(requests).map(r => r.method + ' ' + r.path)).toEqual(['POST /halls/1/placements']);
-  await expect(page.locator('.gp-armbar')).toBeHidden();
-  await expect(page.locator('#toast')).toContainText('platziert');
-});
-
-test('planner: keyboard selects, arrows move the preview, Escape cancels without writing', async ({ page }) => {
+test('hall view: keyboard selects, arrows move the preview, Escape cancels without writing', async ({ page }) => {
   const requests = await arrange(page, 1440, 'dark');
   await open(page, 'hall/1');
-  const pick = page.getByRole('button', { name: /zum Platzieren auswählen$/ }).first();
-  await pick.focus();
+  await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+  await page.locator('.hv-list .hv-row').first().focus();
   await page.keyboard.press('Enter');
-  await expect(page.locator('.gp-armbar')).toBeVisible();
-  const before = await page.locator('.gp-armprev').evaluate(n => parseFloat(n.style.left));
+  await expect(page.locator('.hv-mode-ok')).toBeVisible();
+  const at = () => page.locator('[data-ghost]').getAttribute('transform');
+  const before = await at();
   await page.keyboard.press('ArrowRight');
-  expect(await page.locator('.gp-armprev').evaluate(n => parseFloat(n.style.left))).toBeGreaterThan(before);
+  expect(await at()).not.toBe(before);
   await page.keyboard.press('Escape');
-  await expect(page.locator('.gp-armbar')).toBeHidden();
+  await expect(page.locator('.hv-mode-ok')).toHaveCount(0);
   expect(writes(requests)).toEqual([]);
 });
 
-test('planner in the light theme: app-coloured frame, dark plan surface, no serious axe findings', async ({ page }) => {
-  await arrange(page, 1440, 'light');
-  await open(page, 'hall/1');
-  expect(await page.locator('.gp-appbar').evaluate(n => getComputedStyle(n).backgroundColor)).toBe('rgb(255, 255, 255)');
-  expect(await page.locator('.gp-planwrap').evaluate(n => getComputedStyle(n).backgroundColor)).toBe('rgb(6, 11, 17)');
-  const result = await new AxeBuilder({ page }).include('.gp').withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze();
-  expect(result.violations.filter(v => ['serious', 'critical'].includes(v.impact)).map(v => v.id)).toEqual([]);
+test('hall view in both themes: no serious axe findings, also while placing', async ({ page }) => {
+  for (const theme of ['light', 'dark']) {
+    await arrange(page, 1440, theme);
+    await open(page, 'hall/1');
+    await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+    await page.locator('.hv-list .hv-row').first().click();
+    await expect(page.locator('.hv-mode-ok')).toBeVisible();
+    const result = await new AxeBuilder({ page }).include('.hv').withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze();
+    expect(result.violations.filter(v => ['serious', 'critical'].includes(v.impact)).map(v => v.id), theme).toEqual([]);
+  }
 });
 
 test('vehicles on a phone: filters fold behind “Filter (n)”; desktop keeps them inline', async ({ page }) => {
@@ -186,16 +158,10 @@ test('a paused undo window keeps the delete from running until the toast actuall
   await expect.poll(() => writes(requests).filter(r => r.method === 'DELETE').map(r => r.path), { timeout: 8000 }).toEqual(['/persons/1']);
 });
 
-test('view switches share the .segments form; the planner switches follow it in planner colours', async ({ page }) => {
+test('view switches share the .segments form', async ({ page }) => {
   await arrange(page, 1440, 'dark');
   await open(page, 'dashboard');
   const modes = page.locator('.revenue-modes');
   expect(await modes.evaluate(n => getComputedStyle(n).borderRadius)).toBe('999px');
   expect(await modes.locator('.btn[aria-pressed="true"]').evaluate(n => getComputedStyle(n).borderRadius)).toBe('999px');
-  await open(page, 'hall/1');
-  // In einem Schritt lesen: der Planer zeichnet seine Leiste bei jedem draw() neu, ein
-  // zuvor gegriffenes Element kann beim Auswerten schon ersetzt sein (dann liefert
-  // getComputedStyle eine leere Zeichenkette).
-  await page.locator('.gp-seg').first().waitFor();
-  for (const sel of ['.gp-switch', '.gp-seg']) expect(await page.evaluate(s => getComputedStyle(document.querySelector(s)).borderRadius, sel)).toBe('999px');
 });

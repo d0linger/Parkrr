@@ -49,13 +49,11 @@ test('Portal-Briefkasten: einreichen, übernehmen, Stammdaten geändert', async 
   await expect(inbox).toBeVisible({ timeout: 15000 });
   await expect(inbox).toContainText('briefkasten@example.com');
   await inbox.getByRole('button', { name: 'Übernehmen' }).first().click();
-  await page.waitForTimeout(800);
 
-  const person = await page.evaluate(async (pid) => {
+  await expect.poll(() => page.evaluate(async (pid) => {
     const list = await (await fetch('/api/persons', { credentials: 'same-origin' })).json();
-    return list.find((p) => p.id === pid);
-  }, seed.pid);
-  expect(person.email).toBe('briefkasten@example.com');
+    return list.find((p) => p.id === pid).email;
+  }, seed.pid), { timeout: 15000 }).toBe('briefkasten@example.com');
 
   // Aufraeumen.
   await page.evaluate(async (pid) => {

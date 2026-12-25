@@ -17,9 +17,8 @@ import (
 // Hallenansicht and layout editor: placing and moving a Gefährt as ONE
 // transaction each, and the layout draft.
 //
-// The old planner places in two requests (create the spot, then link the
-// vehicle) and rolls the spot back from the browser when the second fails. A
-// lost connection between the two left an empty spot behind. Here the server
+// Placed in two requests (create the spot, then link the vehicle), a lost
+// connection between the two would leave an empty spot behind. Here the server
 // does both or neither.
 
 type placementRequest struct {
@@ -62,10 +61,12 @@ func placeableConflict(archived bool, status string, spotID *int64) *spotConflic
 		return &spotConflict{status: http.StatusConflict, code: "not_eligible", msg: "a collected or canceled vehicle cannot be placed"}
 	}
 	if spotID != nil {
-		return &spotConflict{status: http.StatusConflict, code: "already_placed", msg: "this vehicle already stands on a spot"}
+		return errAlreadyPlaced
 	}
 	return nil
 }
+
+var errAlreadyPlaced = &spotConflict{status: http.StatusConflict, code: "already_placed", msg: "this vehicle already stands on a spot"}
 
 // removalUndo makes a placement the Undo of one removal. It is refused (409 "changed")
 // once the vehicle is no longer as that removal left it.
@@ -96,7 +97,7 @@ func lastLeftSpot(ctx context.Context, tx pgx.Tx, vehicleID, spotID int64) (bool
 }
 
 // spotLabelFor is the hall-unique label of a placement: the vehicle's display
-// label plus its id, as the old planner writes it. The label part gives way so
+// label plus its id. The label part gives way so
 // that the whole stays within what a spot edit accepts (maxNameLen bytes): a
 // label of umlauts is longer in bytes than in characters.
 func spotLabelFor(label string, vehicleID int64) string {
@@ -1057,14 +1058,12 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 		c.write(w)
 		return
 	}
-	// geometry.park is not part of what the editor edits: the classic planner
-	// derives it and stores it without a new revision (SetHallParkArea). The
-	// editor's snapshot may carry an older value or none, so the stored one stays.
+	// geometry.park is the previous planner's: it stored that without a new revision, nothing
+	// reads it any more, and what is stored stays. A draft carries the value it was made on, an
+	// older one or none, so publishing takes the one that is stored now, or its absence.
 	var newGeom []byte
 	if err := tx.QueryRow(ctx,
-		`UPDATE halls SET geometry = CASE WHEN jsonb_typeof(geometry->'park') = 'number'
-		                                 THEN jsonb_set($1::jsonb, '{park}', geometry->'park')
-		                                 ELSE $1::jsonb END,
+		`UPDATE halls SET geometry=($1::jsonb - 'park') || CASE WHEN geometry ? 'park' THEN jsonb_build_object('park', geometry->'park') ELSE '{}' END,
 		        rev=rev+1, updated_at=now(),
 		        draft_geometry=NULL, draft_by=NULL, draft_by_name='', draft_at=NULL, draft_base_rev=NULL
 		  WHERE id=$2 RETURNING geometry`, geom, id).Scan(&newGeom); err != nil {

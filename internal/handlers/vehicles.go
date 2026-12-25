@@ -719,8 +719,8 @@ type vehiclePlannerRequest struct {
 	Partial bool `json:"partial"`
 }
 
-// UpdateVehiclePlanner edits ONLY the Garagenplaner display attributes (Ladebedarf +
-// symbol override) so they can be changed straight from the Stellplatzverwaltung without
+// UpdateVehiclePlanner edits ONLY the display attributes of the hall plan (Ladebedarf +
+// symbol override) so they can be changed straight from the hall view without
 // the full vehicle payload. Purely organizational — no rate/period, so no freeze checks.
 // It writes the same columns as UpdateVehicle, so both stay in sync.
 func (h *Handler) UpdateVehiclePlanner(w http.ResponseWriter, r *http.Request) {

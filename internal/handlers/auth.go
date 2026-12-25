@@ -403,8 +403,16 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, u)
 }
 
-// Logout ends the current session.
+// Logout ends the current session. Only "ended" in its answer says that this session is over,
+// whether it was deleted now or was gone already. An older version answers "ok" also when no
+// session cookie arrived.
 func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
+	// Without a session cookie there is nothing to end. The page may have meant a session whose
+	// cookie was gone by the time the request left, and must not take this answer for its end.
+	if auth.CurrentToken(r) == "" {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "no_session"})
+		return
+	}
 	if err := h.Auth.DestroySession(r.Context(), w, r); err != nil {
 		serverError(w, r, "Abmeldung nicht bestätigt – bitte erneut versuchen", err)
 		return
@@ -413,7 +421,7 @@ func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 		slog.Info("logout", "user", u.Username, "user_id", u.ID, "ip", h.Auth.ClientIP(r))
 		h.audit(r, "logout", "user", u.ID, u.Username+" signed out")
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "ended": true})
 }
 
 // Me returns the currently authenticated user.

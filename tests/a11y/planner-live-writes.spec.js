@@ -1,7 +1,6 @@
-// Schreibzugriffe beider Hallenansichten gegen einen echten Server: Platzieren aus
-// „Nicht platziert“, der bisherige Platz, Auto-Anordnen und „Pufferzone“ in der bisherigen
-// Ansicht, der Status in der neuen. Keiner darf am eigenen Stand scheitern (kein Anhalten,
-// kein Konflikt), und nach dem Neuladen steht da, was gespeichert wurde.
+// Schreibzugriffe der Hallenansicht gegen einen echten Server: Einstellen, der bisherige
+// Platz, „ohne Abstand“ und der Status. Keiner darf am eigenen Stand scheitern, und nach
+// dem Neuladen steht da, was gespeichert wurde.
 // Nur mit PARKRR_BASE_URL (ein Wegwerf-Server, nie der Standard :8080).
 const { test, expect } = require('@playwright/test');
 
@@ -10,7 +9,7 @@ test.skip(!BASE || /:8080(\/|$)/.test(BASE), 'Requires PARKRR_BASE_URL pointing 
 
 const REFUSED = /angehalten|inzwischen|Konflikt|fehlgeschlagen|Erst speichern/;
 
-test('both hall views write on the stand they show, and a reload shows it', async ({ page, context }) => {
+test('the hall view writes on the stand they show, and a reload shows it', async ({ page, context }) => {
   test.setTimeout(120000);
   await page.setViewportSize({ width: 1600, height: 1000 });
   // Jede Meldung, auch eine, die nur kurz steht.
@@ -48,7 +47,7 @@ test('both hall views write on the stand they show, and a reload shows it', asyn
     person = await call('POST', '/persons', { first_name: 'Planer', last_name: 'Live-' + tag });
     category = await call('POST', '/categories', { name: 'Planer-' + tag, default_monthly_cost: 20, default_yearly_cost: 200 });
     garage = await call('POST', '/garages', { name: 'Planer-' + tag });
-    const hall = await call('POST', '/garages/' + garage.id + '/halls', { name: 'Live', geometry: { Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 4, load: 10 } });
+    const hall = await call('POST', '/garages/' + garage.id + '/halls', { name: 'Live', geometry: { Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 4, load: 10, settings: { buffer: true, bufferM: 0.3 } } });
     const vehicle = async (label) => {
       const v = await call('POST', '/vehicles', { person_id: person.id, category_id: category.id, label, start_date: '2026-01-01', billing_period: 'monthly', status: 'stored' });
       await call('PUT', '/vehicles/' + v.id + '/dimensions', { length_m: 5, width_m: 2, height_m: 2.5, weight_t: 2 });
@@ -60,80 +59,47 @@ test('both hall views write on the stand they show, and a reload shows it', asyn
     await call('PUT', '/spots/' + old.id + '/vehicle', { vehicle_id: back.id });
     await call('DELETE', '/spots/' + old.id + '/vehicle');
 
-    // ---- bisherige Ansicht ----
-    await page.evaluate(() => localStorage.setItem('parkrr-hall-ui', 'alt'));
-    await page.goto('/#/hall/' + hall.id);
-    await expect(page.locator('.gp')).toBeVisible();
-    await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
-    const saved = page.locator('.gp button', { hasText: '✓ Gespeichert' });
+    const openHall = async () => { await page.goto('/#/hall/' + hall.id); await expect(page.locator('.hv')).toBeVisible(); await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false'); };
+    const arm = async (v) => {
+      await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+      await page.locator('.hv-row', { hasText: v.label }).click();
+      await expect(page.locator('.hv-detail h3')).toHaveText(v.label + ' einstellen');
+    };
+    await openHall();
 
-    // 1. Aus „Nicht platziert“ auf die Fläche ziehen.
-    const card = page.locator('.gp-vehc', { hasText: dropped.label });
-    // Der Planer baut Rail und Plan nach dem Öffnen verzögert neu auf (Einpassen).
-    await expect(card).toBeVisible();
-    await page.waitForTimeout(1000);
-    await card.evaluate(n => n.scrollIntoView({ block: 'center' }));
-    const from = await card.boundingBox(), area = await page.locator('.gp-planwrap').boundingBox();
-    await page.mouse.move(from.x + 20, from.y + from.height / 2);
-    await page.mouse.down();
-    await page.mouse.move(from.x + 60, from.y + from.height / 2, { steps: 4 });
-    await page.mouse.move(area.x + area.width * 0.3, area.y + area.height * 0.35, { steps: 8 });
-    await page.mouse.up();
-    await expect(page.locator('#toast')).toContainText(dropped.label + ' platziert');
-    await expect(card).toHaveCount(0);
-    await noRefusal('Ablage');
+    // 1. Aus „Nicht platziert“ auf den ersten Vorschlag.
+    await arm(dropped);
+    await page.locator('.hv-mode-ok').click();
+    await expect(page.locator('.hv-detail h3')).toHaveText(dropped.label);
+    await noRefusal('Einstellen');
 
-    // 2. Der bisherige Platz, aus den Vorschlägen.
-    const backCard = page.locator('.gp-vehc', { hasText: back.label });
-    await backCard.scrollIntoViewIfNeeded();
-    await backCard.click();
-    await page.getByRole('button', { name: /^Vorschlag 1 übernehmen: bisheriger Platz/ }).click();
-    await expect(page.locator('#toast')).toContainText('steht wieder auf seinem bisherigen Platz');
+    // 2. Der bisherige Platz, als erster Vorschlag.
+    await arm(back);
+    await expect(page.locator('.hv-sugg-btn').first()).toContainText('Bisheriger Platz');
+    await page.locator('.hv-mode-ok').click();
+    await expect(page.locator('#toast')).toContainText('steht wieder auf dem bisherigen Platz');
+    await expect(page.locator('.hv-detail h3')).toHaveText(back.label);
     await noRefusal('bisheriger Platz');
 
-    // 3. Auto-Anordnen (nur die platzierten: „Nicht platziert“ ist hier serverweit).
-    await page.locator('button', { hasText: 'Platzierte anordnen' }).click();
-    await page.locator('#confirm-ok').click();
-    await expect(page.locator('#toast')).toContainText('angeordnet');
-    await noRefusal('Anordnen');
-
-    // 4. „Pufferzone“ am abgelegten Gefährt.
-    let plan = await planOf(hall.id);
-    const droppedSpot = plan.spots.find(s => s.vehicle_id === dropped.id);
-    expect(droppedSpot, 'das abgelegte Gefährt steht im Plan').toBeDefined();
-    const block = page.locator('.gp-block.veh[data-id="' + droppedSpot.id + '"]');
-    await block.evaluate(n => n.scrollIntoView({ block: 'center', inline: 'center' }));
-    await block.click();
-    await page.locator('.gp button', { hasText: 'Pufferzone:' }).click();
-    await expect(saved).toBeVisible({ timeout: 10000 });
-    await page.waitForTimeout(1500); // länger als die Entprellung: nichts wartet mehr
-    await expect(saved).toBeVisible();
-    await noRefusal('Pufferzone');
-
-    // Neu laden: der gespeicherte Stand.
-    const before = await planOf(hall.id);
-    await page.reload();
-    await expect(page.locator('.gp')).toBeVisible();
-    await expect(page.locator('.gp-block.veh')).toHaveCount(before.spots.filter(s => s.vehicle_id).length);
-    plan = await planOf(hall.id);
-    const byVeh = (id) => plan.spots.find(s => s.vehicle_id === id);
-    expect(byVeh(back.id) && byVeh(back.id).id, 'das zurückgekehrte Gefährt steht auf seinem alten Platz').toBe(old.id);
-    expect(byVeh(dropped.id).geometry.noBuf, 'Pufferzone aus ist gespeichert').toBe(true);
-    for (const s of plan.spots) expect(before.spots.find(b => b.id === s.id).updated_at, 'nach dem Laden schreibt nichts mehr').toBe(s.updated_at);
-
-    // ---- neue Ansicht: Status ----
-    await page.goto('/#/hall/' + hall.id + '?ansicht=neu');
-    await expect(page.locator('.hv')).toBeVisible();
-    await page.locator('.hv-row', { hasText: back.label }).click();
+    // 3. Status und „ohne Abstand“ gleich danach, auf dem Stand der Antwort.
     await page.locator('.hv-statseg .hv-seg-btn', { hasText: 'Reserviert' }).click();
     await expect(page.locator('.hv-statseg .hv-seg-btn', { hasText: 'Reserviert' })).toHaveAttribute('aria-pressed', 'true');
-    await noRefusal('Status');
+    await page.getByRole('checkbox', { name: 'ohne Abstand' }).click();
+    await expect.poll(async () => (await planOf(hall.id)).spots.find(s => s.id === old.id).geometry.noBuf).toBe(true);
+    await noRefusal('Status und Abstand');
+
+    // Neu laden: der gespeicherte Stand, und nichts schreibt mehr.
+    const before = await planOf(hall.id);
     await page.reload();
-    await expect(page.locator('.hv')).toBeVisible();
+    await expect(page.locator('.pl-veh')).toHaveCount(2);
     await page.locator('.hv-row', { hasText: back.label }).click();
     await expect(page.locator('.hv-statseg .hv-seg-btn', { hasText: 'Reserviert' })).toHaveAttribute('aria-pressed', 'true');
-    plan = await planOf(hall.id);
-    expect(byVeh(back.id).geometry.status).toBe('resv');
+    await expect(page.getByRole('checkbox', { name: 'ohne Abstand' })).toBeChecked();
+    const plan = await planOf(hall.id), byVeh = (id) => plan.spots.find(s => s.vehicle_id === id);
+    expect(byVeh(back.id).id, 'das zurückgekehrte Gefährt steht auf seinem alten Platz').toBe(old.id);
+    expect(byVeh(back.id).geometry).toMatchObject({ x: 13, y: 8, w: 5, h: 2, status: 'resv' });
+    expect(byVeh(dropped.id)).toBeDefined();
+    for (const s of plan.spots) expect(before.spots.find(b => b.id === s.id).updated_at).toBe(s.updated_at);
     await noRefusal('nach dem Neuladen');
   } finally {
     for (const [path, record] of [['/persons/', person], ['/garages/', garage], ['/categories/', category]]) {

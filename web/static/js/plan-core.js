@@ -176,8 +176,8 @@ export function parseLayout(geometry) {
                 name: placeId(e.name),
                 mat: e.mat || undefined,
             };
-            // A block the previous planner typed as Brandwand, Außenwand … is a plain wall
-            // block here. Its type is kept and written back as long as it stays one.
+            // A block typed as Brandwand, Außenwand … (layouts drawn before
+            // December 2026) is a plain wall block here. Its type is kept and written back as long as it stays one.
             if (!ZONES[e.kind] && WALLS[e.kind]) z.src = { kind: e.kind, label: typeof e.label === 'string' && e.label ? e.label : WALLS[e.kind].label };
             return z;
         }),
@@ -200,7 +200,7 @@ export function toSaved(m) {
 export function layoutOut(m) {
     const out = { ...m.raw };
     const xs = m.floor.map((p) => p[0]), ys = m.floor.map((p) => p[1]);
-    // Wm/Hm stay for the old planner and the miniatures: the extent that holds everything.
+    // Wm/Hm are for the miniatures and the server: the extent that holds everything.
     const b = layoutBounds(m);
     out.Wm = r2(Math.max(m.Wm, b.x1, ...xs)); out.Hm = r2(Math.max(m.Hm, b.y1, ...ys));
     out.floor = m.floor.map(([x, y]) => [r2(x), r2(y)]);
@@ -259,6 +259,10 @@ export function parseHall(data, { catFoot } = {}) {
     });
     return m;
 }
+
+// The server's own word that what was asked for is not there (any more). A gateway or a
+// maintenance page answers 404 too, but without the server's JSON.
+export const isGone = (err) => !!err && err.status === 404 && !!(err.data && err.data.error);
 
 // The spots a check or an arrangement rests on, for the server to compare under its lock
 // (spots_seen): it refuses once one was placed, moved or removed since. Each with the
@@ -380,8 +384,7 @@ function wallFaces(walls, dropStubs = false, split = splitWalls(walls)) {
         }
     }
     // Half-edges, sorted by angle around their start node. Walking a face takes, at each
-    // node, the next wall clockwise from the one it arrived by: the same walk as the
-    // previous planner's room areas (geometry.js roomAreas).
+    // node, the next wall clockwise from the one it arrived by.
     const half = [];
     E.forEach((e) => { half.push({ u: e.a, v: e.b }); half.push({ u: e.b, v: e.a }); });
     const out = new Map();
@@ -530,7 +533,7 @@ export function wallBodies(m) {
         }
     });
     // A centred stretch that continues a shifted one in the same line takes over its shift,
-    // so a partition that prolongs an outer wall runs on straight (previous planner alike).
+    // so a partition that prolongs an outer wall runs on straight.
     // Centred stretches in one line, joined end to end, go as one run: it takes the
     // side of the shifted stretches it continues when they all agree, and stays centred
     // when they disagree (one pushes up, one down), whatever order the walls were
@@ -764,8 +767,7 @@ export function fitInZone(z, L, W) {
 
 // ---------- way out ----------
 // A vehicle must be able to reach a Fahrstraße, an emergency exit area, a gate or a
-// door. These helpers describe the hall for PG.hasExitPath (geometry.js), the same
-// routine the previous planner uses, so both views judge "zugeparkt" alike.
+// door. These helpers describe the hall for PG.hasExitPath (geometry.js).
 const aabbOf = (b) => { const q = quad(b), xs = q.map((p) => p[0]), ys = q.map((p) => p[1]); const x0 = Math.min(...xs), y0 = Math.min(...ys), x1 = Math.max(...xs), y1 = Math.max(...ys); return { x0, y0, x1, y1, w: x1 - x0, h: y1 - y0 }; };
 export function exitTargets(m, walls = null) {
     const out = m.zones.filter((z) => z.kind === 'lane' || z.kind === 'exit').map((z) => ({ x: z.x, y: z.y, w: z.w, h: z.h, rot: z.rot || 0 }));

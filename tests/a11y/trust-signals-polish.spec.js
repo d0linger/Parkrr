@@ -1,6 +1,6 @@
 const { test: base, expect } = require('@playwright/test');
 const AxeBuilder = require('@axe-core/playwright').default;
-const { mockUI, origin, classicHallView } = require('./helpers/ui-fixture');
+const { mockUI, origin } = require('./helpers/ui-fixture');
 const { overrides, invoice } = require('./helpers/overhaul-fixture');
 
 // Polish 2026-10-14: danger signal, money words, location state, the global invoice
@@ -17,8 +17,6 @@ const test = base.extend({
 });
 test.use({ serviceWorkers: 'block', locale: 'de-DE', timezoneId: 'Europe/Vienna', reducedMotion: 'reduce' });
 test.beforeEach(async ({ page }) => {
-  // Diese Datei prüft den bisherigen Planer; Standard ist inzwischen die neue Hallenansicht.
-  await classicHallView(page);
   await page.clock.setFixedTime(new Date('2026-09-10T12:00:00Z'));
   await page.addInitScript(() => {
     localStorage.setItem('parkrr-veh', '0');
@@ -191,20 +189,6 @@ test('money labels keep the paid flag apart from received payments', async ({ pa
   // The in-card eyebrow ("Pauschalen") no longer inherits the 18px card heading.
   const eyebrow = page.locator('.card .sec-eyebrow', { hasText: 'Pauschalen' });
   expect(await eyebrow.evaluate(node => getComputedStyle(node).fontSize)).toBe('11px');
-});
-
-test('planner controls expose names and state, and the guide is legible on light', async ({ page }) => {
-  await arrange(page, 1440, 'light');
-  await open(page, 'hall/1');
-  const plan = page.getByRole('region', { name: 'Hallenplan' });
-  await expect(plan).toHaveAttribute('tabindex', '0');
-  const raster = page.locator('.gp-seg').filter({ has: page.getByRole('button', { name: 'Raster frei' }) });
-  await expect(raster.locator('button[aria-pressed="true"]')).toHaveCount(1);
-  for (const name of ['Darstellung Symbol', 'Darstellung Foto', 'Darstellung Rechteck']) {
-    await expect(page.getByRole('button', { name, exact: true })).toHaveAttribute('aria-pressed', /true|false/);
-  }
-  await expect(page.locator('.planner-guide-hint')).toHaveText('Alles speichert automatisch · ungültige Lagen erst, wenn sie gültig sind');
-  expect(await seriousAxe(page, '.gp')).toEqual([]);
 });
 
 test('small consistency fixes: pressed bulk toggle, empty status bar, amber reservations, portal PDF cue', async ({ page }) => {

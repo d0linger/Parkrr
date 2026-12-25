@@ -8,7 +8,7 @@
 import {
     parseHall, layoutBounds, checkPlacement, wallBodies, places, placeOf, fitInZone, suggest, meetsSpot, previousPlace, occupancy,
     inPower, hasPowerZones, heightOK, weightOK, centre, pointInBlock, quad, Camera, bindPointer, createRenderer, svgEl, r2, fmtM, STATUS,
-    exitContext, canExit, magnet, placeId, packVehicles, rearrange, checkGroup, boxAround, spotsInFrame, keepFocus, lendFocus, seenSpots,
+    exitContext, canExit, magnet, placeId, packVehicles, rearrange, checkGroup, boxAround, spotsInFrame, keepFocus, lendFocus, seenSpots, isGone,
 } from './plan-core.js';
 import { openExport } from './plan-export.js';
 // Sets window.PG: packing, way-out check and scored suggestions.
@@ -42,13 +42,18 @@ const CONFLICT = {
 };
 const OLDER = 'Auf dem Server läuft inzwischen eine andere Version, bitte die Seite neu laden';
 // A server of an older version refuses what it does not know (400). The plan just loaded tells.
-const refusedText = (err, older) => (older && err && err.status === 400 ? OLDER : (err && err.message) || 'Das hat nicht geklappt');
+// So does its answer when it cannot read the request at all: what this page sends is well-formed.
+const refusedText = (err, older) => {
+    if (err && err.message === 'invalid planner_symbol') return 'Dieses Symbol gibt es nicht mehr';
+    if (err && err.status === 400 && (older || err.message === 'invalid request body')) return OLDER;
+    return (err && err.message) || 'Das hat nicht geklappt';
+};
 const conflictText = (err) => (err && err.status === 409 && err.data && CONFLICT[err.data.code]) || null;
 
-// What an error says about the write: no answer at all (a gateway's 502 to 504 is none either,
-// nor a 404 or 405 without the JSON the server gives its own), or one of the server itself, which can come after everything was stored. Either way only the
-// server knows what became of it.
-const noAnswer = (err) => !err || !err.status || [502, 503, 504].includes(err.status) || ([404, 405].includes(err.status) && !(err.data && err.data.error));
+// What an error says about the write: no answer at all (a gateway's 404, 405 or 502 to 504 is none
+// either; the server gives its own as JSON), or one of the server itself, which can come after
+// everything was stored. Either way only the server knows what became of it.
+const noAnswer = (err) => !err || !err.status || ([404, 405, 502, 503, 504].includes(err.status) && !(err.data && err.data.error));
 const unclear = (err) => noAnswer(err) || err.status >= 500;
 
 export function mountHallView(page, ctx) {
@@ -56,7 +61,8 @@ export function mountHallView(page, ctx) {
     const { el, api, toast } = app;
     const canAct = app.canHall(), canEdit = app.canManage();
     const memKey = app.userId + ':' + hallId, mem = memo.get(memKey) || {};
-    let m = null, unplaced = [], halls = ctx.halls || [];
+    const slim = (list) => list.map((h) => ({ id: h.id, name: h.name }));
+    let m = null, unplaced = [], halls = slim(ctx.halls || []);
     let sel = mem.sel || null, mode = null, q = '', tab = mem.tab || 'plan', overlay = mem.overlay || 'belegung';
     let conflicts = new Map(), placeHi = null, stale = null, alive = true, firstFit = true, wallsC = null, busyAll = false;
     let loadSeq = 0, latest = null;
@@ -148,7 +154,7 @@ export function mountHallView(page, ctx) {
         tap(ev, w, on) {
             if (mode) {
                 const sg = on.closest('[data-sugg]');
-                if (sg) { setCand(mode.sugg[Number(sg.dataset.sugg)]); return; }
+                if (sg) { setCand(mode.sugg.find((s) => suggName(s) === sg.dataset.sugg)); return; }
                 if (on.closest('[data-ghost],[data-rot]')) return;
                 setCand(snapCand({ ...mode.cand, x: w.x - mode.cand.w / 2, y: w.y - mode.cand.h / 2 }));
                 return;
@@ -185,9 +191,11 @@ export function mountHallView(page, ctx) {
                 else startMove(hit.spot, true);
                 if (!mode) return null; // a group while another change is being saved
             } else if (!onGhost) return null;
-            const off = { x: w.x - mode.cand.x, y: w.y - mode.cand.y };
+            // Held from the centre: that is what stays when the plan loaded again meanwhile brings
+            // the vehicle a new size (startPlace).
+            const c0 = centre(mode.cand), off = { x: w.x - c0.x, y: w.y - c0.y };
             return {
-                move(e2, w2) { setCand(snapCand({ ...mode.cand, x: w2.x - off.x, y: w2.y - off.y }), true); },
+                move(e2, w2) { const c = mode.cand; setCand(snapCand({ ...c, x: w2.x - off.x - c.w / 2, y: w2.y - off.y - c.h / 2 }), true); },
                 end() { if (mode) { mode.light = false; mode.chk = null; renderMode(); cam.reveal(spotBox(mode.cand), pad()); } },
                 cancel() { if (mode) { mode.light = false; mode.chk = null; renderMode(); } },
             };
@@ -210,7 +218,11 @@ export function mountHallView(page, ctx) {
         unplaced = free || [];
         const walls = wallBodies(m);
         wallsC = walls;
-        if (mode) { mode.chk = null; mode.free = null; mode.cx = exitContext(window.PG, m, walls); }
+        // The vehicle being placed, as the list names it now.
+        const was = mode && mode.type === 'place' ? mode.veh : null, now = was && unplaced.find((v) => v.id === was.id);
+        const measured = now && (now.length_m !== was.length_m || now.width_m !== was.width_m);
+        if (now && !measured) Object.assign(mode, placing(now));
+        if (mode) { mode.chk = null; mode.free = null; mode.cx = exitContext(window.PG, m, walls); mode.sugg = suggestFor(mode); }
         conflicts = new Map();
         for (const s of m.spots) { const c = checkPlacement(m, s, s.id, walls); if (!c.ok) conflicts.set(s.id, c.text); }
         if (sel && !vehOf(sel)) sel = null;
@@ -218,6 +230,16 @@ export function mountHallView(page, ctx) {
         stale = null;
         R.draw(m);
         paint();
+        if (measured) startPlace(now, mode.numbered, mode.touched ? mode.cand : null);
+        else if (was && !now) placedElsewhere(was);
+    }
+    // Somebody else placed it meanwhile, or it was collected: there is nothing left to place.
+    // Standing in this hall, it is shown where it stands.
+    function placedElsewhere(v) {
+        leave();
+        const s = m.spots.find((x) => x.vehId === v.id);
+        if (s) { tab = 'plan'; paintTabs(); paintList(); select(s.id); }
+        toast(v.label + (s ? ' steht inzwischen schon im Plan' : ' kann nicht mehr eingestellt werden'), '');
     }
     // Only the newest reload counts: an older one that answers late (started before a
     // write, say) must neither put the old plan back nor report a failure. Its caller
@@ -231,23 +253,56 @@ export function mountHallView(page, ctx) {
             if (seq !== loadSeq) return latest;
             apply(data, free, asked);
             settle();
+            if (symbolsDue) loadSymbols();
             return true;
         } catch (err) {
             if (!alive) return false;
             if (seq !== loadSeq) return latest;
-            if (err && err.status === 401) return false;
-            stale = stale || new Date();
+            // Signed out, or another account is signed in by now: the app itself says so.
+            if (err && (err.status === 401 || err.otherAccount)) return false;
+            // There is no plan left to keep on screen. The page is built anew and says why.
+            if (isGone(err)) { app.rebuild(); return false; }
+            stale = { at: stale ? stale.at : new Date(), why: err && err.status === 412 ? err.message + '.' : noAnswer(err) ? 'Keine Verbindung.' : 'Der Server meldet einen Fehler.' };
             paintOffline();
-            if (!quiet) toast(err.message || 'Plan konnte nicht geladen werden', 'error');
+            if (!quiet) toast('Der Plan konnte nicht neu geladen werden', 'error');
             return false;
         }
+    }
+    // A list that is read beside the plan, not with every write. The newest answer counts, and
+    // when the request fails, the list shown so far stays. use: called when it is another one.
+    function beside(list, read, use) {
+        let asked = 0, taken = 0, last = JSON.stringify(list);
+        return async () => {
+            const mine = ++asked;
+            let next;
+            try { next = await read(); } catch (e) { return; }
+            if (!alive || mine < taken) return;
+            taken = mine;
+            const now = JSON.stringify(next);
+            if (now === last) return;
+            last = now;
+            use(next);
+        };
+    }
+    // The halls to change to or to move a vehicle into.
+    const loadHalls = beside(halls, async () => slim(await api.get('/garages/' + ctx.data.hall.garage_id + '/halls')), (list) => { halls = list; paintHalls(); if (!mode) paintDetail(); });
+    // The symbols to choose from, the same list as in the vehicle form. Due until the server's own
+    // ones were read once; until then only the built-in ones can be chosen.
+    let symbols = app.symbols, symbolsDue = canAct;
+    const loadSymbols = beside(symbols, async () => { const list = await app.symbolOptions(); symbolsDue = false; return list; }, (list) => { symbols = list; if (detail.querySelector('.hv-symbol')) paintDetail(); });
+    // Everything on screen, as when the view was opened: after an outage, and when something was
+    // changed on another page or in the icons. A write of this view needs only the plan again.
+    function reload(opts = { quiet: true }) {
+        loadHalls();
+        if (canAct) loadSymbols();
+        return refresh(opts);
     }
     function paintOffline() {
         offline.hidden = !stale;
         if (!stale) return;
         offline.replaceChildren(
-            el('span', {}, 'Keine Verbindung. Der Plan zeigt den Stand von ' + stale.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) + ' Uhr.'),
-            el('button', { type: 'button', class: 'btn btn-sm', onclick: () => refresh() }, 'Erneut laden'));
+            el('span', {}, stale.why + ' Der Plan zeigt den Stand von ' + stale.at.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) + ' Uhr.'),
+            el('button', { type: 'button', class: 'btn btn-sm', onclick: () => reload({}) }, 'Erneut laden'));
     }
     // One write, then the truth from the server. `fn` returns a promise.
     async function act(fn, okText) {
@@ -264,7 +319,8 @@ export function mountHallView(page, ctx) {
             }
             else {
                 toast((err && err.message) || 'Das hat nicht geklappt', 'error');
-                if (unclear(err)) refresh({ quiet: true });
+                // Maybe carried out, or what it was about is gone: the spot or the whole hall.
+                if (unclear(err) || isGone(err)) refresh({ quiet: true });
             }
             return false;
         }
@@ -289,9 +345,11 @@ export function mountHallView(page, ctx) {
             stat('ausgenommen', occ.net == null ? '–' : Math.round(occ.floorArea - occ.net) + ' m²'),
             stat('Halle', fmtM(Math.max(...fx) - Math.min(...fx)) + ' × ' + fmtM(Math.max(...fy) - Math.min(...fy)) + ' m'),
             stat('Torhöhe', fmtM(m.tor) + ' m'));
+        paintHalls(); paintHead(); paintPanes(); paintOverlay(); paintTabs(); paintList(); paintDetail(); paintPlanState(); paintOffline();
+    }
+    function paintHalls() {
         hallPick.hidden = halls.length < 2;
         hallPick.replaceChildren(...halls.map((h) => { const o = el('option', { value: String(h.id) }, h.name); if (h.id === hallId) o.selected = true; return o; }));
-        paintHead(); paintPanes(); paintOverlay(); paintTabs(); paintList(); paintDetail(); paintPlanState(); paintOffline();
     }
     function paintHead() {
         headActions.replaceChildren();
@@ -306,8 +364,7 @@ export function mountHallView(page, ctx) {
             headActions.append(b);
         }
         headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-export', title: 'Hallenplan als Bild, PDF oder CAD-Datei speichern', onclick: () => openExport({ m, app, root, date: app.fmtDate(app.today()) }) }, 'Exportieren'));
-        if (canEdit) headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-icons', title: 'Eigene Draufsicht-Symbole für Gefährte verwalten', onclick: async () => { await app.iconsDialog(); if (alive) refresh({ quiet: true }); } }, 'Icons'));
-        headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-classic', title: 'Zur bisherigen Planer-Ansicht wechseln', onclick: () => app.openClassic(hallId) }, 'Bisherige Ansicht'));
+        if (canEdit) headActions.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm hv-icons', title: 'Eigene Draufsicht-Symbole für Gefährte verwalten', onclick: async () => { await app.iconsDialog(); if (alive) reload(); } }, 'Icons'));
     }
     function paintPanes() {
         const pane = root.dataset.pane;
@@ -511,7 +568,7 @@ export function mountHallView(page, ctx) {
         const acts = el('div', { class: 'hv-acts' });
         if (canAct) {
             acts.append(btn('Umsetzen', () => startMove(s), 'btn-primary hv-act-move'));
-            if (s.vehId) acts.append(btn('Übergabe', () => handover(s)));
+            if (s.vehId) acts.append(btn('Übergabe', (e) => handover(s, e.currentTarget)));
             if (s.vehId) acts.append(s.pauseId ? btn('Wieder da', () => comeBack(s)) : btn('Kurz weg', () => app.pauseSheet({ id: s.vehId, label: s.label, license_plate: s.plate })));
             if (s.vehId) acts.append(btn('Maße', () => dimForm(s)));
         }
@@ -523,18 +580,37 @@ export function mountHallView(page, ctx) {
             Object.entries(STATUS).forEach(([k, lab]) => seg.append(el('button', { type: 'button', class: 'hv-seg-btn' + (s.status === k ? ' on' : ''), 'aria-pressed': String(s.status === k), onclick: () => (s.status === k ? null : saveSpot(s, { status: k })) }, lab)));
             detail.append(el('div', { class: 'hv-d-sec' }, el('span', { class: 'hv-d-lab' }, 'Stellplatz'), seg));
             if (m.settings.buffer) detail.append(el('label', { class: 'hv-check' }, (() => { const c = el('input', { type: 'checkbox' }); c.checked = !!s.noBuf; c.addEventListener('change', () => saveSpot(s, { noBuf: c.checked })); return c; })(), ' ohne Abstand zu den Nachbarn'));
-            if (s.vehId) detail.append(el('label', { class: 'hv-check hv-power' }, (() => { const c = el('input', { type: 'checkbox' }); c.checked = s.needsPower; c.addEventListener('change', async () => {
-                const want = c.checked;
-                lendFocus(detail); c.disabled = true;
-                // The saved value goes into the plan at once: the reload after it may fail.
-                await act(async () => { const res = await api.put('/vehicles/' + s.vehId + '/planner', { needs_power: want, partial: true }); s.needsPower = want; return res; });
-                if (alive) paint();
-            }); return c; })(), ' braucht Strom'));
+            if (s.vehId) {
+                const power = el('input', { type: 'checkbox' }), symbol = symbolSelect(s);
+                power.checked = s.needsPower;
+                const save = (change, shown) => { lendFocus(detail); power.disabled = symbol.disabled = true; saveAttrs(s, change, shown); };
+                power.addEventListener('change', () => save({ needs_power: power.checked }, { needsPower: power.checked }));
+                symbol.addEventListener('change', () => save({ planner_symbol: symbol.value || null }, { symbol: symbol.value || null }));
+                detail.append(el('label', { class: 'hv-check hv-power' }, power, ' braucht Strom'), el('label', { class: 'hv-check hv-symbol' }, 'Symbol', symbol));
+            }
             const more = el('div', { class: 'hv-acts hv-acts-quiet' });
             if (halls.length > 1) more.append(btn('In andere Halle', () => toOtherHall(s), 'btn-ghost'));
             more.append(btn('Aus dem Plan nehmen', () => removeSpot(s), 'btn-ghost hv-act-remove'));
             detail.append(more);
         }
+    }
+    function symbolSelect(s) {
+        const own = s.symbol || '';
+        return el('select', {}, ...app.withSymbol(symbols, own).map((o) => { const n = el('option', { value: o.value }, o.label); n.selected = o.value === own; return n; }));
+    }
+    // Need for power or symbol. Only what was changed goes out: the server keeps the other as
+    // it stands, whoever set it last.
+    async function saveAttrs(s, change, shown) {
+        const saved = await act(async () => {
+            const res = await api.put('/vehicles/' + s.vehId + '/planner', { ...change, partial: true });
+            // The saved value goes into the plan at once: the reload after it may fail.
+            for (const x of m.spots) if (x.vehId === s.vehId) Object.assign(x, shown);
+            return res;
+        });
+        if (!alive) return;
+        // A symbol refused may be gone by now: read again what there is to choose from.
+        if (saved === false && 'planner_symbol' in change) loadSymbols();
+        R.redrawVehicles(); paint();
     }
     function paintGroupDetail() {
         const items = group.map(vehOf);
@@ -610,15 +686,20 @@ export function mountHallView(page, ctx) {
         if (z) { const f = fitInZone(z, out.w, out.h); if (f.fits && places(m).list.find((p) => p.zone === z).spots.every((s) => s.id === self)) return { ...out, x: f.x, y: f.y, rot: f.rot }; }
         return out;
     }
+    // Where it could stand in the plan as it is now, the vehicle's previous spot first. Worked out
+    // again after every reload: what was free may be taken.
+    function suggestFor(md) {
+        if (md.type === 'group') return [];
+        const found = suggest(m, md.cand.w, md.cand.h, { limit: 4, needsPower: md.needsPower, selfId: md.selfId, PG: window.PG, urgency: md.urgency || 0 });
+        const prev = md.veh ? previousPlace(m, md.veh, md.cand.w, md.cand.h, wallsC) : null;
+        md.prevId = prev ? prev.spot.id : null;
+        if (!prev) return found;
+        return [{ x: prev.x, y: prev.y, w: prev.w, h: prev.h, rot: prev.rot, place: null, power: inPower(m, prev), prev: md.veh.prev_from_copy ? 'Vorjahresplatz' : 'Bisheriger Platz' }].concat(found.slice(0, 3));
+    }
     function enter(next) {
         mode = next;
         mode.cx = exitContext(window.PG, m, wallsC);
-        mode.sugg = mode.type === 'group' ? [] : suggest(m, mode.cand.w, mode.cand.h, { limit: 4, needsPower: mode.needsPower, selfId: mode.selfId, PG: window.PG, urgency: mode.urgency || 0 });
-        const prev = mode.veh ? previousPlace(m, mode.veh, mode.cand.w, mode.cand.h, wallsC) : null;
-        if (prev) {
-            mode.prevId = prev.spot.id;
-            mode.sugg = [{ x: prev.x, y: prev.y, w: prev.w, h: prev.h, rot: prev.rot, place: null, power: inPower(m, prev), prev: mode.veh.prev_from_copy ? 'Vorjahresplatz' : 'Bisheriger Platz' }].concat(mode.sugg.slice(0, 3));
-        }
+        mode.sugg = suggestFor(mode);
         if (!mode.keep && mode.sugg.length) mode.cand = { ...mode.cand, ...pick(mode.sugg[0]) };
         root.classList.add('in-mode');
         if (isNarrow()) setPane('plan');
@@ -627,13 +708,28 @@ export function mountHallView(page, ctx) {
     }
     const pick = (sg) => ({ x: sg.x, y: sg.y, rot: sg.rot });
     function leave() { mode = null; root.classList.remove('in-mode'); banner.hidden = true; pointer.cancelDrag(); paintDetail(); paintPlanState(); }
-    function startPlace(v, place = null) {
+    // What placing takes from the vehicle's entry in the list.
+    const placing = (v) => ({ title: v.label + ' einstellen', veh: v, needsPower: !!v.needs_power, urgency: urgencyOf(v.end_date) });
+    // from: the position the user already chose for it; the new footprint keeps its centre.
+    function startPlace(v, place = null, from = null) {
         const f = footOf(v), c0 = cam.toWorld(cam.vw / 2, cam.vh / 2);
         let cand = { x: r2(c0.x - f.w / 2), y: r2(c0.y - f.h / 2), w: f.w, h: f.h, rot: 0 };
         let keep = false;
         if (place) { const z = fitInZone(place.zone, f.w, f.h); cand = { ...cand, x: z.x, y: z.y, rot: z.rot }; keep = true; }
+        if (from) { const c = centre(from); cand = { ...cand, x: r2(c.x - f.w / 2), y: r2(c.y - f.h / 2), rot: from.rot }; keep = true; }
         dropGroup(); sel = null; placeHi = null;
-        enter({ type: 'place', title: v.label + ' einstellen', veh: v, cand, keep, selfId: null, needsPower: !!v.needs_power, urgency: urgencyOf(v.end_date), okLabel: 'Hier einstellen' });
+        enter({ type: 'place', ...placing(v), numbered: place, touched: !!from, cand, keep, selfId: null, okLabel: 'Hier einstellen' });
+    }
+    // Its size decides where a vehicle fits, so it can be entered before it is placed: the
+    // suggestions are then worked out for the new size.
+    async function sizeFirst() {
+        const v = mode.veh;
+        const dims = await dimForm({ vehId: v.id, label: v.label, L: v.length_m, W: v.width_m, H: v.height_m, t: v.weight_t });
+        // The saved size counts from here on, not only after the reload (which may take long or
+        // fail): whatever is confirmed meanwhile stands with it. What else the list names comes
+        // with the reload (apply): the category's default for a size left empty, and a size that
+        // was stored although the form got no answer and was closed.
+        if (dims && alive && mode && mode.type === 'place' && mode.veh.id === v.id) startPlace({ ...mode.veh, ...dims }, mode.numbered, mode.touched ? mode.cand : null);
     }
     // 0 = stays long, 1 = is collected soon: early pick-ups go near the gate.
     function urgencyOf(end) { const d = dueDays(end ? String(end).slice(0, 10) : null); return d == null || !Number.isFinite(d) ? 0 : Math.max(0, Math.min(1, 1 - (d - 30) / 150)); }
@@ -690,14 +786,17 @@ export function mountHallView(page, ctx) {
         const t = svgEl('title'); t.textContent = 'Drehen (15°-Schritte, frei mit Alt)'; g.append(t);
         return g;
     }
+    // A suggestion on the plan goes by where it is, not by its number: the plan may be loaded
+    // again between press and release, and the list with it (bindPointer: aim).
+    const suggName = (sg) => [sg.x, sg.y, sg.rot || 0].join(' ');
     function renderMode() {
         R.overlay.replaceChildren();
         if (!mode) { const s = canAct && sel ? vehOf(sel) : null; if (s) R.overlay.append(knob(s)); return; }
         mode.sugg.forEach((sg, i) => {
             const c = centre({ ...mode.cand, x: sg.x, y: sg.y });
-            const g = svgEl('g', { class: 'pl-sugg', 'data-sugg': i, transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (sg.rot || 0) + ')' },
+            const g = svgEl('g', { class: 'pl-sugg', 'data-sugg': suggName(sg), transform: 'translate(' + c.x + ' ' + c.y + ') rotate(' + (sg.rot || 0) + ')' },
                 svgEl('rect', { x: -mode.cand.w / 2, y: -mode.cand.h / 2, width: mode.cand.w, height: mode.cand.h, rx: 0.2 }));
-            const t = svgEl('text', { x: c.x, y: c.y + 0.28, class: 'pl-sugg-n', 'text-anchor': 'middle', 'font-size': 0.8, 'data-sugg': i });
+            const t = svgEl('text', { x: c.x, y: c.y + 0.28, class: 'pl-sugg-n', 'text-anchor': 'middle', 'font-size': 0.8, 'data-sugg': suggName(sg) });
             t.textContent = String(i + 1);
             R.overlay.append(g, t);
         });
@@ -726,13 +825,14 @@ export function mountHallView(page, ctx) {
             el('span', { class: 'hv-sugg-no' }, String(i + 1)), el('span', { class: 'hv-sugg-txt' }, sg.prev ? sg.prev : sg.place ? 'Platz ' + sg.place : ((sg.reasons || []).filter((r) => r !== 'Strom').join(' · ') || 'Freie Fläche')), sg.power ? el('span', { class: 'hv-chip hv-chip-ok' }, 'Strom') : null)));
         else sugg.append(el('p', { class: 'hv-note' }, mode.cx && mode.cx.on ? 'Kein freier Vorschlag mit Weg zur Fahrstraße für diese Größe. Stelle auf dem Plan antippen.' : 'Kein freier Vorschlag für diese Größe. Stelle auf dem Plan antippen.'));
         detail.append(
-            el('div', { class: 'hv-d-head' }, el('div', { class: 'hv-d-title' }, el('h3', {}, mode.title), el('p', {}, fmtM(mode.cand.w) + ' × ' + fmtM(mode.cand.h) + ' m' + (mode.from ? ' · aus ' + mode.from : '')))),
+            el('div', { class: 'hv-d-head' }, el('div', { class: 'hv-d-title' }, el('h3', {}, mode.title), el('p', {}, fmtM(mode.cand.w) + ' × ' + fmtM(mode.cand.h) + ' m' + (mode.veh && !(mode.veh.length_m && mode.veh.width_m) ? ' · Maße offen' : '') + (mode.from ? ' · aus ' + mode.from : '')))),
             el('p', { class: 'hv-mode-why' }),
             el('span', { class: 'hv-d-lab' }, 'Vorschläge'), sugg,
             el('p', { class: 'hv-note hv-mode-hint' }, 'Oder die Stelle auf dem Plan antippen und das Gefährt dorthin ziehen. Es rastet an Wänden und Nachbarn ein; der runde Griff dreht es, auch schräg.'),
             el('div', { class: 'hv-acts' },
                 btn(mode.okLabel, confirmMode, 'btn-primary hv-mode-ok'),
                 btn('Drehen', () => setCand({ ...mode.cand, rot: ((mode.cand.rot || 0) + 90) % 360 }), 'hv-mode-rot'),
+                mode.veh ? btn('Maße', sizeFirst, 'hv-mode-size') : null,
                 btn('Abbrechen', cancelMode, 'btn-ghost hv-mode-cancel')));
         if (mode.type === 'group') {
             detail.querySelectorAll('.hv-sugg,.hv-mode-rot').forEach((n) => n.remove());
@@ -832,8 +932,9 @@ export function mountHallView(page, ctx) {
                 try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' }, hall_rev: rev, spots_seen, expect_size: sizeOf(v) }); if (r && r.id) made.push({ id: r.id, v, version: r.version }); }
                 catch (err) {
                     // Any conflict means the plan is no longer the one this run was worked out for:
-                    // the rest of it is void. The code only chooses the words.
-                    if (err && err.status === 409) { stopped = conflictText(err) || 'Der Plan wurde inzwischen geändert'; break; }
+                    // the rest of it is void. The code only chooses the words. 412: not carried out, since the
+                    // sign-in is another account's, another one or was not confirmed; so it would be with the rest.
+                    if (err && (err.status === 409 || err.status === 412)) { stopped = conflictText(err) || (err.status === 412 ? err.message : 'Der Plan wurde inzwischen geändert'); break; }
                     // No answer or an error of the server: it may have stored this placement all the same. The
                     // run stops here. Which write put a vehicle where the plan then shows it cannot
                     // be told, so it is not counted and never Undo's to delete.
@@ -970,7 +1071,7 @@ export function mountHallView(page, ctx) {
     async function askBatch(op) {
         silent = 'Keine Antwort vom Server';
         try { return heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', { user_id: app.userId, after_seq: sentAfter.get(op) || 0 })); }
-        catch (err) { if (!err || ![404, 405].includes(err.status)) { silent = conflictText(err) || silent; return null; } }
+        catch (err) { if (!err || ![404, 405].includes(err.status)) { silent = conflictText(err) || (err && err.status === 412 ? err.message : silent); return null; } }
         // That says an older version, but also a proxy or a maintenance page in its place. The
         // plan tells them apart: only the server has one, and an older one's has no batch_epoch.
         try { const plan = await api.get('/halls/' + hallId + '/plan'); return plan && plan.hall && plan.batch_epoch == null ? { unknown: true } : null; }
@@ -1197,9 +1298,21 @@ export function mountHallView(page, ctx) {
         else if (s.vehId) app.toastAction(s.label + ' aus dem Plan genommen', 'Rückgängig', () => act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: s.vehId, geometry: geom, hall_rev: rev, ...undoOf(s) })), 7000);
         else toast('Stellplatz entfernt', 'success');
     }
-    async function handover(s) { await app.handoverForm(s.vehId, { person_id: s.personId }, { rerender: false }); refresh({ quiet: true }); }
+    // The form loads first: it opens only while the same vehicle is still selected.
+    // The form opens only over the vehicle it is for. The spot alone does not say that: a plan
+    // loaded meanwhile may show another vehicle on it, and it stays selected.
+    async function handover(s, button) {
+        if (button.getAttribute('aria-busy') === 'true') return;
+        button.setAttribute('aria-busy', 'true');
+        const still = () => alive && sel === s.id && (vehOf(sel) || {}).vehId === s.vehId;
+        try { await app.handoverForm(s.vehId, { person_id: s.personId }, { rerender: false, still }); }
+        finally { button.removeAttribute('aria-busy'); }
+        refresh({ quiet: true });
+    }
     const comeBack = (s) => act(() => api.post('/vehicle-pauses/' + s.pauseId + '/return', {}), s.label + ' ist wieder da');
+    // Resolves with the sizes saved, or null if the form was closed without.
     async function dimForm(s) {
+        let saved = null;
         const vf = [['length_m', 'Länge (m)', s.L], ['width_m', 'Breite (m)', s.W], ['height_m', 'Höhe (m)', s.H], ['weight_t', 'Gewicht (t)', s.t]];
         // The stand the form was opened on, which the write names: the spot's version and the
         // layout the new footprint is worked out against. Not m.rev at save time: a reload in
@@ -1209,7 +1322,11 @@ export function mountHallView(page, ctx) {
         const reason = async (err) => {
             const fresh = err && [400, 409].includes(err.status) && await refresh({ quiet: true });
             if (!(err && err.status === 409)) return refusedText(err, older);
-            return (conflictText(err) || err.message || 'Inzwischen geändert') + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden');
+            // The form keeps the stand it was opened on, so saving again from it cannot work. With
+            // another vehicle in the way the stand still holds, and a smaller size may do.
+            const code = err.data && err.data.code;
+            return (conflictText(err) || err.message || 'Inzwischen geändert') + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden')
+                + (code === 'occupied' ? '' : '. Bitte schließen und ' + (code === 'already_placed' ? 'die Maße an seinem Platz ändern.' : 'neu öffnen.'));
         };
         await app.formModal({
             title: 'Maße · ' + s.label, submitLabel: 'Speichern',
@@ -1228,18 +1345,22 @@ export function mountHallView(page, ctx) {
                 // stays open; the vehicle is moved first.
                 const L = body.length_m && r2(body.length_m), W = body.width_m && r2(body.width_m);
                 const resized = L && W && ver && (L !== s.L || W !== s.W);
-                const req = { ...body, expect_spot_version: ver || undefined, expect_dims: { ...sizeOf({ length_m: s.L, width_m: s.W }), height_m: s.H, weight_t: s.t } };
+                // Not placed yet, it has no spot to name: placed by somebody else since, its new size
+                // would leave the footprint behind, so the server refuses it (expect_unplaced).
+                const req = { ...body, expect_spot_version: ver || undefined, expect_unplaced: s.id == null || undefined, expect_dims: { ...sizeOf({ length_m: s.L, width_m: s.W }), height_m: s.H, weight_t: s.t } };
                 if (resized) {
                     const c = centre(s), g = spotGeom(s, { x: r2(c.x - L / 2), y: r2(c.y - W / 2), w: L, h: W });
                     const fit = checkPlacement(lay, g, s.id);
                     if (!fit.ok) throw new Error('Die neue Größe passt hier nicht (' + fit.text + '). Nichts gespeichert – bitte ' + s.label + ' zuerst an eine Stelle mit genug Platz umsetzen.');
                     Object.assign(req, { spot_geometry: g, hall_rev: rev });
                 }
-                try { await api.put('/vehicles/' + s.vehId + '/dimensions', req); }
+                // The answer names what counts now, the category's default for a size left empty.
+                try { const res = await api.put('/vehicles/' + s.vehId + '/dimensions', req); saved = { ...body, ...(res && res.dims) }; }
                 catch (err) { throw new Error(await reason(err)); }
             },
         });
-        refresh({ quiet: true });
+        if (alive) refresh({ quiet: true });
+        return saved;
     }
     async function toOtherHall(s) {
         const others = halls.filter((h) => h.id !== hallId);
@@ -1251,7 +1372,7 @@ export function mountHallView(page, ctx) {
         });
         if (!target) return;
         incoming = { by: app.userId, spotId: s.id, from: m.name, target, s: { ...s } };
-        app.navigate('hall/' + target + '?ansicht=neu');
+        app.navigate('hall/' + target);
     }
     async function hallSettings() {
         // The revision the form's values come from. The plan may be reloaded while the form is
@@ -1299,8 +1420,6 @@ export function mountHallView(page, ctx) {
         if (mh) {
             const name = new URLSearchParams(mh[2] || '').get('platz');
             if (Number(mh[1]) === hallId && name && showPlace(name, true)) return true;
-            // A place link opens in this view for this one navigation; the route does not store
-            // that as the browser's choice of view.
             app.navigate('hall/' + mh[1] + (name ? '?platz=' + encodeURIComponent(name) : ''));
             return true;
         }
@@ -1369,16 +1488,18 @@ export function mountHallView(page, ctx) {
     document.addEventListener('keydown', onKey);
     const onVisible = () => { if (document.visibilityState === 'visible' && !mode && !document.querySelector('dialog[open]')) refresh({ quiet: true }); };
     document.addEventListener('visibilitychange', onVisible);
-    const onOnline = () => refresh({ quiet: true });
+    const onOnline = () => reload();
     window.addEventListener('online', onOnline);
     // A question of "Alle platzieren" still open is closed with the view, which answers it with no.
     const closeAsk = () => { const c = asking && document.getElementById('confirm'); if (c && c.open) c.close(); };
     app.setCleanup(() => { alive = false; closeAsk(); if (stopScan) stopScan(); ro.disconnect(); document.removeEventListener('keydown', onKey); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('online', onOnline); memo.set(memKey, { ...mem, sel, tab, overlay, pane: root.dataset.pane }); });
+    app.onReload(() => reload());
     memo.set(memKey, mem);
 
     // ---------- start ----------
     apply(ctx.data, ctx.unplaced);
     settle();
+    if (symbolsDue) loadSymbols();
     const start = ctx.start || {};
     if (incoming && incoming.by === app.userId && incoming.target === hallId && canAct) {
         const s = incoming.s;

@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { test: base, expect } = require('@playwright/test');
 const AxeBuilder = require('@axe-core/playwright').default;
-const { mockUI, origin, classicHallView } = require('./helpers/ui-fixture');
+const { mockUI, origin } = require('./helpers/ui-fixture');
 const { overrides } = require('./helpers/overhaul-fixture');
 
 // Die weiteren Funde aus der Kritik vom 14.10.2026: Hilfe und Handbuch, geführte
@@ -22,8 +22,6 @@ const test = base.extend({
 });
 test.use({ serviceWorkers: 'block', locale: 'de-DE', timezoneId: 'Europe/Vienna', reducedMotion: 'reduce' });
 test.beforeEach(async ({ page }) => {
-  // Diese Datei prüft den bisherigen Planer; Standard ist inzwischen die neue Hallenansicht.
-  await classicHallView(page);
   await page.clock.setFixedTime(new Date('2026-09-10T12:00:00Z'));
   await page.addInitScript(() => { localStorage.setItem('parkrr-veh', '0'); });
 });
@@ -160,8 +158,7 @@ test('an unplaced vehicle offers “Im Plan platzieren” and arrives armed in t
   await expect(card.locator('.veh-loc-ic.empty')).toHaveCount(0);
   await card.getByRole('button', { name: 'Im Plan platzieren' }).click();
   await expect(page).toHaveURL(origin + '/#/hall/1');
-  await expect(page.locator('.gp-armbar')).toBeVisible();
-  await expect(page.locator('.gp-vehc.is-armed')).toContainText('Demo Wohnmobil 2');
+  await expect(page.locator('.hv-detail h3')).toHaveText('Demo Wohnmobil 2 einstellen');
   expect(writes(requests)).toEqual([]);
 });
 
@@ -174,7 +171,7 @@ test('with several halls, “Im Plan platzieren” opens the last hall without a
   await page.locator('#page .card', { hasText: 'Demo Wohnmobil 2' }).first().getByRole('button', { name: 'Im Plan platzieren' }).click();
   await expect(page).toHaveURL(origin + '/#/hall/2');
   await expect(page.locator('#modal')).not.toHaveAttribute('open', '');
-  await expect(page.locator('.gp-vehc.is-armed')).toContainText('Demo Wohnmobil 2');
+  await expect(page.locator('.hv-detail h3')).toHaveText('Demo Wohnmobil 2 einstellen');
 });
 
 test('several open extra costs are marked paid at once and can be taken back', async ({ page }) => {
@@ -282,17 +279,6 @@ test('calendar chips lead with the name; months are Austrian; the person page fo
   await page.locator('.section-index a', { hasText: 'Verlauf' }).click();
   await expect(folds.nth(0)).toHaveAttribute('open', '');
   await expect(folds.nth(0)).toContainText('Innenreinigung erfasst');
-});
-
-test('planner tools use the app icon set; no font-dependent glyphs remain', async ({ page }) => {
-  await arrange(page, 1440, 'light');
-  await open(page, 'hall/1');
-  const toolbar = page.locator('.gp-toolbar');
-  for (const name of ['Rückgängig (Strg+Z)', 'Wiederholen (Strg+Umschalt+Z)', 'Darstellung Symbol', 'Darstellung Foto', 'Darstellung Rechteck', 'Pufferzonen zwischen Fahrzeugen (Taste P)']) {
-    await expect(toolbar.getByRole('button', { name, exact: true }).locator('svg')).toHaveCount(1);
-  }
-  const text = await toolbar.evaluate(n => n.textContent);
-  for (const glyph of ['↶', '↷', '◈', '▣', '▭', '⤢', '⭳', '▤', '⊾']) expect(text).not.toContain(glyph);
 });
 
 test('a 320 px phone shows short tab labels; the full name stays the accessible name', async ({ page }) => {

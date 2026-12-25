@@ -2,14 +2,10 @@ package handlers
 
 import (
 	"encoding/json"
-	"errors"
 	"math"
-	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
-
-	"github.com/jackc/pgx/v5"
 )
 
 // Zahlen und Standardmaße aus einem gespeicherten Grundriss, so gelesen wie im Browser.
@@ -81,55 +77,4 @@ func jsNum(raw []byte, fallback float64) float64 {
 		}
 	}
 	return v
-}
-
-// SetHallParkArea: PUT /api/halls/{id}/park-area — der Planer meldet seine nutzbare
-// Fläche, wenn der gespeicherte Wert fehlt oder abweicht (Hallen, die vor O1
-// gezeichnet wurden). Geschrieben wird nur dieser eine Schlüssel im Grundriss: ein
-// Bearbeiter, der die Halle nur öffnet, überschreibt so nie die Wände eines anderen.
-func (h *Handler) SetHallParkArea(w http.ResponseWriter, r *http.Request) {
-	id, ok := pathID(r)
-	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid id")
-		return
-	}
-	var in struct {
-		ParkM2 *float64 `json:"park_m2"`
-	}
-	if err := decodeJSON(r, &in); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	if in.ParkM2 == nil || math.IsNaN(*in.ParkM2) || math.IsInf(*in.ParkM2, 0) || *in.ParkM2 < 0 || *in.ParkM2 > 1e6 {
-		writeError(w, http.StatusBadRequest, "park_m2 muss zwischen 0 und 1000000 liegen")
-		return
-	}
-	v := math.Round(*in.ParkM2*100) / 100
-	var prev *float64
-	err := h.Pool.QueryRow(r.Context(),
-		`WITH prev AS (SELECT CASE WHEN jsonb_typeof(geometry->'park') = 'number' THEN (geometry->>'park')::float8 END AS park
-		                 FROM halls WHERE id = $1)
-		 UPDATE halls SET geometry = jsonb_set(geometry, '{park}', to_jsonb($2::float8))
-		  WHERE id = $1 AND jsonb_typeof(geometry) = 'object'
-		 RETURNING (SELECT park FROM prev)`, id, v).Scan(&prev)
-	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusNotFound, "hall not found")
-		return
-	}
-	if err != nil {
-		serverError(w, r, "could not store park area", err)
-		return
-	}
-	if prev == nil || math.Abs(*prev-v) >= 0.005 {
-		h.auditChange(r, "update", "hall", id, "Parkfläche aus dem Planer: "+parkLabel(&v),
-			diffFields(map[string]any{"geometry": parkLabel(prev)}, map[string]any{"geometry": parkLabel(&v)}))
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"park_m2": v})
-}
-
-func parkLabel(v *float64) string {
-	if v == nil {
-		return "Parkfläche offen"
-	}
-	return "Parkfläche " + strings.Replace(strconv.FormatFloat(*v, 'f', 1, 64), ".", ",", 1) + " m²"
 }

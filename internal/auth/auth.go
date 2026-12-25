@@ -14,10 +14,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
 
@@ -31,6 +33,8 @@ const (
 	CSRFCookie = "parkrr_csrf"
 	// CSRFHeader is the request header carrying the CSRF token.
 	CSRFHeader = "X-CSRF-Token"
+	// AccountHeader names, on every answer to a signed-in request, the account it is for.
+	AccountHeader = "X-Parkrr-Account"
 )
 
 // ctxKey is a private type for context keys to avoid collisions.
@@ -360,51 +364,56 @@ var ErrCredentialChanged = errors.New("credential changed during login")
 func (m *Manager) CreatePasswordSession(
 	ctx context.Context, w http.ResponseWriter, r *http.Request, userID int64, passwordHash, totpSecret string, factorVerified bool,
 ) error {
-	s, err := m.newSessionMaterial(r)
-	if err != nil {
-		return err
-	}
-	ct, err := m.pool.Exec(ctx,
+	return m.issueSession(ctx, w, r,
 		`INSERT INTO sessions (token, user_id, expires_at, user_agent, ip, last_seen, factor_verified)
 		 SELECT $1, u.id, $3, $4, $5, now(), $6
 		 FROM users u WHERE u.id = $2 AND u.password_hash = $7 AND NOT u.disabled
 		   AND (NOT $6 OR (u.totp_enabled AND u.totp_secret = $8))
 		 FOR SHARE`,
-		hashToken(s.token), userID, s.expires, s.ua, m.ClientIP(r), factorVerified, passwordHash, totpSecret)
-	return m.finishBoundSession(w, r, s, ct.RowsAffected(), err)
+		userID, factorVerified, passwordHash, totpSecret)
 }
 
-// sessionMaterial is a freshly generated, not yet stored session.
-type sessionMaterial struct {
-	token, csrf, ua string
-	expires         time.Time
-}
-
-// newSessionMaterial generates a session token, its CSRF token, expiry and the
-// capped user agent, without storing anything yet.
-func (m *Manager) newSessionMaterial(r *http.Request) (sessionMaterial, error) {
+// issueSession stores a new session with insert, whose parameters are the token hash,
+// the user, the expiry, the capped user agent and the IP, then args. No row stored
+// means the verified credential changed in between (ErrCredentialChanged).
+//
+// In the same transaction the session ends whose cookie the browser sends with this
+// sign-in. The new cookies overwrite that one: left alone, the old session would stay
+// valid until it expires, and nobody could end it from this browser any more (after a
+// sign-out that was never confirmed, say). So both happen or neither does, and only
+// then are cookies written. The user is locked before the session, in the order the
+// disable and reset paths use.
+func (m *Manager) issueSession(
+	ctx context.Context, w http.ResponseWriter, r *http.Request, insert string, userID int64, args ...any,
+) error {
 	token, err := randomToken(32)
 	if err != nil {
-		return sessionMaterial{}, err
+		return err
 	}
 	ua := r.UserAgent()
 	if len(ua) > 300 {
 		ua = ua[:300]
 	}
-	return sessionMaterial{token: token, csrf: m.csrfToken(token), ua: ua, expires: time.Now().Add(m.sessionMaxAge)}, nil
-}
-
-// finishBoundSession completes a credential-bound INSERT ... SELECT: zero rows
-// means the verified credential changed in between (ErrCredentialChanged);
-// cookies are written only for a stored session.
-func (m *Manager) finishBoundSession(w http.ResponseWriter, r *http.Request, s sessionMaterial, rows int64, err error) error {
+	expires := time.Now().Add(m.sessionMaxAge)
+	tx, err := m.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	if rows != 1 {
+	defer func() { _ = tx.Rollback(ctx) }()
+	ct, err := tx.Exec(ctx, insert, append([]any{hashToken(token), userID, expires, ua, m.ClientIP(r)}, args...)...)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() != 1 {
 		return ErrCredentialChanged
 	}
-	m.writeSessionCookies(w, r, s.token, s.csrf, s.expires)
+	if _, err := endSentSession(ctx, tx, r); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	m.writeSessionCookies(w, r, token, m.csrfToken(token), expires)
 	return nil
 }
 
@@ -417,44 +426,23 @@ func (m *Manager) finishBoundSession(w http.ResponseWriter, r *http.Request, s s
 func (m *Manager) CreatePasskeySession(
 	ctx context.Context, w http.ResponseWriter, r *http.Request, userID int64, credentialID []byte,
 ) error {
-	s, err := m.newSessionMaterial(r)
-	if err != nil {
-		return err
-	}
-	ct, err := m.pool.Exec(ctx,
+	return m.issueSession(ctx, w, r,
 		`INSERT INTO sessions (token, user_id, expires_at, user_agent, ip, last_seen, factor_verified)
 		 SELECT $1, u.id, $3, $4, $5, now(), TRUE
 		 FROM users u JOIN webauthn_credentials wc ON wc.user_id = u.id
 		 WHERE u.id = $2 AND wc.credential_id = $6 AND NOT u.disabled
 		 FOR SHARE`,
-		hashToken(s.token), userID, s.expires, s.ua, m.ClientIP(r), credentialID)
-	return m.finishBoundSession(w, r, s, ct.RowsAffected(), err)
+		userID, credentialID)
 }
 
 // Keep the existing session API shape; assurance is an internal, explicit input.
 func (m *Manager) createSession(
 	ctx context.Context, w http.ResponseWriter, r *http.Request, userID int64, factorVerified bool,
 ) error {
-	token, err := randomToken(32)
-	if err != nil {
-		return err
-	}
-	csrf := m.csrfToken(token)
-	expires := time.Now().Add(m.sessionMaxAge)
-	ua := r.UserAgent()
-	if len(ua) > 300 {
-		ua = ua[:300]
-	}
-	_, err = m.pool.Exec(ctx,
+	return m.issueSession(ctx, w, r,
 		`INSERT INTO sessions (token, user_id, expires_at, user_agent, ip, last_seen, factor_verified)
 		 VALUES ($1, $2, $3, $4, $5, now(), $6)`,
-		hashToken(token), userID, expires, ua, m.ClientIP(r), factorVerified)
-	if err != nil {
-		return err
-	}
-
-	m.writeSessionCookies(w, r, token, csrf, expires)
-	return nil
+		userID, factorVerified)
 }
 
 // writeSessionCookies sets (or refreshes) the session and CSRF cookies so they
@@ -519,23 +507,45 @@ func (m *Manager) slide(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	if !newExpiry.After(expiresAt) {
 		return // at the absolute cap
 	}
-	if _, err := m.pool.Exec(ctx,
-		`UPDATE sessions SET expires_at=$1 WHERE token=$2`, newExpiry, tokenHash); err != nil {
+	ct, err := m.pool.Exec(ctx,
+		`UPDATE sessions SET expires_at=$1 WHERE token=$2`, newExpiry, tokenHash)
+	if err != nil || ct.RowsAffected() != 1 {
+		// Ended meanwhile, by a sign-in or a new password in another tab, say. Its
+		// cookies would overwrite those of the session the browser has now.
 		return
 	}
 	m.writeSessionCookies(w, r, sc.Value, m.csrfToken(sc.Value), newExpiry)
 }
 
-// DestroySession removes the current session and clears cookies.
-func (m *Manager) DestroySession(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
-	if c, err := r.Cookie(SessionCookie); err == nil && c.Value != "" {
-		if _, err := m.pool.Exec(ctx, `DELETE FROM sessions WHERE token = $1`, hashToken(c.Value)); err != nil {
-			// Keep the cookie so a retry can revoke the same server-side session.
-			return fmt.Errorf("revoke session: %w", err)
-		}
+// endSentSession deletes the session whose cookie the request carries, and tells whether
+// there was one. db is the pool or a transaction.
+func endSentSession(ctx context.Context, db interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}, r *http.Request) (bool, error) {
+	c, err := r.Cookie(SessionCookie)
+	if err != nil || c.Value == "" {
+		return false, nil
 	}
-	m.clearCookie(w, SessionCookie)
-	m.clearCookie(w, CSRFCookie)
+	ct, err := db.Exec(ctx, `DELETE FROM sessions WHERE token = $1`, hashToken(c.Value))
+	if err != nil {
+		return false, fmt.Errorf("revoke session: %w", err)
+	}
+	return ct.RowsAffected() == 1, nil
+}
+
+// DestroySession removes the current session and clears its cookies. If that session is
+// gone already, the cookies stay: they open nothing any more, and by the time this answer
+// arrives the browser may have those of a new sign-in or a new password in another tab,
+// which it would clear instead.
+func (m *Manager) DestroySession(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
+	ended, err := endSentSession(ctx, m.pool, r)
+	if err != nil {
+		return err // Keep the cookie so a retry can revoke the same server-side session.
+	}
+	if ended {
+		m.clearCookie(w, SessionCookie)
+		m.clearCookie(w, CSRFCookie)
+	}
 	return nil
 }
 
@@ -553,11 +563,15 @@ func (m *Manager) clearCookie(w http.ResponseWriter, name string) {
 	})
 }
 
+// errNoSession is the answer that nobody is signed in with this cookie. Any other
+// error of userFromRequest is a failed lookup, which says nothing about the session.
+var errNoSession = errors.New("no valid session")
+
 // userFromRequest looks up the user for the request's session cookie.
 func (m *Manager) userFromRequest(ctx context.Context, r *http.Request) (*models.User, error) {
 	c, err := r.Cookie(SessionCookie)
 	if err != nil || c.Value == "" {
-		return nil, errors.New("no session")
+		return nil, fmt.Errorf("%w: no cookie", errNoSession)
 	}
 	tokenHash := hashToken(c.Value)
 	var u models.User
@@ -572,18 +586,18 @@ func (m *Manager) userFromRequest(ctx context.Context, r *http.Request) (*models
 		&u.TOTPSecret, &u.TOTPEnabled, &u.Disabled, &u.CreatedAt, &u.UpdatedAt, &expires, &u.HasPasskey, &u.FactorVerified)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, errors.New("invalid session")
+			return nil, fmt.Errorf("%w: unknown", errNoSession)
 		}
 		return nil, err
 	}
 	// Die Sitzung wird pro Request aufgelöst, also greift eine Deaktivierung SOFORT
 	// und nicht erst mit dem Ablauf der Sitzung (API-31).
 	if u.Disabled {
-		return nil, errors.New("account disabled")
+		return nil, fmt.Errorf("%w: account disabled", errNoSession)
 	}
 	if time.Now().After(expires) {
 		_, _ = m.pool.Exec(ctx, `DELETE FROM sessions WHERE token = $1`, tokenHash)
-		return nil, errors.New("session expired")
+		return nil, fmt.Errorf("%w: expired", errNoSession)
 	}
 	// Touch last_seen at most once a minute: the WHERE guard lets Postgres skip
 	// the write entirely on a non-match (no dirty page / WAL), turning a
@@ -643,7 +657,7 @@ func (m *Manager) RequireLogout(next http.Handler) http.Handler {
 			r = r.WithContext(context.WithValue(r.Context(), userCtxKey, &u))
 		}
 		// Do not slide or authenticate this session. DestroySession must still
-		// confirm DELETE, even after ErrNoRows, before the handler clears cookies.
+		// confirm DELETE, even after ErrNoRows, before the handler confirms the logout.
 		next.ServeHTTP(w, r)
 	})
 }
@@ -653,12 +667,24 @@ func (m *Manager) RequireLogout(next http.Handler) http.Handler {
 func (m *Manager) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, err := m.userFromRequest(r.Context(), r)
+		if errors.Is(err, errNoSession) {
+			// The code tells the app that this is certain. A 401 without it may come from a
+			// gateway, or from an older version, which also said so when its lookup failed.
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "not authenticated", "code": "no_session"})
+			return
+		}
 		if err != nil {
-			writeJSONError(w, http.StatusUnauthorized, "not authenticated")
+			// Not 401: the app takes that for the end of the session and leaves the page,
+			// with everything typed there, while the database is only away for a moment.
+			SetRequestError(r.Context(), fmt.Errorf("resolve session: %w", err))
+			writeJSONError(w, http.StatusServiceUnavailable, "Die Datenbank antwortet gerade nicht, bitte gleich erneut versuchen")
 			return
 		}
 		// Record who this request belongs to for the access log.
 		setRequestLogUser(r.Context(), u.Username, u.ID)
+		// Every answer says whose it is, a refusal too. A sign-in in another tab can replace the
+		// cookie after the page looked at it; a page drops what is not for its own account.
+		w.Header().Set(AccountHeader, strconv.FormatInt(u.ID, 10))
 		if m.require2FA {
 			enrolled := u.TOTPEnabled || u.HasPasskey
 			if !enrolled && !twoFAExempt(r.URL.Path) {

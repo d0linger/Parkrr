@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -429,34 +430,32 @@ func draftAt(t *testing.T, h *Handler, id string) string {
 	return res.Draft.At
 }
 
-// Die nutzbare Fläche (geometry.park) trägt der bisherige Planer ein, ohne den Zähler
-// zu erhöhen. Übernehmen schreibt sie nicht aus dem älteren Stand des Editors zurück.
+// Die nutzbare Fläche (geometry.park) hat der frühere Planer eingetragen, ohne den Zähler zu
+// erhöhen. Sie bleibt, wie sie gespeichert ist: Übernehmen schreibt weder den älteren Stand
+// eines Entwurfs zurück, noch trägt es eine ein, wo keine steht.
 func TestApplyHallDraftKeepsParkArea(t *testing.T) {
 	h := testHandler(t)
 	ctx := context.Background()
 	garage, _ := testGarage(t, h)
-	hall := testHall(t, h, garage, "Fläche", `{"Wm":10}`)
-	id := strconv.FormatInt(hall, 10)
-	if c := callJSONRaw(h, h.SetHallParkArea, http.MethodPut, "/api/halls/x/park-area", id, `{"park_m2":80}`).Code; c != http.StatusOK {
-		t.Fatalf("park area: %d", c)
-	}
-	// Der Editor hat vor der Flächenmeldung geladen: sein Stand kennt park nicht.
-	if w := callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/api/halls/x/draft/apply", id, `{"geometry":{"Wm":12},"rev":0}`); w.Code != http.StatusOK {
-		t.Fatalf("apply: %d %s", w.Code, w.Body.String())
-	}
-	var wm int
-	var park *float64
-	_ = h.Pool.QueryRow(ctx, `SELECT (geometry->>'Wm')::int, (geometry->>'park')::float8 FROM halls WHERE id=$1`, hall).Scan(&wm, &park)
-	if wm != 12 || park == nil || *park != 80 {
-		t.Fatalf("after apply: Wm %d, park %v; want 12 and 80", wm, park)
-	}
-	// Ein älterer Wert im Stand des Editors ersetzt den gespeicherten ebenso wenig.
-	if w := callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/api/halls/x/draft/apply", id, `{"geometry":{"Wm":13,"park":5},"rev":1}`); w.Code != http.StatusOK {
-		t.Fatalf("second apply: %d %s", w.Code, w.Body.String())
-	}
-	_ = h.Pool.QueryRow(ctx, `SELECT (geometry->>'Wm')::int, (geometry->>'park')::float8 FROM halls WHERE id=$1`, hall).Scan(&wm, &park)
-	if wm != 13 || park == nil || *park != 80 {
-		t.Fatalf("after second apply: Wm %d, park %v; want 13 and 80", wm, park)
+	for name, c := range map[string]struct {
+		stored string
+		want   string
+	}{"Zahl": {`{"Wm":10,"park":80}`, "80"}, "Text": {`{"Wm":10,"park":"alt"}`, `"alt"`}, "ohne": {`{"Wm":10}`, ""}} {
+		hall := testHall(t, h, garage, "Fläche "+name, c.stored)
+		for rev, draft := range []string{`{"Wm":11}`, `{"Wm":12,"park":5}`} {
+			body := fmt.Sprintf(`{"geometry":%s,"rev":%d}`, draft, rev)
+			if w := callJSONRaw(h, h.ApplyHallDraft, http.MethodPost, "/api/halls/x/draft/apply", strconv.FormatInt(hall, 10), body); w.Code != http.StatusOK {
+				t.Fatalf("%s: apply %s: %d %s", name, draft, w.Code, w.Body.String())
+			}
+			var wm int
+			var park string
+			if err := h.Pool.QueryRow(ctx, `SELECT (geometry->>'Wm')::int, COALESCE((geometry->'park')::text, '') FROM halls WHERE id=$1`, hall).Scan(&wm, &park); err != nil {
+				t.Fatal(err)
+			}
+			if wm != 11+rev || park != c.want {
+				t.Errorf("%s: after %s: Wm %d, park %q; want %d and %q", name, draft, wm, park, 11+rev, c.want)
+			}
+		}
 	}
 }
 
@@ -616,6 +615,13 @@ func TestCollectedVehicleIsNotPlaceable(t *testing.T) {
 	if u := listed(); u == nil || plate == "" || u.Plate != plate || u.Label == plate {
 		t.Fatalf("unplaced vehicle: %+v, want plate %q next to its label", u, plate)
 	}
+	// Ein eigens gewähltes Symbol steht auch in der Liste.
+	if rec := callJSONRaw(h, h.UpdateVehiclePlanner, http.MethodPut, "/api/vehicles/x/planner", idStr(vid), `{"planner_symbol":"PKW"}`); rec.Code != http.StatusNoContent {
+		t.Fatalf("symbol: %d %s", rec.Code, rec.Body.String())
+	}
+	if u := listed(); u == nil || u.PlannerSymbol == nil || *u.PlannerSymbol != "PKW" {
+		t.Fatalf("unplaced vehicle: %+v, want symbol PKW", u)
+	}
 	first := place(`{"x":1,"y":1,"w":5,"h":2,"rot":0}`)
 	if first.Code != http.StatusCreated {
 		t.Fatalf("place: %d %s", first.Code, first.Body.String())
@@ -752,7 +758,7 @@ func TestMoveSpotVersion(t *testing.T) {
 		t.Fatalf("plan does not carry the version %s: %s", mine, plan.Body.String())
 	}
 	// Ein anderer setzt weg und wieder zurück auf x=10, einmal über die
-	// Hallenansicht, einmal über den bisherigen Planer.
+	// Hallenansicht, einmal in zwei Schritten über den Platz.
 	if w, _ := move(id, `{"geometry":{"x":20,"y":1,"w":5,"h":2,"rot":0}}`); w.Code != http.StatusOK {
 		t.Fatalf("foreign move: %d", w.Code)
 	}
@@ -865,21 +871,16 @@ func TestMoveSpotLockOrder(t *testing.T) {
 	}
 }
 
-// Der Abstand-Dialog schreibt nur seine zwei Einstellungen. Die nutzbare Fläche, die
-// der bisherige Planer ohne neue Revision einträgt, und alles andere im Grundriss
-// bleiben, wie sie gespeichert sind.
+// Der Abstand-Dialog schreibt nur seine zwei Einstellungen. Alles andere im
+// Grundriss bleibt, wie es gespeichert ist.
 func TestUpdateHallSettings(t *testing.T) {
 	h := testHandler(t)
 	ctx := context.Background()
 	garage, _ := testGarage(t, h)
-	hall := testHall(t, h, garage, "Abstand", `{"Wm":10,"settings":{"buffer":false,"bufferM":0.5,"allowBlocking":true}}`)
+	hall := testHall(t, h, garage, "Abstand", `{"Wm":10,"park":80,"settings":{"buffer":false,"bufferM":0.5,"allowBlocking":true}}`)
 	id := strconv.FormatInt(hall, 10)
 	put := func(hallID, body string) *httptest.ResponseRecorder {
 		return callJSONRaw(h, h.UpdateHallSettings, http.MethodPut, "/api/halls/x/settings", hallID, body)
-	}
-	// Nach dem Laden der Hallenansicht meldet der bisherige Planer die Fläche.
-	if c := callJSONRaw(h, h.SetHallParkArea, http.MethodPut, "/api/halls/x/park-area", id, `{"park_m2":80}`).Code; c != http.StatusOK {
-		t.Fatalf("park area: %d", c)
 	}
 	w := put(id, `{"settings":{"buffer":true,"bufferM":1.2,"allowBlocking":false,"fremd":1},"rev":0}`)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"rev":1`) {
@@ -1174,7 +1175,7 @@ func TestMoveSpotPreconditions(t *testing.T) {
 	if w, _ := move(spot, undo+a+`}`); w.Code != http.StatusOK {
 		t.Fatalf("undo with the same vehicle and version: %d %s", w.Code, w.Body.String())
 	}
-	// Ohne die Felder gilt keine Vorbedingung (bisherige Ansicht).
+	// Ohne die Felder gilt keine Vorbedingung.
 	if w, _ := move(spot, `{"geometry":{"x":12,"y":1,"w":5,"h":2,"rot":0}}`); w.Code != http.StatusOK {
 		t.Fatalf("move without preconditions: %d", w.Code)
 	}
@@ -1259,7 +1260,7 @@ func TestPlacementChecksLayoutRevision(t *testing.T) {
 	if w := move(spot, `{"geometry":{"x":10,"y":1,"w":2,"h":5,"rot":0},"hall_rev":1}`); w.Code != http.StatusOK {
 		t.Fatalf("move against the current layout: %d %s", w.Code, w.Body.String())
 	}
-	// Ohne hall_rev wird nichts verglichen (bisherige Ansicht).
+	// Ohne hall_rev wird nichts verglichen.
 	if w := place(id, vidB, 15, ``); w.Code != http.StatusCreated {
 		t.Fatalf("place without hall_rev: %d %s", w.Code, w.Body.String())
 	}

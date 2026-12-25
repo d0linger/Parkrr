@@ -1,6 +1,6 @@
 const { test, expect } = require('@playwright/test');
 const path = require('node:path');
-const { mockUI, origin, classicHallView } = require('./helpers/ui-fixture');
+const { mockUI, origin } = require('./helpers/ui-fixture');
 const { overrides } = require('./helpers/overhaul-fixture');
 const AxeBuilder = require('@axe-core/playwright').default;
 test.use({ serviceWorkers: 'block' });
@@ -10,8 +10,6 @@ const captureDir = process.env.PARKRR_CAPTURE_DIR
   ? path.resolve(process.env.PARKRR_CAPTURE_DIR)
   : path.resolve(__dirname, '../../.impeccable/review/page-overhaul');
 test.beforeEach(async ({ page }) => {
-  // Diese Datei prüft den bisherigen Planer; Standard ist inzwischen die neue Hallenansicht.
-  await classicHallView(page);
   await page.clock.setFixedTime(new Date('2026-09-10T12:00:00Z'));
   await page.addInitScript(() => { localStorage.setItem('parkrr-veh', '0'); localStorage.setItem('parkrr_portal_lang', 'de'); });
 });
@@ -61,7 +59,7 @@ test('targeted page actions, filters, section navigation and billing validation'
   await page.getByRole('button', { name: 'Einstellungen speichern' }).click();
   await expect(page.locator('.save-feedback')).toHaveText('Einstellungen gespeichert.');
 });
-test('calendar agenda and planner modes work on narrow screens', async ({ page }) => {
+test('calendar agenda and the hall view work on narrow screens', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await mockUI(page, { role: 'admin', overrides });
   await page.goto(origin + '/#/calendar');
@@ -69,9 +67,9 @@ test('calendar agenda and planner modes work on narrow screens', async ({ page }
   await page.getByRole('button', { name: 'Monat', exact: true }).click();
   await expect(page.locator('.cal-grid')).toBeVisible();
   await page.goto(origin + '/#/hall/1');
-  await page.getByRole('button', { name: 'Garagenplaner', exact: true }).click();
-  await expect(page.locator('.gp')).toHaveAttribute('data-mode', 'plan');
-  await expect(page.getByRole('button', { name: 'Garagenplaner', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.hv-list .hv-row').first()).toBeVisible();
+  await page.locator('.hv-panes').getByRole('button', { name: 'Plan', exact: true }).click();
+  await expect(page.locator('.pl-svg')).toBeVisible();
 });
 test('admin failures stay visible with retry', async ({ page }) => {
   let auditFailed = true;

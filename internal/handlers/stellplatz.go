@@ -316,7 +316,7 @@ func (h *Handler) CreateHall(w http.ResponseWriter, r *http.Request) {
 // A layout save may carry "spots": spots of the hall moved together with the
 // layout. They are written in the same transaction with the checks of the
 // batch's "spots" entries; any refusal answers 409 with its code and nothing is
-// saved. It may also carry "shift": {dx, dy}, the previous planner moving its
+// saved. It may also carry "shift": {dx, dy}, a client moving its
 // origin. Then every spot of the hall moves by it in the same transaction, the
 // ones the client never saw included, so the floor and its spots stay in one
 // coordinate frame; the "spots" entries are in the new frame.
@@ -532,9 +532,7 @@ func (p *hallSettingsPatch) UnmarshalJSON(b []byte) error {
 
 // UpdateHallSettings merges those settings into geometry.settings:
 // PUT /api/halls/{id}/settings. Everything else in the stored geometry stays as it
-// is, in particular geometry.park, which the classic planner rewrites without a
-// new revision (SetHallParkArea): a full layout save from a plan loaded before
-// that would put the older value back. Same revision check and answer as the
+// is. Same revision check and answer as the
 // layout save (UpdateHall), and it advances rev like one.
 func (h *Handler) UpdateHallSettings(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
@@ -864,7 +862,7 @@ type spotRequest struct {
 	Label    string          `json:"label"`
 	Geometry json.RawMessage `json:"geometry"`
 	// HallRev, when present, is the revision of the hall's layout the client
-	// checked the position against (the previous planner sends it). The write then
+	// checked the position against. The write then
 	// runs under the hall lock and is refused when another layout stands by now.
 	HallRev *int `json:"hall_rev"`
 }
@@ -1078,9 +1076,8 @@ func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 // Away and Placeable come with a batch only (spotBatchRemove).
 // Undo of a placement sends them, so it does not take away a placement another
 // operator has moved or re-assigned since. hall_rev is the layout revision of the
-// spot's hall the client decided against: the previous planner's auto-arrange
-// sends it, so a delete does not go through when the batch it prepares would be
-// refused for a layout that changed.
+// spot's hall the client decided against; the delete is refused when
+// another one stands by now.
 type spotDeleteExpect struct {
 	Version   *time.Time
 	VehicleID *int64
@@ -1205,7 +1202,7 @@ func checkAway(ctx context.Context, tx pgx.Tx, want map[int64]bool) error {
 // when the client's preconditions still hold, and writes the audit entry. It
 // refuses with a *spotConflict ("changed", or "layout_changed" for expect.HallRev)
 // and also when a running pause names the spot as the place its vehicle returns
-// to. The batch of the previous planner uses it for its removes as well.
+// to. The spot batch uses it for its removes as well.
 func (h *Handler) removeSpotTx(ctx context.Context, tx pgx.Tx, r *http.Request, id int64, locked lockedSpot, expect spotDeleteExpect) error {
 	if !versionMatches(expect.Version, locked.Version) {
 		return changedConflict("the spot was moved again in the meantime")
@@ -1311,8 +1308,8 @@ type assignRequest struct {
 	// ExpectSize, when present, is the vehicle's size the geometry was made for.
 	ExpectSize *vehicleSize `json:"expect_size"`
 	// Geometry and Label, when present, are written to the spot in the same
-	// transaction, after the checks and before the link: the previous planner
-	// cuts the spot to the vehicle's footprint as it places it, and a cut without
+	// transaction, after the checks and before the link: the hall view
+	// cuts a previous spot to the vehicle's footprint as it places it, and a cut without
 	// the link (or the other way round) is not what the operator did.
 	Geometry json.RawMessage `json:"geometry"`
 	Label    *string         `json:"label"`
@@ -1595,6 +1592,8 @@ type unassignedVehicle struct {
 	// Für den Platzvorschlag (Ausbau 33): Strom bei Ladebedarf, frühe Abholung ans Tor.
 	NeedsPower bool    `json:"needs_power"`
 	EndDate    *string `json:"end_date"`
+	// PlannerSymbol: das eigens gewählte Symbol, wie es der Plan für platzierte nennt.
+	PlannerSymbol *string `json:"planner_symbol,omitempty"`
 	// Ausbauplan O3: der letzte Platz, auf dem das Gefährt oder sein Vorgänger aus
 	// „Erneut einstellen“ stand (Belegungshistorie), wenn es diesen Platz noch gibt.
 	// Der Planer nennt ihn zuerst, sofern er frei ist und das Gefährt dort gültig steht.
@@ -1618,7 +1617,7 @@ func (h *Handler) ListUnassignedVehicles(w http.ResponseWriter, r *http.Request)
 		        v.person_id, trim(p.first_name || ' ' || p.last_name),
 		        COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m),
 		        COALESCE(v.height_m, cat.default_height_m), COALESCE(v.weight_t, cat.default_weight_t),
-		        v.needs_power, to_char(v.end_date, 'YYYY-MM-DD'),
+		        v.needs_power, to_char(v.end_date, 'YYYY-MM-DD'), v.planner_symbol,
 		        prev.spot_id, prev.hall_id, prev.label, COALESCE(prev.vehicle_id <> v.id, false)
 		   FROM vehicles v
 		   LEFT JOIN categories cat ON cat.id = v.category_id
@@ -1642,7 +1641,7 @@ func (h *Handler) ListUnassignedVehicles(w http.ResponseWriter, r *http.Request)
 	for rows.Next() {
 		var uv unassignedVehicle
 		if err := rows.Scan(&uv.ID, &uv.Label, &uv.Plate, &uv.Type, &uv.PersonID, &uv.PersonName,
-			&uv.LengthM, &uv.WidthM, &uv.HeightM, &uv.WeightT, &uv.NeedsPower, &uv.EndDate,
+			&uv.LengthM, &uv.WidthM, &uv.HeightM, &uv.WeightT, &uv.NeedsPower, &uv.EndDate, &uv.PlannerSymbol,
 			&uv.PrevSpotID, &uv.PrevHallID, &uv.PrevSpotLabel, &uv.PrevFromCopy); err != nil {
 			writeError(w, http.StatusInternalServerError, "scan failed")
 			return
@@ -1669,6 +1668,10 @@ type vehicleDimsRequest struct {
 	// answer's spot_version would otherwise pass the client's next spot write
 	// although it never saw the spot as it stands.
 	ExpectSpotVersion *time.Time `json:"expect_spot_version"`
+	// ExpectUnplaced: the client saw the vehicle stand nowhere, and measures it before it is
+	// placed. On a spot by now, the new size would leave that spot's footprint behind
+	// unnoticed (409 "already_placed").
+	ExpectUnplaced bool `json:"expect_unplaced"`
 	// SpotGeometry, when present, is the new geometry of the spot the vehicle
 	// stands on (its footprint following the new length and width). It is written
 	// in the same transaction as the dimensions, so both are stored or neither:
@@ -1757,6 +1760,9 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 	// spotVersion is the new version of the spot the vehicle stands on, when its
 	// footprint changed: the writer's next conditional write of that spot needs it.
 	var spotVersion *time.Time
+	// now is what counts from here on, for one left empty the category's: the writer's next
+	// ExpectDims.
+	var now vehicleDims
 	// spotAudit is the footprint write, audited after the commit like UpdateSpot's.
 	var spotAudit *struct {
 		id     int64
@@ -1777,6 +1783,9 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 		var l0, w0 *float64
 		if err := tx.QueryRow(ctx, `SELECT spot_id, length_m, width_m FROM vehicles WHERE id=$1`, id).Scan(&spotID, &l0, &w0); err != nil {
 			return err
+		}
+		if req.ExpectUnplaced && spotID != nil {
+			return errAlreadyPlaced
 		}
 		resized := !sameDim(l0, req.LengthM) || !sameDim(w0, req.WidthM)
 		if withSpot && spotID == nil {
@@ -1875,13 +1884,16 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 			`WITH prev AS (
 			   SELECT v.id, v.spot_id, v.length_m, v.width_m, v.height_m, v.weight_t,
 			          COALESCE(v.length_m, cat.default_length_m) AS l, COALESCE(v.width_m, cat.default_width_m) AS w,
-			          COALESCE(v.height_m, cat.default_height_m) AS h, COALESCE(v.weight_t, cat.default_weight_t) AS t
+			          COALESCE(v.height_m, cat.default_height_m) AS h, COALESCE(v.weight_t, cat.default_weight_t) AS t,
+			          cat.default_length_m AS dl, cat.default_width_m AS dw, cat.default_height_m AS dh, cat.default_weight_t AS dt
 			     FROM vehicles v LEFT JOIN categories cat ON cat.id = v.category_id
 			    WHERE v.id=$5 FOR UPDATE OF v)
 			 UPDATE vehicles v SET length_m=$1, width_m=$2, height_m=$3, weight_t=$4, updated_at=now()
 			 FROM prev WHERE v.id=prev.id
-			 RETURNING prev.spot_id, prev.length_m, prev.width_m, prev.height_m, prev.weight_t, prev.l, prev.w, prev.h, prev.t`,
-			req.LengthM, req.WidthM, req.HeightM, req.WeightT, id).Scan(&pSpot, &pL, &pW, &pH, &pT, &sawL, &sawW, &sawH, &sawT)
+			 RETURNING prev.spot_id, prev.length_m, prev.width_m, prev.height_m, prev.weight_t, prev.l, prev.w, prev.h, prev.t,
+			           COALESCE(v.length_m, prev.dl), COALESCE(v.width_m, prev.dw), COALESCE(v.height_m, prev.dh), COALESCE(v.weight_t, prev.dt)`,
+			req.LengthM, req.WidthM, req.HeightM, req.WeightT, id).Scan(&pSpot, &pL, &pW, &pH, &pT, &sawL, &sawW, &sawH, &sawT,
+			&now.LengthM, &now.WidthM, &now.HeightM, &now.WeightT)
 		if err != nil {
 			return err
 		}
@@ -1923,11 +1935,11 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 		h.auditChange(r, "update", "spot", spotAudit.id, "updated spot "+spotAudit.label, diffFields(
 			map[string]any{"geometry": geomBefore}, map[string]any{"geometry": geomAfter}))
 	}
+	res := map[string]any{"status": "ok", "dims": now}
 	if spotVersion != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "spot_version": *spotVersion})
-		return
+		res["spot_version"] = *spotVersion
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	writeJSON(w, http.StatusOK, res)
 }
 
 // BatchUpdateSpotGeometry schreibt die Geometrie VIELER Stellplätze einer Halle in
@@ -1940,7 +1952,7 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 // Label-Schreiben kann der Batch nicht in die Hallen-Eindeutigkeit
 // (uq_spots_hall_label) laufen. Einzel-Umbenennungen bleiben bei UpdateSpot.
 //
-// The previous planner sends its whole auto-arrange as this one request: "remove"
+// "Neu anordnen" and its undo in the hall view are one such request each: "remove"
 // takes away the spots that no longer fit (each with the checks of a conditional
 // DELETE, the pause reference included), "spots" moves the others (each with an
 // optional expect_version and expected occupant), "place" puts staged vehicles on
@@ -2101,8 +2113,7 @@ type spotBatchPlace struct {
 	removalUndo
 }
 
-// maxBatchSpots: dieselbe Obergrenze wie maxWallTemplates-artige Deckel anderswo:
-// der Batch ist für EINE Halle gedacht, nicht als Massen-Schreib-API.
+// maxBatchSpots: der Batch ist für EINE Halle gedacht, nicht als Massen-Schreib-API.
 const maxBatchSpots = 500
 
 // spotBatch is a validated batch: what to remove, move and place, and the ids of

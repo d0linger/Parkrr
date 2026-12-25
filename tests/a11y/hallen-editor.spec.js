@@ -482,6 +482,41 @@ test('a draft of another user is taken over only on request; a foreign draft dec
   expect(requests.filter((r) => r.method !== 'GET')).toEqual([]);
 });
 
+// Ein Formular aus der Hallenansicht ist noch offen (mit „Vor“ zum Editor). Seine Rückfrage
+// kommt zuerst, die des Editors wartet.
+for (const left of [false, true]) {
+  test('a question that has to wait for another one is ' + (left ? 'not asked once the page was left' : 'asked after it'), async ({ page }) => {
+    const w = world(), confirm = page.locator('#confirm'), go = (to) => page.evaluate((h) => { location.hash = h; }, to), beat = () => page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
+    await open(page, w);
+    await ready(page);
+    await go('#/hall/1');
+    await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+    await page.locator('.hv-acts button', { hasText: 'Maße' }).click();
+    await page.locator('#f_height_m').pressSequentially('3');
+    heldBy(w, 77, 'anna', '2026-12-18T09:00:00Z');
+    const hold = gate(); w.holdGet = hold.p;
+    const read = page.waitForResponse((r) => r.request().method() === 'GET' && /\/halls\/1\/draft$/.test(new URL(r.url()).pathname)).then((r) => r.finished());
+    await go('#/hall/1?grundriss=1');
+    await expect(page.locator('.he')).toHaveCount(1);
+    await page.keyboard.press('Escape');
+    await expect(confirm).toContainText('Eingaben verwerfen?');
+    hold.open(); await read; await beat();
+    await expect(confirm).toContainText('Eingaben verwerfen?');
+    if (!left) {
+      await page.locator('#confirm-cancel').click();
+      await expect(confirm).toContainText('Entwurf von anna übernehmen?');
+      return;
+    }
+    // Wer die Seite verlässt, lehnt beide ab: die offene geht zu, die wartende kommt nicht mehr.
+    await go('#/dashboard');
+    await expect(page.locator('.he')).toHaveCount(0);
+    await beat();
+    await expect(confirm).toBeHidden();
+    await expect(page.locator('#modal')).toBeVisible(); // verworfen wurde nichts
+    await expect(page.locator('#f_height_m')).toHaveValue(/3$/);
+  });
+}
+
 test('taking over names the draft that was shown; if it changed meanwhile the question comes again', async ({ page }) => {
   const geom = (kind) => ({ Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 3, load: 5, excl: [{ kind, x: 2, y: 2, w: 4, h: 3, rot: 0, zid: 'zp', label: 'x' }] });
   const w = world({ draft: { geometry: geom('power'), draft: { by_id: 77, by_name: 'anna', at: '2026-12-09T08:00:00Z', base_rev: 3 }, rev: 3 } });
@@ -746,6 +781,188 @@ test('reloading a changed draft stays closed when the live layout cannot be read
   await expect(page.locator('.pl-zone')).toHaveCount(1);
 });
 
+// Ein Kundenwunsch, auf der Übersicht abgelehnt, dessen Antwort erst kommt, wenn man schon weiter
+// ist (release). Mit dem letzten Wunsch zeigt die App den Stand der offenen Seite neu.
+async function lateSave(page, w, to) {
+  let release;
+  const held = new Promise((r) => { release = r; });
+  w.overrides['/portal-requests'] = [{ id: 9, person_id: 1, person_name: 'Demo Person 1', kind: 'pickup', status: 'offen', created_at: '2026-12-01T08:00:00Z', payload: { date: '2026-12-20' } }];
+  w.overrides['/portal-requests/9/resolve'] = async (route) => { await held; return route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' }); };
+  const requests = await mockUI(page, { role: 'admin', overrides: w.overrides });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(origin + '/#/dashboard');
+  await page.locator('.pr-row').getByRole('button', { name: 'Ablehnen' }).click();
+  await page.evaluate((h) => { location.hash = h; }, to);
+  const asked = (path) => requests.filter((r) => r.method === 'GET' && r.path === path).length;
+  return { asked, release: async () => {
+    const answered = page.waitForResponse((r) => /\/portal-requests\/9\/resolve$/.test(new URL(r.url()).pathname));
+    release(); await (await answered).finished();
+    await expect(page.locator('#toast')).toContainText('Abgelehnt');
+  } };
+}
+
+for (const [what, answer] of [['', null], [', also when the server cannot say whether the hall still exists', [500, { error: 'query failed' }]]]) test('something saved on the page before leaves the editor and its undo steps alone' + what, async ({ page }) => {
+  const w = world(), before = await lateSave(page, w, '#/hall/1?grundriss=1');
+  await ready(page);
+  const zones = page.locator('.pl-zone'), n = await zones.count();
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  await expect(zones).toHaveCount(n + 1);
+  const drafts = before.asked('/halls/1/draft');
+  if (answer) w.get = () => answer;
+  await before.release();
+  // Er fragt nur, ob es die Halle noch gibt.
+  await expect.poll(() => before.asked('/halls/1/draft')).toBe(drafts + 1);
+  await page.evaluate(() => new Promise((r) => setTimeout(r, 200)));
+  await expect(zones).toHaveCount(n + 1); // ein neu aufgebauter Editor zeigte hier n
+  await page.keyboard.press('Control+z');
+  await expect(zones).toHaveCount(n);
+});
+
+// Ab gone() gibt es die Halle nicht mehr: So antwortet der Server auf den Plan und auf den Entwurf.
+function deletable(w) {
+  const plan = w.overrides['/halls/1/plan'], missing = [404, { error: 'hall not found' }];
+  let gone = false;
+  w.overrides['/halls/1/plan'] = (route) => (gone ? route.fulfill({ status: missing[0], contentType: 'application/json', body: JSON.stringify(missing[1]) }) : plan(route));
+  w.get = w.put = w.del = w.apply = () => (gone ? missing : null);
+  return () => { gone = true; };
+}
+test('the hall was deleted by something done on the page before: the editor and its open question give way to a page that says so', async ({ page }) => {
+  const w = world(), gone = deletable(w), confirm = page.locator('#confirm');
+  const before = await lateSave(page, w, '#/hall/1?grundriss=1');
+  await ready(page);
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  await page.locator('.he-discard').click();
+  await expect(confirm).toContainText('Entwurf verwerfen?');
+  gone();
+  await before.release();
+  await expect(page.locator('.route-error')).toContainText('Diesen Eintrag gibt es nicht mehr');
+  await expect(page.locator('.he')).toHaveCount(0);
+  await expect(confirm).toBeHidden();
+  expect(w.deleted, 'die Frage gilt als abgelehnt').toBe(0);
+});
+
+test('leaving with an unsaved change once the hall is deleted: nobody is sent back to its editor', async ({ page }) => {
+  const w = world(), gone = deletable(w), refused = () => w.log.filter((x) => x === 'put 404').length;
+  await open(page, w);
+  await ready(page);
+  gone();
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await expect.poll(refused).toBe(1);
+  await page.evaluate(() => { location.hash = '#/garages'; });
+  await expect.poll(refused).toBe(2);
+  await expect(page.locator('.he')).toHaveCount(0);
+  await page.evaluate(() => new Promise((r) => setTimeout(r, 200)));
+  await expect(page.locator('#toast')).toBeHidden();
+});
+
+for (const [what, said] of [['Verwerfen', 'Der Entwurf wurde nicht verworfen.'], ['Übernehmen', 'Der Grundriss wurde nicht übernommen.']])
+  test('leaving while „' + what + '“ still runs and the hall is deleted: the notice says so and sends nobody back', async ({ page }) => {
+    const w = world(), gone = deletable(w), answer = gate();
+    await open(page, w);
+    await ready(page);
+    await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+    await saved(page);
+    if (what === 'Verwerfen') { gone(); w.holdDel = answer.p; } else w.holdPut = () => answer.p;
+    // Diese Änderung kommt nicht mehr auf den Server.
+    await zone(page, 'Fahrstraße', [10, 1], [14, 4]);
+    if (what === 'Verwerfen') {
+      await page.locator('.he-discard').click();
+      await page.locator('#confirm-ok').click();
+      await expect.poll(() => w.deleted).toBe(1);
+    } else {
+      await page.locator('.he-apply').click();
+      await page.locator('.he-apply-ok').click();
+      await expect.poll(() => w.drafts.length).toBeGreaterThan(1);
+      gone();
+    }
+    await page.evaluate(() => { location.hash = '#/garages'; });
+    await expect(page.locator('.he')).toHaveCount(0);
+    answer.open();
+    await expect(page.locator('#toast')).toHaveText(said + ' Diese Halle gibt es nicht mehr.');
+  });
+
+// Neu aufgebaut wird dieselbe Seite, wenn man sie noch einmal ansteuert. Die offene Frage bleibt
+// stehen, danach fragt nur noch der Editor, der jetzt da ist.
+test('a question still waiting is not asked for an editor that was rebuilt', async ({ page }) => {
+  const w = world(), confirm = page.locator('#confirm'), asked = [];
+  heldBy(w, 77, 'anna', '2026-12-18T09:00:00Z');
+  await open(page, w);
+  await expect(confirm).toContainText('Entwurf von anna übernehmen?');
+  const rebuild = async () => {
+    const read = page.waitForResponse((r) => r.request().method() === 'GET' && /\/halls\/1\/draft$/.test(new URL(r.url()).pathname)).then((r) => r.finished());
+    await page.evaluate(() => { const t = document.querySelector('.tab[data-route]'), was = t.dataset.route; t.dataset.route = location.hash.slice(2); t.click(); t.dataset.route = was; });
+    await read;
+    await page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
+  };
+  await rebuild(); await rebuild();
+  for (let i = 0; i < 4 && await confirm.isVisible(); i++) {
+    asked.push(await page.locator('#confirm-title').textContent());
+    await page.locator('#confirm-cancel').click();
+    await page.evaluate(() => new Promise((r) => setTimeout(r, 150)));
+  }
+  expect(asked).toEqual(['Entwurf von anna übernehmen?', 'Entwurf von anna übernehmen?']);
+  await expect(page).toHaveURL(/#\/hall\/1$/);
+});
+
+// „Nein“ verwirft hier den eigenen Entwurf. Verlassen lehnt zwar ab, darf ihn aber nicht verwerfen.
+test('leaving the page while an outdated draft is asked about keeps the draft', async ({ page }) => {
+  const draftGeom = { Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 4.2, load: 5, excl: [] };
+  const w = world({ draft: { geometry: draftGeom, draft: { by_id: 1, by_name: 'Demo', at: '2026-12-09T08:00:00Z', base_rev: 2 }, rev: 3 } });
+  await open(page, w);
+  const confirm = page.locator('#confirm');
+  await expect(confirm).toContainText('Grundriss inzwischen geändert');
+  await page.evaluate(() => { location.hash = '#/dashboard'; });
+  await expect(page.locator('.he')).toHaveCount(0);
+  await expect(confirm).toBeHidden();
+  await page.evaluate(() => new Promise((r) => setTimeout(r, 200)));
+  expect(w.dels).toEqual([]);
+  await page.evaluate(() => { location.hash = '#/hall/1?grundriss=1'; });
+  await expect(confirm).toContainText('Grundriss inzwischen geändert');
+});
+
+// Für jede andere Rückfrage gälte ein Ja dann nicht mehr. Hier hieße das, den Entwurf zu verwerfen.
+const signInAgain = (page) => page.context().addCookies([{ name: 'parkrr_csrf', value: 'noch-eine-synthetic', url: origin }]);
+test('keeping an outdated draft counts, even if the same account signed in anew while the question was open', async ({ page }) => {
+  const draftGeom = { Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 4.2, load: 5, excl: [] };
+  const w = world({ draft: { geometry: draftGeom, draft: { by_id: 1, by_name: 'Demo', at: '2026-12-09T08:00:00Z', base_rev: 2 }, rev: 3 } });
+  await open(page, w);
+  await expect(page.locator('#confirm')).toContainText('Grundriss inzwischen geändert');
+  await signInAgain(page);
+  await page.locator('#confirm-ok').click();
+  await loaded(page);
+  await expect(page.locator('.he-insp .he-num').first()).toHaveValue('4.2');
+  await expect(page.locator('#toast')).toBeHidden();
+  expect([w.dels, w.drafts]).toEqual([[], []]);
+});
+
+// Übernehmen ersetzt für alle den gültigen Grundriss. Das Ja gilt darum nur in der Sitzung, in der gefragt wurde.
+test('publishing counts only in the session its review was opened in; the draft stays and can be published then', async ({ page }) => {
+  const w = world(), dlg = page.locator('.he-dialog');
+  await open(page, w);
+  await ready(page);
+  await zone(page, 'Fahrstraße', [0.5, 5], [19.5, 7]);
+  await saved(page);
+  await page.locator('.he-apply').click();
+  await expect(dlg).toContainText('Flächen: 1 → 2');
+  await signInAgain(page);
+  await dlg.locator('.he-apply-ok').click();
+  await expect(dlg).toHaveCount(0);
+  await expect(page.locator('#toast')).toHaveText('Nicht ausgeführt, weil die Sitzung vorher endete: Entwurf übernehmen');
+  expect(w.applied).toEqual([]);
+  // Der Editor geht weiter: Auch eine weitere Änderung wird gespeichert, und neu gefragt gilt es.
+  const n = w.drafts.length;
+  await zone(page, 'Fahrstraße', [0.5, 9], [6.5, 11]);
+  await expect.poll(() => w.drafts.length).toBeGreaterThan(n);
+  await saved(page);
+  await page.locator('.he-apply').click();
+  await expect(dlg).toContainText('Flächen: 1 → 3');
+  await dlg.locator('.he-apply-ok').click();
+  await expect.poll(() => w.applied.length).toBe(1);
+  await expect(page.locator('.hv')).toBeVisible();
+});
+
 test('declining an outdated draft that cannot be discarded keeps the editor closed and offers to try again', async ({ page }) => {
   const draftGeom = { Wm: 20, Hm: 12, floor: [[0, 0], [20, 0], [20, 12], [0, 12]], tor: 4.2, load: 5, excl: [] };
   const w = world({ draft: { geometry: draftGeom, draft: { by_id: 1, by_name: 'Demo', at: '2026-12-09T08:00:00Z', base_rev: 2 }, rev: 3 } });
@@ -974,6 +1191,7 @@ test('a last save that fails on leaving keeps the change; reopening offers it an
   await expect(confirm).toContainText('Nicht gespeicherte Änderung wiederherstellen?');
   // Bis zur Antwort ist der gespeicherte Entwurf zu sehen und nichts bedienbar.
   await expect(page.locator('.he')).toHaveAttribute('aria-busy', 'true');
+  await signInAgain(page); // Ein Nein verwürfe die Änderung, also gilt das Ja auch in der neuen Sitzung.
   await page.locator('#confirm-ok').click();
   await loaded(page);
   await expect(page.locator('.pl-zone')).toHaveCount(3);
@@ -1028,6 +1246,7 @@ test('a hall that is gone when the draft is read keeps the editor closed', async
   w.get = () => [404, { error: 'hall not found' }];
   await open(page, w);
   await expect(page.locator('.he-status')).toHaveText('Entwurf konnte nicht geladen werden');
+  await expect(page.locator('#toast')).toHaveText('Diese Halle gibt es nicht mehr.');
   await expect(page.locator('.he')).toHaveAttribute('aria-busy', 'true');
   await expect(page.locator('.he-body')).toHaveAttribute('inert', '');
   await expect(page.locator('.he-apply')).toBeDisabled();

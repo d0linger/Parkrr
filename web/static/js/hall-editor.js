@@ -7,7 +7,7 @@
 
 import {
     parseHall, parseLayout, layoutOut, toSaved, layoutBounds, checkPlacement, wallBodies, wallOutline, places, centre, quad, polyArea,
-    Camera, bindPointer, createRenderer, svgEl, r2, fmtM, newId, hasUnderlay, keepFocus, ZONES, WALLS, OPENINGS, seenSpots,
+    Camera, bindPointer, createRenderer, svgEl, r2, fmtM, newId, hasUnderlay, keepFocus, ZONES, WALLS, OPENINGS, seenSpots, isGone,
 } from './plan-core.js';
 import { readUnderlay, MAX_LAYOUT } from './plan-underlay.js';
 
@@ -864,6 +864,7 @@ export function mountHallEditor(page, ctx) {
     }
     function showReview() {
         const rv = review();
+        const title = 'Entwurf übernehmen?', holds = app.askedNow(title); // counts in the session it was asked in
         const dlg = el('dialog', { class: 'he-dialog', 'aria-labelledby': 'he-dlg-title' });
         const close = () => { dlg.close(); dlg.remove(); };
         const ok = el('button', { type: 'button', class: 'btn btn-primary he-apply-ok' }, 'Jetzt übernehmen');
@@ -872,7 +873,10 @@ export function mountHallEditor(page, ctx) {
         ok.disabled = rv.errors.length > 0;
         ok.addEventListener('click', async () => {
             if (busy) return;
-            ok.disabled = true; back.disabled = true; msg.hidden = true; setBusy(true);
+            ok.disabled = true; back.disabled = true; msg.hidden = true;
+            // Before anything is stopped: the draft goes on being saved if the answer no longer counts.
+            if (!await holds()) { close(); return; }
+            setBusy(true);
             let stored = false;
             try {
                 // First the draft, then the live layout: no write is left in flight that
@@ -889,7 +893,7 @@ export function mountHallEditor(page, ctx) {
             } catch (err) {
                 const conflict = err && err.status === 409, code = errCode(err);
                 // Left meanwhile: nobody to ask. What is not on the server is kept.
-                if (!alive) { settle(); toast('Der Grundriss wurde nicht übernommen. ' + (strand() ? LOST : (err && err.message) || ''), 'error'); return; }
+                if (!alive) { settle(); toast('Der Grundriss wurde nicht übernommen. ' + (strand(err) ? LOST : reasonOf(err)), 'error'); return; }
                 if (conflict && code === 'draft_changed') {
                     lock(err, true); setBusy(false); close();
                     await changedElsewhere(err.data);
@@ -905,9 +909,9 @@ export function mountHallEditor(page, ctx) {
                 if (conflict && code === 'spots_changed') {
                     // Nothing was applied: a vehicle was placed or moved since the review.
                     // It is shown again from where they stand now; applying is asked anew.
-                    let spots = null;
-                    try { spots = await readSpots(); } catch (e) { /* said below */ }
-                    if (!alive) { settle(); toast('Der Grundriss wurde nicht übernommen. ' + (strand() ? LOST : ''), 'error'); return; }
+                    let spots = null, failed = null;
+                    try { spots = await readSpots(); } catch (e) { failed = e; }
+                    if (!alive) { settle(); toast('Der Grundriss wurde nicht übernommen. ' + (strand(failed) ? LOST : ''), 'error'); return; }
                     setBusy(false); close();
                     if (dirty) schedule(1200);
                     if (!spots) { toast('Inzwischen wurden Gefährte umgestellt, deshalb wurde nichts übernommen. Ihre Positionen konnten nicht gelesen werden.', 'error'); return; }
@@ -916,8 +920,8 @@ export function mountHallEditor(page, ctx) {
                     showReview();
                     return;
                 }
-                let text = (err && err.message) || 'Übernehmen hat nicht geklappt.';
-                if (!stored) text = 'Der Entwurf ließ sich nicht speichern, deshalb wurde nichts übernommen. ' + ((err && err.message) || '');
+                let text = reasonOf(err) || 'Übernehmen hat nicht geklappt.';
+                if (!stored) text = 'Der Entwurf ließ sich nicht speichern, deshalb wurde nichts übernommen. ' + reasonOf(err);
                 else if (conflict) {
                     // The live layout moved on. Whether the draft is still stored is asked,
                     // not assumed: applying it in another window removes it.
@@ -938,7 +942,7 @@ export function mountHallEditor(page, ctx) {
         msg.hidden = true;
         const lst = (cls, title, items) => (items.length ? el('div', { class: 'he-rv ' + cls }, el('h4', {}, title), el('ul', {}, ...items.map((t) => el('li', {}, t)))) : null);
         dlg.append(...[
-            el('h3', { id: 'he-dlg-title' }, 'Entwurf übernehmen?'),
+            el('h3', { id: 'he-dlg-title' }, title),
             el('p', {}, 'Der Entwurf ersetzt den gültigen Grundriss von „' + m.name + '“. Alle Benutzer sehen ihn danach sofort.'),
             lst('bad', 'Das muss vorher behoben werden', rv.errors), lst('warn', 'Bitte beachten', rv.warns), lst('', 'Was sich ändert', rv.notes), msg,
             el('div', { class: 'he-dlg-acts' }, back, ok),
@@ -967,22 +971,25 @@ export function mountHallEditor(page, ctx) {
             dirty = false; locked = true; settle();
         } catch (err) {
             discarding = false;
-            if (!alive) { settle(); toast('Der Entwurf wurde nicht verworfen. ' + (strand() ? LOST : (err && err.message) || ''), 'error'); return; }
+            if (!alive) { settle(); toast('Der Entwurf wurde nicht verworfen. ' + (strand(err) ? LOST : reasonOf(err)), 'error'); return; }
             setBusy(false);
             if (err && err.status === 409 && errCode(err) === 'draft_changed') { lock(err, true); await changedElsewhere(err.data); }
             else if (err && err.status === 409) { lock(err); await retake(err.data, 'Es wurde nichts verworfen.'); }
-            else { toast((err && err.message) || 'Verwerfen hat nicht geklappt', 'error'); if (dirty) schedule(1200); }
+            else { toast(reasonOf(err) || 'Verwerfen hat nicht geklappt', 'error'); if (dirty) schedule(1200); }
             return;
         }
         toast('Entwurf verworfen', 'success');
         if (alive) app.openView(hallId);
     }
     const LOST = 'Die letzte Änderung am Entwurf ist nicht gespeichert. Öffne den Editor dieser Halle wieder, dann kannst du sie wiederherstellen.';
+    // Why a request of this editor failed. What the server does not find there is always the hall.
+    const reasonOf = (err) => (isGone(err) ? 'Diese Halle gibt es nicht mehr.' : (err && err.message) || '');
     // The editor is gone and its last state is not on the server: keep it for the
     // next editor of this hall, with the stored draft it was based on (at). True
-    // when there was something to keep.
-    function strand() {
-        if (!dirty || !hist.length) return false;
+    // when there was something to keep. err: why it is not there; a hall that was
+    // deleted has no next editor.
+    function strand(err) {
+        if (!dirty || !hist.length || isGone(err)) return false;
         unsaved.set(hallId, { snap: hist[hpos], user: ctx.user && ctx.user.id, rev: liveRev, at: seenAt });
         return true;
     }
@@ -1007,7 +1014,7 @@ export function mountHallEditor(page, ctx) {
                     // Changed again since the question: ask again with the current holder.
                     info = err.data; nothing = 'Der Entwurf wurde inzwischen noch einmal geändert.'; continue;
                 }
-                toast((err && err.message) || 'Der Entwurf konnte nicht übernommen werden', 'error'); schedule(5000);
+                toast(reasonOf(err) || 'Der Entwurf konnte nicht übernommen werden', 'error'); schedule(5000);
                 return false;
             }
         }
@@ -1137,12 +1144,17 @@ export function mountHallEditor(page, ctx) {
         // draft and are waited for instead. If the save fails the state is kept
         // (strand): leaving cannot be held back. Reopening the editor waits (leaving).
         let tail = op;
-        if (!tail && dirty && !locked) tail = flush().catch(() => { if (strand()) toast(LOST, 'error'); });
+        if (!tail && dirty && !locked) tail = flush().catch((err) => { if (strand(err)) toast(LOST, 'error'); });
         if (!tail) return;
         const last = tail.then(() => { if (leaving.get(hallId) === last) leaving.delete(hallId); });
         leaving.set(hallId, last);
     }
     app.setCleanup(teardown);
+    // Something saved elsewhere does not touch the draft: nothing to load again. Only the hall
+    // itself may have been deleted by it: the page says so then.
+    app.onReload(async () => {
+        try { await api.get(draftPath()); } catch (err) { if (alive && isGone(err)) app.rebuild(); }
+    });
 
     // ---------- start ----------
     root.dataset.tool = tool;
@@ -1184,7 +1196,7 @@ export function mountHallEditor(page, ctx) {
                 // it: the plan it was opened with can be from before that Apply. On
                 // a plain first load the plan was read a moment ago; there the
                 // draft load below reports a server that does not answer.
-                if (mode || before) { loadErr = 'Grundriss konnte nicht geladen werden'; paintStatus(); toast((err && err.message) || loadErr, 'error'); return; }
+                if (mode || before) { loadErr = 'Grundriss konnte nicht geladen werden'; paintStatus(); toast(reasonOf(err) || loadErr, 'error'); return; }
             }
         }
         if (!alive) return;
@@ -1195,7 +1207,7 @@ export function mountHallEditor(page, ctx) {
             // replace it with the live layout. That includes 404: a hall without a
             // draft answers 200 with no geometry, 404 means the hall is gone.
             loadErr = 'Entwurf konnte nicht geladen werden'; setReady(false); paintStatus();
-            toast((err && err.message) || loadErr, 'error');
+            toast(reasonOf(err) || loadErr, 'error');
             return;
         }
         if (!alive) return;
@@ -1208,7 +1220,7 @@ export function mountHallEditor(page, ctx) {
         if (draft && Number.isFinite(draft.rev) && draft.rev !== liveRev) {
             let now = null, why = 'Der Grundriss wird gerade an anderer Stelle geändert. Bitte versuche es erneut.';
             if (revTries < 2) {
-                try { now = await api.get('/halls/' + hallId + '/plan'); } catch (err) { why = (err && err.message) || ''; }
+                try { now = await api.get('/halls/' + hallId + '/plan'); } catch (err) { why = reasonOf(err); }
                 if (!alive) return;
             }
             if (!now || !now.hall) { loadErr = 'Grundriss konnte nicht geladen werden'; setReady(false); paintStatus(); toast(why || loadErr, 'error'); return; }
@@ -1218,13 +1230,16 @@ export function mountHallEditor(page, ctx) {
             return;
         }
         loadErr = '';
+        // The questions below may have to wait for one still open. Leaving the page declines them
+        // anyway; when the page was only rebuilt, the new editor asks for itself.
+        const here = () => alive;
         if (mode) { Object.assign(m, parseLayout(JSON.parse(liveGeom))); sel = null; chain = null; preview = null; take = false; seenAt = null; dirty = false; hasDraft = false; savedAt = null; locked = false; lockErr = null; stale = false; }
         if (draft && draft.geometry) {
             const info = draft.draft || {}, mine = ctx.user && info.by_id === ctx.user.id;
             seenAt = info.at || null;
             if (!mine) {
                 const since = info.at ? new Date(info.at).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' }) : '';
-                const yes = await app.confirmDialog('Entwurf von ' + (info.by_name || 'jemand anderem') + ' übernehmen?', (mode === 'changed' ? 'Der Entwurf wurde inzwischen geändert. ' : '') + (info.by_name || 'Jemand') + ' arbeitet an einem Entwurf dieses Grundrisses' + (since ? ' (zuletzt ' + since + ')' : '') + '. Wenn du ihn übernimmst, kann die andere Person ihn nicht mehr speichern.', 'Entwurf übernehmen');
+                const yes = await app.confirmDialog('Entwurf von ' + (info.by_name || 'jemand anderem') + ' übernehmen?', (mode === 'changed' ? 'Der Entwurf wurde inzwischen geändert. ' : '') + (info.by_name || 'Jemand') + ' arbeitet an einem Entwurf dieses Grundrisses' + (since ? ' (zuletzt ' + since + ')' : '') + '. Wenn du ihn übernimmst, kann die andere Person ihn nicht mehr speichern.', 'Entwurf übernehmen', { valid: here });
                 if (!alive) return;
                 if (!yes) { app.openView(hallId); return; }
                 // The takeover names the draft that was shown; the server refuses it if
@@ -1233,7 +1248,7 @@ export function mountHallEditor(page, ctx) {
             }
             let use = true;
             if (info.base_rev !== liveRev) {
-                use = await app.confirmDialog('Grundriss inzwischen geändert', 'Der gültige Grundriss wurde geändert, nachdem dieser Entwurf begonnen wurde. Arbeitest du am Entwurf weiter, ersetzt er beim Übernehmen auch diese Änderung. Sonst wird der Entwurf verworfen und du beginnst mit dem gültigen Stand.', 'Am Entwurf weiterarbeiten');
+                use = await app.confirmDialog('Grundriss inzwischen geändert', 'Der gültige Grundriss wurde geändert, nachdem dieser Entwurf begonnen wurde. Arbeitest du am Entwurf weiter, ersetzt er beim Übernehmen auch diese Änderung. Sonst wird der Entwurf verworfen und du beginnst mit dem gültigen Stand.', 'Am Entwurf weiterarbeiten', { valid: here, anySession: true });
                 if (!alive) return;
                 // A foreign draft cannot be deleted; the first save takes it over instead.
                 if (!use && mine) {
@@ -1245,7 +1260,7 @@ export function mountHallEditor(page, ctx) {
                         // would be back on the next visit), so the editor stays closed
                         // and the button next to the status loads and asks again.
                         loadErr = 'Entwurf konnte nicht verworfen werden'; paintStatus();
-                        toast('Der Entwurf wurde nicht verworfen. ' + ((err && err.message) || ''), 'error');
+                        toast('Der Entwurf wurde nicht verworfen. ' + reasonOf(err), 'error');
                         return;
                     }
                 }
@@ -1279,7 +1294,7 @@ export function mountHallEditor(page, ctx) {
                     const pick = await askNewer(stored, kept.rev !== liveRev);
                     if (!alive) return;
                     yes = pick === 'mine'; drop = pick !== null;
-                } else yes = await app.confirmDialog('Nicht gespeicherte Änderung wiederherstellen?', 'Als du den Editor zuletzt verlassen hast, ließ sich die letzte Änderung nicht speichern. Sie ist in diesem Fenster noch vorhanden und wird jetzt erneut gespeichert. Sonst geht sie verloren.' + (kept.rev !== liveRev ? ' Der gültige Grundriss wurde seither geändert; beim Übernehmen ersetzt der Entwurf auch diese Änderung.' : ''), 'Wiederherstellen', { tone: 'neutral' });
+                } else yes = await app.confirmDialog('Nicht gespeicherte Änderung wiederherstellen?', 'Als du den Editor zuletzt verlassen hast, ließ sich die letzte Änderung nicht speichern. Sie ist in diesem Fenster noch vorhanden und wird jetzt erneut gespeichert. Sonst geht sie verloren.' + (kept.rev !== liveRev ? ' Der gültige Grundriss wurde seither geändert; beim Übernehmen ersetzt der Entwurf auch diese Änderung.' : ''), 'Wiederherstellen', { tone: 'neutral', valid: here, anySession: true });
                 if (!alive) return;
                 if (yes) { restore(kept.snap); hist.push(snapshot()); hpos = 1; opClash = opClashes(); dirty = true; }
             }

@@ -13,7 +13,7 @@ import (
 )
 
 // One lock order for every write that touches a spot and a vehicle: the hall,
-// then the spot, then the vehicle. An assignment or the previous planner's batch
+// then the spot, then the vehicle. An assignment or a spot batch
 // holds the hall and the spot when it asks for the vehicle; a pause that gives up
 // or takes back a spot must therefore not hold the vehicle while it waits for
 // the spot, or the two wait for each other.

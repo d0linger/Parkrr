@@ -61,9 +61,4 @@ async function mockUI(page, { delay = 0, role = 'editor', loggedIn = true, overr
   });
   return requests;
 }
-// Die neue Hallenansicht ist Standard. Tests für den bisherigen Planer wählen ihn
-// so, wie es ein Browser tut, in dem jemand „Bisherige Ansicht“ gedrückt hat.
-async function classicHallView(page) {
-  await page.addInitScript(() => { try { localStorage.setItem('parkrr-hall-ui', 'alt'); } catch (e) { /* kein Speicher auf dieser Seite */ } });
-}
-module.exports = { mockUI, origin, persons, vehicles, classicHallView };
+module.exports = { mockUI, origin, persons, vehicles };

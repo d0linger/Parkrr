@@ -3,6 +3,7 @@ package auth
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -23,6 +24,10 @@ func TestRequire2FASessionAssurance(t *testing.T) {
 				handler.ServeHTTP(rec, withCookies(httptest.NewRequest(http.MethodGet, path, nil), cookies))
 				if rec.Code != want || !strings.Contains(rec.Body.String(), reason) {
 					t.Fatalf("%s: got %d %s, want %d %s", path, rec.Code, rec.Body.String(), want, reason)
+				}
+				// A refusal must not sign out a page of another account, so it names its own.
+				if got := rec.Header().Get(AccountHeader); got != strconv.FormatInt(id, 10) {
+					t.Fatalf("%s: for account %q, want %d", path, got, id)
 				}
 			}
 			get("/api/persons", http.StatusOK, "")

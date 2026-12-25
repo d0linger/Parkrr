@@ -13,6 +13,9 @@ const { test, expect } = require('@playwright/test');
 // zusammen liegen dann darueber. Kein Retry-Pflaster, sondern ein Budget, das zur
 // tatsaechlichen Arbeit passt.
 test.setTimeout(60000);
+// Ohne Bewegung: Solange sich eine Karte entfaltet, wandern ihre Knöpfe, und unter Last landet ein
+// Druck dann daneben.
+test.use({ reducedMotion: 'reduce' });
 
 const USER = process.env.PARKRR_E2E_USER || 'admin';
 const PASS = process.env.PARKRR_E2E_PASS || 'ci-a11y-admin-password';

@@ -11,9 +11,66 @@ der Implementierung („neue Spalte in export.go").
 
 ## [Unreleased]
 
+### Hallenansicht statt Planer · 22. Dezember 2026
+
+- Die Hallenansicht ersetzt den bisherigen Planer; der Wechsel „Bisherige Ansicht“
+  entfällt, gespeicherte Links öffnen die Hallenansicht. Der Grundriss wird im
+  eigenen Editor als Entwurf bearbeitet und erst mit „Übernehmen“ für alle gültig.
+- „Neu anordnen“ stellt die Gefährte einer Halle platzsparend um. „Rückgängig“ bleibt
+  danach stehen und nimmt alles in einem Schritt zurück, auch die Gefährte, die dabei
+  aus dem Plan kamen. Hat inzwischen jemand anderes umgestellt, ändert sich nichts.
+- Mehrere Gefährte lassen sich zusammen wählen, verschieben und aus dem Plan nehmen.
+- Ein Bauplan (Bild oder DXF) lässt sich im Grundriss-Editor als Unterlage
+  hinterlegen; zu sehen ist er nur dort. Der Plan lässt sich als PNG, PDF, SVG und
+  DXF ausgeben.
+- Gefährte erscheinen wahlweise als Symbol, Foto oder Rechteck. Symbol, „braucht
+  Strom“ und Maße lassen sich direkt am Plan ändern, die Maße auch schon beim
+  Einstellen.
+- Beim Einstellen steht der bisherige oder der Vorjahresplatz zuerst, wenn er frei ist.
+- Eine Halle lässt sich auf der Garagenseite duplizieren. Das ersetzt die
+  Wandvorlagen; gespeicherte Vorlagen bleiben in der Datenbank.
+- Hat inzwischen jemand anderes ein Gefährt umgestellt, neu vermessen oder seinen
+  Platz neu belegt, überschreibt der Plan das nicht mehr: Parkrr lehnt ab, sagt den
+  Grund und lädt den Plan neu.
+- Strg+Z wirkt auch in der Hallenansicht. Folgen mehrere Schritte rasch aufeinander,
+  steht der Hinweis „Rückgängig“ zum neuesten gleich da; bisher wartete er, bis der
+  vorige abgelaufen war. Eine anstehende Löschung und ein anderes Angebot, etwa
+  „Im Plan platzieren“, wartet er weiterhin ab.
+- Wer am Handy den Hinweis einer Löschung berührte, hielt sie manchmal für immer an:
+  Der Eintrag blieb bestehen. Jetzt läuft die Zeit nach dem Loslassen weiter.
+- Endet die Sitzung, bevor eine bestätigte Löschung ausgeführt ist, entfällt sie, und
+  Parkrr sagt das. Bisher konnte sie unter der nächsten Anmeldung im selben Tab laufen.
+  Auch eine Rückfrage, die noch offen steht, gilt nicht für die nächste Anmeldung.
+- „Überfällige erinnern“ und „Saisonwechsel“ laufen nur noch einmal. Bisher wiederholte
+  „Fertig“ alles: Jeder bekam sofort die nächste Mahnstufe, und Gefährte wurden doppelt
+  eingestellt. Auch wer den Dialog anders schloss und wieder öffnete, bekam dieselbe
+  Auswahl noch einmal; jetzt lädt die Liste danach neu. Wer heute schon erinnert ist, steht
+  dort ohne Haken: Ein zweites Senden holt nur nach, was nicht ging.
+- „Schließen“ und das X gehen in solchen Dialogen auch, wenn vorher ein Formular
+  gespeichert wurde, und ebenso bei „Nicht importierte Zeilen“.
+- Abholzeitfenster und Mail-Automatik lassen sich erst speichern, wenn sie geladen sind.
+  Bisher überschrieb „Speichern“ sie nach einer Störung mit leeren Werten.
+- Wer sein Passwort ändert oder sich neu anmeldet, während ein anderer Tab noch etwas
+  lädt, bleibt in aller Regel angemeldet. Bisher beendete dieser Tab die neue Sitzung oft gleich.
+- Eine neue Anmeldung beendet die Sitzung, die dieser Browser bis dahin hatte, auch auf dem
+  Server. Bisher blieb sie dort gültig, bis sie ablief.
+- „Abmelden“ sperrt die Seite sofort, nicht erst, wenn der Server geantwortet hat. Steht danach
+  nicht fest, ob die Sitzung beendet ist, sagt das ein Streifen, bis man ihn wegklickt oder den
+  Tab schließt.
+- Antwortet die Datenbank kurz nicht, bleibt eine offene Seite stehen, und Parkrr sagt das.
+  Bisher führte es zurück zur Anmeldung, und was dort getippt war, ging verloren.
+- Meldet sich in einem anderen Tab desselben Browsers ein anderes Konto an, speichert und
+  löscht die noch offene Seite nichts mehr; bisher lief das unter dem anderen Konto. Ein
+  Streifen sagt, wer jetzt angemeldet ist, und ein offenes Formular behält seine Eingaben;
+  nur eines mit roter Warnung schließt beim Absenden wie eine Rückfrage.
+  „Abmelden“ beendet dort nicht mehr die Sitzung des anderen Kontos. Meldet sich ein anderes
+  Konto im selben Tab an, beginnt es mit einer frisch geladenen Seite.
+- Es entfallen die Wahl des Wandmaterials (gespeicherte Angaben bleiben), die Fläche
+  je Raum und „Zuparken erlaubt“.
+
 ### Arbeit am Gefährt und unterwegs · 17. Dezember 2026
 
-- Im Planer stehen die drei Platzvorschläge sofort da, sobald ein Gefährt
+- In der Hallenansicht stehen die Platzvorschläge sofort da, sobald ein Gefährt
   bereitsteht; der Tipp auf „Platz vorschlagen“ davor entfällt.
 - Löschen sagt vorher, was Sache ist: Die Rückfrage nennt beim Gefährt Kennzeichen
   und Person und zählt bei einer Person die Gefährte auf, die mitgehen. Steht dem
@@ -29,8 +86,8 @@ der Implementierung („neue Spalte in export.go").
   Start aus dem Offline-Speicher), zeigt Parkrr das an und meldet beim Speichern
   die fehlende Verbindung in einem Satz; die Eingabe bleibt stehen. Der Hinweis
   verschwindet von selbst, sobald der Server wieder antwortet.
-- Das Übergabeprotokoll lässt sich direkt von der Gefährtkarte und im Planer am
-  ausgewählten Gefährt anlegen, ohne erst die Detailseite zu öffnen.
+- Das Übergabeprotokoll lässt sich direkt von der Gefährtkarte und in der Hallenansicht
+  am ausgewählten Gefährt anlegen, ohne erst die Detailseite zu öffnen.
   Es wird für die Person gespeichert, für die es geöffnet wurde; hat das Gefährt
   inzwischen die Person gewechselt, sagt Parkrr das, statt das Protokoll falsch
   abzulegen.

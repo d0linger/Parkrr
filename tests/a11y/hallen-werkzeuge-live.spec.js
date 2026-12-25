@@ -6,6 +6,9 @@ const fs = require('node:fs');
 const { randomInt } = require('node:crypto');
 
 test.use({ serviceWorkers: 'block' });
+// Jeder Test richtet sich über den Server seine eigene Halle ein und räumt sie wieder ab. Unter Last
+// reichen 30 s dafür nicht.
+test.setTimeout(60000);
 test.beforeEach(async ({ page }) => { await page.setViewportSize({ width: 1440, height: 900 }); await page.emulateMedia({ reducedMotion: 'reduce' }); });
 
 // Halle 20 × 12 m mit Fahrstraße und den Gefährten an den genannten Stellen. fn bekommt
@@ -206,6 +209,7 @@ const says = (page, text) => expect(page.locator('#toast')).toContainText(text, 
 // ihre Anfrage geschickt hat: ist bis dahin nichts entfernt, kam sie nicht an. Sonst weiß es niemand.
 for (const old of [false, true]) {
   test('the server has removed old results: ' + (old ? 'of an old step nobody can tell' : 'a step of today can be taken back again'), async ({ page, context }) => {
+    test.slow(); // wartet mehrere Meldungen ab, die je 7 s stehen
     await withHall(page, context, [[1, 1], [7, 1]], async ({ hall, where }) => {
       let lose = false;
       await page.route('**/spots/geometry', async (route) => {
@@ -271,6 +275,7 @@ test('a new epoch comes with its own number of results', async ({ page, context 
 });
 
 test('the server goes back a version before it says what became of a step: the page says so and goes on', async ({ page, context }) => {
+  test.slow(); // wartet mehrere Meldungen ab, die je 7 s stehen
   await withHall(page, context, [[1, 1], [7, 1]], async ({ hall, where }) => {
     const state = { older: false, lose: false }, move = async (key) => {
       if (!await page.locator('.hv-group-move').isVisible()) await chooseBoth(page);
@@ -332,8 +337,8 @@ test('the hall is deleted before the server says what became of an arrangement: 
     await page.route('**/spots/geometry', async (route) => { await route.fetch(); deleted = true; await route.abort(); });
     await page.locator('.hv-arrange').click();
     await page.locator('#confirm-ok').click();
-    await says(page, 'Diese Halle gibt es nicht mehr');
-    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    await expect(page.locator('.route-error')).toContainText('Diesen Eintrag gibt es nicht mehr');
+    await expect(page.locator('.hv')).toHaveCount(0);
   });
 });
 
@@ -355,34 +360,42 @@ test('a plan read before a lost arrangement was carried out is loaded again', as
   });
 });
 
-test('the way back belongs to whoever arranged: the next user on the same page is not offered it', async ({ page, context }) => {
-  await withHall(page, context, SPREAD, async ({ hall }) => {
-    await openHall(page, hall.id);
-    await page.locator('.hv-arrange').click();
-    await page.locator('#confirm-ok').click();
-    await expect(page.locator('.hv-unarrange')).toBeVisible();
-    // Ab- und wieder anmelden, ohne die Seite neu zu laden; der Server nennt dann jemand anderen.
-    let other = true;
-    const as = (path) => page.route(path, async (route) => { const res = await route.fetch(); if (!other || !res.ok()) return route.fulfill({ response: res }); const b = await res.json(), u = b.user || b; if (u.id) u.id += 100000; await route.fulfill({ response: res, json: b }); });
-    const login = async () => {
+test('the way back belongs to whoever arranged: it outlasts signing out and in again, and is gone with another account', async ({ page, context }) => {
+  await withHall(page, context, SPREAD, async ({ call, hall, tag }) => {
+    const own = [process.env.PARKRR_E2E_USER || 'admin', process.env.PARKRR_E2E_PASS || 'ci-a11y-admin-password'], other = ['halle-' + tag, 'e2e-bearbeiter-' + tag];
+    const user = await call('POST', '/users', { username: other[0], email: other[0] + '@example.com', role: 'editor', password: other[1] });
+    // Ab- und wieder anmelden, wie man es von Hand macht: niemand lädt dabei die Seite neu.
+    const signInAs = async ([name, password]) => {
       await page.evaluate(() => { location.hash = '#/dashboard'; });
       await expect(page.locator('.hv')).toHaveCount(0);
       await page.getByRole('button', { name: 'Menü', exact: true }).click();
       await page.getByRole('button', { name: 'Abmelden', exact: true }).click();
-      await page.locator('#login-username').fill(process.env.PARKRR_E2E_USER || 'admin');
-      await page.locator('#login-password').fill(process.env.PARKRR_E2E_PASS || 'ci-a11y-admin-password');
+      await page.locator('#login-username').fill(name);
+      await page.locator('#login-password').fill(password);
       await page.locator('#login-form button[type="submit"]').click();
       await expect(page.locator('#app-view')).toBeVisible();
       await page.evaluate((id) => { location.hash = '#/hall/' + id; }, hall.id);
       await expect(page.locator('.hv')).toBeVisible();
       await expect(page.locator('.hv-arrange')).toBeVisible();
     };
-    await as('**/api/auth/login'); await as('**/api/auth/me');
-    await login();
-    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
-    other = false;
-    await login();
-    await expect(page.locator('.hv-unarrange')).toBeVisible();
+    const samePage = () => page.evaluate(() => 'kept' in window);
+    try {
+      await openHall(page, hall.id);
+      await page.locator('.hv-arrange').click();
+      await page.locator('#confirm-ok').click();
+      await expect(page.locator('.hv-unarrange')).toBeVisible();
+      await page.evaluate(() => { window['kept'] = true; });
+      await signInAs(own);
+      expect(await samePage()).toBe(true);
+      await expect(page.locator('.hv-unarrange')).toBeVisible();
+      // Für ein anderes Konto beginnt eine frische Seite.
+      await signInAs(other);
+      expect(await samePage()).toBe(false);
+      await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+    } finally {
+      expect((await context.request.post('/api/auth/login', { data: { username: own[0], password: own[1] } })).status()).toBe(200);
+      await call('DELETE', '/users/' + user.id);
+    }
   });
 });
 
@@ -688,17 +701,22 @@ test('with another account signed in meanwhile, a request on its way is not call
     const mine = await playwright.request.newContext({ baseURL: base, storageState: await context.storageState() });
     try {
       await openHall(page, hall.id);
-      let late = null;
+      let again = null;
       await page.route('**/spots/geometry', async (route) => {
-        if (late) return route.fallback();
-        late = { url: new URL(route.request().url()).pathname, data: route.request().postDataJSON(), headers: { 'X-CSRF-Token': route.request().headers()['x-csrf-token'] } };
+        if (again) return route.fallback();
+        const url = new URL(route.request().url()).pathname, data = route.request().postDataJSON(), headers = { 'X-CSRF-Token': route.request().headers()['x-csrf-token'] };
+        again = () => mine.put(url, { data, headers }).then((r) => r.status());
+        expect(await again()).toBe(200); // der Server hat sie ausgeführt, die Antwort kommt nicht mehr an
         await signIn(name, password);
         await route.abort();
       });
+      const unanswered = page.waitForEvent('requestfailed', (r) => r.url().endsWith('/spots/geometry'));
       await page.locator('.hv-arrange').click();
       await page.locator('#confirm-ok').click();
+      await unanswered; // ausführen und neu anmelden dauert auf einem ausgelasteten Rechner Sekunden
       await expect(page.locator('#toast')).toContainText('Ob die Änderung gespeichert ist, zeigt der Plan');
-      expect((await mine.put(late.url, { data: late.data, headers: late.headers })).status()).toBe(200);
+      // Die neue Anmeldung hat die Sitzung, die sie in diesem Browser ablöst, auch auf dem Server beendet.
+      expect(await again()).toBe(401);
       await own();
       const after = await where();
       expect(after).not.toEqual(before);
@@ -708,7 +726,7 @@ test('with another account signed in meanwhile, a request on its way is not call
       // Auch geschickt wird nichts unter dem anderen Konto; der Schritt bleibt, bis das eigene zurück ist.
       await signIn(name, password);
       await page.locator('.hv-unarrange').click();
-      await expect(page.locator('#toast')).toContainText('In diesem Browser ist inzwischen ein anderes Konto angemeldet. Es wurde nichts geändert');
+      await expect(page.locator('#toast')).toContainText('In diesem Browser ist jetzt „' + name + '“ angemeldet, nicht mehr „' + (process.env.PARKRR_E2E_USER || 'admin') + '“, bitte die Seite neu laden. Es wurde nichts geändert');
       await own();
       expect(await where()).toEqual(after);
       await takeBack(page, where, before);
@@ -994,6 +1012,7 @@ test('an older arrangement can still be taken back after a later move was', asyn
 });
 
 test('a vehicle without room leaves the plan and comes back with the undo', async ({ page, context }) => {
+  test.slow(); // rund fünfzig Aufrufe nur für den Aufbau
   // Sechzehn Gefährte in Doppelreihen, von denen nicht alle einen Platz mit Weg zur Fahrstraße finden.
   const many = []; for (let i = 0; i < 4; i++) for (const y of [0.05, 2.1, 7.9, 9.95]) many.push([i * 5, y]);
   await withHall(page, context, many, async ({ hall, where }) => {

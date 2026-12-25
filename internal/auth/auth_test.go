@@ -40,8 +40,8 @@ func TestRequireLogoutWithoutDatabase(t *testing.T) {
 			if rec.Code != tc.want || reached != (tc.want == http.StatusOK) {
 				t.Fatalf("status=%d reached=%v; want status=%d", rec.Code, reached, tc.want)
 			}
-			if tc.want == http.StatusForbidden && len(rec.Result().Cookies()) != 0 {
-				t.Fatal("rejected logout discarded cookies needed for retry")
+			if len(rec.Result().Cookies()) != 0 {
+				t.Fatal("a logout that ended no session discarded cookies: needed for a retry, or another session's by now")
 			}
 		})
 	}

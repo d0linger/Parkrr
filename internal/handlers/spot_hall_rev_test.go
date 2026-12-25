@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// Die Platz-Schreibwege der bisherigen Ansicht (anlegen, ändern, Batch) nennen den
+// Die Platz-Schreibwege (anlegen, ändern, Batch) nennen den
 // Grundriss-Stand, gegen den die Position geprüft wurde. Ist inzwischen ein anderer
 // Grundriss veröffentlicht, wird nichts geschrieben; ohne hall_rev bleibt alles wie
 // bisher.

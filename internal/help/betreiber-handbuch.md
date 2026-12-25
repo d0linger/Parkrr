@@ -196,9 +196,20 @@ Der Weg ist: `dev` → Pull Request → `main` → Deploy (main ist Produktion).
 Rollback: voriges Image-Tag deployen. Migrationen sind vorwärtsgerichtet — wenn
 eine neue Version Migrationen mitbrachte, ist der saubere Rückweg die
 Wiederherstellung des Backups von vor dem Update (deshalb Schritt 1).
-In jedem Fall danach offene Browser neu laden. Die Knöpfe „… rückgängig“ der
-Hallenansicht gibt es für frühere Schritte dann nicht mehr; von Hand lassen sich
+In jedem Fall danach wie nach einem Update in allen Browsern sämtliche Parkrr-Tabs
+schließen und Parkrr neu öffnen; neu laden genügt hier nicht. Die Knöpfe „… rückgängig“
+der Hallenansicht gibt es für frühere Schritte dann nicht mehr; von Hand lassen sich
 die Gefährte weiter umstellen.
+Steht auf einer Seite „Abmeldung nicht bestätigt“, dort vor dem Schließen „Abmeldung
+erneut versuchen“ drücken, bis der Hinweis verschwindet. Gelingt das nicht, den Tab
+trotzdem schließen: Dieser Browser ist dann noch angemeldet, und nach dem nächsten Öffnen
+beendet das übliche „Abmelden“ die Sitzung. Von einem anderen Gerät aus geht es in den
+Einstellungen unter „Aktive Sitzungen“. Würde ein solcher Tab nur neu geladen, holte eine
+ältere Version die Abmeldung nach, ohne zu prüfen, wessen Sitzung der Browser gerade hat,
+und könnte so eine andere beenden als die gemeinte.
+Nennt nach dem Abmelden der Streifen am unteren Rand ein Konto, dessen Abmeldung nicht
+bestätigt ist, in den Einstellungen dieses Kontos unter „Aktive Sitzungen“ nachsehen, ob
+die Sitzung noch besteht: Eine ältere Version sagt der Seite nicht, ob sie sie beendet hat.
 Baupläne beim Rollback: Ältere Versionen liefern den Bauplan einer Halle an jedes
 angemeldete Konto aus, auch an Hallendienst und Buchhaltung, nicht nur an
 Administrator und Bearbeiter. Soll ihn sonst niemand sehen, vor dem Rückweg in jeder
@@ -487,13 +498,11 @@ Rolle getestet.
 - **Flächenauslastung:** Startseite und Hallenansicht zeigen dieselbe Zahl, belegte
   m² (alle Plätze im Plan, auch leere) geteilt durch die nutzbare Fläche (Hallenfläche
   ohne Fahrstraßen und Sperrflächen). Sie wird jedes Mal aus dem gespeicherten Grundriss gerechnet. Ohne
-  Grundriss zeigt die Startseite nur die Zahl der Gefährte. Der bisherige Planer
-  rechnet etwas anders und kann leicht abweichen.
+  Grundriss zeigt die Startseite nur die Zahl der Gefährte.
 - **Platz vorschlagen** (Hallenansicht, beim Einstellen): bis zu vier gültige Stellen,
   bewertet nach Strom, Abholtermin und dichtem Packen. Steht der Platz vom
   letzten Mal noch leer in der Halle, kommt er zuerst; beim Saisonwechsel ist das
-  der Platz des Vorjahres. Die Vorschläge erscheinen von selbst. Im bisherigen Planer
-  sind es bis zu drei; dort rechnet ein Knopf sie neu, etwa nach einem Umstellen.
+  der Platz des Vorjahres. Die Vorschläge erscheinen von selbst.
 - **Zustandsfotos** gehören zur Übergabe, mit festen Ansichten und einer
   Schadenliste (siehe §6).
 - **Serviceaufgaben** (Menü): fällig nach Intervall, je Gefährt, Tarif, für alle
@@ -513,7 +522,8 @@ Rolle getestet.
 
 - **Saisonwechsel** (Gefährte): stellt abgeholte Gefährte der letzten zwölf
   Monate in einem Zug neu ein, wahlweise zum aktuellen Tarif und als Reservierung
-  ab dem neuen Beginn. Jede Kopie merkt sich ihren Vorgänger.
+  ab dem neuen Beginn. Jede Kopie merkt sich ihren Vorgänger. Was schon wieder
+  eingestellt ist, fehlt in der Auswahl.
 - **Warteliste** (Personen → Warteliste): Interessenten ohne freien Platz; nur
   mit Einwilligung, Löschung nach zwölf Monaten.
 - **Abholzeitfenster** (Einstellungen): Wochenfenster, aus denen Kunden im Portal
@@ -599,21 +609,21 @@ vollständig; für den Rechnungsversand außerdem der automatische Rechnungslauf
 
 ## Hallenansicht
 
-Jede Halle öffnet in der Hallenansicht. Der bisherige Planer bleibt vorerst als
-Ausweichansicht erhalten; umgeschaltet wird je Browser, und die Wahl bleibt, bis man
-zurückwechselt:
+Jede Halle öffnet in der Hallenansicht:
 
-- **Zum bisherigen Planer:** oben „Bisherige Ansicht“. **Zurück:** im Planer oben
-  „Neue Ansicht“.
 - **Finden:** links die Liste, oben das Suchfeld (Name, Kennzeichen, Person,
   Platznummer). Treffer sind im Plan hervorgehoben. Am Telefon zuerst die Liste;
   ein Tipp öffnet den Plan mit dem Gefährt.
 - **Einstellen:** Reiter „Nicht platziert“, Gefährt antippen. Der Plan zeigt bis zu
   vier freie Stellen; eine antippen oder selbst auf den Plan tippen, dann „Hier
   einstellen“. Rot heißt: hier geht es nicht, der Grund steht dabei.
+  Fehlen die Maße oder stimmen sie nicht: „Maße“ im selben Feld, die Vorschläge
+  richten sich danach.
   Ist der letzte Platz des Gefährts noch leer im Plan dieser Halle, etwa nach einer
   Abholung, und passt es dorthin, steht er als „Bisheriger Platz“ oben, nach „Erneut
   einstellen“ als „Vorjahresplatz“. Nach „Aus dem Plan nehmen“ gibt es ihn nicht mehr.
+- **Symbol und Strom:** Gefährt antippen; unten im Feld stehen „braucht Strom“ und
+  das Symbol, mit dem es im Plan gezeichnet wird.
 - **Umsetzen:** Gefährt antippen, „Umsetzen“. Gespeichert wird erst mit „Hier
   abstellen“; danach gibt es einige Sekunden „Rückgängig“, außer die alte Stelle war
   ungültig.
@@ -682,11 +692,7 @@ zurückwechselt:
 - **Icons:** eigene Draufsicht-Bilder für Gefährte (nur Administrator und Bearbeiter,
   nicht am Telefon).
 - **Bauplan** (Grundriss-Editor, Taste U): Bild oder DXF hinter den Grundriss legen,
-  verschieben, auf Maß ziehen, Deckkraft wählen. In der Hallenansicht ist er nicht zu
-  sehen, nur im Editor und im bisherigen Planer.
+  verschieben, auf Maß ziehen, Deckkraft wählen. Nur im Editor zu sehen.
 - **Halle duplizieren:** auf der Seite der Garage „Duplizieren“. Die neue Halle bekommt
   den ganzen gültigen Grundriss mit Flächen und Plätzen, aber keine Gefährte; ein
   offener Entwurf wird nicht kopiert.
-
-Nur im bisherigen Planer: Vorlagen und Material für Wände, die Fläche je Raum und
-„Zuparken erlaubt“.
