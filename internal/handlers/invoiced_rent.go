@@ -13,9 +13,13 @@ import (
 // position with a period names its days, and guardInvoicedPartialExtension and
 // endDateRetractsBelowInvoiced keep the end date from moving within them, so today's
 // date will do. An old position without a period billed up to the end date of that
-// time; the first change after the invoice still has it in the audit log. Once that
-// entry has aged out (PARKRR_AUDIT_RETENTION_DAYS, 7 years), today's date is used.
-const billedEndSQL = `CASE WHEN s.period_key = '' AND EXISTS (SELECT 1 ` + endChangedSinceSQL + `)
+// time; the first change after the invoice still has it in the audit log. The log is
+// only trusted while it still reaches back before the invoice: the retention
+// (PARKRR_AUDIT_RETENTION_DAYS, 7 years) removes the oldest entries first, and a later
+// change would name another date. After that, today's date is used.
+const billedEndSQL = `CASE WHEN s.period_key = ''
+	AND EXISTS (SELECT 1 FROM audit_log o WHERE o.entity = 'vehicle' AND o.created_at <= i.created_at)
+	AND EXISTS (SELECT 1 ` + endChangedSinceSQL + `)
 	THEN (SELECT left(a.changes->'end_date'->>'old', 10)::date ` + endChangedSinceSQL + ` ORDER BY a.id LIMIT 1)
 	ELSE v.end_date END`
 

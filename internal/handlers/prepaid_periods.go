@@ -101,6 +101,10 @@ func bookPrepaidPeriodTx(ctx context.Context, tx pgx.Tx, c prepaidPeriod, now ti
 	if err != nil || !prepaid {
 		return false, err
 	}
+	// Marked before the period began, under terms changed since: no evidence of money.
+	if !slices.Contains(p.ElapsedPeriodKeys(markedOn), c.key) {
+		return false, nil
+	}
 	ruleYear := time.Date(taxRuleYear(markedOn, c.kind, c.key), 1, 1, 0, 0, 0, 0, time.UTC)
 	if err := protectPaymentChangesTx(ctx, tx, nil, markedOn, ruleYear); err != nil {
 		return false, err
@@ -163,14 +167,17 @@ func markedWhileRunning(ctx context.Context, tx pgx.Tx, c prepaidPeriod, p model
 // split into periods.
 func markedPaidAt(ctx context.Context, tx pgx.Tx, c prepaidPeriod) (on time.Time, by *int64, err error) {
 	if c.kind == "agreement" {
-		// Setting a period back to open deletes its flag, so every mark since the flag
-		// was made is about this one. It is older than its first mark if it came from
-		// the old master switch and the period was then marked by hand.
+		// The first mark since the period was last opened, and not before its flag. The
+		// flag is older than its mark if it came from the old master switch and the
+		// period was then marked by hand, or if the request had to wait for its turn.
 		err = tx.QueryRow(ctx,
 			`SELECT a.created_at::date, a.user_id
 			   FROM audit_log a JOIN flat_rate_period_payments pp ON pp.period_id=$1 AND pp.period_key=$2 AND pp.created_at<=a.created_at
 			  WHERE a.entity='flatrate' AND a.entity_id=$1
 			    AND a.changes->'period'->>'new'=$2 AND a.changes->'paid'->>'new'='true'
+			    AND a.id > COALESCE((SELECT max(o.id) FROM audit_log o
+			          WHERE o.entity='flatrate' AND o.entity_id=$1
+			            AND o.changes->'period'->>'new'=$2 AND o.changes->'paid'->>'new'='false'), 0)
 			  ORDER BY a.id LIMIT 1`, c.refID, c.key).Scan(&on, &by)
 		return on, by, err
 	}

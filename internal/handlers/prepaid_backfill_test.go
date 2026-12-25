@@ -4,6 +4,7 @@ package handlers
 
 import (
 	"context"
+	"net/http"
 	"testing"
 	"time"
 )
@@ -36,6 +37,14 @@ func TestLegacyInvoiceKeepsItsBilledEnd(t *testing.T) {
 		}
 	}
 	setEnd(nil, &oldEnd)
+	// The log reaches back before the invoice, so it holds every change since.
+	logBefore := func(id int64) {
+		if _, err := h.Pool.Exec(t.Context(), `INSERT INTO audit_log (action, entity, entity_id, summary, created_at)
+			SELECT 'create','vehicle',$1,'Gefährt', min(i.created_at) - interval '1 day' FROM invoices i WHERE i.person_id=$2`, id, pid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	logBefore(vid)
 	if w := saveAgreementRaw(h, 0, pid, map[string]any{"amount": 200, "period": "monthly", "vehicle_ids": []int64{vid},
 		"start_date": firstOfMonthMonthsAgo(0).Format(dateLayout)}); w.Code >= 300 {
 		t.Fatalf("create: %d %s", w.Code, w.Body.String())
@@ -130,5 +139,132 @@ func TestPrepaidBookingContinuesAfterAnError(t *testing.T) {
 	}
 	if n := prepaidPayments(t, h, "agreement", ids[1]).n; n != 1 {
 		t.Errorf("second person's payments = %d, want 1", n)
+	}
+}
+
+// Once the retention has removed the oldest entries, the first change still in the
+// log need not be the first one after the invoice: today's end date counts then.
+func TestLegacyInvoiceIgnoresAnIncompleteLog(t *testing.T) {
+	h := testHandler(t)
+	_, vid := invoicedVehicleFixture(t, h)
+	var got time.Time
+	end := firstOfMonthMonthsAgo(1).AddDate(0, 0, -1)
+	wrong := firstOfMonthMonthsAgo(2).AddDate(0, 0, -1)
+	if _, err := h.Pool.Exec(t.Context(), `UPDATE vehicles SET end_date=$2 WHERE id=$1`, vid, end); err != nil {
+		t.Fatal(err)
+	}
+	// An invoice older than anything in the log, as after the retention has run.
+	tx, err := h.Pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if err := auditExec(t.Context(), tx, 0, "test", "update", "vehicle", vid, "Ende",
+		diffFields(map[string]any{"end_date": auditDate(&wrong)}, map[string]any{"end_date": auditDate(&end)})); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRow(t.Context(), `SELECT `+billedEndSQL+` FROM vehicles v,
+		(SELECT ''::text AS period_key) s, (SELECT '1990-01-01'::timestamptz AS created_at) i WHERE v.id=$1`, vid).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Format(dateLayout) != end.Format(dateLayout) {
+		t.Errorf("billed end = %s, want today's %s", got.Format(dateLayout), end.Format(dateLayout))
+	}
+}
+
+// A request that waited for its turn can write a flag that looks older than somebody
+// else's mark from before the period was opened again. Only marks since then count.
+func TestPrepaidMarkBeforeReopeningDoesNotCount(t *testing.T) {
+	h := testHandler(t)
+	start := firstOfMonthMonthsAgo(0)
+	key := start.Format("2006-01")
+	id := mkAgreement(t, h, createIntegrationPerson(t, h), 30, "monthly", start.Format(dateLayout))
+	for _, paid := range []string{"true", "false"} {
+		if _, err := h.Pool.Exec(t.Context(), `INSERT INTO audit_log (action, entity, entity_id, summary, changes, created_at)
+			VALUES ('update','flatrate',$1,'Pauschale',
+			        jsonb_build_object('period', jsonb_build_object('new',$2::text), 'paid', jsonb_build_object('new',$3::boolean)),
+			        now() - interval '40 days')`, id, key, paid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setPeriodPaid(t, h, "agreement", id, key, true)
+	if _, err := h.Pool.Exec(t.Context(), `UPDATE flat_rate_period_payments SET created_at=now() - interval '41 days' WHERE period_id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	h.Now = func() time.Time { return start.AddDate(0, 1, 2) }
+	bookPrepaid(t, h)
+	if r := prepaidPayments(t, h, "agreement", id); r.n != 1 || r.paidOn != time.Now().Format(dateLayout) {
+		t.Errorf("booked %+v, want one payment dated today", r)
+	}
+}
+
+// Whether a Nebenkosten period has begun is decided under the lock an edit takes.
+func TestRecurringPeriodPaidRechecksStartUnderLock(t *testing.T) {
+	h := testHandler(t)
+	pid := createIntegrationPerson(t, h)
+	now := time.Now()
+	id := mkRecurring(t, h, pid, 30, now.Format(dateLayout))
+	tx, err := h.Pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if err := lockInvoicePersonTx(t.Context(), tx, pid); err != nil {
+		t.Fatal(err)
+	}
+	var pidBackend int
+	if err := tx.QueryRow(t.Context(), `SELECT pg_backend_pid()`).Scan(&pidBackend); err != nil {
+		t.Fatal(err)
+	}
+	code := make(chan int, 1)
+	go func() {
+		code <- periodHistoryRequest(t, h.SetRecurringChargePeriodPaid, id, map[string]any{"period_key": now.Format("2006-01"), "paid": true}).Code
+	}()
+	for waited := 0; ; waited++ {
+		var blocked bool
+		if err := h.Pool.QueryRow(t.Context(), `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))`, pidBackend).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		if waited > 200 {
+			t.Fatal("the request never waited for the lock")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := tx.Exec(t.Context(), `UPDATE recurring_charges SET start_date=$2 WHERE id=$1`, id, now.AddDate(0, 0, 1).Format(dateLayout)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-code; got != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", got)
+	}
+	if n := integrityCount(t, h, `SELECT COALESCE(cardinality(paid_periods),0) FROM recurring_charges WHERE id=$1`, id); n != 0 {
+		t.Errorf("paid periods = %d, want 0", n)
+	}
+}
+
+// A mark from before the period began (written before that check existed) is no
+// evidence of a payment: nothing books it.
+func TestPrepaidMarkBeforeStartIsNotBooked(t *testing.T) {
+	h := testHandler(t)
+	now := time.Now()
+	id := mkRecurring(t, h, createIntegrationPerson(t, h), 30, now.Format(dateLayout))
+	setPeriodPaid(t, h, "recurring", id, now.Format("2006-01"), true)
+	next := now.AddDate(0, 0, 1)
+	if _, err := h.Pool.Exec(t.Context(), `UPDATE recurring_charges SET start_date=$2, paid_periods=ARRAY[$3] WHERE id=$1`,
+		id, next.Format(dateLayout), now.Format("2006-01")); err != nil {
+		t.Fatal(err)
+	}
+	h.Now = func() time.Time { return firstOfMonthMonthsAgo(0).AddDate(0, 2, 2) }
+	bookPrepaid(t, h)
+	if err := h.BackfillPeriodPayments(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if r := prepaidPayments(t, h, "recurring", id); r.n != 0 {
+		t.Errorf("booked %+v, want nothing", r)
 	}
 }
