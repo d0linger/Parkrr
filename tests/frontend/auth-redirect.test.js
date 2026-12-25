@@ -170,15 +170,30 @@ test('a session that has run out, with its cookies or without them, leaves nothi
     }
 });
 
-test('a browser that knows no time limit (Safari 15) asks without one', async () => {
-    const page = signIn({ cookie: 'second', me: [user(1, 'anna')], limits: false });
-    page.signedIn(user(1, 'anna'));
-    await page.api.get('/persons');
-    page.jar.cookie = 'third';
+// Safari 15 has no AbortSignal.timeout, and until 15.3 an aborted request does not say why.
+const hangs = why => ({ signal }) => new Promise((resolve, reject) => { signal.addEventListener('abort', () => reject(why || signal.reason)); });
+for (const [what, why] of [['', null], [', nor why a request was aborted', new DOMException('synthetic abort', 'AbortError')]]) test('a browser that knows no time limit' + what + ' waits no longer than others', async () => {
+    const page = signIn({ cookie: 'second', me: [hangs(why), hangs(why), user(1, 'anna')], limits: false }), { timers } = page.seen;
+    page.signedIn(user(1, 'anna'), 'first');
+    const read = page.api.get('/persons');
+    assert.deepEqual(timers.map(({ ms }) => ms), [8000]);
+    timers[0].late();
+    await assert.rejects(read, error => error.network === true && error.message === (why ? 'offline.unreachable' : 'unreachable'));
+    // A sign-out stops waiting before the question it asked has ended. The next try joins that question and
+    // ends with it, and the one after that asks anew.
+    const first = page.logout();
+    await settle();
+    assert.deepEqual(timers.map(({ ms }) => ms), [8000, 8000, 8000]);
+    timers[1].late();
+    await first;
+    const second = page.logout();
+    await settle();
+    assert.deepEqual([page.seen.asked, page.seen.login], [2, [true]]);
+    timers[2].late();
+    await second;
+    assert.deepEqual([page.seen.sent, page.seen.login, [...page.stored.keys()]], [[], [true, true], [PENDING, WHOSE]]);
     await page.logout();
-    assert.deepEqual(page.seen.sent, [['GET', '/persons', undefined], ['POST', '/auth/logout', 'third']]);
-    assert.deepEqual([page.seen.login, page.seen.down, page.seen.limits], [[false], 0, []]);
-    assert.deepEqual(page.seen.timers.map(({ ms, off }) => [ms, off]), [[8000, true]], 'but a sign-out has its deadline there too');
+    assert.deepEqual([page.seen.asked, page.seen.sent, page.seen.login, page.stored.size], [3, [['POST', '/auth/logout', 'second']], [true, true, false], 0]);
 });
 
 test('an unclear answer is no lasting refusal: the next request asks again and goes on', async () => {

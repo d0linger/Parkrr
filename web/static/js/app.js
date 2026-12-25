@@ -221,7 +221,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (!reach.down) return;
         try {
             // Mit Frist: ein Abruf, der hängt (Empfang ohne Route), darf die Nachfrage nicht anhalten.
-            const res = await fetch('/healthz', { cache: 'no-store', credentials: 'omit', signal: AbortSignal.timeout?.(8000) });
+            const res = await fetch('/healthz', { cache: 'no-store', credentials: 'omit', signal: timeLimit(8000) });
             if (res.ok) { setServerDown(false); return; }
         } catch { /* weiter nicht erreichbar */ }
         if (reach.down) scheduleReachProbe(Math.min(reach.delay * 1.5, 30000));
@@ -325,17 +325,25 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // Sonst ist es auch die Antwort auf diese Anfrage: zurück zur Anmeldung, oder die Ansicht fehlt.
         throw error || await refused(status, data, path, ++reqSeq);
     }
+    // Wie AbortSignal.timeout, das Safari erst seit Version 16 kennt.
+    function timeLimit(ms) {
+        if (AbortSignal.timeout) return AbortSignal.timeout(ms);
+        const abort = new AbortController();
+        setTimeout(() => abort.abort(Object.assign(new Error('Keine Antwort in der Zeit'), { name: 'TimeoutError' })), ms);
+        return abort.signal;
+    }
     // Wessen Sitzung hat der Browser gerade? Alle, die darauf warten, fragen gemeinsam, und mit einer
-    // Frist für alles, denn bis zur Antwort geht hier nichts hinaus. (Safari 15 kann sie nicht setzen.)
-    async function confirmSession(limit = AbortSignal.timeout?.(8000)) {
+    // Frist für alles, denn bis zur Antwort geht hier nichts hinaus.
+    async function confirmSession(limit = timeLimit(8000)) {
         const token = getCookie('parkrr_csrf');
+        const unreachable = () => Object.assign(new Error(t('offline.unreachable')), { network: true });
         let status = 0, data = null, error = null, whose = null;
         try {
             const res = await api.send('/api/auth/me', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' }, signal: limit });
             status = res.status;
             whose = res.headers.get('X-Parkrr-Account');
             data = await res.json().catch(() => null);
-        } catch (e) { error = e; }
+        } catch (e) { error = e.name === 'AbortError' ? unreachable() : e; } // Die Frist, wenn ein älterer Browser den Grund weglässt.
         if (token !== getCookie('parkrr_csrf')) return confirmSession(limit); // die Antwort galt der Sitzung davor
         if (status === 200 && data && data.id) {
             const same = data.id === session.id;
@@ -343,7 +351,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             if (same) session.token = token;
             else error = refusal(session.other + ', bitte die Seite neu laden', 412, { otherAccount: true, reloadRequired: true });
         } else if (status === 200) { // nicht vom Server, etwa die Anmeldeseite eines WLANs
-            error = Object.assign(new Error(t('offline.unreachable')), { network: true });
+            error = unreachable();
         } else if (status === 401 || lacksFactor(status, data)) {
             session.other = '';
             if (whose === String(session.id)) session.token = token; // Der zweite Faktor fehlt, aber es ist dieses Konto.

@@ -215,13 +215,19 @@ for (const [what, { route, ask, name, call, dialog = '#confirm', yes = '#confirm
 // speichert, noch was nur liest, denn auch das käme unter dem anderen Konto zurück.
 const UNSURE = 'Nicht ausgeführt: Der Server hat die Anmeldung gerade nicht bestätigt, bitte erneut versuchen';
 const AWAY = json({ error: 'Die Datenbank antwortet gerade nicht, bitte gleich erneut versuchen' }, 503);
-for (const [why, answer, says] of [
+for (const [why, answer, says, safari15] of [
   ['die Datenbank ist weg', AWAY, 'Die Datenbank antwortet gerade nicht'],
   ['es kommt keine Antwort', route => route.abort('failed'), 'Keine Verbindung zum Server'],
   ['die Antwort lässt auf sich warten', () => {}, 'Keine Verbindung zum Server'],
+  ['die Antwort lässt auf sich warten, und der Browser kennt keine Frist (Safari 15)', () => {}, 'Keine Verbindung zum Server', true],
 ]) test('Solange nicht feststeht, wer angemeldet ist, wird nichts geladen und nichts gespeichert: ' + why, async ({ page }) => {
   // Statt acht Sekunden, sonst dauert es hier nur länger.
-  await page.addInitScript(() => { const limit = AbortSignal.timeout.bind(AbortSignal); AbortSignal.timeout = ms => limit(ms / 20); });
+  await page.addInitScript(old => {
+    const limit = AbortSignal.timeout.bind(AbortSignal), later = window.setTimeout;
+    if (!old) { AbortSignal.timeout = ms => limit(ms / 20); return; }
+    delete AbortSignal.timeout;
+    window.setTimeout = (run, ms, ...rest) => later(run, ms === 8000 ? ms / 20 : ms, ...rest);
+  }, safari15);
   const server = await serve(page, { '/charges': route => (route.request().method() === 'POST' ? json({ id: 99 }, 201)(route) : json([])(route)) });
   await open(page, 'persons/1');
   await mark(page);
