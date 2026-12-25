@@ -503,6 +503,13 @@ func TestInlineTariffChangeKeepsTheInvoicedRent(t *testing.T) {
 		t.Fatal("the tariff was not changed")
 	}
 	assertBalance(t, h, pid, "after the change of tariff", want)
+	// The price fields changed their form, from "as the tariff" to 70: the log says so.
+	if n := integrityCount(t, h, `SELECT count(*) FROM audit_log WHERE entity='vehicle' AND entity_id=$1
+		AND (changes->'category_id'->>'new')::bigint=$2
+		AND (changes->'rate'->>'old')::numeric=0 AND (changes->'rate'->>'new')::numeric=70
+		AND changes->'cost_override' IS NULL`, vid, other); n != 1 {
+		t.Errorf("log entries naming the price = %d, want 1", n)
+	}
 }
 
 // The repair runs while the app serves requests. A period opened, extended and marked
@@ -523,5 +530,44 @@ func TestBackfillReadsTheTermsUnderTheLock(t *testing.T) {
 	}
 	if r := prepaidPayments(t, h, "recurring", id); r.n != 0 {
 		t.Errorf("booked under the old terms: %+v", r)
+	}
+}
+
+// A partial payment read at the start may be gone or replaced by the time the repair
+// gets the lock. Only the mark of that moment counts.
+func TestBackfillReadsPartialsUnderTheLock(t *testing.T) {
+	start := firstOfMonthMonthsAgo(1)
+	key := start.Format("2006-01")
+	for _, kind := range []string{"agreement", "recurring"} {
+		for _, tc := range []struct {
+			name string
+			now  *float64 // the mark when the repair gets the lock; nil: none
+			want float64
+		}{{"removed", nil, 0}, {"changed", floatPtr(8), 8}, {"unchanged", floatPtr(5), 5}} {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				h := testHandler(t)
+				pid := createIntegrationPerson(t, h)
+				var id int64
+				mark := `INSERT INTO flat_rate_period_payments (period_id, period_key, amount) VALUES ($1,$2,$3)`
+				if kind == "agreement" {
+					id = mkAgreement(t, h, pid, 30, "monthly", start.Format(dateLayout))
+				} else {
+					id = mkRecurring(t, h, pid, 30, start.Format(dateLayout))
+					mark = `UPDATE recurring_charges SET paid_fixed=jsonb_build_object($2::text,$3::numeric) WHERE id=$1`
+				}
+				if tc.now != nil {
+					if _, err := h.Pool.Exec(t.Context(), mark, id, key, *tc.now); err != nil {
+						t.Fatal(err)
+					}
+				}
+				stale := models.FlatRatePeriod{ID: id, PersonID: pid, Amount: 30, Period: "monthly", StartDate: start, PaidFixed: map[string]float64{key: 5}}
+				if err := h.backfillAccrualPayments(t.Context(), pid, kind, id, stale, h.now()); err != nil {
+					t.Fatal(err)
+				}
+				if r := prepaidPayments(t, h, kind, id); r.amount != tc.want {
+					t.Errorf("booked %+v, want %.2f", r, tc.want)
+				}
+			})
+		}
 	}
 }

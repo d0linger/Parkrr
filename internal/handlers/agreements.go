@@ -227,6 +227,9 @@ type createdVehicle struct {
 	id    int64
 	label string
 	plate string
+	rate  float64
+	// costOverride marks a price of 0 as deliberate (markZeroRate).
+	costOverride *float64
 }
 
 // createVehiclesTx creates the inline "new devices" for an agreement as real
@@ -258,7 +261,7 @@ func createVehiclesTx(ctx context.Context, tx pgx.Tx, personID int64, period str
 			personID, nv.CategoryID, label, plate, period, rate, costOverride, start).Scan(&id); err != nil {
 			return nil, err
 		}
-		out = append(out, createdVehicle{id: id, label: label, plate: plate})
+		out = append(out, createdVehicle{id: id, label: label, plate: plate, rate: rate, costOverride: costOverride})
 	}
 	return out, nil
 }
@@ -915,7 +918,7 @@ func (h *Handler) saveAgreement(r *http.Request, id, personID int64, a models.Fl
 		}
 		if err := h.auditCreatedTx(ctx, tx, r, "vehicle", c.id,
 			"created vehicle via Pauschale "+vehicleLabel(c.label, c.plate),
-			map[string]any{"label": c.label, "license_plate": c.plate}); err != nil {
+			map[string]any{"label": c.label, "license_plate": c.plate, "rate": c.rate, "cost_override": c.costOverride}); err != nil {
 			return err
 		}
 	}

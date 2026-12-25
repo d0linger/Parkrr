@@ -74,17 +74,17 @@ func (h *Handler) backfillAccrualPayments(ctx context.Context, personID int64, k
 			if exists {
 				return nil
 			}
-			if amount == nil {
-				// The app serves requests meanwhile: take the terms and the mark as they are
-				// now, under the lock, before deciding whose period it is.
-				c := prepaidPeriod{personID: personID, refID: refID, kind: kind, key: key}
-				cur, paid, err := prepaidSourceTx(ctx, tx, c)
-				if err != nil || !paid {
-					return err
-				}
-				if amt, ok = periodPaymentAmount(cur, key, nil, now); !ok || amt < 0.005 {
-					return nil
-				}
+			// The app serves requests meanwhile: take the terms and the mark as they are
+			// now, under the lock, before deciding whose period it is and what it is worth.
+			c := prepaidPeriod{personID: personID, refID: refID, kind: kind, key: key}
+			cur, partial, paid, err := periodMarkTx(ctx, tx, c)
+			if err != nil || !paid {
+				return err
+			}
+			if amt, ok = periodPaymentAmount(cur, key, partial, now); !ok || amt < 0.005 {
+				return nil
+			}
+			if partial == nil {
 				if _, _, prepaid, err := markedWhileRunning(ctx, tx, c, cur); err != nil || prepaid {
 					return err
 				}
@@ -92,7 +92,7 @@ func (h *Handler) backfillAccrualPayments(ctx context.Context, personID int64, k
 			if err := protectCurrentReceiptTx(ctx, tx, kind, key); err != nil {
 				return err
 			}
-			_, err := tx.Exec(ctx,
+			_, err = tx.Exec(ctx,
 				`INSERT INTO payments (person_id, amount, method, note, auto, settles_kind, settles_ref, settles_period)
 			 SELECT $1,$2,'bar',$3,true,$4,$5,$6
 			 WHERE NOT EXISTS (SELECT 1 FROM payments WHERE settles_kind=$4 AND settles_ref=$5 AND settles_period=$6)
