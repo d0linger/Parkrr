@@ -14,9 +14,10 @@ der Implementierung („neue Spalte in export.go").
 ### Halle: Zurücknehmen, „Kurz weg“ und offene Dialoge · 25. Dezember 2026
 
 - „Rückgängig“ und Strg+Z nehmen in der Halle Schritt für Schritt zurück, auch wenn
-  einzeln und gemeinsam bewegte Gefährte aufeinander folgen. Bisher blieb ein rasches
-  zweites Strg+Z nach einer gemeinsamen Verschiebung ohne Wirkung und ohne Meldung. Es
-  geht auch noch, wenn die Halle schon verlassen ist; eine Meldung sagt, ob es geklappt hat.
+  einzeln und gemeinsam bewegte Gefährte aufeinander folgen oder dazwischen „Alle
+  automatisch einstellen“ kam. Bisher blieb ein rasches zweites Strg+Z nach einer
+  gemeinsamen Verschiebung ohne Wirkung und ohne Meldung. Es geht auch noch, wenn die
+  Halle schon verlassen ist; eine Meldung sagt, ob es geklappt hat.
 - Hat ein Gefährt andere Maße bekommen, während es „Kurz weg“ und sein Platz freigegeben
   war, kommt es nicht mehr mit den alten Maßen in den Plan zurück: Der Hinweis führt zum
   Einstellen. Der Knopf „Kurz weg“ steht nur noch dort, wo es auch geht.

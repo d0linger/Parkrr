@@ -531,6 +531,30 @@ test('Strg+Z as often as there were steps takes them back: moved together, one a
   });
 });
 
+// „Alle automatisch einstellen“ stellt jedes nicht platzierte Gefährt ein, hier nur die der eigenen Halle.
+test('taken off together, then all placed automatically: Strg+Z takes both back, also the move before', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1]], async ({ hall, vehicles, where }) => {
+    const mine = new Set(vehicles.map((v) => v.id));
+    await page.route('**/api/vehicles/unassigned', async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: (await response.json()).filter((v) => mine.has(v.id)) });
+    });
+    await page.clock.setFixedTime(new Date());
+    await openHall(page, hall.id);
+    const start = await where(), toast = page.locator('#toast');
+    await nudgeBoth(page, where);
+    await removeBoth(page, where);
+    await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+    await page.locator('.hv-all').click();
+    await page.locator('dialog[open]').first().getByRole('button', { name: 'Einstellen' }).click();
+    await expect(toast).toContainText('2 Gefährte eingestellt');
+    expect(Object.keys(await where())).toHaveLength(2);
+    for (let i = 0; i < 3; i++) await page.keyboard.press('Control+z');
+    await expect.poll(where).toEqual(start);
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+  });
+});
+
 test('a move of several is taken back from the notice on another page', async ({ page, context }) => {
   await withHall(page, context, [[1, 1], [7, 1]], async ({ hall, where }) => {
     await openHall(page, hall.id);
