@@ -348,6 +348,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (status === 200 && data && data.id) {
             const same = data.id === session.id;
             session.other = same ? '' : 'In diesem Browser ist jetzt „' + data.username + '“ angemeldet, nicht mehr „' + session.name + '“';
+            session.otherToken = token; // die Sitzung, von der das spricht
             if (same) session.token = token;
             else error = refusal(session.other + ', bitte die Seite neu laden', 412, { otherAccount: true, reloadRequired: true });
         } else if (status === 200) { // nicht vom Server, etwa die Anmeldeseite eines WLANs
@@ -356,6 +357,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             session.other = '';
             if (whose === String(session.id)) session.token = token; // Der zweite Faktor fehlt, aber es ist dieses Konto.
         }
+        if (knownOwn()) noteLogout(); // Stand das beim Abmelden noch nicht fest, braucht die Seite auch neu geladen nicht mehr zu fragen.
         paintBanner();
         return { status, data, token, error };
     }
@@ -367,12 +369,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // hat eine Sitzung, die der Browser nicht mehr hat. Beides sagt nichts über die Sitzung von jetzt.
         // Ausgeführt ist davon nichts: Dazu hätte der Schlüssel zur Sitzung passen müssen.
         const whose = res.headers.get('X-Parkrr-Account');
-        const foreign = session && whose && whose !== String(session.id);
-        const past = (state.user || path === '/auth/logout') && [401, 403].includes(res.status) && token !== undefined && token !== getCookie('parkrr_csrf');
-        if (foreign || past) {
+        const drop = async () => {
             await ownToken(path, write);
             throw refusal((write ? 'Nicht ausgeführt: ' : '') + 'Die Anmeldung in diesem Browser hat sich gerade geändert, bitte erneut versuchen', 412);
-        }
+        };
+        if (session && whose && whose !== String(session.id)) await drop();
         if (res.ok && seq > okSeq) okSeq = seq;
         if (res.status === 204) return null;
         let data = null;
@@ -383,6 +384,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             if (Number.isFinite(n)) totalCounts.set(path, n);
         }
         if (ct.includes('application/json')) data = await res.json();
+        // Erst hier, denn bis der Rest der Antwort da ist, kann die Sitzung noch wechseln.
+        const past = [401, 403].includes(res.status) && token !== undefined && token !== getCookie('parkrr_csrf');
+        if (past && (state.user || path === '/auth/logout')) await drop();
         if (!res.ok) throw await refused(res.status, data, path, seq);
         return data;
     }
@@ -10526,22 +10530,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             box.append(cell);
         }
     }
-    // leaving: Die Abmeldung ist noch unterwegs. Anmelden geht erst, wenn ihre Antwort da ist.
-    function showLogin(logoutFailed = false, leaving = false) {
-        // Die Ansicht gibt es nicht mehr: was für sie noch unterwegs ist (eine Löschvorschau, ein
-        // ladender Plan), öffnet und baut über der Anmeldung nichts mehr.
-        renderSeq++; clearRouteLayout(); leaveQuestions();
-        $('#app-view').hidden = true;
-        $('#login-view').hidden = false;
-        paintLoginBays();
-        $('#login-totp-wrap').hidden = true;
-        $('#login-form').classList.remove('is-2fa');
-        setTotpMode(false);
-        setPwVisible(false);
+    // Womit man sich anmelden kann. Meist steht das vor der Anmeldeseite fest, manchmal erst danach (init).
+    // Zurück kommt, ob es nur mit dem Passkey geht.
+    function paintLoginWays() {
         const pkBtn = $('#passkey-login');
         const showPk = !!(state.capabilities.passkeys && webauthnSupported());
         if (pkBtn) pkBtn.hidden = !showPk;
-        const or = $('#login-or'); if (or) or.hidden = !showPk;
         // Passkey-only (Hundert 42): den Passwortteil GAR NICHT zeigen, statt ihn
         // beim Absenden am Server scheitern zu lassen. Ohne Passkey-Unterstützung im
         // Browser bleibt die Maske sichtbar — mit Hinweis wäre schöner, aber ein
@@ -10554,14 +10548,26 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             $('#login-password') && $('#login-password').closest('.input-affix'),
             $('#login-form button[type="submit"]'),
         ].forEach((n) => { if (n) n.hidden = pkOnly; });
-        if (or) or.hidden = !showPk || pkOnly;
+        const or = $('#login-or'); if (or) or.hidden = !showPk || pkOnly;
+        return pkOnly;
+    }
+    // leaving: Die Abmeldung ist noch unterwegs. Anmelden geht erst, wenn ihre Antwort da ist.
+    function showLogin(logoutFailed = false, leaving = false) {
+        // Die Ansicht gibt es nicht mehr: was für sie noch unterwegs ist (eine Löschvorschau, ein
+        // ladender Plan), öffnet und baut über der Anmeldung nichts mehr.
+        renderSeq++; clearRouteLayout(); leaveQuestions();
+        $('#app-view').hidden = true;
+        $('#login-view').hidden = false;
+        paintLoginBays();
+        $('#login-totp-wrap').hidden = true;
+        $('#login-form').classList.remove('is-2fa');
+        setTotpMode(false);
+        setPwVisible(false);
+        const pkOnly = paintLoginWays();
         document.querySelectorAll('#logout-pending, #logout-running').forEach((n) => n.remove());
+        // Verborgen samt dem Passkey darin. Den Fokus nimmt ein Feld erst an, wenn es zu sehen ist.
         $('#login-form').hidden = logoutFailed || leaving;
-        if (logoutFailed || leaving) {
-            if (pkBtn) pkBtn.hidden = true;
-            if (or) or.hidden = true;
-        } else if (!pkOnly) $('#login-username').focus(); // erst jetzt: In einem verborgenen Formular nimmt ihn kein Feld an.
-        else if (pkBtn) pkBtn.focus();
+        if (!logoutFailed && !leaving) $(pkOnly ? '#passkey-login' : '#login-username').focus();
         if (leaving) $('#login-form').before(el('div', { id: 'logout-running', class: 'load-notice', role: 'status' }, 'Wird abgemeldet …'));
         if (logoutFailed) {
             // Local privacy lock is not proof that the server session was revoked.
@@ -10570,7 +10576,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 await logout();
             } }, 'Abmeldung erneut versuchen');
             const notice = el('div', { id: 'logout-pending', class: 'load-notice', role: 'alert' },
-                el('p', {}, 'Abmeldung nicht bestätigt. Die Ansicht ist gesperrt, die Serversitzung kann aber noch aktiv sein.'), retry);
+                el('p', {}, 'Abmeldung nicht bestätigt. Die Ansicht ist gesperrt, die Serversitzung kann aber noch aktiv sein.'),
+                session ? null : el('p', {}, 'Die vorige Version hat nicht vermerkt, wessen Abmeldung es war. Ein neuer Versuch meldet ab, wer jetzt in diesem Browser angemeldet ist.'), retry);
             $('#login-form').before(notice);
             retry.focus();
         }
@@ -10582,6 +10589,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     const replaced = () => unconfirmed !== null && ![unconfirmed, ''].includes(sessionMark());
     // Ob feststeht, dass es die Sitzung dieses Kontos ist.
     const knownOwn = () => !!session?.token && markOf(session.token) === unconfirmed;
+    // Vermerkt die offene Abmeldung, und wessen sie ist: Nach einem Neuladen beendete sie sonst die Sitzung, die
+    // dann da ist. Ein eigener Eintrag, weil eine ältere Version (nach einem Rollback) nur die 1 kennt.
+    const noteLogout = () => {
+        try {
+            sessionStorage.setItem('parkrr.logoutPending', '1');
+            if (session) sessionStorage.setItem('parkrr.logoutAccount', JSON.stringify({ id: session.id, name: session.name, of: unconfirmed, own: knownOwn() || undefined }));
+        } catch { /* storage may be unavailable */ }
+    };
     const logoutNoted = () => { try { return sessionStorage.getItem('parkrr.logoutPending') === '1'; } catch { return false; } /* storage may be unavailable */ };
     const forgetLogout = () => { try { sessionStorage.removeItem('parkrr.logoutPending'); sessionStorage.removeItem('parkrr.logoutAccount'); } catch { /* storage may be unavailable */ } };
     // Konten, deren Abmeldung die Seite aufgeben musste, ohne dass das Ende der Sitzung feststeht. Meist hat
@@ -10604,7 +10619,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     function logoutPending() {
         const pending = logoutNoted();
         try {
-            // Wessen sie ist. Fehlt das (eine ältere Version hat es nicht vermerkt), gilt sie der Sitzung, die da ist.
+            // Wessen sie ist. Eine ältere Version hat es nicht vermerkt: Dann bleibt session leer (init).
             const whose = pending && JSON.parse(sessionStorage.getItem('parkrr.logoutAccount'));
             if (whose) unconfirmed = whose.of ?? null;
             if (replaced()) { unconfirmed = null; giveUpLogout(whose.name); return false; }
@@ -10619,12 +10634,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         let logoutFailed = false, proven = false, timer;
         if (unconfirmed === null) unconfirmed = sessionMark();
         leaveToasts(); // Eine Löschung, die noch wartet, unterbleibt.
-        try {
-            sessionStorage.setItem('parkrr.logoutPending', '1');
-            // Und wessen: Nach einem Neuladen beendete sie sonst die Sitzung, die dann da ist. Ein eigener
-            // Eintrag, weil eine ältere Version (nach einem Rollback) nur die 1 kennt.
-            if (session) sessionStorage.setItem('parkrr.logoutAccount', JSON.stringify({ id: session.id, name: session.name, of: unconfirmed, own: knownOwn() || undefined }));
-        } catch { /* storage may be unavailable */ }
+        noteLogout();
         // Gesperrt ist die Seite sofort, nicht erst mit der Antwort: Ohne angemeldetes Konto geht außer der
         // Abmeldung nichts mehr hinaus (ownToken), und keine Rückfrage öffnet sich.
         state.user = null;
@@ -10954,6 +10964,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             // Zurück in diesem Tab, und in einem anderen hat die Sitzung gewechselt: gleich klären,
             // nicht erst, wenn hier etwas eingegeben ist.
             if (state.user && getCookie('parkrr_csrf') !== session.token) api.get('/auth/me').catch(() => { /* sagt der Streifen oder die Anmeldung */ });
+            // Auf der Anmeldeseite fragt niemand mehr nach. Dort gilt die Zeile, solange der Browser die Sitzung hat, von der sie spricht.
+            if (!state.user && session?.other && getCookie('parkrr_csrf') !== session.otherToken) { session.other = ''; update(); }
         });
         update();
     }
@@ -11625,12 +11637,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         bindStatic();
         setupInstallPrompt();
         setupOfflineIndicator();
-        // Eine Abmeldung, die noch aussteht, kommt auch dann dran, wenn darauf nichts Brauchbares kommt. Sonst wartet
-        // die Seite, so lange es dauert: Ohne die Antwort fehlten bis zum nächsten Laden die Mails und der Passkey.
-        const limit = logoutNoted() ? timeLimit(8000) : undefined;
-        try { state.capabilities = await api.request('GET', '/auth/capabilities', undefined, {}, false, limit) || {}; } catch { state.capabilities = {}; }
-        if (logoutPending()) await logout(); // Reload must not silently reopen an unconfirmed logout.
-        else {
+        // Was der Server kann: Darauf wartet die Seite, so lange es dauert, denn sonst fehlen die Mails und der Passkey. Nur eine
+        // Abmeldung, die noch aussteht, kommt nach acht Sekunden trotzdem dran. Was dann erst kommt, gilt ab da.
+        const offered = api.get('/auth/capabilities').catch(() => null).then((can) => { state.capabilities = can || {}; if (paintLoginWays()) $('#passkey-login').focus(); });
+        await (logoutNoted() ? Promise.race([offered, new Promise((go) => { timeLimit(8000).addEventListener('abort', go); })]) : offered);
+        if (logoutPending()) {
+            // Reload must not silently reopen an unconfirmed logout. Ist nicht vermerkt, wessen sie war, kann inzwischen
+            // ein anderes Konto angemeldet sein: Dann beendet erst ein Klick die Sitzung, die da ist (showLogin).
+            if (session) await logout(); else showLogin(true);
+        } else {
             // Der Schlüssel VOR der Frage: Wechselt die Sitzung dazwischen, passt er nicht mehr, und
             // die nächste Anfrage klärt es.
             const token = getCookie('parkrr_csrf');

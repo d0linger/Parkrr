@@ -612,6 +612,23 @@ test('Abmelden beendet nur die eigene Sitzung, nicht die des anderen Kontos', as
   await expect(banner(page)).toBeHidden();
 });
 
+// Abgemeldet fragt die Seite nicht mehr nach. Meldet sich auch das andere Konto ab, behauptet sie trotzdem
+// nicht länger, dass es hier angemeldet ist.
+test('Auf der Anmeldeseite steht ein anderes Konto nur, solange der Browser dessen Sitzung hat', async ({ page }) => {
+  const server = await serve(page);
+  await open(page, 'persons');
+  await server.signIn(berta);
+  await signOut(page);
+  await expect(lines(page)).toHaveText([SAID + '. Neu laden', notConfirmed('anna')]);
+  const asked = server.asked;
+  await comeBack(page);
+  await expect(lines(page)).toHaveText([SAID + '. Neu laden', notConfirmed('anna')]);
+  await server.signIn(null);
+  await comeBack(page);
+  await expect(lines(page)).toHaveText([notConfirmed('anna')]);
+  expect(server.asked).toBe(asked);
+});
+
 // Zwischen dem Blick auf den Schlüssel und der Anfrage verschwindet das Cookie. Der Server hat dann nichts
 // zu beenden. Er antwortet trotzdem ohne Fehler, und die Sitzung, die enden sollte, besteht vielleicht noch.
 test('Kommt eine Abmeldung ohne die Sitzung beim Server an, steht das da, bis es jemand gelesen hat', async ({ page }) => {
@@ -698,7 +715,6 @@ for (const [next, { change = () => {}, crashed = false, found = '1', stays = nul
   'niemand ist mehr angemeldet': { change: ({ server }) => server.signIn(null), said: true },
   // Das Cookie mit dem Schlüssel ist noch da. Der Server antwortet wie bei einer beendeten Sitzung, sie kann aber noch gelten.
   'nur das Cookie der Sitzung ist weg': { change: ({ server }) => { server.user = null; }, said: true },
-  'eine ältere Version hat nicht vermerkt, wessen sie war': { change: ({ page }) => page.evaluate(key => sessionStorage.removeItem(key), WHOSE) },
   'ein anderes Konto hat sich angemeldet': { change: ({ server }) => server.signIn(berta), found: null, stays: berta },
   'dasselbe Konto hat sich neu angemeldet': { change: ({ server }) => server.signIn(anna), found: null, stays: anna },
   'ein anderes Konto hat sich angemeldet, und der Tab ist abgestürzt': { change: ({ server }) => server.signIn(berta), crashed: true, stays: berta },
@@ -734,6 +750,27 @@ for (const [next, { change = () => {}, crashed = false, found = '1', stays = nul
   if (said) await expect(lines(page)).toHaveText([notConfirmed('anna')]); else await expect(banner(page)).toBeHidden();
 });
 
+// So hinterlässt es eine ältere Version. Inzwischen kann hier ein anderes Konto angemeldet sein.
+test('Ist nicht vermerkt, wessen Abmeldung aussteht, beendet erst ein Klick die Sitzung, die da ist', async ({ page }) => {
+  const server = await serve(page, {}, berta), pending = page.locator('#logout-pending');
+  await page.addInitScript(key => { if (!sessionStorage.getItem('left')) { sessionStorage.setItem('left', '1'); sessionStorage.setItem(key, '1'); } }, PENDING);
+  await page.goto(origin + '/#/persons');
+  for (const load of [async () => {}, () => page.reload()]) {
+    await load();
+    await expect(pending).toContainText('Ein neuer Versuch meldet ab, wer jetzt in diesem Browser angemeldet ist.');
+    await expect(pending.getByRole('button')).toBeFocused();
+    await expect(page.locator('html')).not.toHaveClass(/preboot/);
+  }
+  expect([server.read, server.sent, server.refused, server.asked, server.user]).toEqual([[], [], [], 0, berta]);
+  await pending.getByRole('button', { name: 'Abmeldung erneut versuchen' }).click();
+  await expect(page.locator('#login-form')).toBeVisible();
+  await expect(pending).toHaveCount(0);
+  expect([server.sent, server.refused, server.user]).toEqual([[['berta', 'POST', '/auth/logout']], [], null]);
+  await expect(banner(page)).toBeHidden();
+  await page.reload();
+  await expect(page.locator('#login-form')).toBeVisible();
+});
+
 // Zuerst fragt eine geladene Seite, was der Server kann. Auch wenn er es nicht sagt, kommt die Abmeldung dran.
 // Und wessen Sitzung sie beendet, wusste die Seite schon vor dem Neuladen: Darauf braucht es keine Antwort.
 for (const [what, { answer = json({}), check = null, safari15 = false }] of Object.entries({
@@ -759,6 +796,39 @@ for (const [what, { answer = json({}), check = null, safari15 = false }] of Obje
   server.check = null;
   await signInHere(page, 'anna');
   await settled(page);
+});
+
+// Sagt er es erst, wenn die Anmeldung schon dasteht, gilt es ab da. Was schon getippt ist, bleibt.
+for (const only of [false, true]) test('Was der Server kann, gilt auch, wenn er es erst nach der ausstehenden Abmeldung sagt: ' + (only ? 'nur mit dem Passkey' : 'auch mit dem Passkey'), async ({ page }) => {
+  let lost = true, can = json({}), say;
+  const said = new Promise(resolve => { say = resolve; });
+  await shortLimit(page);
+  await page.addInitScript(() => { window.PublicKeyCredential = class {}; });
+  await serve(page, { '/invoices': [invoice], '/auth/capabilities': route => can(route),
+    '/auth/logout': route => (lost ? route.abort('failed') : json({ status: 'ok', ended: true })(route)) });
+  await open(page, 'invoices');
+  await signOut(page);
+  await expect(page.locator('#logout-pending')).toBeVisible();
+  lost = false; can = async route => { await said; return json({ mail: true, passkeys: true, passkey_only: only })(route); };
+  await page.reload();
+  const name = page.locator('#login-username'), password = page.locator('#login-password'), passkey = page.locator('#passkey-login');
+  await expect(name).toBeFocused();
+  await expect(passkey).toBeHidden();
+  await name.fill('anna');
+  await password.focus();
+  say();
+  await expect(passkey).toBeVisible();
+  await expect(page.locator('#login-or')).toBeVisible({ visible: !only });
+  if (only) { // Mit dem Passwort ließe der Server niemanden hinein.
+    for (const field of [name, password, page.locator('#login-form button[type="submit"]')]) await expect(field).toBeHidden();
+    await expect(passkey).toBeFocused();
+    return;
+  }
+  await expect(password).toBeFocused();
+  await expect(name).toHaveValue('anna');
+  await signInHere(page, 'anna');
+  await settled(page);
+  await expect(page.getByRole('button', { name: 'Überfällige erinnern' })).toBeVisible();
 });
 
 test('Steht keine Abmeldung aus, wartet die Seite länger auf die Antwort, was der Server kann, und nützt sie', async ({ page }) => {

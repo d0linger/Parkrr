@@ -115,7 +115,8 @@ for (const [who, says, { fails = null, leaves = null, unclear = false, signOut, 
             assert.deepEqual(page.seen.sent, !fails ? [request] : leaves && signOut === 'sent' ? [['POST', '/auth/logout', 'second']] : []);
             assert.deepEqual([page.seen.login, page.seen.toasts], leaves ? [[signOut === 'locked'], [leaves]] : [[], []]);
             assert.equal(!!page.state.user, !leaves, 'the page stays, or leaves for the sign-in');
-            if (leaves && signOut !== 'locked') assert.deepEqual([...page.stored], given);
+            if (!leaves) assert.equal(page.stored.size, 0, 'no sign-out is pending');
+            else if (signOut !== 'locked') assert.deepEqual([...page.stored], given);
             assert.equal(page.seen.down, says === noAnswer ? 1 : 0, 'the strip reports a server that cannot be reached, not one that takes its time');
             assert.ok(page.seen.asked > 0 && page.seen.bounded === page.seen.asked && page.seen.limits.every(ms => ms === 8000), 'asked, with a limit');
         }
@@ -357,6 +358,7 @@ for (const [what, { whose = null, status = 200, body = ['synthetic'], cookie = '
 
 // A refusal is about the session its request was sent with. When the browser has another one by the time it
 // arrives, such as after a new password in another tab, it says nothing about that one, let alone ends it.
+// The browser can get that one before the answer comes, or while the rest of it is still on its way.
 for (const [what, { by = 'second', me = user(1, 'anna'), refusal = NOBODY, send = api => api.get('/vehicles'), fails, leaves = false, sent = [] }] of Object.entries({
     'a read': { fails: { status: 412, message: CHANGED } },
     'a read, for want of a second factor': { refusal: [403, { error: '2fa_authentication_required' }], fails: { status: 412, message: CHANGED } },
@@ -366,10 +368,15 @@ for (const [what, { by = 'second', me = user(1, 'anna'), refusal = NOBODY, send 
     'another account is there by now': { me: user(2, 'berta'), fails: { status: 412, otherAccount: true, message: SAID } },
     'nobody is there any more': { by: '', me: NOBODY, fails: { status: 401 }, leaves: true },
     'the session is the same': { by: 'first', fails: { status: 401, message: 'not authenticated' }, leaves: true, sent: [['POST', '/auth/logout', 'first']] },
-})) test('a refusal does not end a session it is not about: ' + what, async () => {
-    const page = signIn({ me: [me] });
+})) for (const inBody of [false, true]) test('a refusal does not end a session it is not about: ' + what + (inBody ? ', while its body is read' : ''), async () => {
+    const page = signIn({ me: [me] }), change = () => { page.jar.cookie = by; };
     page.signedIn(user(1, 'anna'), 'first');
-    page.seen.reply = (method, path) => { if (path === '/auth/logout') return answer(200, ENDED); page.jar.cookie = by; return answer(...refusal); };
+    page.seen.reply = (method, path) => {
+        if (path === '/auth/logout') return answer(200, ENDED);
+        const refused = answer(...refusal), { json } = refused;
+        if (!inBody) change();
+        return { ...refused, json: async () => { change(); return json(); } };
+    };
     await assert.rejects(send(page.api), error => { for (const [key, value] of Object.entries(fails)) assert.equal(error[key], value, key); return true; });
     assert.deepEqual(page.seen.sent.slice(1), sent, 'what goes out after it');
     assert.deepEqual([!!page.state.user, page.seen.login], leaves ? [false, [false]] : [true, []]);
@@ -661,7 +668,8 @@ test('a pending sign-out is tried again only in the session it was meant for', a
         next.seen.leave();
         assert.ok(next.stored.has(PENDING));
     }
-    // Without a mark nothing is pending. An older version does not say whose it is: then it is about the session that is there.
+    // Without a mark nothing is pending. An older version does not say whose it is: then the page tries nothing by
+    // itself (init), and the button is about the session that is there.
     assert.equal(signIn().logoutPending(), false);
     for (const whose of [null, 'not JSON', '{"id":1,"name":"anna"}']) {
         const next = signIn({ cookie: 'whichever', me: [user(1, 'anna')], stored: new Map([[PENDING, '1'], ...(whose ? [[WHOSE, whose]] : [])]) });
@@ -704,6 +712,24 @@ test('a page loaded anew ends the session of its own account without asking whos
         assert.equal(page.logoutPending(), true);
         await page.logout();
         assert.deepEqual([page.seen.sent, page.seen.login, [...stored]], [sent, [false], [[OPEN, '["anna"]']]]);
+    }
+});
+
+// Right after a sign-in it does not know yet whose token the browser has, and asks before it signs out.
+test('what a page learns while it signs out counts after loading it anew as well', async () => {
+    const LONG = '0123456789abcdef', LOGOUT = ['POST', '/auth/logout', LONG], mark = own => JSON.stringify({ id: 1, name: 'anna', of: '01234567', ...own });
+    for (const says of [user(1, 'anna'), [403, { error: '2fa_authentication_required' }, '1']]) {
+        const marks = [], note = then => { marks.push(page.stored.get(WHOSE)); return then; };
+        const page = signIn({ cookie: LONG, me: [() => note(says)] });
+        page.signedIn(user(1, 'anna'));
+        page.seen.reply = () => note(answer(503, { error: 'synthetic' }));
+        await page.logout();
+        assert.deepEqual(marks, [mark(), mark({ own: true })], 'not known when it asks, noted before the sign-out goes out');
+        assert.deepEqual([page.seen.sent, page.seen.asked, page.seen.login], [[LOGOUT], 1, [true]]);
+        const next = signIn({ cookie: LONG, me: [noAnswer], stored: page.stored });
+        assert.equal(next.logoutPending(), true);
+        await next.logout();
+        assert.deepEqual([next.seen.sent, next.seen.asked, next.seen.login, next.stored.size], [[LOGOUT], 0, [false], 0]);
     }
 });
 
