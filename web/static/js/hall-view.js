@@ -84,11 +84,13 @@ export function mountHallView(page, ctx) {
     let silent = ''; // why askBatch had no answer the last time, unless the app has told
     const heard = (res) => { if (res && res.batch_epoch != null) { answers++; hear(res.batch_epoch, res.batch_seq); } return res; };
     // line: what is taken back waits its turn (turn), and until nothing is being written any more (busy:
-    // how much is; idle: who waits for that). See takeBack. trail: see there.
-    if (!deeds.has(app.userId)) deeds.set(app.userId, { line: { turn: Promise.resolve(), busy: 0, idle: [] }, trail: new Map() });
+    // what is; idle: who waits for that). See takeBack. trail: see there.
+    if (!deeds.has(app.userId)) deeds.set(app.userId, { line: { turn: Promise.resolve(), busy: new Set(), idle: [] }, trail: new Map() });
     const { line, trail } = deeds.get(app.userId);
-    const began = () => { line.busy++; };
-    const ended = () => { if (!--line.busy) line.idle.splice(0).forEach((go) => go()); };
+    // Work of this view that writes, with the time it began or last got on.
+    const goesOn = (work) => Object.assign(work, { last: performance.now() });
+    const began = () => { const work = goesOn({}); line.busy.add(work); return work; };
+    const ended = (work) => { line.busy.delete(work); line.idle.splice(0).forEach((go) => go()); };
     // Several vehicles selected together (spot ids). While it is filled, sel is empty.
     // picking: a plain press adds and takes out, as with Shift.
     let group = [], picking = false, show = storedShow();
@@ -328,8 +330,7 @@ export function mountHallView(page, ctx) {
     // One write, then the truth from the server. `fn` returns a promise. what: what it is about, which
     // a refusal names if it comes when another page is open.
     async function act(what, fn, okText) {
-        const refused = (text) => toast((alive ? '' : what + ': ') + text, 'error');
-        began();
+        const refused = (text) => toast((alive ? '' : what + ': ') + text, 'error'), work = began();
         try { const res = await fn(); if (okText) toast(okText, 'success'); await refresh({ quiet: true }); return res === undefined ? true : res; }
         catch (err) {
             if (err && err.said) return false; // the app told that the session ended
@@ -348,7 +349,7 @@ export function mountHallView(page, ctx) {
                 if (unclear(err) || isGone(err)) refresh({ quiet: true });
             }
             return false;
-        } finally { ended(); }
+        } finally { ended(work); }
     }
 
     // ---------- painting ----------
@@ -931,13 +932,15 @@ export function mountHallView(page, ctx) {
     // Places every unplaced vehicle at once (packVehicles: free numbered places first, a way
     // out for everyone). Vehicles already on the plan are not moved.
     // The buttons above the list and those of a chosen group wait while the plan is changed.
-    let changes = 0;
+    const runs = [];
     function setBusy(on) {
-        changes += on ? 1 : -1; busyAll = changes > 0;
-        if (on) began();
+        const over = on ? null : runs.pop();
+        if (on) runs.push(began());
+        busyAll = runs.length > 0;
         if (alive) { paintList(); if (!mode) paintDetail(); }
-        if (!on) ended();
+        if (over) ended(over);
     }
+    const oneMore = () => goesOn(runs[runs.length - 1]); // of the vehicles of a run, one after the other
     let asking = false; // the question of this run is the one open in the app's confirm dialog
     async function placeAll() {
         const PG = window.PG;
@@ -972,6 +975,7 @@ export function mountHallView(page, ctx) {
                 // Left in the middle of the run: the request under way may finish, no further one
                 // starts. What was placed shows in the plan when the hall is opened again.
                 if (!alive) return;
+                oneMore();
                 // The version in the answer names this very write; Undo deletes on that condition only.
                 try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' }, hall_rev: rev, spots_seen, expect_size: sizeOf(v) }); if (r && r.id) made.push(ledTo({ what: 'Einstellen von ' + v.label, x: { vehicle_id: v.id }, was: { left: r.left_spot } }, { id: r.id, version: r.version })); }
                 catch (err) {
@@ -1019,6 +1023,8 @@ export function mountHallView(page, ctx) {
             for (const p of placed) {
                 const { id, version } = nowAt(p.x, p.to), led = end(p.x, p.to), off = { left: id };
                 if (out || since(p.x, p.to)) { failed.push({ p, id, off: led.left ? led : {} }); continue; }
+                p.open = true;
+                oneMore();
                 try { await delSpot(id, version, p.x.vehicle_id, p.away); putBack(p, off); }
                 catch (err) {
                     p.open = unclear(err);
@@ -1053,28 +1059,38 @@ export function mountHallView(page, ctx) {
     // run(view, name): the step, with the functions of that view and what its messages call it.
     async function takeBack(what, run) {
         const before = line.turn;
-        let done;
-        line.turn = new Promise((go) => { done = go; });
+        let next;
+        line.turn = new Promise((go) => { next = go; });
         await before;
-        try {
-            while (line.busy) await new Promise((go) => { line.idle.push(go); });
-            await memo.get(memKey).undo(what, run);
-        } finally { done(); }
+        await quiet();
+        const taken = memo.get(memKey).undo(what, run);
+        next(); // it waits for this one by quiet()
+        await taken;
+    }
+    // Until nothing is being written any more. A request that hangs holds nothing up for good: ten seconds
+    // after it began or last got on, work no longer counts. What became of a change of several the server
+    // is asked then (allSettled), and by the versions it refuses what does not fit any more.
+    async function quiet() {
+        for (let ms; (ms = Math.max(0, ...[...line.busy].map((work) => work.last + 10000 - performance.now())));) {
+            await new Promise((go) => { const t = setTimeout(go, ms); line.idle.push(() => { clearTimeout(t); go(); }); });
+        }
     }
     const offerUndo = (text, what, run, ms) => app.toastAction(text, 'Rückgängig', () => takeBack(what, run), ms);
     mem.undo = async (what, run) => {
-        const name = what + ' zurücknehmen';
-        // Left, this view has heard of nothing since: neither the user's epoch, which the name of
-        // the request begins with, nor that the hall is gone.
-        if (!alive && !await refresh({ quiet: true })) {
-            if (!failed.said) toast(name + ': ' + unread(failed) + '. Es wurde nichts geändert.', 'error');
-            return;
-        }
-        const took = await run({ undoStep, undoArrange, undoPlaced }, name);
-        if (alive) return;
-        // Nothing on the page open by now shows that it went well, and it may show the old stand.
-        if (took) toast(what + ' zurückgenommen', 'success');
-        app.render();
+        const name = what + ' zurücknehmen', work = began();
+        try {
+            // Left, this view has heard of nothing since: neither the user's epoch, which the name of
+            // the request begins with, nor that the hall is gone.
+            if (!alive && !await refresh({ quiet: true })) {
+                if (!failed.said) toast(name + ': ' + unread(failed) + '. Es wurde nichts geändert.', 'error');
+                return;
+            }
+            const took = await run({ undoStep, undoArrange, undoPlaced }, name);
+            if (alive) return;
+            // Nothing on the page open by now shows that it went well, and it may show the old stand.
+            if (took) toast(what + ' zurückgenommen', 'success');
+            app.render();
+        } finally { ended(work); }
     };
     // Why the plan could not be read. What the page itself found out about the sign-in it says in German.
     const unread = (err) => (isGone(err) ? HALL_GONE : noAnswer(err) ? 'Keine Antwort vom Server' : [401, 412].includes(err.status) ? app.failText(err) : 'Der Server meldet einen Fehler');
@@ -1127,7 +1143,8 @@ export function mountHallView(page, ctx) {
         if (later) { toast(blocked(step.what, later), 'error'); return false; }
         return act(name, async () => {
             let res;
-            // Without an answer it may have been carried out all the same: then the steps before it wait.
+            // Until an answer tells, it may have been carried out or not: then the steps before it wait.
+            step.open = true;
             try { res = await back(nowAt(step.x, step.to)); } catch (err) { step.open = unclear(err); throw err; }
             putBack(step, { id: res && res.id, version: res && res.version });
             return res;

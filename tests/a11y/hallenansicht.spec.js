@@ -1934,6 +1934,81 @@ test('taking back waits for a change still being saved, also when the hall was l
   expect(sent.length).toBe(2);
 });
 
+// Eine Anfrage, die hängen bleibt, hält zehn Sekunden auf. Danach geht es ohne ihre Antwort weiter.
+const HANGS = new Promise(() => {});
+test('taking back waits ten seconds for a change that hangs, then it goes on', async ({ page }) => {
+  const w = world(), sent = versioned(w), start = standing(w);
+  await page.clock.install();
+  await open(page, w);
+  await STEPS.group(page);
+  w.gate = (n) => (n === 2 ? HANGS : null);
+  await DO.move(page);
+  await expect.poll(() => sent.length).toBe(2);
+  await leaveTo(page, '#/persons');
+  await page.keyboard.press('Control+z');
+  await pause(page);
+  expect(sent.length).toBe(2);
+  await page.clock.runFor(10000);
+  await expect(page.locator('#toast')).toHaveText('Verschieben zurückgenommen');
+  expect(standing(w)).toEqual(start);
+  await leaveTo(page, '#/hall/1');
+  await STEPS.group(page);
+  await page.keyboard.press('Control+z'); // Was schon so lange hängt, hält nicht mehr auf.
+  await expect.poll(() => sent.length).toBe(5);
+});
+for (const [what, older, newer, says] of [
+  ['a vehicle moved twice', STEPS.move, STEPS.move, ['Umsetzen von Demo Hobby', 'Umsetzen von Demo Hobby']],
+  ['two taken off together, then all placed', STEPS.groupOff, STEPS.all, ['Entfernen', 'Einstellen von Demo Hobby']],
+]) test(what + ': taking the newer change back hangs, and ten seconds later the older one says that this is open', async ({ page }) => {
+  const w = world(), sent = versioned(w);
+  await page.clock.install();
+  await open(page, w);
+  await older(page); await newer(page);
+  const said = await listen(page), hobby = (b) => (b.remove ? b.remove[0] : b).vehicle_id === 1;
+  w.gate = (n, route, b) => (hobby(b) ? HANGS : null);
+  await page.keyboard.press('Control+z'); await page.keyboard.press('Control+z');
+  await expect.poll(() => hobby(sent.at(-1))).toBe(true);
+  const n = sent.length;
+  await page.clock.runFor(10000);
+  await expect.poll(said).toContain(says[0] + ' lässt sich nicht zurücknehmen, weil bei einer späteren Änderung offen ist, ob sie zurückgenommen wurde („' + says[1] + '“)');
+  expect(sent.length).toBe(n);
+});
+test('placing all takes longer than ten seconds: a step pressed meanwhile waits for all of them', async ({ page }) => {
+  const w = world(), sent = versioned(w), why = 'Entfernen von Demo Hobby lässt sich nicht zurücknehmen, weil eine spätere Änderung noch steht („Einstellen von Demo Hobby“)';
+  await page.clock.install();
+  await open(page, w);
+  await STEPS.off(page);
+  const said = await listen(page), goes = [];
+  w.gate = () => new Promise((r) => { goes.push(r); });
+  await DO.all(page);
+  await expect.poll(() => sent.length).toBe(2);
+  await page.keyboard.press('Control+z'); // das Entfernen davor
+  for (const n of [2, 3]) {
+    await expect.poll(() => sent.length).toBe(n);
+    await page.clock.runFor(7000);
+    expect(await said()).not.toContain(why);
+    goes.shift()();
+  }
+  await expect.poll(said, { timeout: 15000 }).toContain(why);
+  expect(sent.length).toBe(3);
+});
+test('taking all placed back one by one takes longer than ten seconds: the next step waits for all of them', async ({ page }) => {
+  const w = world(), sent = versioned(w), start = standing(w);
+  await page.clock.install();
+  await open(page, w);
+  await STEPS.groupOff(page); await STEPS.all(page);
+  const goes = [], n = sent.length;
+  w.gate = (k) => (k > n && k <= n + 3 ? new Promise((r) => { goes.push(r); }) : null); // drei eingestellt
+  await page.keyboard.press('Control+z'); await page.keyboard.press('Control+z');
+  for (let i = 1; i <= 3; i++) {
+    await expect.poll(() => sent.length).toBe(n + i);
+    await page.clock.runFor(7000);
+    goes[i - 1]();
+  }
+  await expect.poll(() => standing(w)).toEqual(start);
+  expect(sent.length).toBe(n + 4);
+});
+
 test('taking back step by step: signed out while the second waits, it is not sent, and that is said', async ({ page }) => {
   const w = world(), sent = versioned(w);
   w.overrides['/auth/logout'] = { status: 'ok', ended: true };

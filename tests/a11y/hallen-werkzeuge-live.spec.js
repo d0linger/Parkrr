@@ -628,10 +628,10 @@ const holdBack = async (page, call, hall) => {
   await page.route('**/spots/geometry', (route) => { if (body) return route.fallback(); body = route.request().postDataJSON(); return route.abort(); });
   return { sent: () => expect.poll(() => body).toBeTruthy(), send: () => call('PUT', '/halls/' + hall.id + '/spots/geometry', body).then(() => 'ausgeführt', (e) => String(e)) };
 };
-const takeBack = async (page, where, stand) => {
+const takeBack = async (page, where, stand, timeout = 5000) => {
   await expect(page.locator('.hv-unarrange')).toBeEnabled();
   await page.locator('.hv-unarrange').click();
-  await expect.poll(where).toEqual(stand);
+  await expect.poll(where, { timeout }).toEqual(stand);
 };
 
 test('an undo that never arrived can be repeated, and is refused when it arrives late', async ({ page, context }) => {
@@ -699,11 +699,9 @@ test('an undo still under way when the hall is opened again keeps the steps arou
     await page.evaluate(() => { location.hash = '#/dashboard'; });
     await expect(page.locator('.hv')).toHaveCount(0);
     await openHall(page, hall.id);
-    const moved = await nudgeBoth(page, where);
-    await page.locator('.hv-unarrange').click(); // wartet, bis das erste beantwortet ist
-    expect(await where()).toEqual(moved);
+    await nudgeBoth(page, where);
+    await takeBack(page, where, stands[1], 20000); // wartet zehn Sekunden auf die Antwort zum ersten, nicht länger
     release();
-    await expect.poll(where).toEqual(stands[1]);
     await takeBack(page, where, stands[0]);
     await expect(page.locator('.hv-unarrange')).toHaveCount(0);
   });
