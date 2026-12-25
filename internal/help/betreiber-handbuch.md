@@ -207,6 +207,9 @@ beendet das übliche „Abmelden“ die Sitzung. Von einem anderen Gerät aus ge
 Einstellungen unter „Aktive Sitzungen“. Würde ein solcher Tab nur neu geladen, holte eine
 ältere Version die Abmeldung nach, ohne zu prüfen, wessen Sitzung der Browser gerade hat,
 und könnte so eine andere beenden als die gemeinte.
+Nennt nach dem Abmelden der Streifen am unteren Rand ein Konto, dessen Abmeldung nicht
+bestätigt ist, in den Einstellungen dieses Kontos unter „Aktive Sitzungen“ nachsehen, ob
+die Sitzung noch besteht: Eine ältere Version sagt der Seite nicht, ob sie sie beendet hat.
 Baupläne beim Rollback: Ältere Versionen liefern den Bauplan einer Halle an jedes
 angemeldete Konto aus, auch an Hallendienst und Buchhaltung, nicht nur an
 Administrator und Bearbeiter. Soll ihn sonst niemand sehen, vor dem Rückweg in jeder

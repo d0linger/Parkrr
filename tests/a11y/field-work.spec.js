@@ -196,7 +196,7 @@ test('Eine Löschvorschau, die erst nach dem Ende der Sitzung ankommt, fragt nic
 // Abmelden und im selben Tab wieder anmelden. Was ein Hinweis mit Knopf noch vorhat, gehört zur
 // ersten Sitzung und geht mit ihr. Hier ist es dasselbe Konto: Einem anderen gehört danach eine
 // frische Seite (page-account.spec.js), auf der ohnehin nichts davon übrig ist.
-const again = { '/auth/logout': { status: 'ok' }, '/auth/login': { id: 1, username: 'Demo', role: 'editor', is_admin: false } };
+const again = { '/auth/logout': { status: 'ok', ended: true }, '/auth/login': { id: 1, username: 'Demo', role: 'editor', is_admin: false } };
 const signOut = async page => { await page.locator('#menu-btn').click(); await page.locator('.menu-item', { hasText: 'Abmelden' }).click(); };
 const signIn = async page => {
   await page.locator('#login-username').fill('Demo');
@@ -249,7 +249,7 @@ test('Während die Abmeldung unterwegs ist, ist die Seite gesperrt, und nichts a
   const held = new Promise(resolve => { release = resolve; });
   await page.clock.install();
   const requests = await mockUI(page, { role: 'editor', overrides: { ...overrides, ...again, ...deletable([a, b], deleted),
-    '/auth/logout': async route => { await held; return json({ status: 'ok' })(route); } } });
+    '/auth/logout': async route => { await held; return json(again['/auth/logout'])(route); } } });
   await open(page, 'vehicles');
   await page.clock.pauseAt(Date.now() + 60000);
   await remove(page, a);
@@ -281,7 +281,7 @@ test('Während die Abmeldung unterwegs ist, ist die Seite gesperrt, und nichts a
 test('Kommt auf die Abmeldung keine Antwort, bleibt die Seite nicht ewig dabei, sondern bietet einen zweiten Versuch an', async ({ page }) => {
   let tries = 0;
   await page.clock.install();
-  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...again, '/auth/logout': route => (++tries === 1 ? new Promise(() => {}) : json({ status: 'ok' })(route)) } });
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...again, '/auth/logout': route => (++tries === 1 ? new Promise(() => {}) : json(again['/auth/logout'])(route)) } });
   await open(page, 'vehicles');
   await page.clock.pauseAt(Date.now() + 60000);
   await signOut(page);

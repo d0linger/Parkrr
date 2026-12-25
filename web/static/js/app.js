@@ -10603,7 +10603,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         return pending;
     }
     async function logout() {
-        let logoutFailed = false, proven = false; // proven: Die gemeinte Sitzung ist beendet, das steht fest.
+        // proven: Die Sitzung dieses Kontos ist beendet, das steht fest, oder hier war schon keine mehr.
+        let logoutFailed = false, proven = false, timer;
         if (unconfirmed === null) unconfirmed = sessionMark();
         leaveToasts(); // Eine Löschung, die noch wartet, unterbleibt.
         try {
@@ -10619,14 +10620,20 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // abgelaufenen Sitzung scheiterte) läge sonst modal über der Anmeldung.
         document.querySelectorAll('dialog[open]').forEach((d) => d.close());
         showLogin(false, true);
+        // Bis zur Antwort geht hier gar nichts. Darum eine Frist für alles, auch für die Nachfrage, die auf
+        // eine Ablehnung noch folgt (handle). Erst aufgeben, dann abbrechen: Safari 15 nennt dabei keinen Grund.
+        const abort = new AbortController();
+        const deadline = new Promise((resolve, reject) => {
+            timer = setTimeout(() => { const late = new Error('Keine Antwort auf die Abmeldung'); reject(late); abort.abort(late); }, 8000);
+        });
         try {
-            // Mit einer Frist, denn bis zur Antwort geht hier gar nichts. (Safari 15 kann sie nicht setzen.)
-            const { status } = await api.post('/auth/logout', undefined, {}, unconfirmed, AbortSignal.timeout?.(8000)) || {};
+            const { status, ended } = await Promise.race([api.post('/auth/logout', undefined, {}, unconfirmed, abort.signal), deadline]) || {};
             // no_session: Unterwegs war das Cookie weg, und der Server hatte nichts zu beenden. Alles andere
             // ist nicht von ihm, etwa die Anmeldeseite eines WLANs.
             logoutFailed = status !== 'ok' && status !== 'no_session';
-            // Bei der Ausnahme in ownToken kann eine beendet sein, die einem anderen Konto gehörte.
-            proven = status === 'ok' && !!session?.token && markOf(session.token) === unconfirmed;
+            // Dass es die Sitzung nicht mehr gibt, sagt nur ended: Eine ältere Version antwortet auch dann „ok“,
+            // wenn keine ankam. Und bei der Ausnahme in ownToken kann es die eines anderen Kontos gewesen sein.
+            proven = ended === true && !!session?.token && markOf(session.token) === unconfirmed;
         } catch (e) {
             // Dasselbe Konto hat sich seither neu angemeldet. Diese Sitzung bleibt, und die Seite öffnet
             // sich mit ihr, wie wenn sie neu geladen wird, solange die Abmeldung noch offen ist.
@@ -10634,9 +10641,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             // Die eigene Sitzung gibt es in diesem Browser nicht mehr: Angemeldet ist niemand oder ein
             // anderes Konto. Dessen Sitzung bleibt, und der Hinweisstreifen sagt es.
             logoutFailed = !(e.otherAccount || e.nobody);
-            // Beendet ist sie sicher, wenn der Server das von eben dieser sagt.
-            proven = !!e.nobody && sessionMark() === unconfirmed;
-        }
+            // Nichts zu sagen ist nur, wenn hier schon beim ersten Versuch keine mehr war, etwa im zweiten Tab nach
+            // dem Abmelden im ersten. Sonst kann bloß ihr Cookie fehlen, und sie selbst gilt noch.
+            proven = !!e.nobody && unconfirmed === '' && sessionMark() === '';
+        } finally { clearTimeout(timer); }
         if (!logoutFailed) {
             unconfirmed = null; forgetLogout();
             if (!proven) giveUpLogout(session?.name);

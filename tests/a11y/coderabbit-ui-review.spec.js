@@ -97,7 +97,7 @@ for (const failure of [401, 403, 503, 'network']) {
         if (failure === 'network') return route.abort('failed');
         return route.fulfill({ status: failure, json: { error: failure === 403 ? 'invalid CSRF token' : 'not authenticated' } });
       }
-      return route.fulfill({ json: { status: 'ok' } });
+      return route.fulfill({ json: { status: 'ok', ended: true } });
     } } });
     await page.goto(origin + '/#/persons');
     await page.getByRole('button', { name: 'Menü', exact: true }).click();

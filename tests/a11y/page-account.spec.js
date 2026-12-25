@@ -40,7 +40,7 @@ async function serve(page, extra = {}, me = anna) {
   const who = route => { server.asked++; return (server.check || (server.user ? json(server.user) : nobody))(route); };
   await mockUI(page, { overrides: { ...overrides, '/auth/me': who,
     '/auth/login': async route => { await server.signIn([anna, berta].find(u => u.username === route.request().postDataJSON().username)); return json(server.user)(route); },
-    '/auth/logout': async route => { const ended = !!server.user; await server.signIn(null); return json({ status: ended ? 'ok' : 'no_session' })(route); }, ...extra } });
+    '/auth/logout': async route => { const ended = !!server.user; await server.signIn(null); return json(ended ? { status: 'ok', ended } : { status: 'no_session' })(route); }, ...extra } });
   await page.route('**/api/**', async route => {
     const request = route.request(), path = new URL(request.url()).pathname.slice(4);
     if (server.arrives) await server.arrives(request.method() + ' ' + path);
@@ -687,6 +687,8 @@ const PENDING = 'parkrr.logoutPending', WHOSE = 'parkrr.logoutAccount', GIVEN_UP
 for (const [next, { change = () => {}, crashed = false, found = '1', stays = null, said = !!stays }] of Object.entries({
   'die Sitzung ist noch da': {},
   'niemand ist mehr angemeldet': { change: ({ server }) => server.signIn(null), said: true },
+  // Das Cookie mit dem Schlüssel ist noch da. Der Server antwortet wie bei einer beendeten Sitzung, sie kann aber noch gelten.
+  'nur das Cookie der Sitzung ist weg': { change: ({ server }) => { server.user = null; }, said: true },
   'eine ältere Version hat nicht vermerkt, wessen sie war': { change: ({ page }) => page.evaluate(key => sessionStorage.removeItem(key), WHOSE) },
   'ein anderes Konto hat sich angemeldet': { change: ({ server }) => server.signIn(berta), found: null, stays: berta },
   'dasselbe Konto hat sich neu angemeldet': { change: ({ server }) => server.signIn(anna), found: null, stays: anna },
@@ -694,7 +696,7 @@ for (const [next, { change = () => {}, crashed = false, found = '1', stays = nul
   'dasselbe Konto hat sich neu angemeldet, und der Tab ist abgestürzt': { change: ({ server }) => server.signIn(anna), crashed: true, stays: anna },
 })) test('Eine ausstehende Abmeldung gilt nach dem Neuladen nur ihrer Sitzung: ' + next, async ({ page }) => {
   let lost = true;
-  const server = await serve(page, { '/auth/logout': async route => { if (lost) return route.abort('failed'); await server.signIn(null); return json({ status: 'ok' })(route); } });
+  const server = await serve(page, { '/auth/logout': async route => { if (lost) return route.abort('failed'); await server.signIn(null); return json({ status: 'ok', ended: true })(route); } });
   await open(page, 'persons');
   await signOut(page);
   await expect(page.locator('#logout-pending')).toBeVisible();
@@ -722,7 +724,7 @@ for (const [next, { change = () => {}, crashed = false, found = '1', stays = nul
 // in einem anderen Tab neu anmeldet.
 test('Noch einmal versucht, beendet eine Abmeldung nicht die Sitzung, die dasselbe Konto seither begonnen hat', async ({ page }) => {
   let lost = true;
-  const server = await serve(page, { '/auth/logout': async route => { if (lost) return route.abort('failed'); await server.signIn(null); return json({ status: 'ok' })(route); } });
+  const server = await serve(page, { '/auth/logout': async route => { if (lost) return route.abort('failed'); await server.signIn(null); return json({ status: 'ok', ended: true })(route); } });
   await open(page, 'persons');
   await mark(page);
   await signOut(page);

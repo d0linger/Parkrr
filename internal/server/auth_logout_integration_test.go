@@ -83,19 +83,20 @@ func TestLogoutRouteIntegration(t *testing.T) {
 		}
 		return found
 	}
-	answered := func(t *testing.T, rec *httptest.ResponseRecorder, status string) {
+	answered := func(t *testing.T, rec *httptest.ResponseRecorder, body string) {
 		t.Helper()
-		if rec.Code != http.StatusOK || rec.Body.String() != "{\"status\":\""+status+"\"}\n" {
-			t.Fatalf("logout: want %q, got status=%d body=%s", status, rec.Code, rec.Body.String())
+		if rec.Code != http.StatusOK || rec.Body.String() != body+"\n" {
+			t.Fatalf("logout: want %s, got status=%d body=%s", body, rec.Code, rec.Body.String())
 		}
 	}
-	// ended: there was a session to end. Only then are the cookies cleared: otherwise the
-	// browser may have those of a new sign-in by the time the answer arrives.
-	confirmed := func(t *testing.T, rec *httptest.ResponseRecorder, ended bool) {
+	// The answer says that the session is over, whether this request deleted it or it was gone
+	// already. now: this one did. Only then are the cookies cleared: otherwise the browser may
+	// have those of a new sign-in by the time the answer arrives.
+	confirmed := func(t *testing.T, rec *httptest.ResponseRecorder, now bool) {
 		t.Helper()
-		answered(t, rec, "ok")
+		answered(t, rec, `{"ended":true,"status":"ok"}`)
 		cookies := rec.Result().Cookies()
-		if !ended {
+		if !now {
 			if len(cookies) != 0 {
 				t.Fatalf("%d cookies written although no session ended", len(cookies))
 			}
@@ -122,7 +123,7 @@ func TestLogoutRouteIntegration(t *testing.T) {
 			cancel() // No credential means no DB operation is needed even here.
 			rec := serve(request(tc.cookies).WithContext(ctx))
 			// Nothing was ended, and the page must not take this for the end of the session it meant.
-			answered(t, rec, "no_session")
+			answered(t, rec, `{"status":"no_session"}`)
 			if len(rec.Result().Cookies()) != 0 {
 				t.Fatal("cookies written although no session ended")
 			}

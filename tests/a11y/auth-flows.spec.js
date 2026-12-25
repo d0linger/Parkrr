@@ -435,7 +435,7 @@ test('Kommt eine Abmeldung ohne die Sitzung beim Server an, besteht diese weiter
     await expect(page.locator('.offline-banner')).toContainText(notConfirmed(ADMIN));
     // Mit ihr abgemeldet, ist sie beendet.
     const token = (await kept.storageState()).cookies.find((c) => c.name === 'parkrr_csrf').value;
-    expect(await (await kept.post('/api/auth/logout', { headers: { 'X-CSRF-Token': token } })).json()).toEqual({ status: 'ok' });
+    expect(await (await kept.post('/api/auth/logout', { headers: { 'X-CSRF-Token': token } })).json()).toEqual({ status: 'ok', ended: true });
     expect((await kept.get('/api/auth/me')).status()).toBe(401);
   } finally { await kept.dispose(); }
 });
