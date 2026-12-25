@@ -27,6 +27,8 @@ der Implementierung („neue Spalte in export.go").
   sobald die Periode vorbei ist – mit dem Datum, an dem sie als bezahlt markiert
   wurde. Bisher fehlte sie in Zahlungen und Steuerjahr. Das gilt auch rückwirkend;
   Zahlungen in einem gesperrten Steuerjahr bleiben unangetastet.
+- Eine Ruhezeit lässt sich auch bei alten Rechnungen (vor dem 4. August 2026) nicht
+  mehr in schon abgerechnete Tage legen.
 
 ### Hallenansicht statt Planer · 22. Dezember 2026
 

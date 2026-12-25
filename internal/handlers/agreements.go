@@ -588,7 +588,7 @@ func (h *Handler) CreateAgreement(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
-	h.persistAgreement(w, r, 0, pid, maxAgreementVehicles, false)
+	h.persistAgreement(w, r, 0, pid, maxAgreementVehicles)
 }
 
 // UpdateAgreement edits an existing agreement.
@@ -610,16 +610,15 @@ func (h *Handler) UpdateAgreement(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
 	}
-	h.persistAgreement(w, r, id, pid, max(maxAgreementVehicles, bound), bound == 0)
+	h.persistAgreement(w, r, id, pid, max(maxAgreementVehicles, bound))
 }
 
 // persistAgreement runs the shared create/update pipeline: parse, validate,
 // save in one transaction, then audit and an immediate archive sweep. id==0
 // inserts (verb/audit wording and the failure message are derived from that);
 // everything else is identical between the two entry points. maxVehicles caps the
-// resulting vehicle count (see maxAgreementVehicles). personWide says the stored
-// agreement covers all vehicles; saveAgreement decides that again under its lock.
-func (h *Handler) persistAgreement(w http.ResponseWriter, r *http.Request, id, pid int64, maxVehicles int, personWide bool) {
+// resulting vehicle count (see maxAgreementVehicles).
+func (h *Handler) persistAgreement(w http.ResponseWriter, r *http.Request, id, pid int64, maxVehicles int) {
 	create := id == 0
 	var req agreementRequest
 	if err := decodeJSON(r, &req); err != nil {
@@ -631,9 +630,13 @@ func (h *Handler) persistAgreement(w http.ResponseWriter, r *http.Request, id, p
 		writeError(w, http.StatusBadRequest, msg)
 		return
 	}
-	if m, code := h.validateAgreement(r.Context(), pid, id, cand, len(req.NewVehicles) > 0 && !personWide); m != "" {
-		writeError(w, code, m)
-		return
+	// An update that names only new vehicles is left to saveAgreement: whether it covers
+	// just those or everything depends on the stored vehicles, read under the lock.
+	if create || len(cand.VehicleIDs) > 0 || len(req.NewVehicles) == 0 {
+		if m, code := h.validateAgreement(r.Context(), pid, id, cand, len(req.NewVehicles) > 0); m != "" {
+			writeError(w, code, m)
+			return
+		}
 	}
 	// Inline devices are created inside saveAgreement's transaction and covered,
 	// so a new-device-only Pauschale is scoped to them (not "all vehicles") and a
@@ -1436,10 +1439,11 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		// amount NULL = whole period (prepaid); a value = fixed partial. Upsert so
-		// re-marking switches between the two.
+		// re-marking switches between the two. The time moves along: it ties the flag to
+		// the audit entry of its latest mark (markedPaidAt), whichever request began first.
 		if _, err := tx.Exec(r.Context(),
 			`INSERT INTO flat_rate_period_payments (period_id, period_key, amount) VALUES ($1,$2,$3)
-			 ON CONFLICT (period_id, period_key) DO UPDATE SET amount = EXCLUDED.amount`, id, key, req.Amount); err != nil {
+			 ON CONFLICT (period_id, period_key) DO UPDATE SET amount = EXCLUDED.amount, created_at = now()`, id, key, req.Amount); err != nil {
 			writeError(w, http.StatusInternalServerError, "could not update payment")
 			return
 		}

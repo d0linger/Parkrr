@@ -5,8 +5,11 @@ package handlers
 import (
 	"context"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // An old invoice position without a period billed the rent up to the vehicle's end
@@ -204,42 +207,14 @@ func TestRecurringPeriodPaidRechecksStartUnderLock(t *testing.T) {
 	pid := createIntegrationPerson(t, h)
 	now := time.Now()
 	id := mkRecurring(t, h, pid, 30, now.Format(dateLayout))
-	tx, err := h.Pool.Begin(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = tx.Rollback(context.Background()) }()
-	if err := lockInvoicePersonTx(t.Context(), tx, pid); err != nil {
-		t.Fatal(err)
-	}
-	var pidBackend int
-	if err := tx.QueryRow(t.Context(), `SELECT pg_backend_pid()`).Scan(&pidBackend); err != nil {
-		t.Fatal(err)
-	}
-	code := make(chan int, 1)
-	go func() {
-		code <- periodHistoryRequest(t, h.SetRecurringChargePeriodPaid, id, map[string]any{"period_key": now.Format("2006-01"), "paid": true}).Code
-	}()
-	for waited := 0; ; waited++ {
-		var blocked bool
-		if err := h.Pool.QueryRow(t.Context(), `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))`, pidBackend).Scan(&blocked); err != nil {
+	got := waitForPersonLock(t, h, pid, func() int {
+		return periodHistoryRequest(t, h.SetRecurringChargePeriodPaid, id, map[string]any{"period_key": now.Format("2006-01"), "paid": true}).Code
+	}, func(tx pgx.Tx) {
+		if _, err := tx.Exec(t.Context(), `UPDATE recurring_charges SET start_date=$2 WHERE id=$1`, id, now.AddDate(0, 0, 1).Format(dateLayout)); err != nil {
 			t.Fatal(err)
 		}
-		if blocked {
-			break
-		}
-		if waited > 200 {
-			t.Fatal("the request never waited for the lock")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if _, err := tx.Exec(t.Context(), `UPDATE recurring_charges SET start_date=$2 WHERE id=$1`, id, now.AddDate(0, 0, 1).Format(dateLayout)); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if got := <-code; got != http.StatusBadRequest {
+	})
+	if got != http.StatusBadRequest {
 		t.Errorf("status = %d, want 400", got)
 	}
 	if n := integrityCount(t, h, `SELECT COALESCE(cardinality(paid_periods),0) FROM recurring_charges WHERE id=$1`, id); n != 0 {
@@ -319,5 +294,137 @@ func TestPrepaidMarkCountsOnTheDayItWasAccepted(t *testing.T) {
 				t.Errorf("booked %+v, want one payment dated %s", r, start)
 			}
 		})
+	}
+}
+
+// Requests get the person lock in another order than they began. The mark that wrote
+// the flag last counts, also when its transaction is the older one.
+func TestPrepaidMarkOrderFollowsTheLock(t *testing.T) {
+	h := testHandler(t)
+	pid := createIntegrationPerson(t, h)
+	first := time.Now()
+	id := mkAgreement(t, h, pid, 30, "monthly", first.Format(dateLayout))
+	var clock atomic.Pointer[time.Time]
+	clock.Store(&first)
+	h.Now = func() time.Time { return *clock.Load() }
+	key := first.Format("2006-01")
+	next := first.AddDate(0, 0, 1)
+
+	done := waitForPersonLock(t, h, pid, func() int {
+		return periodHistoryRequest(t, h.SetAgreementPeriodPaid, id, map[string]any{"period_key": key, "paid": true}).Code
+	}, func(tx pgx.Tx) {
+		// Another request began later, got the lock first and marked the period.
+		var late time.Time
+		if err := h.Pool.QueryRow(t.Context(), `SELECT clock_timestamp()`).Scan(&late); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(t.Context(), `INSERT INTO flat_rate_period_payments (period_id, period_key, created_at) VALUES ($1,$2,$3)`, id, key, late); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(t.Context(), `INSERT INTO audit_log (action, entity, entity_id, summary, changes, created_at)
+			VALUES ('update','flatrate',$1,'Pauschale', jsonb_build_object('period', jsonb_build_object('new',$2::text),
+			        'paid', jsonb_build_object('new',true), 'marked_on', jsonb_build_object('new',$3::text)), $4)`,
+			id, key, first.Format(dateLayout), late); err != nil {
+			t.Fatal(err)
+		}
+		clock.Store(&next) // midnight passes while the request waits
+	})
+	if done != http.StatusOK {
+		t.Fatalf("status = %d, want 200", done)
+	}
+	if next.Format("2006-01") != key {
+		t.Skip("the next day is in another month")
+	}
+	later := firstOfMonthMonthsAgo(0).AddDate(0, 2, 2)
+	clock.Store(&later)
+	bookPrepaid(t, h)
+	if r := prepaidPayments(t, h, "agreement", id); r.n != 1 || r.paidOn != next.Format(dateLayout) {
+		t.Errorf("booked %+v, want one payment dated %s", r, next.Format(dateLayout))
+	}
+}
+
+// waitForPersonLock holds the person lock until request waits for it, runs during
+// under the lock, releases it and returns the request's status.
+func waitForPersonLock(t *testing.T, h *Handler, pid int64, request func() int, during func(pgx.Tx)) int {
+	t.Helper()
+	tx, err := h.Pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if err := lockInvoicePersonTx(t.Context(), tx, pid); err != nil {
+		t.Fatal(err)
+	}
+	var backend int
+	if err := tx.QueryRow(t.Context(), `SELECT pg_backend_pid()`).Scan(&backend); err != nil {
+		t.Fatal(err)
+	}
+	code := make(chan int, 1)
+	go func() { code <- request() }()
+	for waited := 0; ; waited++ {
+		var blocked bool
+		if err := h.Pool.QueryRow(t.Context(), `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))`, backend).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		if waited > 500 {
+			t.Fatal("the request never waited for the lock")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	during(tx)
+	if err := tx.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return <-code
+}
+
+// Nebenkosten: the day after the wait counts there, too.
+func TestRecurringMarkCountsAfterTheWait(t *testing.T) {
+	h := testHandler(t)
+	pid := createIntegrationPerson(t, h)
+	first := time.Now()
+	next := first.AddDate(0, 0, 1)
+	id := mkRecurring(t, h, pid, 30, next.Format(dateLayout)) // begins only on the next day
+	var clock atomic.Pointer[time.Time]
+	clock.Store(&first)
+	h.Now = func() time.Time { return *clock.Load() }
+	if got := waitForPersonLock(t, h, pid, func() int {
+		return periodHistoryRequest(t, h.SetRecurringChargePeriodPaid, id, map[string]any{"period_key": next.Format("2006-01"), "paid": true}).Code
+	}, func(pgx.Tx) { clock.Store(&next) }); got != http.StatusOK {
+		t.Fatalf("status = %d, want 200", got)
+	}
+	later := firstOfMonthMonthsAgo(0).AddDate(0, 2, 2)
+	clock.Store(&later)
+	bookPrepaid(t, h)
+	if r := prepaidPayments(t, h, "recurring", id); r.n != 1 || r.paidOn != next.Format(dateLayout) {
+		t.Errorf("booked %+v, want one payment dated %s", r, next.Format(dateLayout))
+	}
+}
+
+// An old invoice position without a period names its days as well: no pause may
+// reach back into them and shrink rent that is already invoiced.
+func TestPauseStaysOutOfLegacyInvoicedDays(t *testing.T) {
+	h := testHandler(t)
+	_, vid := invoicedVehicleFixture(t, h)
+	if _, err := h.Pool.Exec(t.Context(), `UPDATE invoice_source SET period_key='' WHERE kind='vehicle' AND ref_id=$1
+		AND period_key=(SELECT min(period_key) FROM invoice_source WHERE kind='vehicle' AND ref_id=$1)`, vid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Pool.Exec(t.Context(), `DELETE FROM invoice_source WHERE kind='vehicle' AND ref_id=$1 AND period_key<>''`, vid); err != nil {
+		t.Fatal(err)
+	}
+	today := time.Now().Format(dateLayout)
+	if locked, err := h.pauseLockedThrough(t.Context(), h.Pool, vid); err != nil || locked.Format(dateLayout) != today {
+		t.Errorf("locked through %s (%v), want the invoice date %s", locked.Format(dateLayout), err, today)
+	}
+	left := firstOfMonthMonthsAgo(1).AddDate(0, 0, 9)
+	if _, err := h.Pool.Exec(t.Context(), `UPDATE vehicles SET end_date=$2 WHERE id=$1`, vid, left); err != nil {
+		t.Fatal(err)
+	}
+	if locked, err := h.pauseLockedThrough(t.Context(), h.Pool, vid); err != nil || locked.Format(dateLayout) != left.Format(dateLayout) {
+		t.Errorf("locked through %s (%v), want the billed end %s", locked.Format(dateLayout), err, left.Format(dateLayout))
 	}
 }
