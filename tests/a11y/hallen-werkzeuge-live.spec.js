@@ -508,6 +508,44 @@ test('two moves and a removal go back one after the other, on the spots the remo
   });
 });
 
+// Der Server prüft bei jedem Schritt zurück den Stand der Plätze. Die Uhr steht, damit ein Hinweis
+// auch auf einem langsamen Rechner nicht abläuft, bevor er an der Reihe ist.
+test('Strg+Z as often as there were steps takes them back: moved together, one alone, that one taken off', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1]], async ({ hall, where }) => {
+    await page.clock.setFixedTime(new Date());
+    await openHall(page, hall.id);
+    const start = await where(), toast = page.locator('#toast');
+    const together = await nudgeBoth(page, where);
+    await page.locator('.hv-row', { hasText: 'W1 ' }).click();
+    await page.locator('.hv-act-move').click();
+    await page.keyboard.press('ArrowRight');
+    await page.locator('.hv-mode-ok').click();
+    await expect(toast).toContainText('umgesetzt');
+    expect(await where()).not.toEqual(together);
+    await page.locator('.hv-act-remove').click();
+    await expect(toast).toContainText('aus dem Plan genommen');
+    expect(Object.keys(await where())).toHaveLength(1);
+    for (let i = 0; i < 3; i++) await page.keyboard.press('Control+z');
+    await expect.poll(where).toEqual(start);
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+  });
+});
+
+test('a move of several is taken back from the notice on another page', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1], [7, 1]], async ({ hall, where }) => {
+    await openHall(page, hall.id);
+    const start = await where(), toast = page.locator('#toast');
+    await nudgeBoth(page, where);
+    await page.evaluate(() => { location.hash = '#/persons'; });
+    await expect(page.locator('.hv')).toHaveCount(0);
+    await toast.getByRole('button', { name: 'Rückgängig' }).click();
+    await expect(toast).toHaveText('Verschieben zurückgenommen');
+    expect(await where()).toEqual(start);
+    await openHall(page, hall.id);
+    await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+  });
+});
+
 // Eine Anfrage, die nicht ankommt; send() stellt sie später zu und nennt den Status.
 const holdBack = async (page, call, hall) => {
   let body = null;
@@ -935,6 +973,30 @@ test('the place kept for a vehicle that is away can be given up on its own, the 
     await call('DELETE', '/spots/' + place.id + '?expect_version=' + encodeURIComponent(place.updated_at), undefined, [409]);
     expect((await plan()).spots.map((s) => s.id)).toEqual([place.id]);
     expect(before[freed]).toBeTruthy();
+  });
+});
+
+test('a vehicle measured anew while it was away does not take its freed place again, the notice leads to placing it', async ({ page, context }) => {
+  await withHall(page, context, [[1, 1]], async ({ call, hall, vehicles, plan, where }) => {
+    const [v] = vehicles, toast = page.locator('#toast'), size = { height_m: 2.5, weight_t: 2, width_m: 2 };
+    const away = async (length_m) => { await call('POST', '/vehicles/' + v.id + '/pause', { hold_spot: false }); await call('PUT', '/vehicles/' + v.id + '/dimensions', { ...size, length_m }); };
+    const back = async () => {
+      await page.goto('/#/dashboard');
+      await page.goto('/#/vehicles');
+      await page.getByRole('button', { name: v.label + ' ist zurück' }).click();
+    };
+    const before = await where();
+    await away(5); // unverändert: es steht wieder da
+    await back();
+    await expect.poll(where).toEqual(before);
+    await away(6.5);
+    await back();
+    await expect(toast).toContainText('Die Maße haben sich geändert, bitte neu einstellen');
+    expect((await plan()).spots.map((s) => s.vehicle_id || null)).toEqual([null]); // der Platz ist da, ohne Gefährt
+    await toast.getByRole('button').click();
+    await expect(page.locator('.hv-detail h3')).toContainText('W1 ');
+    await expect(page.locator('.hv-mode-ok')).toBeVisible();
+    await expect(page.locator('.hv-name')).toHaveText(hall.name);
   });
 });
 

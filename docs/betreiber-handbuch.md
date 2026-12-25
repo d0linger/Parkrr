@@ -656,6 +656,10 @@ Jede Halle öffnet in der Hallenansicht:
   eines der verschobenen Gefährte kurz weg und sein Platz reserviert, geht es erst
   wieder, wenn es zurück ist; wurde der Platz dabei freigegeben, geht es nicht mehr.
   Haben sich Gefährte vorher überschnitten, gibt es kein Rückgängig.
+- **Zurücknehmen:** Der Hinweis nach einem Schritt bietet einige Sekunden „Rückgängig“
+  an, am PC geht auch Strg + Z. Mehrere Schritte gehen einzeln zurück, der neueste
+  zuerst. Das geht auch noch von einer anderen Seite aus; eine Meldung sagt dann, ob es
+  geklappt hat.
 - **Plätze bei „Kurz weg“:** Bleibt der Platz reserviert, steht das Gefährt weiter im
   Plan. Einzeln angetippt lässt es sich nach einer Rückfrage aus dem Plan nehmen; bei
   der Rückkehr braucht es dann einen neuen Platz. Wurde der Platz bei „Kurz weg“

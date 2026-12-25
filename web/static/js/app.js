@@ -498,15 +498,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Lesezeit statt fester Dauer: ~60 ms pro Zeichen, nie unter der vom Aufrufer
     // verlangten Mindestdauer.
     const toastMs = (it) => Math.max(it.ms, 1200 + 60 * String(it.text || '').length);
+    // Der zuletzt abgelöste Hinweis (swapToast), dessen Zeit nicht um ist.
+    function olderToast() { while (toastBack.length) { const old = toastBack.pop(); if (old.until > Date.now()) return old; } return null; }
     function pumpToast() {
         if (toastCur) return;
-        let it = toastQ.shift();
-        // Nichts Neues mehr: der zuletzt abgelöste (swapToast), dessen Zeit nicht um ist.
-        while (!it && toastBack.length) { const old = toastBack.pop(); if (old.until > Date.now()) it = old; }
+        const it = toastQ.shift() || olderToast(); // erst, wenn nichts Neues mehr wartet
         if (it) showToast(it);
     }
     function showToast(it) {
-        toastCur = it; toastRemaining = 0; it.shownAt = Date.now(); const box = $('#toast');
+        toastCur = it; toastRemaining = 0; it.shownAt = Date.now(); it.shownNo = toastNo; const box = $('#toast');
         box.innerHTML = ''; box.className = 'toast' + (it.kind ? ' ' + it.kind : ''); box.hidden = false;
         box.append(document.createTextNode(it.text + (it.action ? '  ' : '')));
         if (it.action) {
@@ -520,8 +520,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Knopf und Strg+Z nehmen zurück, was der sichtbare Hinweis nennt. Ein neuer mit „Rückgängig“
     // löst deshalb einen älteren gleich ab, statt dessen Ende abzuwarten: Bis dahin ginge sonst
     // eine frühere Änderung zurück statt der eben gemachten. Der ältere kommt wieder, wenn nichts
-    // Neues wartet und seine Zeit nicht um ist, und weicht dann auch einem Fehler: Ging das
-    // Zurücknehmen davor nicht, steht das gleich da.
+    // Neues wartet und seine Zeit nicht um ist, und weicht dann auch einem Fehler, der danach kommt:
+    // Ging das Zurücknehmen davor nicht, steht das gleich da.
     // Stehen bleiben ein Angebot ohne „Rückgängig“ (etwa „Im Plan platzieren“), ein Hinweis, den
     // gerade jemand berührt (unter dem Finger wechselt kein Knopf), und einer, an dessen Ende
     // gelöscht wird (onExpire). Löschungen laufen der Reihe nach, denn eine kann die vorige
@@ -530,7 +530,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     function swapToast() {
         if (!toastCur || !toastCur.undo || toastCur.onExpire || toastRemaining) return;
         const old = toastCur, due = toastQ.find((q) => q.onExpire);
-        const i = toastQ.findIndex((q) => q.no > old.no && (q.onExpire ? q === due : q.undo || (old.until && q.kind === 'error')));
+        const i = toastQ.findIndex((q) => q.no > old.no && (q.onExpire ? q === due : q.undo || (old.until && q.kind === 'error' && q.no > old.shownNo)));
         if (i < 0) return;
         old.until = toastDeadline;
         toastBack.push(old);
@@ -564,7 +564,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (e.target && e.target.closest && e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
         if (modalIsOpen() || document.querySelector('#page .he')) return;
         e.preventDefault();
+        if (e.repeat) return; // gehalten: Ein Druck nimmt einen Schritt zurück
+        const before = toastNo;
         it.action(); hideToast();
+        // Der Schritt davor steht gleich da, ohne die Pause und vor einfachen Hinweisen: Ein zweites
+        // Strg+Z kurz danach träfe sonst keinen Hinweis mit „Rückgängig“ und bliebe ohne Wirkung.
+        // Nur was dieser Schritt selbst gleich gesagt hat („Abgebrochen“), kommt noch davor.
+        if (toastQ.some((q) => q.no > before)) return;
+        const i = toastQ.findIndex((q) => q.undo), next = i >= 0 ? toastQ.splice(i, 1)[0] : olderToast();
+        if (next) showToast(next);
     });
     function enqueueToast(it) {
         it.no = ++toastNo;
@@ -10101,6 +10109,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // Baut die Seite neu auf. Für eine Halle, die es nicht mehr gibt: Der Aufbau sagt es. Eine
         // offene Rückfrage gehörte zur alten Seite und gilt wie beim Verlassen als abgelehnt.
         rebuild: () => { if (seq === renderSeq) { leaveQuestions(); renderRoute(); } },
+        // Zeigt die gerade offene Seite neu, auch wenn die Ansicht, die das verlangt, längst verlassen ist.
+        render: () => (state.user ? render() : undefined),
         openView: (hallId) => navigate('hall/' + hallId),
         openEditor: (hallId) => navigate('hall/' + hallId + '?grundriss=1'),
     });

@@ -30,7 +30,7 @@ function world() {
     hall: { id: 1, garage_id: 1, name: 'Halle Nord', geometry: geometry(), sort_order: 0, rev: 3 },
     spots: [spot(11, 1, 'Demo Hobby', 1, 1), spot(12, 2, 'Demo Knaus', 1.5, 8.4, { needs_power: true, end_date: '2026-12-15', license_plate: 'L-DEMO 2' })],
     unplaced: [{ id: 3, label: 'Demo Käfer', type: 'PKW', person_id: 3, person_name: 'Demo Person 3', length_m: 4.2, width_m: 1.7, needs_power: false, end_date: null }],
-    writes: [], nextSpot: 20, failPlan: false, hold: null, held: 0, heldDone: 0, undoChanged: false,
+    writes: [], nextSpot: 20, epoch: 1, failPlan: false, hold: null, held: 0, heldDone: 0, undoChanged: false,
   };
   const json = (route, status, body) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
   w.json = json;
@@ -40,7 +40,7 @@ function world() {
     // w.hold: die Antwort trägt den Stand von jetzt, kommt aber erst an, wenn das Versprechen eingelöst ist.
     '/halls/1/plan': async (route) => {
       if (w.failPlan) return route.abort();
-      const body = JSON.stringify({ hall: w.hall, garage_name: 'Demo-Garage', spots: w.spots, ...(w.older ? {} : { batch_epoch: 1 }) });
+      const body = JSON.stringify({ hall: w.hall, garage_name: 'Demo-Garage', spots: w.spots, ...(w.older ? {} : { batch_epoch: w.epoch }) });
       if (w.hold) { w.held++; await w.hold; await route.fulfill({ status: 200, contentType: 'application/json', body }); w.heldDone++; return; }
       return route.fulfill({ status: 200, contentType: 'application/json', body });
     },
@@ -763,6 +763,20 @@ test('another account signed in meanwhile: placing all stops there and says how 
   expect(w.asked - asked).toBeLessThanOrEqual(2);
 });
 
+test('another account signed in meanwhile: taking all of them back stops at once and says how many stay', async ({ page }) => {
+  const w = world(), signIn = accounts(page, w);
+  w.unplaced.push(extra(4, 'Demo MG'), extra(5, 'Demo Mini'));
+  await open(page, w);
+  await runAll(page, 3);
+  await expect(page.locator('#toast')).toContainText('3 Gefährte eingestellt');
+  await signIn(2, 'berta');
+  const asked = w.asked;
+  await page.locator('#toast').getByRole('button', { name: 'Rückgängig' }).click();
+  await expect(page.locator('#toast')).toHaveText('3 Gefährte konnten nicht zurückgenommen werden');
+  expect(w.writes.filter((x) => x[0] === 'remove')).toEqual([]);
+  expect(w.asked - asked, 'nicht für jedes weitere Gefährt').toBeLessThanOrEqual(2);
+});
+
 // Wer angemeldet ist, sagt der Server gerade nicht: Dann ist nichts gesendet, und das steht fest.
 const UNSURE = 'Nicht ausgeführt: Der Server hat die Anmeldung gerade nicht bestätigt, bitte erneut versuchen';
 for (const [who, body, strip] of [
@@ -1297,6 +1311,344 @@ test('a tap on a notice takes back what it says, also when a newer one came whil
     setTimeout(() => { box.querySelector('button').click(); r(); }, 50);
   }));
   await expect.poll(() => placedAgain(w)).toEqual([1]);
+});
+
+// ---- Mehrere Schritte zurück, auch von einer anderen Seite aus ----
+// Ein Server, der Stände führt: Jede Änderung gibt dem Platz einen neuen, und wer einen anderen nennt,
+// wird abgelehnt. Zurück kommt, was bei ihm ankam. w.gate(n, route, body): die n-te Anfrage wartet
+// darauf oder wird davon beantwortet (true).
+function versioned(w) {
+  const sent = [], place = (v, geometry) => {
+    w.unplaced = w.unplaced.filter((x) => x.id !== v.id);
+    const s = spot(w.nextSpot++, v.id, v.label, 0, 0, { geometry, vehicle_type: v.type, length_m: v.length_m, width_m: v.width_m, updated_at: stamp() });
+    w.spots.push(s); return s;
+  };
+  let stamps = 0;
+  const stamp = () => '2026-12-10T12:00:00.' + String(++stamps).padStart(6, '0') + 'Z';
+  const at = (x) => w.spots.find((s) => s.id === x.id && s.updated_at === x.expect_version && s.vehicle_id === x.vehicle_id);
+  const off = (s) => { w.spots = w.spots.filter((x) => x !== s); w.unplaced.push({ id: s.vehicle_id, label: s.vehicle_label, type: s.vehicle_type, person_name: s.person_name, length_m: s.length_m, width_m: s.width_m }); };
+  const put = (s, geometry) => Object.assign(s, { geometry, updated_at: stamp() });
+  const on = (path, fn) => { w.overrides[path] = async (route) => {
+    const body = route.request().postDataJSON(), n = sent.push({ path, ...body });
+    if (w.gate && await w.gate(n, route, body)) return undefined;
+    const res = fn(body); // null: der Stand ist ein anderer
+    return w.json(route, res ? 200 : 409, res || { error: 'the spot was changed in the meantime', code: 'changed' });
+  }; };
+  on('/halls/1/spots/geometry', ({ spots = [], remove = [], place: back = [] }) => {
+    if (![...spots, ...remove].every(at)) return null;
+    remove.forEach((x) => off(at(x)));
+    const versions = Object.fromEntries(spots.map((x) => [x.id, put(at(x), x.geometry).updated_at]));
+    return { versions, placed: back.map((x) => { const s = place(w.unplaced.find((v) => v.id === x.vehicle_id), x.geometry); return { id: s.id, vehicle_id: x.vehicle_id, version: s.updated_at }; }) };
+  });
+  on('/halls/1/placements', ({ vehicle_id, geometry }) => { const v = w.unplaced.find((x) => x.id === vehicle_id), s = v && place(v, geometry); return s ? { id: s.id, hall_id: 1, version: s.updated_at } : null; });
+  for (const id of [11, 12, 20, 21, 22, 23]) on('/spots/' + id + '/move', (b) => { const s = at({ ...b, id }); return s ? { id, hall_id: 1, version: put(s, b.geometry).updated_at } : null; });
+  return sent;
+}
+const standing = (w) => Object.fromEntries(w.spots.map((s) => [s.vehicle_label, [s.geometry.x, s.geometry.y]]));
+// Was der Hinweis der Reihe nach gesagt hat.
+async function listen(page) {
+  await page.evaluate(() => {
+    const box = document.querySelector('#toast'); window.said = [];
+    const note = () => { const text = box.hidden ? '' : box.textContent.trim(); if (text && text !== window.said.at(-1)) window.said.push(text); };
+    new MutationObserver(note).observe(box, { childList: true, attributes: true }); note();
+  });
+  return () => page.evaluate(() => window.said);
+}
+// Ein Schritt ist fertig, wenn sein Hinweis mit „Rückgängig“ dasteht; der davor ist gemerkt.
+async function step(page, fn) {
+  await page.evaluate(() => document.querySelectorAll('#toast .toast-undo').forEach((b) => b.setAttribute('data-before', '')));
+  await fn();
+  await expect(page.locator('#toast .toast-undo:not([data-before])')).toBeVisible();
+}
+const STEPS = {
+  move: (page) => step(page, async () => {
+    if (!await page.locator('.hv-act-move').isVisible()) await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+    await page.locator('.hv-act-move').click(); await page.keyboard.press('ArrowRight'); await page.locator('.hv-mode-ok').click();
+  }),
+  off: (page) => step(page, async () => {
+    if (!await page.locator('.hv-act-remove').isVisible()) await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+    await page.locator('.hv-act-remove').click();
+  }),
+  group: (page) => step(page, async () => {
+    if (!await page.locator('.hv-group-move').isVisible()) {
+      await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+      await page.locator('.hv-row', { hasText: 'Demo Knaus' }).click({ modifiers: ['Shift'] });
+    }
+    await page.locator('.hv-group-move').click(); await page.keyboard.press('ArrowDown'); await page.locator('.hv-mode-ok').click();
+  }),
+  groupOff: (page) => step(page, async () => {
+    await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+    await page.locator('.hv-row', { hasText: 'Demo Knaus' }).click({ modifiers: ['Shift'] });
+    await page.locator('.hv-group-remove').click(); await page.locator('#confirm-ok').click();
+  }),
+};
+const leaveTo = async (page, hash) => { await page.evaluate((h) => { location.hash = h; }, hash); await expect(page.locator('.hv')).toHaveCount(/hall/.test(hash) ? 1 : 0); await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false'); };
+
+for (const [what, steps] of [
+  ['two together, twice', ['group', 'group']],
+  ['a vehicle moved twice', ['move', 'move']],
+  ['a vehicle moved, then taken off the plan', ['move', 'off']],
+  ['a vehicle moved, then with another one', ['move', 'group']],
+  ['a vehicle moved, then taken off with another one', ['move', 'groupOff']],
+  ['two together, then one of them', ['group', 'move']],
+  ['two together, then one of them taken off the plan', ['group', 'off']],
+  ['two together, then one of them, then that one taken off the plan', ['group', 'move', 'off']],
+  ['a vehicle moved, then with another one, then taken off the plan', ['move', 'group', 'off']],
+  ['two together, taken off together, both times with a vehicle moved before', ['group', 'move', 'groupOff']],
+]) test('taking back step by step: ' + what, async ({ page }) => {
+  const w = world(), sent = versioned(w), start = standing(w);
+  await open(page, w);
+  for (const s of steps) await STEPS[s](page);
+  const n = sent.length;
+  expect(standing(w)).not.toEqual(start);
+  const said = await listen(page);
+  // Gleich hintereinander: Der zweite Druck wartet, was aus dem ersten wird.
+  for (let i = 0; i < n; i++) await page.keyboard.press('Control+z');
+  await expect.poll(() => sent.length).toBe(2 * n);
+  await expect.poll(() => standing(w)).toEqual(start);
+  await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+  expect((await said()).join()).not.toContain('geändert');
+});
+
+const pause = (page, ms = 200) => page.evaluate((t) => new Promise((r) => setTimeout(r, t)), ms);
+test('taking back step by step: the second press waits for the answer to the first, a held key counts once', async ({ page }) => {
+  const w = world(), sent = versioned(w), start = standing(w);
+  await open(page, w);
+  await STEPS.group(page); await STEPS.group(page);
+  let go; const held = new Promise((r) => { go = r; });
+  w.gate = (n) => (n === 3 ? held : null);
+  await page.keyboard.down('Control');
+  for (let i = 0; i < 3; i++) await page.keyboard.down('z');
+  await page.keyboard.up('z'); await page.keyboard.up('Control');
+  await expect.poll(() => sent.length).toBe(3);
+  await expect(page.locator('#toast').getByRole('button', { name: 'Rückgängig' })).toBeVisible(); // der Schritt davor steht noch da
+  await page.keyboard.press('Control+z');
+  await pause(page);
+  expect(sent.length).toBe(3);
+  go();
+  await expect.poll(() => sent.length).toBe(4);
+  expect(sent.slice(2).map((b) => b.undo_of)).toEqual([sent[1].op, sent[0].op]);
+  await expect.poll(() => standing(w)).toEqual(start);
+});
+
+test('taking back step by step: the step before is offered at once, ahead of a plain message', async ({ page }) => {
+  const w = world(), sent = versioned(w), start = standing(w);
+  await open(page, w);
+  await STEPS.move(page); await STEPS.group(page);
+  w.failPlan = true;
+  await reloaded(page);
+  await page.getByRole('button', { name: 'Erneut laden' }).click();
+  await expect.poll(() => page.locator('.hv-offline').isVisible()).toBe(true);
+  await pause(page);
+  w.failPlan = false;
+  const said = await listen(page);
+  await page.keyboard.press('Control+z');
+  await expect.poll(() => sent.length).toBe(3);
+  await expect(page.locator('.hv-unarrange')).toHaveCount(0); // samt der Meldung, dass es geklappt hat
+  await page.keyboard.press('Control+z');
+  await expect.poll(() => sent.length).toBe(4);
+  await expect.poll(() => standing(w)).toEqual(start);
+  await expect.poll(async () => (await said()).at(-1), { timeout: 10000 }).toBe('Verschieben zurückgenommen');
+  expect(await said()).toEqual(['2 Gefährte verschoben  Rückgängig', 'Demo Hobby umgesetzt  Rückgängig', 'Der Plan konnte nicht neu geladen werden', 'Verschieben zurückgenommen']);
+});
+
+test('a step pressed while several are being moved waits until that is saved', async ({ page }) => {
+  const w = world();
+  w.spots.push(spot(13, 5, 'Demo MG', 10, 1));
+  const sent = versioned(w);
+  await open(page, w);
+  await step(page, async () => { await page.locator('.hv-row', { hasText: 'Demo MG' }).click(); await page.locator('.hv-act-remove').click(); });
+  let go; const held = new Promise((r) => { go = r; });
+  w.gate = (n) => (n === 2 ? held : null);
+  await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+  await page.locator('.hv-row', { hasText: 'Demo Knaus' }).click({ modifiers: ['Shift'] });
+  await page.locator('.hv-group-move').click(); await page.keyboard.press('ArrowDown'); await page.locator('.hv-mode-ok').click();
+  await expect.poll(() => sent.length).toBe(2);
+  await page.keyboard.press('Control+z');
+  await pause(page);
+  expect(sent.length).toBe(2);
+  go();
+  await expect.poll(() => sent.map((b) => b.path)).toEqual(['/halls/1/spots/geometry', '/halls/1/spots/geometry', '/halls/1/placements']);
+  await expect(page.locator('.pl-veh')).toHaveCount(3);
+});
+
+const CHANGED_SINCE = 'Der Stellplatz wurde inzwischen geändert';
+test('two together, twice: when the newer change cannot be taken back, the older one says that it comes first', async ({ page }) => {
+  const w = world(), sent = versioned(w), start = standing(w), back = page.locator('.hv-unarrange');
+  await open(page, w);
+  await STEPS.group(page); await STEPS.group(page);
+  const said = await listen(page);
+  w.gate = (n, route) => (n === 3 ? w.json(route, 409, { error: 'overlaps', code: 'occupied' }).then(() => true) : null);
+  await page.keyboard.press('Control+z'); await page.keyboard.press('Control+z');
+  await expect.poll(async () => (await said()).slice(-2)).toEqual(['Dort steht inzwischen ein anderes Gefährt. Es wurde nichts geändert – Plan neu geladen',
+    'Zuerst die spätere Änderung zurücknehmen („Verschieben rückgängig“ in der Hallenansicht)']);
+  expect(sent.length).toBe(3);
+  // Beide gehen noch zurück, der Reihe nach.
+  await back.click();
+  await expect.poll(() => sent.length).toBe(4);
+  await expect(back).toBeEnabled();
+  await back.click();
+  await expect(back).toHaveCount(0);
+  expect(standing(w)).toEqual(start);
+});
+
+test('two together: the notice of a change already taken back, or that somebody overwrote, says so and sends nothing', async ({ page }) => {
+  const w = world(), sent = versioned(w), toast = page.locator('#toast'), back = page.locator('.hv-unarrange');
+  await open(page, w);
+  await STEPS.group(page);
+  await back.click();
+  await expect(back).toHaveCount(0);
+  await page.keyboard.press('Control+z');
+  await expect(toast).toHaveText('Verschieben ist schon zurückgenommen');
+  expect(sent.length).toBe(2);
+  await STEPS.group(page);
+  w.spots[0].updated_at = '2026-12-10T12:00:09.5Z';
+  await back.click();
+  await expect(back).toHaveCount(0);
+  const said = await listen(page);
+  await page.keyboard.press('Control+z');
+  await expect(toast).toHaveText('Verschieben lässt sich nicht mehr zurücknehmen, der Plan wurde inzwischen geändert', { timeout: 15000 }); // die Meldung davor steht ihre Lesezeit
+  expect(await said()).toContain(CHANGED_SINCE + '. Es wurde nichts geändert – Plan neu geladen');
+  expect(sent.length).toBe(4);
+});
+
+test('two together: when nobody can say what became of taking it back, that is said once', async ({ page }) => {
+  const w = world(), sent = versioned(w), back = page.locator('.hv-unarrange');
+  let unknown = false;
+  await page.clock.install();
+  await open(page, w);
+  await page.route('**/spots/batches/**', (route) => (unknown ? w.json(route, 200, { done: false, unknown: true, batch_epoch: 1 }) : route.abort()));
+  await STEPS.group(page);
+  w.gate = (n, route) => (n === 2 ? route.abort().then(() => true) : null);
+  await page.keyboard.press('Control+z');
+  await expect(page.locator('#toast')).toContainText('Keine Antwort vom Server');
+  await expect(back).toBeEnabled();
+  const said = await listen(page);
+  unknown = true;
+  await back.click();
+  await expect(back).toHaveCount(0);
+  await expect.poll(async () => (await said()).at(-1)).toContain('Ob das Zurücknehmen gespeichert ist, lässt sich nicht mehr feststellen');
+  await page.clock.runFor(20000); // eine weitere käme erst, wenn die davor gelesen ist
+  expect((await said()).join()).not.toContain('nicht mehr zurücknehmen');
+  expect(sent.length).toBe(2);
+});
+
+// Der Hinweis gehört der App und steht auf der nächsten Seite noch da.
+test('two together: taken back from another page, which is shown anew, and the hall shows it afterwards', async ({ page }) => {
+  const w = world(), sent = versioned(w), start = standing(w), toast = page.locator('#toast');
+  const requests = await open(page, w), lists = () => requests.filter((r) => r.method === 'GET' && r.path === '/persons').length;
+  await STEPS.group(page);
+  await leaveTo(page, '#/persons');
+  w.epoch = 4; // inzwischen wurde in einem anderen Fenster etwas abgebrochen: ein Name von davor gilt nicht mehr
+  const before = lists();
+  await toast.getByRole('button', { name: 'Rückgängig' }).click();
+  await expect(toast).toHaveText('Verschieben zurückgenommen');
+  expect(sent[1].undo_of).toBe(sent[0].op);
+  expect(sent[1].op).toMatch(/^4-/);
+  expect(standing(w)).toEqual(start);
+  await expect.poll(lists).toBe(before + 1);
+  await leaveTo(page, '#/hall/1');
+  await expect(page.locator('.pl-veh')).toHaveCount(2);
+  await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+});
+
+for (const [why, says, sends, set] of [
+  ['changed by somebody else since', CHANGED_SINCE + '. Es wurde nichts geändert', 1, (w) => { w.spots[0].updated_at = '2026-12-10T12:00:09.5Z'; }],
+  ['the hall is gone', 'Diese Halle gibt es nicht mehr. Es wurde nichts geändert.', 0, (w, { gone }) => gone()],
+  ['no connection', 'Keine Antwort vom Server. Es wurde nichts geändert.', 0, (w) => { w.failPlan = true; }],
+  ['another account signed in', TAKEN + '. Es wurde nichts geändert.', 0, (w, { signIn }) => signIn(2, 'berta')],
+]) test('two together: from another page it cannot be taken back, ' + why, async ({ page }) => {
+  const w = world(), sent = versioned(w), signIn = accounts(page, w), gone = deletable(w), toast = page.locator('#toast');
+  await open(page, w);
+  await STEPS.group(page);
+  await leaveTo(page, '#/persons');
+  await set(w, { gone, signIn });
+  await toast.getByRole('button', { name: 'Rückgängig' }).click();
+  await expect(toast).toHaveText('Verschieben zurücknehmen: ' + says);
+  expect(sent.length).toBe(1 + sends);
+  await expect(page.locator('.route-error')).toHaveCount(0);
+});
+
+test('two together: the hall is gone by the time it is taken back there, and the page says so', async ({ page }) => {
+  const w = world(); versioned(w);
+  const gone = deletable(w);
+  await open(page, w);
+  await STEPS.group(page);
+  const said = await listen(page), before = (await said()).length;
+  gone();
+  await page.keyboard.press('Control+z');
+  await saysGone(page);
+  await pause(page, 400);
+  expect((await said()).length).toBe(before);
+});
+
+test('two together: the hall left and opened again while it is being taken back shows what came of it', async ({ page }) => {
+  const w = world(), sent = versioned(w), start = standing(w);
+  await open(page, w);
+  await STEPS.group(page);
+  let go; const held = new Promise((r) => { go = r; });
+  w.gate = (n) => (n === 2 ? held : null);
+  await page.keyboard.press('Control+z');
+  await expect.poll(() => sent.length).toBe(2);
+  await leaveTo(page, '#/persons');
+  await leaveTo(page, '#/hall/1');
+  const at = page.locator('.pl-veh[data-spot="11"]'), moved = await at.getAttribute('transform');
+  go();
+  await expect(page.locator('#toast')).toHaveText('Verschieben zurückgenommen');
+  await expect(at).not.toHaveAttribute('transform', moved);
+  await expect(page.locator('.hv-unarrange')).toHaveCount(0);
+  expect(standing(w)).toEqual(start);
+});
+
+for (const [what, name] of [['move', 'Umsetzen von Demo Hobby'], ['off', 'Entfernen von Demo Hobby']]) test('one vehicle: from another page the notice says what came of taking it back: ' + name, async ({ page }) => {
+  const w = world(), sent = versioned(w), start = standing(w), toast = page.locator('#toast');
+  await open(page, w);
+  await STEPS[what](page);
+  await leaveTo(page, '#/persons');
+  await toast.getByRole('button', { name: 'Rückgängig' }).click();
+  await expect(toast).toHaveText(name + ' zurückgenommen');
+  expect(standing(w)).toEqual(start);
+  await leaveTo(page, '#/hall/1');
+  await STEPS[what](page);
+  await leaveTo(page, '#/persons');
+  w.gate = (n, route) => (n === 4 ? w.json(route, 409, { error: 'overlaps', code: 'occupied' }).then(() => true) : null);
+  await toast.getByRole('button', { name: 'Rückgängig' }).click();
+  await expect(toast).toHaveText(name + ' zurücknehmen: Dort steht inzwischen ein anderes Gefährt');
+  expect(sent.length).toBe(4);
+});
+
+test('one vehicle: with the hall opened again, its plan shows that the step was taken back', async ({ page }) => {
+  const w = world(), sent = versioned(w), start = standing(w), at = page.locator('.pl-veh[data-spot="11"]');
+  await open(page, w);
+  const before = await at.getAttribute('transform');
+  await STEPS.move(page);
+  await leaveTo(page, '#/persons');
+  await leaveTo(page, '#/hall/1');
+  await expect(at).not.toHaveAttribute('transform', before);
+  const said = await listen(page);
+  await page.keyboard.press('Control+z');
+  await expect(at).toHaveAttribute('transform', before);
+  expect(standing(w)).toEqual(start);
+  expect(sent.length).toBe(2);
+  await pause(page, 400);
+  expect((await said()).length, 'der Plan zeigt es, eine Meldung braucht es nicht').toBe(1);
+});
+
+test('place all, then one of them moved: both are taken back step by step', async ({ page }) => {
+  const w = world();
+  w.unplaced.push(extra(4, 'Demo MG'));
+  const sent = versioned(w), start = standing(w);
+  await open(page, w);
+  await step(page, () => runAll(page, 2));
+  await page.locator('.hv-row', { hasText: 'Demo MG' }).click();
+  await step(page, async () => { await page.locator('.hv-act-move').click(); await page.locator('.hv-sugg-btn').first().click(); await page.locator('.hv-mode-ok').click(); });
+  expect(sent.length).toBe(3);
+  const said = await listen(page);
+  await page.keyboard.press('Control+z'); await page.keyboard.press('Control+z');
+  await expect.poll(() => sent.length).toBe(6);
+  await expect.poll(() => standing(w)).toEqual(start);
+  await expect(page.locator('.pl-veh')).toHaveCount(2);
+  expect((await said()).join()).not.toContain('konnte');
 });
 
 test('Maße before placing: what is confirmed while the plan still reloads has the new size', async ({ page }) => {
@@ -2473,23 +2825,24 @@ test('place all: leaving the hall during the run starts no further placement', a
   await expect(page.locator('.toast button', { hasText: 'Rückgängig' })).toHaveCount(0);
 });
 
-test('place all: undo pressed after the hall was left deletes nothing', async ({ page }) => {
-  const w = world();
+for (const moved of [false, true]) test('place all: undo pressed after the hall was left takes them back' + (moved ? ', and says how many stay' : ''), async ({ page }) => {
+  const w = world(), toast = page.locator('#toast');
   w.unplaced.push(extra(4, 'Demo MG'));
   await open(page, w);
   await runAll(page, 2);
-  await expect(page.locator('.toast')).toContainText('2 Gefährte eingestellt');
-  await page.evaluate(() => { location.hash = '#/persons'; });
-  await expect(page.locator('.hv')).toHaveCount(0);
+  await expect(toast).toContainText('2 Gefährte eingestellt');
+  await leaveTo(page, '#/persons');
+  if (moved) w.spots.find((x) => x.id === 20).updated_at = '2026-12-10T12:00:01.000001Z';
   // Der Hinweis gehört der App und steht noch da.
-  await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
-  await page.evaluate(() => new Promise((r) => setTimeout(r, 200)));
-  expect(w.writes.filter((x) => x[0] === 'remove')).toEqual([]);
-  expect(w.spots.map((x) => x.id)).toEqual([11, 12, 20, 21]);
+  await toast.getByRole('button', { name: 'Rückgängig' }).click();
+  await expect(toast).toHaveText(moved ? '1 Gefährt konnte nicht zurückgenommen werden' : 'Einstellen von 2 Gefährten zurückgenommen');
+  expect(w.writes.filter((x) => x[0] === 'remove').map((x) => x[1])).toEqual([20, 21]);
+  expect(w.spots.map((x) => x.id)).toEqual(moved ? [11, 12, 20] : [11, 12]);
 });
 
-test('place all: leaving the hall during undo starts no further delete', async ({ page }) => {
-  const w = world();
+for (const out of [false, true]) test('place all: ' + (out ? 'signed out during undo, no further one is taken back, and that is said' : 'leaving the hall during undo does not stop it'), async ({ page }) => {
+  const w = world(), toast = page.locator('#toast');
+  w.overrides['/auth/logout'] = { status: 'ok', ended: true };
   w.unplaced.push(extra(4, 'Demo MG'));
   const del = w.overrides['/halls/1/spots/geometry'];
   let go; const wait = new Promise((r) => { go = r; });
@@ -2500,13 +2853,15 @@ test('place all: leaving the hall during undo starts no further delete', async (
   await expect(page.locator('.pl-veh')).toHaveCount(4);
   await page.locator('.toast button', { hasText: 'Rückgängig' }).click();
   await expect.poll(() => n).toBe(1);
-  await page.evaluate(() => { location.hash = '#/persons'; });
-  await expect(page.locator('.hv')).toHaveCount(0);
+  if (out) {
+    await page.locator('#menu-btn').click();
+    await page.locator('.menu-item', { hasText: 'Abmelden' }).click();
+    await expect(page.locator('#login-view')).toBeVisible();
+  } else await leaveTo(page, '#/persons');
   go();
-  await expect.poll(() => w.writes.filter((x) => x[0] === 'remove').length).toBe(1);
-  await page.evaluate(() => new Promise((r) => setTimeout(r, 200)));
-  expect(w.writes.filter((x) => x[0] === 'remove').map((x) => x[1])).toEqual([20]);
-  expect(w.spots.map((x) => x.id)).toEqual([11, 12, 21]);
+  await expect(toast).toHaveText(out ? '1 Gefährt konnte nicht zurückgenommen werden' : 'Einstellen von 2 Gefährten zurückgenommen');
+  expect(w.writes.filter((x) => x[0] === 'remove').map((x) => x[1])).toEqual(out ? [20] : [20, 21]);
+  expect(w.spots.map((x) => x.id)).toEqual(out ? [11, 12, 21] : [11, 12]);
 });
 
 for (const [how, says, answer] of [['whose answer is lost', 'Keine Verbindung zum Server', (route) => route.abort()], ['stored before an error of the server', 'Der Server meldet einen Fehler', (route, w) => w.json(route, 500, { error: 'could not place vehicle' })]]) test('place all: a placement ' + how + ' stops the run and is never undo\'s to delete', async ({ page }) => {
