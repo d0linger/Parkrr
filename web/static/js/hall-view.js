@@ -1424,13 +1424,16 @@ export function mountHallView(page, ctx) {
         const ver = s.version, rev = m.rev, lay = m;
         // Why a write failed, in German; a refusal reloads the plan first, so the sentence is true.
         const reason = async (err) => {
-            const fresh = err && [400, 409].includes(err.status) && await refresh({ quiet: true });
+            const fresh = (isGone(err) || (err && [400, 409].includes(err.status))) && await refresh({ quiet: true });
+            if (gone) return HALL_GONE;
+            if (isGone(err)) return 'Das Gefährt gibt es nicht mehr';
             if (!(err && err.status === 409)) return refusedText(err, older);
             // The form keeps the stand it was opened on, so saving again from it cannot work. With
-            // another vehicle in the way the stand still holds, and a smaller size may do.
+            // another vehicle in the way the stand still holds, and a smaller size may do. Once the
+            // view was left, the form is closed.
             const code = err.data && err.data.code;
             return (conflictText(err) || err.message || 'Inzwischen geändert') + reloaded(fresh)
-                + (code === 'occupied' ? '' : '. Bitte schließen und ' + (code === 'already_placed' ? 'die Maße an seinem Platz ändern.' : 'neu öffnen.'));
+                + (!alive || code === 'occupied' ? '' : '. Bitte schließen und ' + (code === 'already_placed' ? 'die Maße an seinem Platz ändern.' : 'neu öffnen.'));
         };
         await app.formModal({
             title: 'Maße · ' + s.label, submitLabel: 'Speichern',
@@ -1494,13 +1497,15 @@ export function mountHallView(page, ctx) {
                 // a copy of the plan from here could put back something changed since it was loaded.
                 try { await api.put('/halls/' + hallId + '/settings', { settings: { buffer: !!d.buffer, bufferM: Math.max(0, Math.min(5, Number(d.bufferM) || 0)) }, rev }); }
                 catch (err) {
+                    // The page says that the hall is gone, and the form goes with it.
+                    if (isGone(err)) { await refresh({ quiet: true }); throw new Error(HALL_GONE); }
                     // Trying again from this form cannot work: it keeps the revision it opened with.
-                    if (err && err.status === 409) throw new Error(CONFLICT.layout_changed + '. Bitte abbrechen und neu öffnen.');
+                    if (err && err.status === 409) throw new Error(CONFLICT.layout_changed + (alive ? '. Bitte abbrechen und neu öffnen.' : ''));
                     throw err;
                 }
             },
         });
-        refresh({ quiet: true });
+        if (alive) refresh({ quiet: true });
     }
 
     // ---------- scanner ----------

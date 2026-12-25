@@ -149,6 +149,48 @@ test('a change goes to the draft only; apply sends the checked layout with the l
   await expect(page.locator('.hv')).toBeVisible();
 });
 
+test('rectangle hall: cancelled, plan and zoom stay as they are', async ({ page }) => {
+  const w = world(), zoom = page.locator('.hv-zoom-pct');
+  await open(page, w);
+  await ready(page);
+  const fitted = await zoom.textContent();
+  await page.locator('.hv-zoom').getByRole('button', { name: 'Vergrößern' }).click();
+  await expect(zoom).not.toHaveText(fitted);
+  const chosen = await zoom.textContent();
+  await page.keyboard.press('b');
+  await page.locator('.he-rect').click();
+  await page.fill('#f_w', '24');
+  await page.locator('#modal-cancel').click();
+  await expect(page.locator('#modal')).toBeHidden();
+  await expect(zoom).toHaveText(chosen);
+  await expect(page.locator('.he-status')).toHaveText('Noch keine Änderung');
+  expect(w.drafts).toEqual([]);
+});
+
+test('the editor is left with a form open: the form goes with it, and nothing is drawn or saved any more', async ({ page }) => {
+  const w = world(), errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+  await open(page, w);
+  for (const opens of [
+    async () => { await page.keyboard.press('b'); await page.locator('.he-rect').click(); await page.fill('#f_w', '24'); },
+    async () => { await page.keyboard.press('p'); await drag(page, [5, 8], [17, 11.5]); await page.fill('#f_cols', '4'); },
+  ]) {
+    await ready(page);
+    await opens();
+    await expect(page.locator('#modal')).toBeVisible();
+    await page.evaluate(() => { location.hash = '#/vehicles'; });
+    await expect(page.locator('.he')).toHaveCount(0);
+    await expect(page.locator('dialog[open]')).toHaveCount(0);
+    await page.goBack();
+    await expect(page.locator('.he')).toBeVisible();
+  }
+  await ready(page);
+  await expect(page.locator('.pl-lab-place')).toHaveText(['A1']);
+  expect(w.drafts).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
 test('places: one drag creates numbered places; a duplicate number is refused; undo takes them back', async ({ page }) => {
   const w = world();
   await open(page, w);
@@ -482,8 +524,8 @@ test('a draft of another user is taken over only on request; a foreign draft dec
   expect(requests.filter((r) => r.method !== 'GET')).toEqual([]);
 });
 
-// Ein Formular aus der Hallenansicht ist noch offen (mit „Vor“ zum Editor). Seine Rückfrage
-// kommt zuerst, die des Editors wartet.
+// Ein Übergabeprotokoll aus der Hallenansicht ist noch offen (mit „Vor“ zum Editor): Es bleibt
+// stehen, anders als die Formulare des Plans. Seine Rückfrage kommt zuerst, die des Editors wartet.
 for (const left of [false, true]) {
   test('a question that has to wait for another one is ' + (left ? 'not asked once the page was left' : 'asked after it'), async ({ page }) => {
     const w = world(), confirm = page.locator('#confirm'), go = (to) => page.evaluate((h) => { location.hash = h; }, to), beat = () => page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
@@ -491,8 +533,8 @@ for (const left of [false, true]) {
     await ready(page);
     await go('#/hall/1');
     await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
-    await page.locator('.hv-acts button', { hasText: 'Maße' }).click();
-    await page.locator('#f_height_m').pressSequentially('3');
+    await page.locator('.hv-acts button', { hasText: 'Übergabe' }).click();
+    await page.locator('#f_notes').fill('Tank halb voll');
     heldBy(w, 77, 'anna', '2026-12-18T09:00:00Z');
     const hold = gate(); w.holdGet = hold.p;
     const read = page.waitForResponse((r) => r.request().method() === 'GET' && /\/halls\/1\/draft$/.test(new URL(r.url()).pathname)).then((r) => r.finished());
@@ -513,7 +555,7 @@ for (const left of [false, true]) {
     await beat();
     await expect(confirm).toBeHidden();
     await expect(page.locator('#modal')).toBeVisible(); // verworfen wurde nichts
-    await expect(page.locator('#f_height_m')).toHaveValue(/3$/);
+    await expect(page.locator('#f_notes')).toHaveValue('Tank halb voll');
   });
 }
 

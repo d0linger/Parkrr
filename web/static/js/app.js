@@ -626,7 +626,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // ein Nein etwas tut. Mit askedNow gilt dasselbe für Dialoge, die selbst ausführen, was sich nicht
     // zurücknehmen lässt: Formulare mit roter Warnung (danger), die Sammel-Erinnerung und „Entwurf übernehmen?“.
     let leftPages = 0;
-    const openQuestions = new Set(); // je offener Rückfrage, womit sie abgelehnt wird
+    const openQuestions = new Set(); // je offener Rückfrage, womit sie abgelehnt wird; ebenso je Formular, das mit seiner Seite geht (ofPage)
     function leaveQuestions() { leftPages++; for (const decline of [...openQuestions]) decline(); }
     // Gerufen, wenn sie gestellt wird. Das Ergebnis sagt nach einem Ja, ob es noch gilt.
     function askedNow(title) {
@@ -825,8 +825,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Über der Anmeldung öffnet sich nichts: ein Formular, dessen Daten erst nach dem Abmelden
     // ankommen, gilt als abgebrochen (ebenso Rückfragen und contentModal). Sonst stünden dort
     // Kundendaten der beendeten Sitzung.
-    function formModal({ title, fields, submitLabel = 'Speichern', onRender = null, save = null, danger = null, guardDiscard = true }) {
+    // ofPage: Das Formular rechnet mit der Ansicht, aus der es kommt (hallApp), etwa mit ihrem Plan. Wird sie
+    // verlassen oder neu aufgebaut, geht es mit ihr zu wie eine Rückfrage, auch mit Eingaben und während es
+    // speichert. Jedes andere Formular steht für sich und bleibt offen.
+    function formModal({ title, fields, submitLabel = 'Speichern', onRender = null, save = null, danger = null, guardDiscard = true, ofPage = false }) {
         if (!state.user) return Promise.resolve(null);
+        const by = state.user.id;
         const holds = danger ? askedNow(title) : null; // mit roter Warnung ist es eine Rückfrage
         return new Promise((resolve) => {
             const dlg = $('#modal');
@@ -878,7 +882,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 askP = (async () => {
                     const ok = await confirmDialog('Eingaben verwerfen?', 'Die Änderungen in diesem Formular sind noch nicht gespeichert.', 'Verwerfen', { anySession: true });
                     asking = false;
-                    if (ok && !settled && !pending) { cleanup(); settle(null); dlg.close(); }
+                    if (ok && !settled && !pending) leave();
                 })();
                 return askP;
             };
@@ -1010,7 +1014,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             else if (fields.some((f) => f.required && f.type !== 'checkbox')) body.append(el('p', { class: 'form-required-note', 'aria-hidden': 'true' }, '* Pflichtfeld'));
             const form = $('#modal-form');
             let settled = false;
-            const settle = (v) => { if (!settled) { settled = true; resolve(v); } };
+            const settle = (v) => { if (!settled) { settled = true; openQuestions.delete(leave); resolve(v); } };
+            const leave = () => { cleanup(); settle(null); dlg.close(); };
             const cleanup = () => {
                 form.removeEventListener('submit', onSubmit);
                 form.removeEventListener('invalid', onInvalid, true);
@@ -1030,7 +1035,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             // the shared #modal-form, and a single OK fires the save once per prior
             // open — e.g. two accidental backdrop-dismisses then OK = three saves.
             dlg.addEventListener('close', onDlgClose);
-            const onCancel = () => { if (pending) return; cleanup(); settle(null); dlg.close(); };
+            const onCancel = () => { if (!pending) leave(); };
             const onClose = () => { if (mayClose()) onCancel(); };
             // Escape wird schon am Tastendruck abgefangen: das cancel-Ereignis lässt sich
             // nur begrenzt aufhalten (der Browser erlaubt es je Dialog nicht beliebig oft,
@@ -1121,7 +1126,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                     const yes = await holds();
                     if (settled) return; // inzwischen mit der Seite geschlossen
                     setPending(false);
-                    if (!yes) { cleanup(); settle(null); dlg.close(); return; }
+                    if (!yes) { leave(); return; }
                 }
                 // settle() before dlg.close() so the close-event's settle(null) is a
                 // no-op and callers still receive the submitted data.
@@ -1131,11 +1136,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 setPending(true);
                 try {
                     await save(data);
-                    if (settled) return; // inzwischen mit der Sitzung geschlossen; hier kann schon ein anderes stehen
+                    if (settled) return; // inzwischen mit der Seite oder der Sitzung geschlossen; hier kann schon ein anderes stehen
                     cleanup(); settle(data); dlg.close();
                 } catch (err) {
-                    if (settled) return;
-                    formErr.textContent = err.message || 'Speichern fehlgeschlagen';
+                    const why = err.message || 'Speichern fehlgeschlagen';
+                    // Mit der Seite geschlossen: Was nicht gespeichert ist, sagt ein Hinweis. Endet die Sitzung, sagt sie es selbst.
+                    if (settled) { if (state.user && state.user.id === by) toast(title + ': ' + why, 'error'); return; }
+                    formErr.textContent = why;
                     formErr.hidden = false;
                     setPending(false);
                 }
@@ -1146,6 +1153,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             $('#modal-close').addEventListener('click', onClose);
             if (typeof onRender === 'function') onRender(body);
             dlg.showModal();
+            if (ofPage) openQuestions.add(leave);
             // Erst jetzt mithören: was onRender beim Aufbau vorbelegt, ist keine Eingabe.
             // Capture: manche Bedienelemente melden ihre Änderung, ohne dass sie aufsteigt.
             body.addEventListener('input', markDirty, true);
@@ -5629,16 +5637,18 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Custom planner-icon library: upload PNG/JPEG top-view icons with a name/tag, list
     // and delete them. Uploaded icons become selectable per vehicle (planner_symbol =
     // 'custom:<id>'). Returns after the dialog closes so callers can refresh their selects.
+    // Er gehört zur Seite und geht mit ihr wie eine Rückfrage. Offen ist er sofort, nicht erst mit der Liste:
+    // Bis die da ist, kann schon eine andere Seite stehen.
     async function plannerIconsDialog() {
-        const dlg = el('dialog', { class: 'iconmodal' });
+        const dlg = el('dialog', { class: 'iconmodal', 'aria-labelledby': 'iconmodal-title' }), leave = () => dlg.close();
         const body = el('div', {});
         let editId = null, editName = ''; // when set, the top form renames / replaces that icon
         const render = async () => {
             body.innerHTML = '';
-            body.append(el('h3', {}, 'Planer-Icons verwalten'));
+            body.append(el('h3', { id: 'iconmodal-title' }, 'Planer-Icons verwalten'));
             body.append(el('p', { class: 'muted', style: 'font-size:var(--text-sm);margin:.1rem 0 .6rem' }, editId ? 'Bearbeiten: Name ändern und/oder neue Datei wählen — die ID (und damit alle Zuordnungen) bleibt erhalten.' : 'Eigene Draufsicht-Icons (PNG/JPEG) hochladen und benennen. Danach pro Gefährt unter „Planer-Symbol" wählbar.'));
-            const nameIn = el('input', { class: 'iconname', placeholder: 'Name / Tag, z. B. Pferdeanhänger', value: editId ? editName : '' });
-            const fileIn = el('input', { type: 'file', accept: 'image/png,image/jpeg' });
+            const nameIn = el('input', { class: 'iconname', 'aria-label': 'Name des Icons', placeholder: 'Name / Tag, z. B. Pferdeanhänger', value: editId ? editName : '' });
+            const fileIn = el('input', { type: 'file', 'aria-label': 'Bilddatei (PNG oder JPEG)', accept: 'image/png,image/jpeg' });
             const submit = el('button', {
                 class: 'btn btn-primary btn-sm', onclick: async () => {
                     const nm = nameIn.value.trim();
@@ -5657,10 +5667,20 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             }, editId ? 'Speichern' : 'Hochladen');
             const row = el('div', { class: 'iconup' }, nameIn, fileIn, submit);
             if (editId) row.append(el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { editId = null; render(); } }, 'Abbrechen'));
-            body.append(row);
-            let icons = []; try { icons = await api.get('/planner-icons'); } catch (e) { /* offline */ }
-            const grid = el('div', { class: 'icongrid' });
-            if (!icons.length) grid.append(el('div', { class: 'muted', style: 'font-size:var(--text-base)' }, 'Noch keine eigenen Icons.'));
+            const grid = el('div', { class: 'icongrid' }, el('div', { class: 'muted' }, 'Wird geladen …'));
+            // Built-in category icons (read-only): always available per vehicle under
+            // „Planer-Symbol", not stored in the DB and therefore not editable/deletable.
+            const bgrid = el('div', { class: 'icongrid' });
+            Object.entries(CATICON).forEach(([cat, slug]) => bgrid.append(el('div', { class: 'iconcell builtin' },
+                el('img', { src: CATICON_BASE + slug + '.png', alt: cat }),
+                el('span', { title: cat }, cat))));
+            body.append(row, grid, el('h4', { class: 'iconh4' }, 'Eingebaute Icons'),
+                el('p', { class: 'muted', style: 'font-size:var(--text-sm);margin:0 0 .5rem' }, 'Immer verfügbar, pro Gefährt unter „Planer-Symbol" wählbar. Nicht löschbar.'),
+                bgrid, el('button', { class: 'btn btn-ghost btn-sm', style: 'margin-top:.7rem', onclick: leave }, 'Schließen'));
+            let icons = [], none = 'Noch keine eigenen Icons.';
+            try { icons = await api.get('/planner-icons'); } catch (e) { none = 'Die eigenen Icons konnten nicht geladen werden.'; }
+            grid.replaceChildren();
+            if (!icons.length) grid.append(el('div', { class: 'muted' }, none));
             // Gelöscht wird erst mit dem Ende des Hinweises, oft nach dem Schließen: Ein offener Plan
             // liest sich dann neu und bietet das Symbol nicht mehr an.
             icons.forEach((ic) => grid.append(el('div', { class: 'iconcell' + (editId === ic.id ? ' editing' : '') },
@@ -5668,24 +5688,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 el('span', { title: ic.name }, ic.name),
                 el('button', { class: 'btn btn-ghost btn-sm iconedit', title: 'Umbenennen / Bild ersetzen', 'aria-label': ic.name + ' umbenennen oder Bild ersetzen', onclick: () => { editId = ic.id; editName = ic.name; render(); } }, icon('edit', 14)),
                 el('button', { class: 'btn btn-ghost btn-sm icondel', title: 'Löschen', onclick: (e) => deleteWithUndo('Icon löschen?', `„${ic.name}" wird entfernt. Fahrzeuge, die es nutzen, fallen aufs Kategorie-Symbol zurück.`, '/planner-icons/' + ic.id, () => { if (editId === ic.id) editId = null; render(); if (reloadsInPlace()) routeReload.fn(); }, e.currentTarget.closest('.iconcell')) }, icon('close', 14)))));
-            body.append(grid);
-            // Built-in category icons (read-only): always available per vehicle under
-            // „Planer-Symbol", not stored in the DB and therefore not editable/deletable.
-            body.append(el('h4', { class: 'iconh4' }, 'Eingebaute Icons'));
-            body.append(el('p', { class: 'muted', style: 'font-size:var(--text-sm);margin:0 0 .5rem' }, 'Immer verfügbar, pro Gefährt unter „Planer-Symbol" wählbar. Nicht löschbar.'));
-            const bgrid = el('div', { class: 'icongrid' });
-            Object.entries(CATICON).forEach(([cat, slug]) => bgrid.append(el('div', { class: 'iconcell builtin' },
-                el('img', { src: CATICON_BASE + slug + '.png', alt: cat }),
-                el('span', { title: cat }, cat))));
-            body.append(bgrid);
-            body.append(el('button', { class: 'btn btn-ghost btn-sm', style: 'margin-top:.7rem', onclick: () => dlg.close() }, 'Schließen'));
         };
         dlg.append(body); document.body.append(dlg);
-        dlg.addEventListener('close', () => dlg.remove());
-        await render();
-        if (!state.user) { dlg.remove(); return; } // siehe formModal
+        const closed = new Promise((res) => dlg.addEventListener('close', () => { openQuestions.delete(leave); dlg.remove(); res(); }, { once: true }));
+        render();
         dlg.showModal();
-        await new Promise((res) => dlg.addEventListener('close', res, { once: true }));
+        openQuestions.add(leave);
+        await closed;
     }
 
     // Standort-Chip: quick link Gefährt → its Stellplatz in the planner (or a muted
@@ -10102,12 +10111,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // erst an, nachdem eine neuere Route übernommen hat, wird sofort aufgeräumt statt
     // es an die neue Seite zu hängen.
     const hallApp = (seq) => ({
-        el, api, toast, toastAction, confirmDialog, askedNow, formModal, navigate, canManage, canHall, catFoot, fmtDate, today,
+        el, api, toast, toastAction, confirmDialog, askedNow, formModal: (form) => formModal({ ...form, ofPage: true }), navigate, canManage, canHall, catFoot, fmtDate, today,
         userId: state.user ? state.user.id : null, vehIcon: hallVehIcon, symbols: SYMBOLS, symbolOptions, withSymbol, handoverForm, mayPause, pauseSheet, iconsDialog: plannerIconsDialog,
         setCleanup: (fn) => { if (seq !== renderSeq) { fn(); return; } const prev = routeLayoutCleanup; routeLayoutCleanup = () => { if (prev) prev(); fn(); }; },
         onReload: (fn) => { if (seq === renderSeq) routeReload = { fn, at: location.hash }; },
         // Baut die Seite neu auf. Für eine Halle, die es nicht mehr gibt: Der Aufbau sagt es. Eine
-        // offene Rückfrage gehörte zur alten Seite und gilt wie beim Verlassen als abgelehnt.
+        // offene Rückfrage gehörte zur alten Seite und gilt wie beim Verlassen als abgelehnt, ein
+        // Formular der Halle geht zu.
         rebuild: () => { if (seq === renderSeq) { leaveQuestions(); renderRoute(); } },
         // Zeigt die gerade offene Seite neu, auch wenn die Ansicht, die das verlangt, längst verlassen ist.
         render: () => (state.user ? render() : undefined),

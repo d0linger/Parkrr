@@ -1830,6 +1830,137 @@ test('the hall was deleted meanwhile: the page says so as well when a change is 
   await saysGone(page);
 });
 
+// Die Formulare der Halle rechnen mit ihrem Plan. Sie gehören zu dieser Ansicht und gehen mit ihr, wie eine Rückfrage.
+const FORMS = {
+  'Maße · Demo Hobby': async (page) => { await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click(); await page.locator('.hv-detail button', { hasText: /^Maße$/ }).click(); },
+  'Demo Hobby in eine andere Halle': async (page) => { await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click(); await page.locator('.hv-detail button', { hasText: 'In andere Halle' }).click(); },
+  'Platz A2 belegen': async (page) => { await page.locator('.hv-tab', { hasText: 'Plätze' }).click(); await page.locator('.hv-row-place', { hasText: 'A2' }).click(); await page.getByRole('button', { name: 'Gefährt hier einstellen' }).click(); },
+  'Abstand zwischen Gefährten': async (page) => { await page.locator('.hv-buffer').click(); },
+};
+// Von einer anderen Seite in die Halle, damit „Zurück“ dorthin führt.
+async function hallFrom(page, w, route = 'vehicles') {
+  const requests = await open(page, w, { route });
+  await leaveTo(page, '#/hall/1');
+  return requests;
+}
+async function back(page) {
+  await page.goBack();
+  await expect(page.locator('.hv')).toHaveCount(0);
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+}
+test('leaving the hall closes its forms, also one with something typed and the question about it', async ({ page }) => {
+  const w = world(), form = page.locator('#modal');
+  w.overrides['/garages/1/halls'] = [{ id: 1, garage_id: 1, name: 'Halle Nord', sort_order: 0, rev: 3 }, { id: 2, garage_id: 1, name: 'Halle Süd', sort_order: 1, rev: 1 }];
+  const requests = await hallFrom(page, w);
+  for (const [title, opens] of Object.entries(FORMS)) {
+    await opens(page);
+    await expect(page.locator('#modal-title')).toHaveText(title);
+    if (/^Maße/.test(title)) {
+      await form.getByLabel('Länge (m)').fill('7');
+      await page.keyboard.press('Escape');
+      await expect(page.locator('#confirm-title')).toHaveText('Eingaben verwerfen?');
+    }
+    await back(page);
+    await expect(page.locator('dialog[open]')).toHaveCount(0);
+    await page.goForward();
+    await expect(page.locator('.hv')).toBeVisible();
+    await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+    await expect(page.locator('dialog[open]')).toHaveCount(0);
+  }
+  expect(writesOf(requests)).toEqual([]);
+});
+
+test('the hall was deleted meanwhile: an open form goes with the view', async ({ page }) => {
+  const w = world(), gone = deletable(w);
+  await open(page, w);
+  await FORMS['Maße · Demo Hobby'](page);
+  await page.locator('#modal').getByLabel('Länge (m)').fill('7');
+  gone();
+  await reloaded(page);
+  await saysGone(page);
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  await expect(page.locator('#toast')).toBeHidden();
+});
+
+for (const [title, path, answer] of [
+  ['Maße · Demo Hobby', '/vehicles/1/dimensions', [409, { error: 'the vehicle no longer stands on a spot', code: 'changed' }]],
+  ['Abstand zwischen Gefährten', '/halls/1/settings', [404, { error: 'hall not found' }]],
+]) test('the hall was deleted meanwhile: a form being saved goes with the view, a notice names it: ' + title, async ({ page }) => {
+  const w = world(), gone = deletable(w);
+  w.overrides[path] = (route) => w.json(route, ...answer);
+  await open(page, w);
+  await FORMS[title](page);
+  if (/^Maße/.test(title)) await page.locator('#modal').getByLabel('Länge (m)').fill('5');
+  gone();
+  await page.locator('#modal-submit').click();
+  await saysGone(page);
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  await expect(page.locator('#toast')).toHaveText(title + ': Diese Halle gibt es nicht mehr');
+});
+
+// Gespeichert wird zu Ende. Was dann dasteht, ist ein anderes Formular: Es bleibt, wie es ist, auch wenn die nächste
+// Seite verlassen wird, denn es steht für sich.
+for (const [title, path, what, answer, says] of [
+  ['Maße · Demo Hobby', '/vehicles/1/dimensions', 'refused, a notice names it', [409, { error: 'refused', code: 'changed' }], ['Maße · Demo Hobby: Der Stellplatz wurde inzwischen geändert']],
+  ['Maße · Demo Hobby', '/vehicles/1/dimensions', 'stored, there is nothing to say', [200, { status: 'ok', spot_version: V1 }], []],
+  ['Abstand zwischen Gefährten', '/halls/1/settings', 'refused, a notice names it', [409, { error: 'refused', code: 'layout_changed' }], ['Abstand zwischen Gefährten: Der Grundriss wurde inzwischen geändert']],
+]) test('the hall is left while a form is being saved: ' + title + ', ' + what, async ({ page }) => {
+  const w = world(), form = page.locator('#modal');
+  let release;
+  const held = new Promise((r) => { release = r; });
+  w.overrides[path] = async (route) => { await held; return w.json(route, ...answer); };
+  await hallFrom(page, w, 'garages');
+  await FORMS[title](page);
+  if (/^Maße/.test(title)) await form.getByLabel('Länge (m)').fill('5');
+  await page.locator('#modal-submit').click();
+  await expect(page.locator('#modal-submit')).toHaveAttribute('aria-busy', 'true');
+  await back(page);
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  const said = await listen(page);
+  await page.getByRole('button', { name: '+ Garage' }).click();
+  await expect(page.locator('#modal-title')).toHaveText('Neue Garage');
+  const answered = page.waitForResponse((r) => r.url().endsWith(path));
+  release(); await (await answered).finished();
+  await expect.poll(said).toEqual(says);
+  await page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
+  expect(await said()).toEqual(says);
+  await expect(form).toBeVisible();
+  await expect(page.locator('#modal-title')).toHaveText('Neue Garage');
+  await expect(page.locator('#modal-form-error')).toBeHidden();
+  await expect(page.locator('#modal-submit')).toBeEnabled();
+  await leaveTo(page, '#/vehicles');
+  await expect(page.locator('#modal-title')).toHaveText('Neue Garage');
+  await expect(form).toBeVisible();
+});
+
+test('Maße: the session ends while they are saved: the sign-in page says so, and nothing else does', async ({ page }) => {
+  const w = world();
+  w.overrides['/vehicles/1/dimensions'] = (route) => w.json(route, 401, { error: 'authentication required', code: 'no_session' });
+  await page.clock.install();
+  await open(page, w);
+  await FORMS['Maße · Demo Hobby'](page);
+  await page.locator('#modal').getByLabel('Länge (m)').fill('5');
+  const said = await listen(page);
+  await page.locator('#modal-submit').click();
+  await expect(page.locator('#login-view')).toBeVisible();
+  await expect.poll(said).toEqual(['Sitzung abgelaufen – bitte erneut anmelden.']);
+  await page.clock.runFor(20000); // ein zweiter Hinweis käme erst nach dem ersten
+  await expect(page.locator('#toast')).toBeHidden();
+  expect(await said()).toHaveLength(1);
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+});
+
+test('Maße: the vehicle was deleted meanwhile, the form says so and the plan is loaded again', async ({ page }) => {
+  const w = world();
+  w.overrides['/vehicles/1/dimensions'] = (route) => { w.spots = w.spots.filter((s) => s.id !== 11); return w.json(route, 404, { error: 'vehicle not found' }); };
+  await open(page, w);
+  await FORMS['Maße · Demo Hobby'](page);
+  await page.locator('#modal').getByLabel('Länge (m)').fill('5');
+  await page.locator('#modal-submit').click();
+  await expect(page.locator('#modal-form-error')).toHaveText('Das Gefährt gibt es nicht mehr');
+  await expect(page.locator('.pl-veh')).toHaveCount(1);
+});
+
 test('a spot that is gone by the time it is changed: the plan is loaded again', async ({ page }) => {
   const w = world();
   w.overrides['/spots/11'] = (route) => { w.spots = w.spots.filter((s) => s.id !== 11); return w.json(route, 404, { error: 'spot not found' }); };
@@ -2078,6 +2209,71 @@ test('an icon deleted in „Icons“ is not offered any more once it is really d
   await expect(offered).toHaveCount(1); // solange „Rückgängig“ noch geht
   await page.clock.runFor(6000);
   await expect(offered).toHaveCount(0);
+});
+
+// Der Icon-Dialog ist sofort offen, die Liste kommt nach. So kann er nicht erst aufgehen, wenn schon eine andere Seite da ist.
+test('„Icons“ opens at once and goes with the hall, also while its list is still loading', async ({ page }) => {
+  const w = world(), dlg = page.locator('.iconmodal');
+  let held = null, release;
+  w.overrides['/planner-icons'] = async (route) => { if (held) await held; return w.json(route, 200, OWN); };
+  w.overrides['/planner-icons/7'] = (route) => route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="4"/>' });
+  await hallFrom(page, w);
+  await expect.poll(() => page.locator('.hv-icons').count()).toBe(1);
+  held = new Promise((r) => { release = r; });
+  await page.locator('.hv-icons').click();
+  await expect(dlg).toBeVisible();
+  await expect(dlg).toContainText('Wird geladen …');
+  await expect(dlg.getByRole('button', { name: 'Schließen' })).toBeVisible();
+  await back(page);
+  await expect(dlg).toHaveCount(0);
+  const list = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/planner-icons');
+  release(); await (await list).finished();
+  await page.evaluate(() => new Promise((r) => setTimeout(r, 100)));
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  held = null;
+  await page.goForward();
+  await page.locator('.hv-icons').click();
+  await expect(dlg.locator('.iconcell').first()).toContainText('Oldtimer');
+  await expect(dlg).not.toContainText('Wird geladen …');
+  await back(page);
+  await expect(dlg).toHaveCount(0);
+});
+
+for (const theme of ['light', 'dark']) test('„Icons“: everything in the dialog can be read and is named, ' + theme, async ({ page }) => {
+  const w = world(), dlg = page.locator('.iconmodal');
+  let list = OWN;
+  w.overrides['/planner-icons'] = (route) => w.json(route, 200, list);
+  w.overrides['/planner-icons/7'] = (route) => route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="4"/>' });
+  await open(page, w);
+  await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
+  const check = async () => (await new AxeBuilder({ page }).include('.iconmodal').withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze()).violations.map((v) => v.id + ': ' + v.nodes.map((n) => n.target).join(' '));
+  await page.locator('.hv-icons').click();
+  await expect(dlg.locator('.iconcell').first()).toContainText('Oldtimer');
+  await expect(page.getByRole('dialog', { name: 'Planer-Icons verwalten' })).toBeVisible();
+  expect(await check()).toEqual([]);
+  await dlg.locator('.iconedit').click();
+  await expect(dlg.getByRole('button', { name: 'Speichern' })).toBeVisible();
+  await expect(dlg.locator('.iconcell').first()).toContainText('Oldtimer');
+  expect(await check()).toEqual([]);
+  list = [];
+  await dlg.getByRole('button', { name: 'Abbrechen' }).click();
+  await expect(dlg).toContainText('Noch keine eigenen Icons.');
+  expect(await check()).toEqual([]);
+});
+
+test('„Icons“: the hall was deleted meanwhile, the dialog goes with the view; a list that cannot be loaded is not called empty', async ({ page }) => {
+  const w = world(), gone = deletable(w), st = ownIcons(w, []), dlg = page.locator('.iconmodal');
+  await open(page, w);
+  await page.locator('.hv-icons').click();
+  await expect(dlg).toContainText('Noch keine eigenen Icons.');
+  await dlg.getByRole('button', { name: 'Schließen' }).click();
+  st.icons = null;
+  await page.locator('.hv-icons').click();
+  await expect(dlg).toContainText('Die eigenen Icons konnten nicht geladen werden.');
+  gone();
+  await reloaded(page);
+  await saysGone(page);
+  await expect(dlg).toHaveCount(0);
 });
 
 test('symbol per vehicle: a refused one is taken back', async ({ page }) => {

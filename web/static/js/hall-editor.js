@@ -423,6 +423,7 @@ export function mountHallEditor(page, ctx) {
     }
     async function rectHall() {
         const b = layoutBounds({ ...m, spots: [], zones: [] });
+        let made = false;
         await app.formModal({
             title: 'Rechteck-Halle', submitLabel: 'Anlegen',
             fields: [
@@ -437,10 +438,10 @@ export function mountHallEditor(page, ctx) {
                 if (d.walls) {
                     m.walls = { nodes: m.floor.map(([x, y]) => ({ x, y })), edges: [0, 1, 2, 3].map((i) => ({ a: i, b: (i + 1) % 4, kind: 'wall_ext', thick: WALLS.wall_ext.thick, ops: i === 2 ? [{ c: 0.5, w: Math.min(3, r2(w * 0.5)), kind: 'gate' }] : [] })) };
                 }
-                sel = null;
+                sel = null; made = true;
             },
         });
-        commit(); fit();
+        if (made) { commit(); fit(); }
     }
     // The floor follows the outside outline of the walls. Inner walls (a partition, a
     // wall that branches off) and walls that end freely do not change it.
