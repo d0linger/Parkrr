@@ -174,11 +174,16 @@ func markedWhileRunning(ctx context.Context, tx pgx.Tx, c prepaidPeriod, p model
 func markedPaidAt(ctx context.Context, tx pgx.Tx, c prepaidPeriod) (on time.Time, by *int64, err error) {
 	if c.kind == "agreement" {
 		// Not before its flag: that one may come from the old master switch, long after
-		// a mark that no longer counts. It is older than its mark if the period was
-		// marked by hand after that.
+		// a mark that no longer counts. The entry of the transaction that wrote the flag
+		// has the flag's time; from its id on, marks count. Their own time does not tell:
+		// a request may have begun first and got the lock later. Without such an entry
+		// only the time is left.
 		err = tx.QueryRow(ctx,
 			`SELECT COALESCE((a.changes->'marked_on'->>'new')::date, a.created_at::date), a.user_id
-			   FROM audit_log a JOIN flat_rate_period_payments pp ON pp.period_id=$1 AND pp.period_key=$2 AND pp.created_at<=a.created_at
+			   FROM audit_log a JOIN flat_rate_period_payments pp ON pp.period_id=$1 AND pp.period_key=$2
+			        AND COALESCE(a.id >= (SELECT min(o.id) FROM audit_log o
+			              WHERE o.entity='flatrate' AND o.entity_id=$1 AND o.created_at=pp.created_at),
+			            a.created_at >= pp.created_at)
 			  WHERE a.entity='flatrate' AND a.entity_id=$1
 			    AND a.changes->'period'->>'new'=$2 AND a.changes->'paid'->>'new'='true'
 			    AND a.id > COALESCE((SELECT max(o.id) FROM audit_log o

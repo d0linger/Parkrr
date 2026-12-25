@@ -428,3 +428,45 @@ func TestPauseStaysOutOfLegacyInvoicedDays(t *testing.T) {
 		t.Errorf("locked through %s (%v), want the billed end %s", locked.Format(dateLayout), err, left.Format(dateLayout))
 	}
 }
+
+// Marks stored by an earlier version kept the time of the flag they found. Splitting
+// the old master switch wrote that flag; only a mark made after the split counts,
+// whichever transaction began first.
+func TestPrepaidStoredMarkAfterSplitIsBooked(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		markFirst bool // the mark got the lock before the split
+		want      int
+	}{{"after the split", false, 1}, {"before the split", true, 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := testHandler(t)
+			start := firstOfMonthMonthsAgo(0)
+			key := start.Format("2006-01")
+			id := mkAgreement(t, h, createIntegrationPerson(t, h), 30, "monthly", start.Format(dateLayout))
+			split := time.Now().Truncate(time.Microsecond)
+			if _, err := h.Pool.Exec(t.Context(), `INSERT INTO flat_rate_period_payments (period_id, period_key, created_at) VALUES ($1,$2,$3)`, id, key, split); err != nil {
+				t.Fatal(err)
+			}
+			entry := func(period string, paid bool, at time.Time) {
+				if _, err := h.Pool.Exec(t.Context(), `INSERT INTO audit_log (action, entity, entity_id, summary, changes, created_at)
+					VALUES ('update','flatrate',$1,'Pauschale', jsonb_build_object('period', jsonb_build_object('new',$2::text),
+					        'paid', jsonb_build_object('new',$3::boolean)), $4)`, id, period, paid, at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			other := start.AddDate(0, -1, 0).Format("2006-01") // the period opened by the split
+			if tc.markFirst {
+				entry(key, true, split.Add(time.Second)) // began later, but came first
+				entry(other, false, split)
+			} else {
+				entry(other, false, split)
+				entry(key, true, split.Add(-time.Second)) // began earlier, but came second
+			}
+			h.Now = func() time.Time { return start.AddDate(0, 1, 2) }
+			bookPrepaid(t, h)
+			if r := prepaidPayments(t, h, "agreement", id); r.n != tc.want {
+				t.Errorf("booked %+v, want %d payments", r, tc.want)
+			}
+		})
+	}
+}
