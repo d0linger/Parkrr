@@ -251,7 +251,10 @@ func loadForecastVehicles(ctx context.Context, q dbQuerier, data *dashboardForec
 		data.Vehicles = append(data.Vehicles, vehicle)
 		data.Categories[category.ID] = category
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read forecast vehicles: %w", err)
+	}
+	return setInvoicedRent(ctx, q, data.Vehicles)
 }
 
 func loadForecastAgreements(ctx context.Context, q dbQuerier, data *dashboardForecastData) error {
@@ -340,6 +343,7 @@ func buildForecastSources(data dashboardForecastData, now time.Time) (forecastSo
 		covering := coveringAgreements(data.Agreements[vehicle.PersonID], vehicle.ID, vehicle.StartDate)
 		if len(covering) != 0 {
 			// Preserve personRent's ownership rule, not a time-overlap subtraction.
+			sources.Actual = append(sources.Actual, invoicedOwnRent(&vehicle, data.Categories[vehicle.CategoryID], covering)...)
 			for _, agreement := range covering {
 				if agreement.EndDate != nil && (vehicle.EndDate == nil || vehicle.EndDate.After(*agreement.EndDate)) {
 					linkedOutside = true

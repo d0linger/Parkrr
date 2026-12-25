@@ -1549,5 +1549,8 @@ func (h *Handler) loadVehiclesWithCategoriesFrom(r *http.Request, q dbQuerier, p
 	if err := h.setVehicleInvoiceStatusFrom(r.Context(), q, vehicles); err != nil {
 		return nil, nil, err
 	}
+	if err := setInvoicedRent(r.Context(), q, vehicles); err != nil {
+		return nil, nil, err
+	}
 	return vehicles, cats, nil
 }

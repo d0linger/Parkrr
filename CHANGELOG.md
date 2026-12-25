@@ -19,6 +19,10 @@ der Implementierung („neue Spalte in export.go").
   neues Gefährt dazukommt. Bisher galt sie danach nur noch für das neue.
 - Eine Pauschale lässt sich nicht mehr über Monate legen, die für ein Gefährt
   schon fakturiert sind. Die Meldung nennt die Rechnung und den frühesten Beginn.
+- Beginnt eine Pauschale erst später, bleiben die schon fakturierten Monate davor
+  offen, bis die Rechnung bezahlt ist. Bisher verschwanden sie aus dem Saldo, und
+  die bezahlte Rechnung erschien als Guthaben. Nie fakturierte Monate davor bleiben
+  wie bisher frei: wer sie verrechnen will, stellt die Rechnung vor der Pauschale.
 - Wird eine laufende Periode im Voraus ganz bezahlt, bucht Parkrr die Zahlung,
   sobald die Periode vorbei ist – mit dem Datum, an dem sie als bezahlt markiert
   wurde. Bisher fehlte sie in Zahlungen und Steuerjahr. Das gilt auch rückwirkend;

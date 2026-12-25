@@ -1748,7 +1748,8 @@ func archiveVehiclesTx(ctx context.Context, q interface {
 // flat-rate agreements bill their amount, standalone vehicles bill per-vehicle,
 // and a vehicle bound to any Pauschale bills nothing itself (ownership model —
 // the agreement's flat amount is the only charge, regardless of how long each
-// bound vehicle is stored).
+// bound vehicle is stored), except rent that was invoiced for days outside the
+// Pauschale: an issued invoice stays owed (see invoicedOwnRent).
 func personRent(agreements []models.FlatRatePeriod, vehicles []models.Vehicle, cats map[int64]models.Category, from, to time.Time) (accrued float64) {
 	for i := range agreements {
 		accrued += agreements[i].CostInRange(from, to)
@@ -1757,7 +1758,10 @@ func personRent(agreements []models.FlatRatePeriod, vehicles []models.Vehicle, c
 		v := &vehicles[i]
 		// A vehicle bound to a Pauschale has no individual cost — it is billed
 		// entirely through the agreement. Only standalone vehicles bill per-vehicle.
-		if len(coveringAgreements(agreements, v.ID, v.StartDate)) > 0 {
+		if covering := coveringAgreements(agreements, v.ID, v.StartDate); len(covering) > 0 {
+			for _, p := range invoicedOwnRent(v, cats[v.CategoryID], covering) {
+				accrued += p.CostInRange(from, to)
+			}
 			continue
 		}
 		accrued += v.CostInRange(cats[v.CategoryID], from, to)

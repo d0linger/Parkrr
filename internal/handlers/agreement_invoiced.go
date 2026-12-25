@@ -57,16 +57,7 @@ func agreementOverInvoicedRentTx(ctx context.Context, tx pgx.Tx, personID, id in
 		if err := rows.Scan(&vid, &vLabel, &vStart, &vEnd, &key, &vNumber, &issued); err != nil {
 			return "", err
 		}
-		// The billed days: the period, cut to the vehicle's own stay.
-		from, until := vStart, periodKeyEnd(key)
-		if key == "" { // before migration 029 the whole rent up to the invoice was billed at once
-			until = models.DayAfter(issued)
-		} else if s := periodKeyStart(key); s.After(from) {
-			from = s
-		}
-		if vEnd != nil {
-			until = earlier(until, models.DayAfter(*vEnd))
-		}
+		from, until := invoicedDays(vStart, vEnd, key, issued)
 		nf, nu := coveredDays(&cand, vid, from, until)
 		if !nf.Before(nu) {
 			continue
