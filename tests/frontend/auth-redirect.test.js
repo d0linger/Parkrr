@@ -69,7 +69,7 @@ function signIn({ cookie = 'first', me = [], limits = true, stored = new Map() }
         section('    let twoFARedirected =', '    // ---------- state ----------') +
         section('    const sayUndone', '\n') + '\n' + section('    let confirmTail = null;', '    function confirmNow(') +
         signOutSection + section('    async function deleteWithUndo(', '    // ---------- form modal ----------') +
-        '\n({ signedIn, sessionToken, handle, logout, logoutPending, confirmDialog, deleteWithUndo, keepGivenUp, timeLimit, offers: open => { offersOpen = open; }, givenUp: () => givenUp, next: () => ++reqSeq, banner: () => (session ? session.other : null) });', sandbox);
+        '\n({ signedIn, sessionToken, handle, logout, logoutPending, confirmDialog, deleteWithUndo, keepGivenUp, timeLimit, givenUp: () => givenUp, next: () => ++reqSeq, banner: () => (session ? session.other : null) });', sandbox);
     return { ...sandbox, ...page };
 }
 
@@ -750,17 +750,6 @@ test('the same account signs in again on the page, another one starts with a fre
     assert.equal(page.login.hidden, true);
     // Until it is gone nothing the first one started runs under the other name.
     await assert.rejects(page.sessionToken('/persons/1'), { status: 401 });
-});
-
-// The page would lack the mails and the passkey: whoever is signed in, and however that came about.
-test('nobody gets a page that does not know yet what the server offers', () => {
-    const page = signIn();
-    page.offers(true);
-    page.signedIn(user(1, 'anna'), 'first');
-    assert.deepEqual([page.seen.reloads, page.seen.shown, page.state.user, page.login.hidden], [1, [], null, true]);
-    page.offers(false);
-    page.signedIn(user(1, 'anna'), 'first');
-    assert.deepEqual([page.seen.reloads, page.seen.shown], [1, ['anna']]);
 });
 
 test('every request takes its token from the sign-in of its page; only the error report reads the cookie', () => {

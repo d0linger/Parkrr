@@ -771,11 +771,11 @@ test('Ist nicht vermerkt, wessen Abmeldung aussteht, beendet erst ein Klick die 
   await expect(page.locator('#login-form')).toBeVisible();
 });
 
-// Eine geladene Seite fragt auch, was der Server kann. Darauf wartet die Abmeldung nicht. Und wessen Sitzung
-// sie beendet, wusste die Seite schon vor dem Neuladen: Darauf braucht es keine Antwort.
+// Was er kann, fragt eine geladene Seite zuerst. Auch wenn darauf nichts Brauchbares kommt, geht es weiter. Und wessen
+// Sitzung die Abmeldung beendet, wusste die Seite schon vor dem Neuladen: Darauf braucht es keine Antwort.
 for (const [what, { answer = json({}), check = null }] of Object.entries({
-  'was er kann: die Antwort bleibt aus': { answer: () => {} },
   'was er kann: es antwortet eine Wartungsseite': { answer: route => route.fulfill({ contentType: 'text/html', body: '<h1>Wartung</h1>' }) },
+  'was er kann: ein Gateway verlangt eine Anmeldung': { answer: json({ error: 'unauthorized' }, 401) },
   'wessen Sitzung es ist: die Datenbank ist weg': { check: AWAY },
   'wessen Sitzung es ist: die Antwort bleibt aus': { check: () => {} },
 })) test('Eine ausstehende Abmeldung wird nach dem Neuladen nachgeholt, auch wenn der Server nicht sagt, ' + what, async ({ page }) => {
@@ -791,61 +791,59 @@ for (const [what, { answer = json({}), check = null }] of Object.entries({
   await expect(page.locator('html')).not.toHaveClass(/preboot/);
   expect([server.sent, server.refused, server.user]).toEqual([[['anna', 'POST', '/auth/logout']], [], null]);
   await expect(banner(page)).toBeHidden();
-  can = json({}); server.check = null;
+  server.check = null;
   await signInHere(page, 'anna');
   await settled(page);
 });
 
-// Sagt er es erst, wenn die Anmeldung schon dasteht, gilt es ab da. Was schon getippt ist, bleibt.
-for (const only of [false, true]) test('Was der Server kann, gilt auch, wenn er es erst nach der ausstehenden Abmeldung sagt: ' + (only ? 'nur mit dem Passkey' : 'auch mit dem Passkey'), async ({ page }) => {
+// Die Abmeldung geht gleich hinaus. Womit man sich danach anmelden kann, steht erst mit dieser Antwort fest: Sonst stünde
+// das Passwort da, wo der Server nur den Passkey nimmt, und der geöffneten Seite fehlten die Mails.
+for (const only of [false, true]) test('Eine ausstehende Abmeldung wartet nicht darauf, was der Server kann, die Anmeldung danach schon: ' + (only ? 'nur mit dem Passkey' : 'auch mit dem Passkey'), async ({ page }) => {
   let lost = true, can = json({}), say;
   const said = new Promise(resolve => { say = resolve; });
   await page.addInitScript(() => { window.PublicKeyCredential = class {}; });
-  await serve(page, { '/invoices': [invoice], '/auth/capabilities': route => can(route),
-    '/auth/logout': route => (lost ? route.abort('failed') : json({ status: 'ok', ended: true })(route)) });
+  const server = await serve(page, { '/invoices': [invoice], '/auth/capabilities': route => can(route),
+    '/auth/logout': async route => { if (lost) return route.abort('failed'); await server.signIn(null); return json({ status: 'ok', ended: true })(route); } });
   await open(page, 'invoices');
   await signOut(page);
-  await expect(page.locator('#logout-pending')).toBeVisible();
-  lost = false; can = async route => { await said; return json({ mail: true, passkeys: true, passkey_only: only })(route); };
+  const again = page.locator('#logout-pending').getByRole('button'), form = page.locator('#login-form');
+  await expect(again).toBeVisible();
+  can = async route => { await said; return json({ mail: true, passkeys: true, passkey_only: only })(route); };
   await page.reload();
-  const name = page.locator('#login-username'), password = page.locator('#login-password'), passkey = page.locator('#passkey-login');
-  await expect(name).toBeFocused();
-  await expect(passkey).toBeHidden();
-  await name.fill('anna');
-  await password.focus();
+  await mark(page);
+  await expect(again).toBeFocused(); // Noch einmal gescheitert: Das steht gleich da.
+  await expect(form).toBeHidden();
+  lost = false;
+  await again.click();
+  await expect.poll(() => page.evaluate(key => sessionStorage.getItem(key), PENDING)).toBe(null); // beendet
+  expect(server.user).toBe(null);
+  await expect(page.locator('#logout-running')).toBeVisible();
+  await expect(form).toBeHidden();
   say();
+  const name = page.locator('#login-username'), passkey = page.locator('#passkey-login');
   await expect(passkey).toBeVisible();
+  await expect(page.locator('#logout-running')).toHaveCount(0);
   await expect(page.locator('#login-or')).toBeVisible({ visible: !only });
   if (only) { // Mit dem Passwort ließe der Server niemanden hinein.
-    for (const field of [name, password, page.locator('#login-form button[type="submit"]')]) await expect(field).toBeHidden();
+    for (const field of [name, page.locator('#login-password'), page.locator('#login-form button[type="submit"]')]) await expect(field).toBeHidden();
     await expect(passkey).toBeFocused();
     return;
   }
-  await expect(password).toBeFocused();
-  await expect(name).toHaveValue('anna');
-  await mark(page);
+  await expect(name).toBeFocused();
   await signInHere(page, 'anna');
   await settled(page);
   await expect(page.getByRole('button', { name: 'Überfällige erinnern' })).toBeVisible();
   expect(await same(page)).toBe(true);
 });
 
-// Eine geöffnete Seite wartet darauf immer, so lange es dauert: Sonst fehlten ihr die Mails und der Passkey.
-for (const [how, stale] of [['jemand meldet sich an, bevor der Server es sagt', false], ['die vermerkte Abmeldung galt einer früheren Sitzung', true]])
-test('Keine Seite öffnet sich, bevor sie weiß, was der Server kann: ' + how, async ({ page }) => {
+// Nach einem Absturz steht der Vermerk auch da, wenn er nicht mehr gilt. Dann ist es ein Start wie jeder andere.
+test('Galt die vermerkte Abmeldung einer früheren Sitzung, wartet die Seite darauf, was der Server kann', async ({ page }) => {
   let say;
   const said = new Promise(resolve => { say = resolve; });
-  // So steht es nach einem Absturz da: angemeldet war „anna“, und die Abmeldung blieb ohne Antwort.
   await page.addInitScript(([marks]) => { if (!sessionStorage.getItem('left')) for (const [key, value] of [['left', '1'], ...marks]) sessionStorage.setItem(key, value); },
-    [[[PENDING, '1'], [WHOSE, JSON.stringify({ id: 1, name: 'anna', of: stale ? 'earlier-' : 'anna-1-s', own: true })]]]);
+    [[[PENDING, '1'], [WHOSE, JSON.stringify({ id: 1, name: 'anna', of: 'earlier-', own: true })]]]);
   const server = await serve(page, { '/invoices': [invoice], '/auth/capabilities': async route => { await said; return json({ mail: true })(route); } });
   await page.goto(origin + '/#/invoices');
-  if (!stale) {
-    await expect(page.locator('#login-form')).toBeVisible();
-    await mark(page);
-    await signInHere(page, 'anna');
-    await expect.poll(() => same(page).catch(() => true)).toBe(false);
-  }
   await page.waitForTimeout(500); // Zeit, sich zu früh zu öffnen
   await expect(page.locator('#app-view')).toBeHidden();
   expect(server.read).toEqual([]);

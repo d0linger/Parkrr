@@ -276,7 +276,6 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // nimmt ihn nur zu der Sitzung an, aus der er berechnet ist. (Die eine Ausnahme beim Abmelden
     // steht in ownToken.)
     let session = null, asking = null; // session: { id, name, token, other }, die eigene Anmeldung
-    let offersOpen = false; // ob der Server noch nicht gesagt hat, was er kann (init)
     const paintBanner = () => { if (reach.onChange) reach.onChange(); };
     // Abgelehnt wie vom Server, nur ist gar nichts gesendet. Ohne Status hielten es die Aufrufer für
     // eine verlorene Antwort, nach der offen ist, ob etwas ausgeführt wurde.
@@ -285,9 +284,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // zwischen einer Anmeldung und dem Lesen des Cookies könnte er schon einem anderen gehören.
     function signedIn(user, token = null) {
         // Ein anderes Konto beginnt mit einer frischen Seite. Sonst liefe unter seinem Namen weiter,
-        // was das vorige noch angefangen hat, etwa das zweite von mehreren Fotos. Ebenso, wer sich anmeldet, bevor der
-        // Server gesagt hat, was er kann: Hier fehlten dann die Mails und der Passkey, die frische Seite wartet darauf.
-        if (offersOpen || (session && session.id !== user.id)) { $('#login-view').hidden = true; location.reload(); return; }
+        // was das vorige noch angefangen hat, etwa das zweite von mehreren Fotos.
+        if (session && session.id !== user.id) { $('#login-view').hidden = true; location.reload(); return; }
         session = { id: user.id, name: user.username, token, other: '' };
         paintBanner();
         state.user = user;
@@ -10532,27 +10530,6 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             box.append(cell);
         }
     }
-    // Womit man sich anmelden kann. Meist steht das vor der Anmeldeseite fest, manchmal erst danach (init).
-    // Zurück kommt, ob es nur mit dem Passkey geht.
-    function paintLoginWays() {
-        const pkBtn = $('#passkey-login');
-        const showPk = !!(state.capabilities.passkeys && webauthnSupported());
-        if (pkBtn) pkBtn.hidden = !showPk;
-        // Passkey-only (Hundert 42): den Passwortteil GAR NICHT zeigen, statt ihn
-        // beim Absenden am Server scheitern zu lassen. Ohne Passkey-Unterstützung im
-        // Browser bleibt die Maske sichtbar — mit Hinweis wäre schöner, aber ein
-        // Formular, das der Server sicher ablehnt, ist die schlechteste Variante.
-        const pkOnly = !!state.capabilities.passkey_only && showPk;
-        $('#login-form').classList.toggle('pk-only', pkOnly);
-        [document.querySelector('label[for="login-username"]'),
-            $('#login-username'),
-            document.querySelector('label[for="login-password"]'),
-            $('#login-password') && $('#login-password').closest('.input-affix'),
-            $('#login-form button[type="submit"]'),
-        ].forEach((n) => { if (n) n.hidden = pkOnly; });
-        const or = $('#login-or'); if (or) or.hidden = !showPk || pkOnly;
-        return pkOnly;
-    }
     // leaving: Die Abmeldung ist noch unterwegs. Anmelden geht erst, wenn ihre Antwort da ist.
     function showLogin(logoutFailed = false, leaving = false) {
         // Die Ansicht gibt es nicht mehr: was für sie noch unterwegs ist (eine Löschvorschau, ein
@@ -10565,7 +10542,23 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         $('#login-form').classList.remove('is-2fa');
         setTotpMode(false);
         setPwVisible(false);
-        const pkOnly = paintLoginWays();
+        const pkBtn = $('#passkey-login');
+        const showPk = !!(state.capabilities.passkeys && webauthnSupported());
+        if (pkBtn) pkBtn.hidden = !showPk;
+        const or = $('#login-or'); if (or) or.hidden = !showPk;
+        // Passkey-only (Hundert 42): den Passwortteil GAR NICHT zeigen, statt ihn
+        // beim Absenden am Server scheitern zu lassen. Ohne Passkey-Unterstützung im
+        // Browser bleibt die Maske sichtbar — mit Hinweis wäre schöner, aber ein
+        // Formular, das der Server sicher ablehnt, ist die schlechteste Variante.
+        const pkOnly = !!state.capabilities.passkey_only && showPk;
+        $('#login-form').classList.toggle('pk-only', pkOnly);
+        [document.querySelector('label[for="login-username"]'),
+            $('#login-username'),
+            document.querySelector('label[for="login-password"]'),
+            $('#login-password') && $('#login-password').closest('.input-affix'),
+            $('#login-form button[type="submit"]'),
+        ].forEach((n) => { if (n) n.hidden = pkOnly; });
+        if (or) or.hidden = !showPk || pkOnly;
         document.querySelectorAll('#logout-pending, #logout-running').forEach((n) => n.remove());
         // Verborgen samt dem Passkey darin. Den Fokus nimmt ein Feld erst an, wenn es zu sehen ist.
         $('#login-form').hidden = logoutFailed || leaving;
@@ -10631,6 +10624,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         } catch { /* storage may be unavailable */ }
         return pending;
     }
+    let offered; // wartet, bis feststeht, was der Server kann (init)
     async function logout() {
         // proven: Die Sitzung dieses Kontos ist beendet, das steht fest, oder hier war schon keine mehr.
         let logoutFailed = false, proven = false, timer;
@@ -10697,6 +10691,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         sessionLoggingOut = false;
         authFloor = reqSeq;
         totalCounts.clear();
+        // Womit man sich hier wieder anmelden kann, steht erst mit dieser Antwort fest.
+        if (!logoutFailed) await offered;
         showLogin(logoutFailed);
     }
 
@@ -11639,15 +11635,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         bindStatic();
         setupInstallPrompt();
         setupOfflineIndicator();
-        // Was der Server kann. Solange die Antwort aussteht, öffnet sich keine Seite (signedIn), und die Anmeldeseite ergänzt, was erst später kommt.
-        offersOpen = true;
-        const offered = api.get('/auth/capabilities').catch(() => null).then((can) => { offersOpen = false; state.capabilities = can || {}; if (paintLoginWays()) $('#passkey-login').focus(); });
+        // Was der Server kann: Darauf wartet jede Seite, auch die zum Anmelden (logout), so lange es dauert.
+        offered = api.get('/auth/capabilities').catch(() => null).then((can) => { state.capabilities = can || {}; });
         if (logoutPending()) {
-            // Reload must not silently reopen an unconfirmed logout. Sie wartet auf nichts. Ist aber nicht vermerkt, wessen sie war,
-            // kann inzwischen ein anderes Konto angemeldet sein: Dann beendet erst ein Klick die Sitzung, die da ist (showLogin).
+            // Reload must not silently reopen an unconfirmed logout. Sie geht gleich hinaus. Ist aber nicht vermerkt, wessen sie
+            // war, kann inzwischen ein anderes Konto angemeldet sein: Dann beendet erst ein Klick die Sitzung, die da ist (showLogin).
             if (session) await logout(); else showLogin(true);
         } else {
-            await offered; // so lange es dauert
+            await offered;
             // Der Schlüssel VOR der Frage: Wechselt die Sitzung dazwischen, passt er nicht mehr, und
             // die nächste Anfrage klärt es.
             const token = getCookie('parkrr_csrf');
