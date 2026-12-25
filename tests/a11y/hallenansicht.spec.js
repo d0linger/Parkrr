@@ -1123,6 +1123,24 @@ test('„Kurz weg“ from the hall view shows in the plan at once, with the vehi
   await expect(page.locator('.hv-detail h3')).toHaveText('Demo Hobby');
 });
 
+// Who may enter it and for which vehicle: what the server accepts, as on the vehicle's own card.
+// „Wieder da“ is for everybody who works in the hall.
+for (const [role, vehicle, offered] of [
+  ['admin', {}, ['Kurz weg']], ['editor', {}, ['Kurz weg']], ['hallendienst', {}, []],
+  ['admin', { vehicle_status: 'reserved' }, []], ['admin', { vehicle_closed: true }, []], ['admin', { vehicle_status: 'collected', vehicle_closed: true }, []],
+  ['hallendienst', { pause_id: 5, away: true }, ['Wieder da']], ['editor', { pause_id: 5, away: true }, ['Wieder da']],
+]) {
+  test('the plan offers „Kurz weg“ only where the server takes it: ' + role + ' ' + JSON.stringify(vehicle), async ({ page }) => {
+    const w = world();
+    Object.assign(w.spots[0], vehicle);
+    await open(page, w, { role });
+    await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
+    const acts = page.locator('.hv-detail .hv-acts').first();
+    await expect(acts.getByRole('button', { name: 'Maße', exact: true })).toBeVisible();
+    expect((await acts.getByRole('button').allTextContents()).filter((t) => /^(Kurz weg|Wieder da)$/.test(t))).toEqual(offered);
+  });
+}
+
 test('a hall view that failed while opening is built again by „Erneut versuchen“', async ({ page }) => {
   const w = world(), spots = w.spots;
   w.spots = [null]; // damit scheitert die Ansicht erst beim Zeichnen, nicht schon beim Laden

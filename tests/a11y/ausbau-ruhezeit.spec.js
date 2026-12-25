@@ -80,6 +80,38 @@ test('Ist zurück, der alte Platz ist belegt: Das Angebot „Im Plan platzieren�
   await expect(toast).toContainText('markiert');
 });
 
+// Der Server nennt, warum das Gefährt nicht auf seinen Platz zurückkam, und die Halle des
+// Platzes: dorthin führt der Knopf, nicht in die zuletzt geöffnete Halle.
+for (const [why, text] of [['resized', 'Die Maße haben sich geändert, bitte neu einstellen'], ['taken', 'Der alte Platz ist belegt']]) {
+  test('Ist zurück, aber nicht auf dem alten Platz (' + why + '): Die Meldung nennt den Grund, der Knopf öffnet seine Halle', async ({ page }) => {
+    const pause = { id: 5, from: '2026-10-01T00:00:00Z', until: '9999-12-31T00:00:00Z', planned: '2026-10-14T00:00:00Z', hold_spot: false }, toast = page.locator('#toast');
+    await page.addInitScript(() => localStorage.setItem('parkrr-last-hall', '1'));
+    const requests = await mockUI(page, { role: 'editor', overrides: { ...overrides, '/vehicles': stored({ pauses: [pause] }),
+      '/vehicle-pauses/5/return': { removed: false, relinked: false, relink_refused: why, prev_spot_id: 11, prev_hall_id: 2, vehicle_id: 1 } } });
+    await open(page, 'vehicle/1');
+    await page.getByRole('button', { name: 'Demo Wohnmobil 1 ist zurück' }).first().click();
+    await expect(toast).toContainText(text, { timeout: 8000 });
+    await toast.getByRole('button', { name: 'Im Plan platzieren' }).click();
+    await expect(page).toHaveURL(/#\/hall\/2$/);
+    expect(requests.filter(r => r.path === '/garages/1/halls')).toEqual([]);
+  });
+}
+
+test('Ist zurück, steht aber längst woanders: keine Meldung zum alten Platz', async ({ page }) => {
+  const pause = { id: 5, from: '2026-10-01T00:00:00Z', until: '9999-12-31T00:00:00Z', planned: '2026-10-14T00:00:00Z', hold_spot: false }, toast = page.locator('#toast');
+  await page.clock.install();
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, '/vehicles': stored({ pauses: [pause] }),
+    '/vehicle-pauses/5/return': { removed: false, relinked: false, relink_refused: 'elsewhere', prev_spot_id: 11, prev_hall_id: 2, vehicle_id: 1 } } });
+  await open(page, 'vehicle/1');
+  await page.clock.pauseAt(Date.now() + 60000);
+  await page.getByRole('button', { name: 'Demo Wohnmobil 1 ist zurück' }).first().click();
+  await expect(toast).toContainText('Zurück');
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+  await page.clock.runFor(3500);
+  await expect(toast).not.toHaveClass(/show/);
+  await expect(toast.getByRole('button', { name: 'Im Plan platzieren' })).toHaveCount(0);
+});
+
 test('Heute-Liste: Rückkehr fällig führt zum Gefährt', async ({ page }) => {
   await mockUI(page, { role: 'editor', overrides: { ...overrides,
     '/pauses/due': [{ pause_id: 5, vehicle_id: 1, label: 'Demo Wohnmobil 1', person_name: 'Demo Berger 1', from: '2026-10-01T00:00:00Z', until: '2026-10-14T00:00:00Z', reason: 'return' }] } });

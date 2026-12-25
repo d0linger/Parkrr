@@ -569,7 +569,8 @@ export function mountHallView(page, ctx) {
         if (canAct) {
             acts.append(btn('Umsetzen', () => startMove(s), 'btn-primary hv-act-move'));
             if (s.vehId) acts.append(btn('Übergabe', (e) => handover(s, e.currentTarget)));
-            if (s.vehId) acts.append(s.pauseId ? btn('Wieder da', () => comeBack(s)) : btn('Kurz weg', () => app.pauseSheet({ id: s.vehId, label: s.label, license_plate: s.plate })));
+            if (s.vehId && s.pauseId) acts.append(btn('Wieder da', () => comeBack(s)));
+            else if (s.vehId && app.mayPause({ status: s.vehStatus, archived: s.closed })) acts.append(btn('Kurz weg', () => app.pauseSheet({ id: s.vehId, label: s.label, license_plate: s.plate })));
             if (s.vehId) acts.append(btn('Maße', () => dimForm(s)));
         }
         if (s.vehId) acts.append(el('a', { class: 'btn btn-sm', href: '/api/vehicles/' + s.vehId + '/label', target: '_blank', rel: 'noopener' }, 'Etikett'));

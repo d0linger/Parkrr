@@ -572,7 +572,10 @@ abgeholt“.
   Haltegebühr. Unter einer Pauschale wird die Ruhezeit nur vermerkt.
 - Eine offene Ruhezeit ruht weiter, bis jemand „Ist zurück“ tippt; nichts springt
   von selbst auf volle Miete zurück. Die Heute-Liste meldet fällige Rückkehren.
-- Der Platz wird standardmäßig gehalten; freigeben geht erst am Abfahrtstag.
+- Der Platz wird standardmäßig gehalten; freigeben geht erst am Abfahrtstag. Bei „Ist
+  zurück“ steht das Gefährt wieder auf seinem freigegebenen Platz. Haben sich die Maße
+  inzwischen geändert, bleibt es ohne Platz: Der Hinweis führt in die Halle, wo es mit
+  den neuen Maßen einzustellen ist.
 - Abgerechnete Monate sind gesperrt. Vorab Bezahltes verschiebt „bezahlt bis“
   um die Ruhetage.
 
@@ -658,7 +661,9 @@ Jede Halle öffnet in der Hallenansicht:
   der Rückkehr braucht es dann einen neuen Platz. Wurde der Platz bei „Kurz weg“
   freigegeben, bleibt er als leerer Platz im Plan, weiter mit dem Namen des Gefährts. Er
   zählt als belegt, und ein anderes Gefährt lässt sich dort nicht einstellen. Umsetzen
-  lässt er sich; entfernen erst, wenn das Gefährt zurück oder „Doch abgeholt“ ist.
+  lässt er sich; entfernen erst, wenn das Gefährt zurück oder „Doch abgeholt“ ist. Mit
+  geänderten Maßen kommt es nicht von selbst auf ihn zurück, denn ob es dort noch
+  passt, prüft erst das Einstellen.
 - **Leere Plätze:** Nach einer Abholung bleibt der Platz leer im Plan stehen und zählt
   weiter als belegt. Antippen und „Aus dem Plan nehmen“ macht die Stelle für andere frei;
   den „Bisherigen Platz“ gibt es für das Gefährt dann nicht mehr.

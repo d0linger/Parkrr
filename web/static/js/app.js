@@ -5722,10 +5722,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         return (halls.find((hl) => hl.id === last) || halls[0]).id;
     }
     // Oeffnet den Planer; mit v steht das Gefaehrt dort schon bereit (Fläche antippen).
-    async function placeInPlan(v) {
-        let hallId;
-        try { hallId = await pickHall(); } catch (e) { toast(e.message, 'error'); return; }
-        if (hallId == null) return;
+    // hallId: in dieser Halle, sonst in der zuletzt geöffneten.
+    async function placeInPlan(v, hallId) {
+        if (hallId == null) {
+            try { hallId = await pickHall(); } catch (e) { toast(e.message, 'error'); return; }
+            if (hallId == null) return;
+        }
         pendingArmVehicle = v ? v.id : null;
         navigate('hall/' + hallId);
     }
@@ -5798,9 +5800,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (pauseFrom(p) > today()) return 'Kurz weg ab ' + fmtDate(pauseFrom(p)) + (ret ? ', zurück ' + fmtDate(ret) : '');
         return 'Unterwegs' + (ret ? ', Rückkehr ' + fmtDate(ret) : ', Rückkehr offen');
     }
+    // Wer „Kurz weg“ einträgt und für welches Gefährt: was der Server annimmt. Auch die
+    // Hallenansicht fragt hier.
+    const mayPause = (v) => canManage() && v.status === 'stored' && !v.archived;
     function pauseControls(v) {
         const p = openPause(v);
-        if (!p) return (canManage() && v.status === 'stored' && !v.archived)
+        if (!p) return mayPause(v)
             ? [el('button', { class: 'btn btn-ghost btn-sm', type: 'button', 'aria-label': 'Kurz weg: ' + vehicleTitle(v), onclick: () => pauseSheet(v) }, 'Kurz weg …')] : [];
         const nodes = [el('span', { class: 'badge badge-away', title: p.hold_spot ? 'Platz bleibt reserviert' : 'Platz freigegeben' }, pauseLabel(p))];
         const name = vehicleTitle(v);
@@ -5875,7 +5880,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             const r = await api.post('/vehicle-pauses/' + p.id + '/return', {});
             toast(r.removed ? 'Am selben Tag zurück – keine Ruhetage' : 'Zurück' + (r.paid_through ? ' · bezahlt bis ' + fmtDate(String(r.paid_through).slice(0, 10)) : ''), 'success');
             await render();
-            if (!r.relinked && r.prev_spot_id) toastAction('Der alte Platz ist belegt', 'Im Plan platzieren', () => placeInPlan(v), 8000);
+            // Ohne Grund antwortet ein älterer Server: dort war es immer der belegte Platz.
+            // Steht das Gefährt inzwischen woanders, ist nichts mehr zu tun.
+            if (!r.relinked && r.prev_spot_id && r.relink_refused !== 'elsewhere') {
+                toastAction(r.relink_refused === 'resized' ? 'Die Maße haben sich geändert, bitte neu einstellen' : 'Der alte Platz ist belegt',
+                    'Im Plan platzieren', () => placeInPlan(v, r.prev_hall_id), 8000);
+            }
         } catch (e) { toast(e.message, 'error'); }
     }
     async function pauseExtend(p) {
@@ -10085,7 +10095,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // es an die neue Seite zu hängen.
     const hallApp = (seq) => ({
         el, api, toast, toastAction, confirmDialog, askedNow, formModal, navigate, canManage, canHall, catFoot, fmtDate, today,
-        userId: state.user ? state.user.id : null, vehIcon: hallVehIcon, symbols: SYMBOLS, symbolOptions, withSymbol, handoverForm, pauseSheet, iconsDialog: plannerIconsDialog,
+        userId: state.user ? state.user.id : null, vehIcon: hallVehIcon, symbols: SYMBOLS, symbolOptions, withSymbol, handoverForm, mayPause, pauseSheet, iconsDialog: plannerIconsDialog,
         setCleanup: (fn) => { if (seq !== renderSeq) { fn(); return; } const prev = routeLayoutCleanup; routeLayoutCleanup = () => { if (prev) prev(); fn(); }; },
         onReload: (fn) => { if (seq === renderSeq) routeReload = { fn, at: location.hash }; },
         // Baut die Seite neu auf. Für eine Halle, die es nicht mehr gibt: Der Aufbau sagt es. Eine
