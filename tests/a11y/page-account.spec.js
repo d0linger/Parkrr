@@ -72,13 +72,13 @@ const signInHere = async (page, name) => {
   await page.locator('#login-form button[type="submit"]').click();
 };
 // Statt der acht Sekunden, die eine Frage höchstens dauert; sonst dauert es hier nur länger. Safari 15 kennt
-// AbortSignal.timeout nicht, dort setzt die Seite einen Zeitgeber. timers: wie viele davon je Seite kürzer sind.
-const shortLimit = (page, safari15 = false, timers = 99) => page.addInitScript(([old, left]) => {
+// AbortSignal.timeout nicht, dort setzt die Seite einen Zeitgeber.
+const shortLimit = (page, safari15 = false) => page.addInitScript(old => {
   const limit = AbortSignal.timeout.bind(AbortSignal), later = window.setTimeout;
   if (!old) { AbortSignal.timeout = ms => limit(ms / 20); return; }
   delete AbortSignal.timeout;
-  window.setTimeout = (run, ms, ...rest) => later(run, ms === 8000 && left-- > 0 ? ms / 20 : ms, ...rest);
-}, [safari15, timers]);
+  window.setTimeout = (run, ms, ...rest) => later(run, ms === 8000 ? ms / 20 : ms, ...rest);
+}, safari15);
 // Woran zu sehen ist, dass die Seite noch dieselbe ist oder eine frische.
 const mark = page => page.evaluate(() => { window.samePage = true; });
 const same = page => page.evaluate(() => window.samePage === true);
@@ -771,17 +771,15 @@ test('Ist nicht vermerkt, wessen Abmeldung aussteht, beendet erst ein Klick die 
   await expect(page.locator('#login-form')).toBeVisible();
 });
 
-// Zuerst fragt eine geladene Seite, was der Server kann. Auch wenn er es nicht sagt, kommt die Abmeldung dran.
-// Und wessen Sitzung sie beendet, wusste die Seite schon vor dem Neuladen: Darauf braucht es keine Antwort.
-for (const [what, { answer = json({}), check = null, safari15 = false }] of Object.entries({
+// Eine geladene Seite fragt auch, was der Server kann. Darauf wartet die Abmeldung nicht. Und wessen Sitzung
+// sie beendet, wusste die Seite schon vor dem Neuladen: Darauf braucht es keine Antwort.
+for (const [what, { answer = json({}), check = null }] of Object.entries({
   'was er kann: die Antwort bleibt aus': { answer: () => {} },
-  'was er kann: die Antwort bleibt aus, und der Browser kennt keine Frist (Safari 15)': { answer: () => {}, safari15: true },
   'was er kann: es antwortet eine Wartungsseite': { answer: route => route.fulfill({ contentType: 'text/html', body: '<h1>Wartung</h1>' }) },
   'wessen Sitzung es ist: die Datenbank ist weg': { check: AWAY },
   'wessen Sitzung es ist: die Antwort bleibt aus': { check: () => {} },
 })) test('Eine ausstehende Abmeldung wird nach dem Neuladen nachgeholt, auch wenn der Server nicht sagt, ' + what, async ({ page }) => {
   let lost = true, can = json({});
-  await shortLimit(page, safari15, 1); // Die Abmeldung selbst behält ihre acht Sekunden.
   const server = await serve(page, { '/auth/capabilities': route => can(route),
     '/auth/logout': async route => { if (lost) return route.abort('failed'); await server.signIn(null); return json({ status: 'ok', ended: true })(route); } });
   await open(page, 'persons');
@@ -793,7 +791,7 @@ for (const [what, { answer = json({}), check = null, safari15 = false }] of Obje
   await expect(page.locator('html')).not.toHaveClass(/preboot/);
   expect([server.sent, server.refused, server.user]).toEqual([[['anna', 'POST', '/auth/logout']], [], null]);
   await expect(banner(page)).toBeHidden();
-  server.check = null;
+  can = json({}); server.check = null;
   await signInHere(page, 'anna');
   await settled(page);
 });
@@ -802,7 +800,6 @@ for (const [what, { answer = json({}), check = null, safari15 = false }] of Obje
 for (const only of [false, true]) test('Was der Server kann, gilt auch, wenn er es erst nach der ausstehenden Abmeldung sagt: ' + (only ? 'nur mit dem Passkey' : 'auch mit dem Passkey'), async ({ page }) => {
   let lost = true, can = json({}), say;
   const said = new Promise(resolve => { say = resolve; });
-  await shortLimit(page);
   await page.addInitScript(() => { window.PublicKeyCredential = class {}; });
   await serve(page, { '/invoices': [invoice], '/auth/capabilities': route => can(route),
     '/auth/logout': route => (lost ? route.abort('failed') : json({ status: 'ok', ended: true })(route)) });
@@ -826,9 +823,36 @@ for (const only of [false, true]) test('Was der Server kann, gilt auch, wenn er 
   }
   await expect(password).toBeFocused();
   await expect(name).toHaveValue('anna');
+  await mark(page);
   await signInHere(page, 'anna');
   await settled(page);
   await expect(page.getByRole('button', { name: 'Überfällige erinnern' })).toBeVisible();
+  expect(await same(page)).toBe(true);
+});
+
+// Eine geöffnete Seite wartet darauf immer, so lange es dauert: Sonst fehlten ihr die Mails und der Passkey.
+for (const [how, stale] of [['jemand meldet sich an, bevor der Server es sagt', false], ['die vermerkte Abmeldung galt einer früheren Sitzung', true]])
+test('Keine Seite öffnet sich, bevor sie weiß, was der Server kann: ' + how, async ({ page }) => {
+  let say;
+  const said = new Promise(resolve => { say = resolve; });
+  // So steht es nach einem Absturz da: angemeldet war „anna“, und die Abmeldung blieb ohne Antwort.
+  await page.addInitScript(([marks]) => { if (!sessionStorage.getItem('left')) for (const [key, value] of [['left', '1'], ...marks]) sessionStorage.setItem(key, value); },
+    [[[PENDING, '1'], [WHOSE, JSON.stringify({ id: 1, name: 'anna', of: stale ? 'earlier-' : 'anna-1-s', own: true })]]]);
+  const server = await serve(page, { '/invoices': [invoice], '/auth/capabilities': async route => { await said; return json({ mail: true })(route); } });
+  await page.goto(origin + '/#/invoices');
+  if (!stale) {
+    await expect(page.locator('#login-form')).toBeVisible();
+    await mark(page);
+    await signInHere(page, 'anna');
+    await expect.poll(() => same(page).catch(() => true)).toBe(false);
+  }
+  await page.waitForTimeout(500); // Zeit, sich zu früh zu öffnen
+  await expect(page.locator('#app-view')).toBeHidden();
+  expect(server.read).toEqual([]);
+  say();
+  await settled(page);
+  await expect(page.getByRole('button', { name: 'Überfällige erinnern' })).toBeVisible();
+  expect([server.user, server.refused]).toEqual([anna, []]);
 });
 
 test('Steht keine Abmeldung aus, wartet die Seite länger auf die Antwort, was der Server kann, und nützt sie', async ({ page }) => {

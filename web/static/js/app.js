@@ -276,6 +276,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // nimmt ihn nur zu der Sitzung an, aus der er berechnet ist. (Die eine Ausnahme beim Abmelden
     // steht in ownToken.)
     let session = null, asking = null; // session: { id, name, token, other }, die eigene Anmeldung
+    let offersOpen = false; // ob der Server noch nicht gesagt hat, was er kann (init)
     const paintBanner = () => { if (reach.onChange) reach.onChange(); };
     // Abgelehnt wie vom Server, nur ist gar nichts gesendet. Ohne Status hielten es die Aufrufer für
     // eine verlorene Antwort, nach der offen ist, ob etwas ausgeführt wurde.
@@ -284,8 +285,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // zwischen einer Anmeldung und dem Lesen des Cookies könnte er schon einem anderen gehören.
     function signedIn(user, token = null) {
         // Ein anderes Konto beginnt mit einer frischen Seite. Sonst liefe unter seinem Namen weiter,
-        // was das vorige noch angefangen hat, etwa das zweite von mehreren Fotos.
-        if (session && session.id !== user.id) { $('#login-view').hidden = true; location.reload(); return; }
+        // was das vorige noch angefangen hat, etwa das zweite von mehreren Fotos. Ebenso, wer sich anmeldet, bevor der
+        // Server gesagt hat, was er kann: Hier fehlten dann die Mails und der Passkey, die frische Seite wartet darauf.
+        if (offersOpen || (session && session.id !== user.id)) { $('#login-view').hidden = true; location.reload(); return; }
         session = { id: user.id, name: user.username, token, other: '' };
         paintBanner();
         state.user = user;
@@ -10597,7 +10599,6 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             if (session) sessionStorage.setItem('parkrr.logoutAccount', JSON.stringify({ id: session.id, name: session.name, of: unconfirmed, own: knownOwn() || undefined }));
         } catch { /* storage may be unavailable */ }
     };
-    const logoutNoted = () => { try { return sessionStorage.getItem('parkrr.logoutPending') === '1'; } catch { return false; } /* storage may be unavailable */ };
     const forgetLogout = () => { try { sessionStorage.removeItem('parkrr.logoutPending'); sessionStorage.removeItem('parkrr.logoutAccount'); } catch { /* storage may be unavailable */ } };
     // Konten, deren Abmeldung die Seite aufgeben musste, ohne dass das Ende der Sitzung feststeht. Meist hat
     // die neue Anmeldung sie beendet, aber nicht, wenn zwei zugleich unterwegs waren: Dann brachte keine das
@@ -10617,8 +10618,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Beim Laden: ob hier noch eine Abmeldung offen ist, die der Sitzung dieses Browsers gilt. Nach
     // einem Absturz des Tabs steht der Vermerk auch da, wenn er nicht mehr gilt.
     function logoutPending() {
-        const pending = logoutNoted();
+        let pending = false;
         try {
+            pending = sessionStorage.getItem('parkrr.logoutPending') === '1';
             // Wessen sie ist. Eine ältere Version hat es nicht vermerkt: Dann bleibt session leer (init).
             const whose = pending && JSON.parse(sessionStorage.getItem('parkrr.logoutAccount'));
             if (whose) unconfirmed = whose.of ?? null;
@@ -11637,15 +11639,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         bindStatic();
         setupInstallPrompt();
         setupOfflineIndicator();
-        // Was der Server kann: Darauf wartet die Seite, so lange es dauert, denn sonst fehlen die Mails und der Passkey. Nur eine
-        // Abmeldung, die noch aussteht, kommt nach acht Sekunden trotzdem dran. Was dann erst kommt, gilt ab da.
-        const offered = api.get('/auth/capabilities').catch(() => null).then((can) => { state.capabilities = can || {}; if (paintLoginWays()) $('#passkey-login').focus(); });
-        await (logoutNoted() ? Promise.race([offered, new Promise((go) => { timeLimit(8000).addEventListener('abort', go); })]) : offered);
+        // Was der Server kann. Solange die Antwort aussteht, öffnet sich keine Seite (signedIn), und die Anmeldeseite ergänzt, was erst später kommt.
+        offersOpen = true;
+        const offered = api.get('/auth/capabilities').catch(() => null).then((can) => { offersOpen = false; state.capabilities = can || {}; if (paintLoginWays()) $('#passkey-login').focus(); });
         if (logoutPending()) {
-            // Reload must not silently reopen an unconfirmed logout. Ist nicht vermerkt, wessen sie war, kann inzwischen
-            // ein anderes Konto angemeldet sein: Dann beendet erst ein Klick die Sitzung, die da ist (showLogin).
+            // Reload must not silently reopen an unconfirmed logout. Sie wartet auf nichts. Ist aber nicht vermerkt, wessen sie war,
+            // kann inzwischen ein anderes Konto angemeldet sein: Dann beendet erst ein Klick die Sitzung, die da ist (showLogin).
             if (session) await logout(); else showLogin(true);
         } else {
+            await offered; // so lange es dauert
             // Der Schlüssel VOR der Frage: Wechselt die Sitzung dazwischen, passt er nicht mehr, und
             // die nächste Anfrage klärt es.
             const token = getCookie('parkrr_csrf');
