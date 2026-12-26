@@ -1492,7 +1492,7 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 				writeError(w, http.StatusInternalServerError, "could not update payment")
 				return
 			}
-		} else if err := deletePeriodPaymentTx(r.Context(), tx, "agreement", id, key); err != nil {
+		} else if err := acceptPrepaidMarkTx(r.Context(), tx, "agreement", id, key, now); err != nil {
 			if writeSettlementConflict(w, err) {
 				return
 			}

@@ -1,10 +1,13 @@
 package handlers
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -13,8 +16,8 @@ import (
 )
 
 type prepaidPeriod struct {
-	personID, refID int64
-	kind, key       string
+	personID, refID   int64
+	kind, key, person string
 }
 
 // BookPrepaidPeriods books the Zahlungseingang for periods that were marked paid in
@@ -31,26 +34,13 @@ type prepaidPeriod struct {
 // skipped counts periods whose tax year is closed. A period that fails is reported
 // in err and does not hold up the others.
 func (h *Handler) BookPrepaidPeriods(ctx context.Context) (booked, skipped int, err error) {
-	// In another order each time: periods that stay candidates (inherited flags, closed
-	// tax years) must not take the time of a run that is cut short from the same ones.
-	rows, err := h.Pool.Query(ctx,
-		`SELECT * FROM (
-		 SELECT f.person_id, f.id, 'agreement', pp.period_key
-		   FROM flat_rate_period_payments pp JOIN flat_rate_periods f ON f.id = pp.period_id
-		  WHERE pp.amount IS NULL
-		    AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.settles_kind='agreement' AND p.settles_ref=f.id AND p.settles_period=pp.period_key)
-		 UNION ALL
-		 SELECT rc.person_id, rc.id, 'recurring', k.key
-		   FROM recurring_charges rc CROSS JOIN LATERAL unnest(rc.paid_periods) AS k(key)
-		  WHERE NOT EXISTS (SELECT 1 FROM payments p WHERE p.settles_kind='recurring' AND p.settles_ref=rc.id AND p.settles_period=k.key)
-		 ) AS candidates ORDER BY random()`)
-	if err != nil {
-		return 0, 0, err
-	}
-	candidates, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (c prepaidPeriod, err error) {
-		err = row.Scan(&c.personID, &c.refID, &c.kind, &c.key)
-		return c, err
-	})
+	return h.bookPrepaidPeriods(ctx, 0)
+}
+
+// bookPrepaidPeriods is BookPrepaidPeriods for the periods of one calendar year, or for
+// all with year 0.
+func (h *Handler) bookPrepaidPeriods(ctx context.Context, year int) (booked, skipped int, err error) {
+	candidates, err := prepaidCandidates(ctx, h.Pool, year)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -78,6 +68,96 @@ func (h *Handler) BookPrepaidPeriods(ctx context.Context) (booked, skipped int, 
 	return booked, skipped, errors.Join(failed...)
 }
 
+// bookPrepaidYear books at once what the hourly run would book into the given year, and
+// returns how many payments that were. What fails is logged and left to the hourly run.
+func (h *Handler) bookPrepaidYear(ctx context.Context, year int) int {
+	booked, _, err := h.bookPrepaidPeriods(ctx, year)
+	if err != nil {
+		slog.Warn("prepaid period booking failed", "tax_year", year, "err", err)
+	}
+	return booked
+}
+
+// prepaidCandidates returns the periods marked paid in full that have no payment, not
+// even a reversed one: those of one calendar year, or all with year 0. Flags without any
+// mark on record are left out here at once, since markedPaidAt has to search the audit
+// trail for each candidate and old databases hold thousands of them. In another order
+// each time: periods that stay candidates (closed tax years) must not take the time of a
+// run that is cut short from the same ones.
+func prepaidCandidates(ctx context.Context, q dbQuerier, year int) ([]prepaidPeriod, error) {
+	rows, err := q.Query(ctx,
+		`SELECT c.person_id, c.ref_id, c.kind, c.key, trim(per.first_name || ' ' || per.last_name)
+		   FROM (SELECT f.person_id, f.id AS ref_id, 'agreement' AS kind, 'flatrate' AS entity, pp.period_key AS key
+		           FROM flat_rate_period_payments pp JOIN flat_rate_periods f ON f.id = pp.period_id
+		          WHERE pp.amount IS NULL
+		          UNION ALL
+		         SELECT rc.person_id, rc.id, 'recurring', 'recurring_charge', k.key
+		           FROM recurring_charges rc CROSS JOIN LATERAL unnest(rc.paid_periods) AS k(key)) AS c
+		   JOIN persons per ON per.id = c.person_id
+		  WHERE ($1::int = 0 OR left(c.key, 4) = $1::int::text)
+		    AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.settles_kind = c.kind AND p.settles_ref = c.ref_id AND p.settles_period = c.key)
+		    AND (c.entity, c.ref_id, c.key) IN (SELECT a.entity, a.entity_id, a.changes->'period'->>'new' FROM audit_log a
+		          WHERE a.entity IN ('flatrate','recurring_charge') AND a.changes->'paid'->>'new' = 'true')
+		  ORDER BY random()`, year)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (c prepaidPeriod, err error) {
+		err = row.Scan(&c.personID, &c.refID, &c.kind, &c.key, &c.person)
+		return c, err
+	})
+}
+
+// openPrepaidPeriod is a period paid in advance whose payment is not in the books yet.
+type openPrepaidPeriod struct {
+	Key      string    `json:"key"` // names the entry when the year is closed (LockTaxYear)
+	PersonID int64     `json:"person_id"`
+	Person   string    `json:"person"`
+	Kind     string    `json:"kind"`
+	Period   string    `json:"period"`
+	MarkedOn time.Time `json:"marked_on"`
+	Amount   float64   `json:"amount"`  // what the period costs when it is over, as things stand now
+	Running  bool      `json:"running"` // else over: the next run books it, unless the year is closed
+}
+
+// openPrepaidPeriods lists the payments BookPrepaidPeriods has yet to book into the given
+// year. The day of the mark lies within its period, so the period's key names the year.
+// It locks nothing: LockTaxYear asks while it holds the lock of the year.
+func openPrepaidPeriods(ctx context.Context, q dbQuerier, year int, now time.Time) ([]openPrepaidPeriod, error) {
+	candidates, err := prepaidCandidates(ctx, q, year)
+	if err != nil {
+		return nil, err
+	}
+	open := []openPrepaidPeriod{}
+	for _, c := range candidates {
+		p, partial, paid, err := periodMark(ctx, q, c)
+		if err != nil {
+			return nil, err
+		}
+		if !paid || partial != nil {
+			continue
+		}
+		amount, _ := periodPaymentAmount(p, c.key, nil, periodKeyEnd(c.key))
+		if amount < 0.005 {
+			continue
+		}
+		markedOn, _, waits, err := prepaidUnbooked(ctx, q, c, p)
+		if err != nil {
+			return nil, err
+		}
+		if !waits {
+			continue
+		}
+		_, over := periodPaymentAmount(p, c.key, nil, now)
+		open = append(open, openPrepaidPeriod{Key: lockKey(c.kind, c.refID, c.key), PersonID: c.personID, Person: c.person,
+			Kind: c.kind, Period: c.key, MarkedOn: markedOn, Amount: amount, Running: !over})
+	}
+	slices.SortFunc(open, func(a, b openPrepaidPeriod) int {
+		return cmp.Or(strings.Compare(a.Period, b.Period), strings.Compare(a.Person, b.Person), strings.Compare(a.Key, b.Key))
+	})
+	return open, nil
+}
+
 // bookPrepaidPeriodTx decides and books one candidate under the person lock that
 // invoices and paid toggles take; everything is read again after acquiring it.
 func bookPrepaidPeriodTx(ctx context.Context, tx pgx.Tx, c prepaidPeriod, now time.Time) (bool, error) {
@@ -97,19 +177,11 @@ func bookPrepaidPeriodTx(ctx context.Context, tx pgx.Tx, c prepaidPeriod, now ti
 		c.kind, c.refID, c.key).Scan(&hasPayment); err != nil || hasPayment {
 		return false, err
 	}
-	if invoiced, err := periodInvoicedTx(ctx, tx, c.kind, c.refID, c.key); err != nil || invoiced {
+	markedOn, markedBy, waits, err := prepaidUnbooked(ctx, tx, c, p)
+	if err != nil || !waits {
 		return false, err
 	}
-	markedOn, markedBy, prepaid, err := markedWhileRunning(ctx, tx, c, p)
-	if err != nil || !prepaid {
-		return false, err
-	}
-	// Marked before the period began, under terms changed since: no evidence of money.
-	if !slices.Contains(p.ElapsedPeriodKeys(markedOn), c.key) {
-		return false, nil
-	}
-	ruleYear := time.Date(taxRuleYear(markedOn, c.kind, c.key), 1, 1, 0, 0, 0, 0, time.UTC)
-	if err := protectPaymentChangesTx(ctx, tx, nil, markedOn, ruleYear); err != nil {
+	if err := protectReceiptTx(ctx, tx, c.kind, c.key, markedOn); err != nil {
 		return false, err
 	}
 	var id int64
@@ -125,12 +197,39 @@ func bookPrepaidPeriodTx(ctx context.Context, tx pgx.Tx, c prepaidPeriod, now ti
 			"settles_kind": c.kind, "settles_ref": c.refID, "settles_period": c.key}))
 }
 
-// periodMarkTx loads the billing view of the period's source row and its paid mark as
-// they are now; the caller holds the person lock. A partial payment has its amount, a
-// period paid in full has none.
+// prepaidUnbooked reports whether the period, marked paid in full under the terms p, is
+// money from its marked day that belongs into the books: marked while it was running and
+// not billed by an invoice instead. That there is no payment yet is for the caller to know.
+func prepaidUnbooked(ctx context.Context, q rowQuerier, c prepaidPeriod, p models.FlatRatePeriod) (on time.Time, by *int64, yes bool, err error) {
+	if invoiced, err := periodInvoicedTx(ctx, q, c.kind, c.refID, c.key); err != nil || invoiced {
+		return on, nil, false, err
+	}
+	on, by, prepaid, err := markedWhileRunning(ctx, q, c, p)
+	if err != nil || !prepaid {
+		return on, nil, false, err
+	}
+	// Marked before the period began, under terms changed since: no evidence of money.
+	return on, by, slices.Contains(p.ElapsedPeriodKeys(on), c.key), nil
+}
+
+// periodMarkTx is periodMark for a decision that is about to be written: it keeps the
+// source row until the transaction ends. The caller holds the person lock.
 func periodMarkTx(ctx context.Context, tx pgx.Tx, c prepaidPeriod) (p models.FlatRatePeriod, partial *float64, paid bool, err error) {
+	lock := `SELECT 1 FROM flat_rate_periods WHERE id=$1 FOR UPDATE`
 	if c.kind == "recurring" {
-		rc, err := scanRecurring(tx.QueryRow(ctx, recurringSelect+` WHERE rc.id=$1 AND rc.person_id=$2 FOR UPDATE OF rc`, c.refID, c.personID))
+		lock = `SELECT 1 FROM recurring_charges WHERE id=$1 FOR UPDATE`
+	}
+	if _, err := tx.Exec(ctx, lock, c.refID); err != nil {
+		return p, nil, false, err
+	}
+	return periodMark(ctx, tx, c)
+}
+
+// periodMark loads the billing view of the period's source row and its paid mark as they
+// are now. A partial payment has its amount, a period paid in full has none.
+func periodMark(ctx context.Context, q rowQuerier, c prepaidPeriod) (p models.FlatRatePeriod, partial *float64, paid bool, err error) {
+	if c.kind == "recurring" {
+		rc, err := scanRecurring(q.QueryRow(ctx, recurringSelect+` WHERE rc.id=$1 AND rc.person_id=$2`, c.refID, c.personID))
 		if errors.Is(err, pgx.ErrNoRows) {
 			return p, nil, false, nil
 		}
@@ -142,11 +241,10 @@ func periodMarkTx(ctx context.Context, tx pgx.Tx, c prepaidPeriod) (p models.Fla
 		}
 		return rc.AsPeriod(), nil, slices.Contains(rc.PaidPeriods, c.key), nil
 	}
-	err = tx.QueryRow(ctx,
+	err = q.QueryRow(ctx,
 		`SELECT f.id, f.person_id, f.amount, f.period, f.start_date, f.end_date, pp.amount
 		   FROM flat_rate_periods f JOIN flat_rate_period_payments pp ON pp.period_id=f.id
-		  WHERE f.id=$1 AND f.person_id=$2 AND pp.period_key=$3
-		    FOR UPDATE OF f`, c.refID, c.personID, c.key).
+		  WHERE f.id=$1 AND f.person_id=$2 AND pp.period_key=$3`, c.refID, c.personID, c.key).
 		Scan(&p.ID, &p.PersonID, &p.Amount, &p.Period, &p.StartDate, &p.EndDate, &partial)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, nil, false, nil
@@ -158,8 +256,8 @@ func periodMarkTx(ctx context.Context, tx pgx.Tx, c prepaidPeriod) (p models.Fla
 // was complete, and if so when and by whom. Such a period belongs to
 // BookPrepaidPeriods; BackfillPeriodPayments, which does not know the date, asks here
 // too and leaves it alone. Marked after completion, the toggle booked it itself.
-func markedWhileRunning(ctx context.Context, tx pgx.Tx, c prepaidPeriod, p models.FlatRatePeriod) (on time.Time, by *int64, yes bool, err error) {
-	on, by, err = markedPaidAt(ctx, tx, c)
+func markedWhileRunning(ctx context.Context, q rowQuerier, c prepaidPeriod, p models.FlatRatePeriod) (on time.Time, by *int64, yes bool, err error) {
+	on, by, err = markedPaidAt(ctx, q, c)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return on, nil, false, nil
 	}
@@ -178,14 +276,14 @@ func markedWhileRunning(ctx context.Context, tx pgx.Tx, c prepaidPeriod, p model
 // marking's own transaction and kept forever for both kinds. pgx.ErrNoRows means
 // nobody marked this very period, e.g. a flag written when a master switch was
 // split into periods.
-func markedPaidAt(ctx context.Context, tx pgx.Tx, c prepaidPeriod) (on time.Time, by *int64, err error) {
+func markedPaidAt(ctx context.Context, q rowQuerier, c prepaidPeriod) (on time.Time, by *int64, err error) {
 	if c.kind == "agreement" {
 		// Not before its flag: that one may come from the old master switch, long after
 		// a mark that no longer counts. The entry of the transaction that wrote the flag
 		// has the flag's time; from its id on, marks count. Their own time does not tell:
 		// a request may have begun first and got the lock later. Without such an entry
 		// only the time is left.
-		err = tx.QueryRow(ctx,
+		err = q.QueryRow(ctx,
 			`SELECT COALESCE((a.changes->'marked_on'->>'new')::date, a.created_at::date), a.user_id
 			   FROM audit_log a JOIN flat_rate_period_payments pp ON pp.period_id=$1 AND pp.period_key=$2
 			        AND COALESCE(a.id >= (SELECT min(o.id) FROM audit_log o
@@ -201,7 +299,7 @@ func markedPaidAt(ctx context.Context, tx pgx.Tx, c prepaidPeriod) (on time.Time
 	}
 	// Nebenkosten keep no timestamp per period: only a mark since the last time the
 	// period, or the whole charge, was set back to open.
-	err = tx.QueryRow(ctx,
+	err = q.QueryRow(ctx,
 		`SELECT COALESCE((a.changes->'marked_on'->>'new')::date, a.created_at::date), a.user_id
 		   FROM audit_log a
 		  WHERE a.entity='recurring_charge' AND a.entity_id=$1

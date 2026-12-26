@@ -1,7 +1,7 @@
 const { test, expect } = require('@playwright/test');
 const AxeBuilder = require('@axe-core/playwright').default;
 const path = require('node:path');
-const { mockUI, origin } = require('./helpers/ui-fixture');
+const { mockUI, origin, listen } = require('./helpers/ui-fixture');
 const { overrides } = require('./helpers/overhaul-fixture');
 
 test.use({ serviceWorkers: 'block' });
@@ -167,3 +167,87 @@ for (const enabled of [false, true]) {
     await expect(page.getByRole('link', { name: /Komplettes Exportpaket/ })).toBeVisible();
   });
 }
+
+// Money paid in advance is booked only when its period is over. Until then the figures lack it, and a year
+// closed before that keeps lacking it.
+const prepaid = (person, over = {}) => ({ key: 'agreement:' + person + ':2025-12', person_id: person, person: 'Demo Berger ' + person,
+  kind: 'agreement', period: '2025-12', marked_on: '2025-12-03T00:00:00Z', amount: 45, running: true, ...over });
+
+test('closing a tax year names the payments it would lack', async ({ page }) => {
+  const sent = [], answer = (route, status, body) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+  let now = { ...report, write_enabled: true, prepaid_open: [prepaid(1)] };
+  let next = null; // what the server answers to closing or opening, and the figures from then on
+  await mockUI(page, { role: 'admin', overrides: { ...overrides,
+    '/reports/tax-year': route => answer(route, 200, now),
+    '/tax/years/2025/lock': route => {
+      sent.push([route.request().method(), route.request().postDataJSON()]);
+      now = { ...now, ...next.now };
+      return answer(route, next.status || 200, next.body);
+    } } });
+  await page.goto(origin + '/#/taxyear');
+  const said = await listen(page);
+  const notice = page.locator('.tax-details').filter({ hasText: 'im Voraus bezahlte' }), dialog = page.locator('#confirm');
+  await expect(notice.locator('summary')).toHaveText('Eine im Voraus bezahlte Periode noch nicht gebucht · 45,00 €');
+  await expect(notice.locator('li')).toBeHidden();
+  await notice.locator('summary').click();
+  await expect(notice.locator('li')).toHaveText('45,00 €Demo Berger 1 · Pauschale 2025-12 · bezahlt am 3.12.2025 · läuft noch');
+
+  await page.getByRole('button', { name: 'Jahr abschließen' }).click();
+  await expect(dialog).toContainText('Eine im Voraus bezahlte Periode läuft noch. Ihre Zahlung (45,00 €) fehlt dann in diesem Jahr, bis es wieder entsperrt wird.');
+  await dialog.getByRole('button', { name: 'Abbrechen' }).click();
+  await expect(dialog).toBeHidden();
+  expect(sent).toEqual([]);
+
+  // Others were marked since: the server does not close the year, and the page shows them.
+  next = { status: 409, body: { error: 'Für 2025 sind 2 im Voraus bezahlte Perioden noch nicht gebucht.' },
+    now: { prepaid_open: [prepaid(1), prepaid(2, { key: 'recurring:2:2025-11', kind: 'recurring', period: '2025-11', amount: 10, running: false }), prepaid(3)] } };
+  await page.getByRole('button', { name: 'Jahr abschließen' }).click();
+  await dialog.getByRole('button', { name: 'Trotzdem abschließen' }).click();
+  await expect(notice.locator('summary')).toHaveText('3 im Voraus bezahlte Perioden noch nicht gebucht · 100,00 €');
+  await expect.poll(said).toContain('Für 2025 sind 2 im Voraus bezahlte Perioden noch nicht gebucht.');
+  await notice.locator('summary').click();
+  await expect(notice.locator('li').nth(1)).toHaveText('10,00 €Demo Berger 2 · Nebenkosten 2025-11 · bezahlt am 3.12.2025 · wird in Kürze gebucht');
+
+  next = { body: { year: 2025, locked: true, booked: 1 }, now: { locked: true, prepaid_open: [prepaid(1, { running: false }), prepaid(3)] } };
+  await page.getByRole('button', { name: 'Jahr abschließen' }).click();
+  await expect(dialog).toContainText('Eine im Voraus bezahlte Periode ist vorbei. Ihre Zahlung (10,00 €) wird vorher noch gebucht.');
+  await expect(dialog).toContainText('2 im Voraus bezahlte Perioden laufen noch. Ihre Zahlungen (zusammen 90,00 €) fehlen dann in diesem Jahr');
+  await dialog.getByRole('button', { name: 'Trotzdem abschließen' }).click();
+  await expect(notice.locator('summary')).toHaveText('2 im Voraus bezahlte Perioden fehlen in diesem Jahr · 90,00 €');
+  await expect(notice).toContainText('Ist das Jahr wieder entsperrt, bucht Parkrr jede Zahlung nach, deren Periode vorbei ist.');
+  await expect(notice.locator('li').first()).toBeVisible();
+  await expect.poll(said).toContain('Steuerjahr abgeschlossen · eine Zahlung vorher gebucht');
+
+  next = { body: { year: 2025, locked: false, booked: 2 }, now: { locked: false, prepaid_open: [] } };
+  await page.getByRole('button', { name: 'Jahr entsperren' }).click();
+  await expect(dialog).not.toContainText('im Voraus');
+  await dialog.getByRole('button', { name: 'Entsperren' }).click();
+  await expect(page.getByRole('button', { name: 'Jahr abschließen' })).toBeVisible();
+  await expect(notice).toHaveCount(0);
+  await expect.poll(said).toContain('Steuerjahr entsperrt · 2 Zahlungen nachgebucht');
+  expect(sent).toEqual([['POST', { prepaid_open: ['agreement:1:2025-12'] }],
+    // What is over is to be booked first. It is not named, so the year stays open if that fails.
+    ['POST', { prepaid_open: ['agreement:1:2025-12', 'agreement:3:2025-12'] }], ['DELETE', null]]);
+});
+
+test('without write access a closed year states what it lacks and offers nothing', async ({ page }) => {
+  await mockUI(page, { role: 'admin', overrides: { ...overrides, '/reports/tax-year': { ...report, locked: true, prepaid_open: [prepaid(1, { running: false })] } } });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const notice = page.locator('.tax-details').filter({ hasText: 'im Voraus bezahlte' });
+  for (const width of [320, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(origin + '/#/taxyear');
+    await expect(notice.locator('summary')).toHaveText('Eine im Voraus bezahlte Periode fehlt in diesem Jahr · 45,00 €');
+    await expect(notice.locator('.card-meta')).toHaveText('Das Jahr wurde abgeschlossen, bevor das Geld gebucht war.');
+    await expect(notice.locator('li')).toHaveText('45,00 €Demo Berger 1 · Pauschale 2025-12 · bezahlt am 3.12.2025');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate(theme => document.documentElement.dataset.theme = theme, theme);
+      const results = await new AxeBuilder({ page }).include('.route-view').withTags(['wcag2a', 'wcag2aa', 'wcag22aa']).analyze();
+      expect(results.violations.filter(v => ['serious', 'critical'].includes(v.impact))).toEqual([]);
+    }
+  }
+  expect(errors).toEqual([]);
+});

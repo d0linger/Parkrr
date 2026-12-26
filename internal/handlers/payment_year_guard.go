@@ -108,6 +108,23 @@ func protectCurrentReceiptTx(ctx context.Context, tx pgx.Tx, kind, period string
 	if err := tx.QueryRow(ctx, `SELECT CURRENT_DATE`).Scan(&today); err != nil {
 		return err
 	}
-	ruleDate := time.Date(taxRuleYear(today, kind, period), 1, 1, 0, 0, 0, 0, time.UTC)
-	return protectPaymentChangesTx(ctx, tx, nil, today, ruleDate)
+	return protectReceiptTx(ctx, tx, kind, period, today)
+}
+
+// protectReceiptTx refuses money received on that day for a position if a tax year it
+// counts in is closed.
+func protectReceiptTx(ctx context.Context, tx pgx.Tx, kind, period string, day time.Time) error {
+	ruleDate := time.Date(taxRuleYear(day, kind, period), 1, 1, 0, 0, 0, 0, time.UTC)
+	return protectPaymentChangesTx(ctx, tx, nil, day, ruleDate)
+}
+
+// acceptPrepaidMarkTx accepts that a whole period is marked paid while it still runs. Its
+// payment is booked when the period is over (BookPrepaidPeriods), with the date of today,
+// so today's tax year has to be open now. Sharing the lock of that year also makes sure
+// that LockTaxYear sees the mark, or the mark the closed year.
+func acceptPrepaidMarkTx(ctx context.Context, tx pgx.Tx, kind string, refID int64, period string, today time.Time) error {
+	if err := deletePeriodPaymentTx(ctx, tx, kind, refID, period); err != nil {
+		return err
+	}
+	return protectReceiptTx(ctx, tx, kind, period, businessDay(today))
 }

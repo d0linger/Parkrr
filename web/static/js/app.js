@@ -4402,6 +4402,34 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         rep.shifted_out.forEach((p) => item(p, '−', 'zählt zu ' + p.rule_year));
         return list;
     }
+    /** Im Voraus bezahlte Perioden, deren Zahlungen in den Zahlen des Jahres noch fehlen. */
+    function taxPrepaidNotice(rep) {
+        const open = rep.prepaid_open || [];
+        if (!open.length) return null;
+        const one = open.length === 1;
+        const what = (one ? 'Eine im Voraus bezahlte Periode ' : open.length + ' im Voraus bezahlte Perioden ')
+            + (rep.locked ? (one ? 'fehlt' : 'fehlen') + ' in diesem Jahr' : 'noch nicht gebucht');
+        const why = !rep.locked
+            ? 'In den Zahlen dieser Seite ist das Geld noch nicht enthalten. Parkrr bucht jede Zahlung, sobald ihre Periode vorbei ist, mit dem Tag, an dem sie als bezahlt markiert wurde.'
+            : 'Das Jahr wurde abgeschlossen, bevor das Geld gebucht war.'
+                + (taxWritesEnabled(rep) ? ' Ist das Jahr wieder entsperrt, bucht Parkrr jede Zahlung nach, deren Periode vorbei ist.' : '');
+        const list = el('ul', { class: 'tax-shift' });
+        open.forEach((p) => list.append(el('li', {}, el('span', { class: 'v' }, eur(p.amount)),
+            el('span', {}, p.person + ' · ' + (p.kind === 'recurring' ? 'Nebenkosten ' : 'Pauschale ') + p.period
+                + ' · bezahlt am ' + fmtDate(p.marked_on) + (p.running ? ' · läuft noch' : rep.locked ? '' : ' · wird in Kürze gebucht')))));
+        return el('details', { class: 'card tax-details', open: rep.locked },
+            el('summary', {}, what + ' · ' + eur(open.reduce((sum, p) => sum + p.amount, 0))), el('p', { class: 'card-meta' }, why), list);
+    }
+    /** Was beim Abschließen mit den im Voraus bezahlten Perioden geschieht. */
+    function taxPrepaidOnClose(open) {
+        const say = (list, text) => (list.length ? '\n\n' + text(list.length === 1, list.length, eur(list.reduce((sum, p) => sum + p.amount, 0))) : '');
+        return say(open.filter((p) => !p.running), (one, n, sum) => (one
+            ? 'Eine im Voraus bezahlte Periode ist vorbei. Ihre Zahlung (' + sum + ') wird vorher noch gebucht.'
+            : n + ' im Voraus bezahlte Perioden sind vorbei. Ihre Zahlungen (zusammen ' + sum + ') werden vorher noch gebucht.'))
+        + say(open.filter((p) => p.running), (one, n, sum) => (one
+            ? 'Eine im Voraus bezahlte Periode läuft noch. Ihre Zahlung (' + sum + ') fehlt dann in diesem Jahr, bis es wieder entsperrt wird. Besser erst abschließen, wenn die Periode vorbei ist: Dann bucht Parkrr die Zahlung von selbst.'
+            : n + ' im Voraus bezahlte Perioden laufen noch. Ihre Zahlungen (zusammen ' + sum + ') fehlen dann in diesem Jahr, bis es wieder entsperrt wird. Besser erst abschließen, wenn die Perioden vorbei sind: Dann bucht Parkrr die Zahlungen von selbst.'));
+    }
     /** Wraps a tax form control with its label and optional help text. */
     function taxField(label, control, help) {
         const wrap = el('label', { class: 'tax-field' }, el('span', {}, label), control);
@@ -4704,18 +4732,26 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const lock = el('button', { class: 'btn ' + (rep.locked ? 'btn-ghost' : 'btn-primary') + ' btn-sm', disabled: !taxWritesEnabled(rep) }, rep.locked ? 'Jahr entsperren' : 'Jahr abschließen');
         lock.addEventListener('click', async () => {
             const title = rep.locked ? 'Steuerjahr entsperren?' : 'Steuerjahr abschließen?';
+            const prepaid = rep.prepaid_open || [], incomplete = !rep.locked && prepaid.some((p) => p.running);
             const message = rep.locked ? 'Danach sind wieder Änderungen an Buchungen und Zuflussdaten möglich.'
-                : 'Buchungen, Belege, AfA und Zuflussdaten dieses Jahres werden gegen Änderungen gesperrt.';
-            if (!await confirmDialog(title, message, rep.locked ? 'Entsperren' : 'Abschließen', { tone: 'neutral' })) return;
+                : 'Buchungen, Belege, AfA und Zuflussdaten dieses Jahres werden gegen Änderungen gesperrt.' + taxPrepaidOnClose(prepaid);
+            if (!await confirmDialog(title, message, rep.locked ? 'Entsperren' : incomplete ? 'Trotzdem abschließen' : 'Abschließen',
+                { tone: incomplete ? 'danger' : 'neutral' })) return;
             try {
-                if (rep.locked) await api.del('/tax/years/' + rep.year + '/lock');
-                else await api.post('/tax/years/' + rep.year + '/lock', {});
-                toast(rep.locked ? 'Steuerjahr entsperrt' : 'Steuerjahr abgeschlossen', 'success'); render();
-            } catch (err) { toast(err.message, 'error'); }
+                // Der Server schließt nur ab, wenn hier alles genannt ist, was dem Jahr dann fehlt: was noch läuft. Ließ sich
+                // eine Zahlung nicht buchen, die fällig ist, soll er es sagen.
+                const done = rep.locked ? await api.del('/tax/years/' + rep.year + '/lock')
+                    : await api.post('/tax/years/' + rep.year + '/lock', { prepaid_open: prepaid.filter((p) => p.running).map((p) => p.key) });
+                const booked = done?.booked || 0;
+                toast((rep.locked ? 'Steuerjahr entsperrt' : 'Steuerjahr abgeschlossen')
+                    + (booked ? ' · ' + (booked === 1 ? 'eine Zahlung' : booked + ' Zahlungen') + (rep.locked ? ' nachgebucht' : ' vorher gebucht') : ''), 'success'); render();
+            } catch (err) { toast(err.message, 'error'); if (err.status === 409) render(); }
         });
         page.append(el('div', { class: 'tax-toolbar' },
             el('span', { class: 'badge ' + (rep.locked ? 'badge-ok' : '') }, rep.locked ? 'Abgeschlossen' : taxWritesEnabled(rep) ? 'In Bearbeitung' : 'Offen · nur lesend'), lock,
             el('span', { class: 'card-meta' }, 'Keine Steuerberatung · Werte vor Abgabe prüfen.')));
+        const prepaidNotice = taxPrepaidNotice(rep);
+        if (prepaidNotice) page.append(prepaidNotice);
 
         // Cash receipts are not a verified VAT-turnover basis. No misleading
         // threshold gauge or automatic tax-status decision from this ledger.

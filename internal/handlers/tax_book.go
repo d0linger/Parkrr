@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1478,7 +1480,11 @@ func taxYearPath(r *http.Request) (int, bool) {
 	return year, err == nil && year >= minTaxYear && year <= maxTaxYear
 }
 
-// LockTaxYear prevents further ledger changes for one tax year.
+// LockTaxYear prevents further ledger changes for one tax year. A period paid in advance
+// is booked only when it is over. What is due is booked first; if that fails, the year stays
+// open. The payment of a period that still runs will be missing from the closed year, so it
+// must be named in the request (prepaid_open): the page shows it and asks. Otherwise the
+// answer is a conflict.
 func (h *Handler) LockTaxYear(w http.ResponseWriter, r *http.Request) {
 	if !h.requireTaxWrite(w) {
 		return
@@ -1488,6 +1494,14 @@ func (h *Handler) LockTaxYear(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Ungültiges Steuerjahr")
 		return
 	}
+	var req struct {
+		PrepaidOpen []string `json:"prepaid_open"`
+	}
+	if err := decodeJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	booked := h.bookPrepaidYear(r.Context(), year) // before the lock of the year: a booking locks its person first
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
 		serverError(w, r, "Steuerjahr konnte nicht gesperrt werden", err)
@@ -1496,6 +1510,17 @@ func (h *Handler) LockTaxYear(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = tx.Rollback(r.Context()) }()
 	if err := acquireTaxYearAdvisoryLock(r.Context(), tx, year); err != nil {
 		serverError(w, r, "Steuerjahr konnte nicht gesperrt werden", err)
+		return
+	}
+	if missing, err := h.unnamedPrepaidPeriods(r.Context(), tx, year, req.PrepaidOpen); err != nil {
+		serverError(w, r, "Steuerjahr konnte nicht gesperrt werden", err)
+		return
+	} else if missing > 0 {
+		text := fmt.Sprintf("sind %d im Voraus bezahlte Perioden", missing)
+		if missing == 1 {
+			text = "ist eine im Voraus bezahlte Periode"
+		}
+		writeError(w, http.StatusConflict, fmt.Sprintf("Für %d %s noch nicht gebucht. Bitte in der aktuellen Ansicht prüfen und dann erneut abschließen.", year, text))
 		return
 	}
 	var lockedAt time.Time
@@ -1513,10 +1538,28 @@ func (h *Handler) LockTaxYear(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "Steuerjahr konnte nicht gesperrt werden", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"year": year, "locked": true, "locked_at": lockedAt})
+	writeJSON(w, http.StatusOK, map[string]any{"year": year, "locked": true, "locked_at": lockedAt, "booked": booked})
 }
 
-// UnlockTaxYear permits ledger changes for a previously locked tax year.
+// unnamedPrepaidPeriods counts the payments still to be booked into the year, without those
+// of the running periods in named: 0 in a year that is closed already. The caller holds the
+// lock of the year.
+func (h *Handler) unnamedPrepaidPeriods(ctx context.Context, tx pgx.Tx, year int, named []string) (int, error) {
+	if locked, err := taxYearLockStatus(ctx, tx, year); err != nil || locked {
+		return 0, err
+	}
+	open, err := openPrepaidPeriods(ctx, tx, year, h.now())
+	missing := 0
+	for _, p := range open {
+		if !p.Running || !slices.Contains(named, p.Key) {
+			missing++
+		}
+	}
+	return missing, err
+}
+
+// UnlockTaxYear permits ledger changes for a previously locked tax year, and books the
+// payments that waited for it.
 func (h *Handler) UnlockTaxYear(w http.ResponseWriter, r *http.Request) {
 	if !h.requireTaxWrite(w) {
 		return
@@ -1554,7 +1597,7 @@ func (h *Handler) UnlockTaxYear(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "Steuerjahr konnte nicht entsperrt werden", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"year": year, "locked": false})
+	writeJSON(w, http.StatusOK, map[string]any{"year": year, "locked": false, "booked": h.bookPrepaidYear(r.Context(), year)})
 }
 
 // addTaxBook enriches an income report with expenses, depreciation, and E1b totals.

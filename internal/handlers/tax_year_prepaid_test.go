@@ -1,0 +1,369 @@
+//go:build integration
+
+package handlers
+
+import (
+	"context"
+	"encoding/json"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// A year of its own, so that no mark of another test counts in it.
+const prepaidTestYear = 2087
+
+func prepaidTestDay(month time.Month, day int) func() time.Time {
+	return func() time.Time { return time.Date(prepaidTestYear, month, day, 12, 0, 0, 0, time.UTC) }
+}
+
+func mkPeriodic(t *testing.T, h *Handler, kind string, pid int64, amount float64, start string) int64 {
+	t.Helper()
+	if kind == "recurring" {
+		return mkRecurring(t, h, pid, amount, start)
+	}
+	return mkAgreement(t, h, pid, amount, "monthly", start)
+}
+
+func taxYearRequest(year int) *http.Request {
+	return httptest.NewRequest(http.MethodGet, "/api/reports/tax-year?year="+strconv.Itoa(year), nil)
+}
+
+func prepaidOpenOnPage(t *testing.T, h *Handler, year int) map[string]openPrepaidPeriod {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.TaxYear(rec, taxYearRequest(year))
+	_, open := readTaxYear(t, rec)
+	return open
+}
+
+func readTaxYear(t *testing.T, rec *httptest.ResponseRecorder) (received float64, open map[string]openPrepaidPeriod) {
+	t.Helper()
+	var rep struct {
+		Total float64             `json:"total_by_date"`
+		Open  []openPrepaidPeriod `json:"prepaid_open"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &rep); rec.Code != http.StatusOK || err != nil {
+		t.Fatalf("tax year: %d %v %s", rec.Code, err, rec.Body.String())
+	}
+	if rep.Open == nil {
+		t.Fatal("prepaid_open must be a list, also when nothing is open")
+	}
+	open = map[string]openPrepaidPeriod{}
+	for _, p := range rep.Open {
+		open[p.Key] = p
+	}
+	return rep.Total, open
+}
+
+func changeTaxYear(t *testing.T, handler http.HandlerFunc, year int, body any) (int, string, int) {
+	t.Helper()
+	req := taxJSONRequest(t, http.MethodPost, "/api/tax/years/lock", body)
+	if body == nil {
+		req = httptest.NewRequest(http.MethodPost, "/api/tax/years/lock", nil)
+	}
+	req.SetPathValue("year", strconv.Itoa(year))
+	rec := httptest.NewRecorder()
+	handler(rec, req)
+	var out struct {
+		Error  string `json:"error"`
+		Booked int    `json:"booked"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("answer: %v %s", err, rec.Body.String())
+	}
+	return rec.Code, out.Error, out.Booked
+}
+
+func reopenAfterTest(t *testing.T, h *Handler) {
+	t.Helper()
+	t.Cleanup(func() {
+		if _, err := h.Pool.Exec(context.Background(), `DELETE FROM tax_year_locks WHERE year=$1`, prepaidTestYear); err != nil {
+			t.Errorf("cleanup year lock: %v", err)
+		}
+	})
+}
+
+func taxYearClosed(t *testing.T, h *Handler, year int) bool {
+	t.Helper()
+	closed, err := taxYearLockStatus(t.Context(), h.Pool, year)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return closed
+}
+
+// The tax year lists exactly the payments the hourly run will still book into it, with
+// the amount and the day they get then.
+func TestTaxYearListsWhatThePrepaidRunWillBook(t *testing.T) {
+	h := testHandler(t)
+	day := func(month time.Month) string { return prepaidTestDay(month, 1)().Format(dateLayout) }
+	type ref struct {
+		kind string
+		id   int64
+	}
+	person := func() int64 { return createIntegrationPerson(t, h) }
+	november, december := strconv.Itoa(prepaidTestYear)+"-11", strconv.Itoa(prepaidTestYear)+"-12"
+	want := map[string]ref{}
+	for _, kind := range []string{"agreement", "recurring"} {
+		// Marked in November and over since; marked in December, which still runs.
+		h.Now = prepaidTestDay(time.November, 20)
+		over := mkPeriodic(t, h, kind, person(), 30, day(time.November))
+		setPeriodPaid(t, h, kind, over, november, true)
+		want[lockKey(kind, over, november)] = ref{kind, over}
+		h.Now = prepaidTestDay(time.December, 10)
+		running := mkPeriodic(t, h, kind, person(), 45, day(time.December))
+		setPeriodPaid(t, h, kind, running, december, true)
+		want[lockKey(kind, running, december)] = ref{kind, running}
+		// Not among them: set back to open, a part of the period, marked only when it was
+		// over, and nobody's mark. The payments are gone, as in data from before they were
+		// booked, so that nothing but the marks can tell.
+		forget := func(id int64) {
+			t.Helper()
+			if ct, err := h.Pool.Exec(t.Context(), `DELETE FROM payments WHERE settles_kind=$1 AND settles_ref=$2`, kind, id); err != nil || ct.RowsAffected() != 1 {
+				t.Fatalf("payment of %s %d: %v %v", kind, id, ct, err)
+			}
+		}
+		undone := mkPeriodic(t, h, kind, person(), 60, day(time.December))
+		setPeriodPaid(t, h, kind, undone, december, true)
+		setPeriodPaid(t, h, kind, undone, december, false)
+		partial, handler := mkPeriodic(t, h, kind, person(), 60, day(time.December)), h.SetAgreementPeriodPaid
+		if kind == "recurring" {
+			handler = h.SetRecurringChargePeriodPaid
+		}
+		if w := periodHistoryRequest(t, handler, partial, map[string]any{"period_key": december, "paid": true, "amount": 10}); w.Code != http.StatusOK {
+			t.Fatalf("partial: %d %s", w.Code, w.Body.String())
+		}
+		forget(partial)
+		if kind == "recurring" { // with an old mark for all of it next to the part
+			if _, err := h.Pool.Exec(t.Context(), `UPDATE recurring_charges SET paid_periods=array_append(paid_periods,$2) WHERE id=$1`, partial, december); err != nil {
+				t.Fatal(err)
+			}
+		}
+		late := mkPeriodic(t, h, kind, person(), 60, day(time.November))
+		setPeriodPaid(t, h, kind, late, november, true)
+		forget(late)
+		inherited := mkPeriodic(t, h, kind, person(), 60, day(time.December))
+		flag := `INSERT INTO flat_rate_period_payments (period_id, period_key) VALUES ($1,$2)`
+		if kind == "recurring" {
+			flag = `UPDATE recurring_charges SET paid_periods=ARRAY[$2] WHERE id=$1`
+		}
+		if _, err := h.Pool.Exec(t.Context(), flag, inherited, december); err != nil {
+			t.Fatal(err)
+		}
+	}
+	yearly := mkAgreement(t, h, person(), 365, "yearly", strconv.Itoa(prepaidTestYear)+"-01-01")
+	setPeriodPaid(t, h, "agreement", yearly, strconv.Itoa(prepaidTestYear), true)
+	want[lockKey("agreement", yearly, strconv.Itoa(prepaidTestYear))] = ref{"agreement", yearly}
+
+	open := prepaidOpenOnPage(t, h, prepaidTestYear)
+	if len(open) != len(want) {
+		t.Fatalf("open = %+v, want %v", open, want)
+	}
+	for key := range want {
+		p, listed := open[key]
+		over := p.Period == november
+		wantDay := prepaidTestDay(time.December, 10)().Format(dateLayout)
+		if over {
+			wantDay = prepaidTestDay(time.November, 20)().Format(dateLayout)
+		}
+		if !listed || p.Running == over || p.MarkedOn.Format(dateLayout) != wantDay || p.Person != "Pay Integration" || p.PersonID == 0 {
+			t.Errorf("%s: %+v (listed=%v)", key, p, listed)
+		}
+	}
+	if other := prepaidOpenOnPage(t, h, prepaidTestYear-1); len(other) != 0 {
+		t.Errorf("the year before lists %+v", other)
+	}
+
+	h.Now = prepaidTestDay(time.December, 32)
+	bookPrepaid(t, h)
+	for key, p := range open {
+		r := prepaidPayments(t, h, want[key].kind, want[key].id)
+		if r.n != 1 || math.Abs(r.amount-p.Amount) > 0.005 || r.paidOn != p.MarkedOn.Format(dateLayout) {
+			t.Errorf("%s: booked %+v, listed %+v", key, r, p)
+		}
+	}
+	if left := prepaidOpenOnPage(t, h, prepaidTestYear); len(left) != 0 {
+		t.Errorf("still listed: %+v", left)
+	}
+}
+
+// The page reads the figures first, then the list. A payment booked in between is still in
+// one of them.
+func TestTaxYearReadsFiguresAndOpenPeriodsTogether(t *testing.T) {
+	h := testHandler(t)
+	h.Now = prepaidTestDay(time.November, 20)
+	pid, november := createIntegrationPerson(t, h), strconv.Itoa(prepaidTestYear)+"-11"
+	id := mkAgreement(t, h, pid, 30, "monthly", prepaidTestDay(time.November, 1)().Format(dateLayout))
+	setPeriodPaid(t, h, "agreement", id, november, true)
+	h.Now = prepaidTestDay(time.December, 10)
+	key := lockKey("agreement", id, november)
+	h.TaxWritesEnabled = true
+	rec := httptest.NewRecorder()
+	h.TaxYear(rec, taxYearRequest(prepaidTestYear))
+	if !strings.Contains(rec.Body.String(), `"write_enabled":true`) {
+		t.Error("the page must learn that it may close the year")
+	}
+	before, open := readTaxYear(t, rec)
+	if _, listed := open[key]; !listed {
+		t.Fatalf("not listed before it is booked: %+v", open)
+	}
+	rec = httptest.NewRecorder()
+	waitForLock(t, h, func(tx pgx.Tx) error {
+		_, err := tx.Exec(t.Context(), `LOCK TABLE flat_rate_period_payments`)
+		return err
+	}, func() int {
+		h.TaxYear(rec, taxYearRequest(prepaidTestYear))
+		return rec.Code
+	}, func(tx pgx.Tx) {
+		if ok, err := bookPrepaidPeriodTx(t.Context(), tx, prepaidPeriod{personID: pid, refID: id, kind: "agreement", key: november}, h.now()); err != nil || !ok {
+			t.Fatalf("booking: %v %v", ok, err)
+		}
+	})
+	received, open := readTaxYear(t, rec)
+	if _, listed := open[key]; listed == (received-before > 1) {
+		t.Errorf("listed=%v, received %.2f before and %.2f now: the payment must be in exactly one of them", listed, before, received)
+	}
+}
+
+// Closing a year asks for the payments that would be missing from it, books what is due
+// and is not held up twice. Opening it again books what waited.
+func TestClosingATaxYearNamesOpenPrepaidPeriods(t *testing.T) {
+	h := testHandler(t)
+	h.TaxWritesEnabled = true
+	h.Now = prepaidTestDay(time.November, 20)
+	start := prepaidTestDay(time.November, 1)().Format(dateLayout)
+	november, december := strconv.Itoa(prepaidTestYear)+"-11", strconv.Itoa(prepaidTestYear)+"-12"
+	id := mkAgreement(t, h, createIntegrationPerson(t, h), 30, "monthly", start)
+	setPeriodPaid(t, h, "agreement", id, november, true)
+	h.Now = prepaidTestDay(time.December, 10)
+	setPeriodPaid(t, h, "agreement", id, december, true)
+	reopenAfterTest(t, h)
+
+	// Only what still runs can be waved through. What is over keeps the year open until it
+	// is booked, named or not.
+	if err := pgx.BeginFunc(t.Context(), h.Pool, func(tx pgx.Tx) error {
+		missing, err := h.unnamedPrepaidPeriods(t.Context(), tx, prepaidTestYear, []string{lockKey("agreement", id, november), lockKey("agreement", id, december)})
+		if missing != 1 {
+			t.Errorf("missing = %d, want 1: November is over and not booked", missing)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A page from before this rule sends nothing, or an empty object.
+	for i, body := range []any{nil, map[string]any{}, map[string]any{"prepaid_open": []string{lockKey("agreement", id, november)}}} {
+		code, text, _ := changeTaxYear(t, h.LockTaxYear, prepaidTestYear, body)
+		if code != http.StatusConflict || !strings.Contains(text, "ist eine im Voraus bezahlte Periode noch nicht gebucht") || taxYearClosed(t, h, prepaidTestYear) {
+			t.Errorf("request %d: %d %q", i, code, text)
+		}
+	}
+	if r := prepaidPayments(t, h, "agreement", id); r.n != 1 || r.paidOn != prepaidTestDay(time.November, 20)().Format(dateLayout) {
+		t.Errorf("November was over and must be booked before closing: %+v", r)
+	}
+	if code, _, _ := changeTaxYear(t, h.LockTaxYear, prepaidTestYear, []string{"x"}); code != http.StatusBadRequest {
+		t.Errorf("wrong body: %d, want 400", code)
+	}
+	// A name the run has booked meanwhile does no harm.
+	named := map[string]any{"prepaid_open": []string{lockKey("agreement", id, november), lockKey("agreement", id, december)}}
+	if code, text, _ := changeTaxYear(t, h.LockTaxYear, prepaidTestYear, named); code != http.StatusOK || !taxYearClosed(t, h, prepaidTestYear) {
+		t.Fatalf("closing: %d %s", code, text)
+	}
+	if code, text, _ := changeTaxYear(t, h.LockTaxYear, prepaidTestYear, nil); code != http.StatusOK {
+		t.Errorf("closing a closed year again: %d %s", code, text)
+	}
+
+	h.Now = prepaidTestDay(time.December, 32)
+	if _, skipped := bookPrepaid(t, h); skipped < 1 { // other tests may have left some, too
+		t.Errorf("skipped = %d, want at least 1", skipped)
+	}
+	if p, listed := prepaidOpenOnPage(t, h, prepaidTestYear)[lockKey("agreement", id, december)]; !listed || p.Running {
+		t.Errorf("the closed year must show what is missing: %+v", p)
+	}
+	if code, text, booked := changeTaxYear(t, h.UnlockTaxYear, prepaidTestYear, nil); code != http.StatusOK || booked != 1 {
+		t.Errorf("opening: %d %s booked=%d, want 1", code, text, booked)
+	}
+	if r := prepaidPayments(t, h, "agreement", id); r.n != 2 {
+		t.Errorf("payments = %+v, want 2", r)
+	}
+	if code, text, booked := changeTaxYear(t, h.LockTaxYear, prepaidTestYear, nil); code != http.StatusOK || booked != 0 {
+		t.Errorf("closing without anything open: %d %s booked=%d", code, text, booked)
+	}
+}
+
+// A running period marked paid in a closed year would never be booked. It is refused like
+// one that is over, also when the year is closed at that very moment.
+func TestRunningPeriodIsNotMarkedInAClosedTaxYear(t *testing.T) {
+	december := strconv.Itoa(prepaidTestYear) + "-12"
+	for _, kind := range []string{"agreement", "recurring"} {
+		t.Run(kind, func(t *testing.T) {
+			h := testHandler(t)
+			h.Now = prepaidTestDay(time.December, 10)
+			pid := createIntegrationPerson(t, h)
+			id := mkPeriodic(t, h, kind, pid, 30, prepaidTestDay(time.December, 1)().Format(dateLayout))
+			handler := h.SetAgreementPeriodPaid
+			if kind == "recurring" {
+				handler = h.SetRecurringChargePeriodPaid
+			}
+			mark := func(paid bool) int {
+				return periodHistoryRequest(t, handler, id, map[string]any{"period_key": december, "paid": paid}).Code
+			}
+			before := periodHistorySnapshot(t, h, kind, id, pid)
+			reopenAfterTest(t, h)
+			if got := waitForLock(t, h, func(tx pgx.Tx) error { return acquireTaxYearAdvisoryLock(t.Context(), tx, prepaidTestYear) },
+				func() int { return mark(true) }, func(tx pgx.Tx) {
+					if _, err := tx.Exec(t.Context(), `INSERT INTO tax_year_locks(year) VALUES($1)`, prepaidTestYear); err != nil {
+						t.Fatal(err)
+					}
+				}); got != http.StatusConflict {
+				t.Errorf("marked while the year was being closed: %d, want 409", got)
+			}
+			if got := mark(true); got != http.StatusConflict {
+				t.Errorf("marked in a closed year: %d, want 409", got)
+			}
+			if after := periodHistorySnapshot(t, h, kind, id, pid); after != before {
+				t.Errorf("a refused mark changed something:\n%s\n%s", before, after)
+			}
+			if got := mark(false); got != http.StatusOK {
+				t.Errorf("setting back to open: %d, want 200", got)
+			}
+		})
+	}
+}
+
+// The other way round: the year is closed only after a mark that is just being saved, and
+// then with that mark in view.
+func TestClosingATaxYearWaitsForAMark(t *testing.T) {
+	h := testHandler(t)
+	h.TaxWritesEnabled = true
+	h.Now = prepaidTestDay(time.December, 10)
+	pid := createIntegrationPerson(t, h)
+	december := strconv.Itoa(prepaidTestYear) + "-12"
+	id := mkAgreement(t, h, pid, 30, "monthly", prepaidTestDay(time.December, 1)().Format(dateLayout))
+	reopenAfterTest(t, h)
+	got := waitForLock(t, h, func(tx pgx.Tx) error {
+		return acceptPrepaidMarkTx(t.Context(), tx, "agreement", id, december, h.now())
+	}, func() int {
+		code, _, _ := changeTaxYear(t, h.LockTaxYear, prepaidTestYear, nil)
+		return code
+	}, func(tx pgx.Tx) {
+		if _, err := tx.Exec(t.Context(), `INSERT INTO flat_rate_period_payments (period_id, period_key) VALUES ($1,$2)`, id, december); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(t.Context(), `INSERT INTO audit_log (action, entity, entity_id, summary, changes)
+			VALUES ('update','flatrate',$1,'Pauschale', jsonb_build_object('period', jsonb_build_object('new',$2::text),
+			        'paid', jsonb_build_object('new',true), 'marked_on', jsonb_build_object('new',$3::text)))`,
+			id, december, h.now().Format(dateLayout)); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if got != http.StatusConflict || taxYearClosed(t, h, prepaidTestYear) {
+		t.Errorf("closing: %d, closed=%v; want 409 because of the new mark", got, taxYearClosed(t, h, prepaidTestYear))
+	}
+}
