@@ -34,13 +34,16 @@ type vehiclePause struct {
 	Source     string     `json:"source"`
 	CreatedAt  time.Time  `json:"created_at"`
 	paidBefore *time.Time
+	// How large the plan drew the vehicle when it gave up its spot (vehicleSizeOnPlan). nil: not
+	// known, the pause began before that was noted (migration 110).
+	prevLength, prevWidth *float64
 }
 
-const pauseCols = `id, vehicle_id, start_date, until, ended, hold_spot, prev_spot_id, note, source, created_at, paid_through_before`
+const pauseCols = `id, vehicle_id, start_date, until, ended, hold_spot, prev_spot_id, note, source, created_at, paid_through_before, prev_length_m, prev_width_m`
 
 func scanPause(row rowScanner) (vehiclePause, error) {
 	var p vehiclePause
-	err := row.Scan(&p.ID, &p.VehicleID, &p.From, &p.Until, &p.Ended, &p.HoldSpot, &p.PrevSpotID, &p.Note, &p.Source, &p.CreatedAt, &p.paidBefore)
+	err := row.Scan(&p.ID, &p.VehicleID, &p.From, &p.Until, &p.Ended, &p.HoldSpot, &p.PrevSpotID, &p.Note, &p.Source, &p.CreatedAt, &p.paidBefore, &p.prevLength, &p.prevWidth)
 	return p, err
 }
 
@@ -274,8 +277,14 @@ func (h *Handler) createPauseTx(ctx context.Context, tx pgx.Tx, vehicleID int64,
 		return vehiclePause{}, errPauseRule{http.StatusConflict, "Überschneidet sich mit einer anderen Ruhezeit"}
 	}
 	var prev *int64
+	var prevLength, prevWidth *float64
 	if !hold && spotID != nil {
 		prev = spotID
+		length, width, err := vehicleSizeOnPlan(ctx, tx, vehicleID)
+		if err != nil {
+			return vehiclePause{}, err
+		}
+		prevLength, prevWidth = &length, &width
 		if _, err := tx.Exec(ctx, `UPDATE vehicles SET spot_id = NULL, updated_at = now() WHERE id = $1`, vehicleID); err != nil {
 			return vehiclePause{}, err
 		}
@@ -286,9 +295,9 @@ func (h *Handler) createPauseTx(ctx context.Context, tx pgx.Tx, vehicleID int64,
 		}
 	}
 	return scanPause(tx.QueryRow(ctx,
-		`INSERT INTO vehicle_pauses (vehicle_id, start_date, until, hold_spot, prev_spot_id, note, source, created_by)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING `+pauseCols,
-		vehicleID, from, until, hold, prev, note, source, by))
+		`INSERT INTO vehicle_pauses (vehicle_id, start_date, until, hold_spot, prev_spot_id, prev_length_m, prev_width_m, note, source, created_by)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING `+pauseCols,
+		vehicleID, from, until, hold, prev, prevLength, prevWidth, note, source, by))
 }
 
 func writePauseErr(w http.ResponseWriter, r *http.Request, err error) {
@@ -401,7 +410,8 @@ func (h *Handler) ExtendPause(w http.ResponseWriter, r *http.Request) {
 // ReturnFromPause: POST /api/vehicle-pauses/{id}/return {on?} — „Ist zurück“. Der
 // Rückkehrtag zählt wieder als Miettag; die Ruhezeit endet am Tag davor. War die Miete
 // vorab bezahlt, verschiebt sich „bezahlt bis“ um die Ruhetage. Ein freigegebener Platz
-// wird wieder belegt, wenn er noch frei ist.
+// wird wieder belegt, wenn er noch frei und das Gefährt noch so groß ist wie bei der
+// Abfahrt. Sonst nennt die Antwort den Grund (relink_refused) und die Halle des Platzes.
 func (h *Handler) ReturnFromPause(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
@@ -431,10 +441,11 @@ func (h *Handler) ReturnFromPause(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var p vehiclePause
-	var removed, relinked bool
+	var removed bool
+	var spot relink
 	var newPaid *time.Time
 	err := h.pauseTx(r.Context(), func(tx pgx.Tx) error {
-		p, removed, relinked, newPaid = vehiclePause{}, false, false, nil
+		p, removed, spot, newPaid = vehiclePause{}, false, relink{}, nil
 		returnSpot, err := h.lockPauseReturnSpot(r.Context(), tx, id)
 		if err != nil {
 			return err
@@ -506,11 +517,8 @@ func (h *Handler) ReturnFromPause(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if p.PrevSpotID != nil {
-			relinked, err = relinkPausedVehicle(r.Context(), tx, p.VehicleID, *p.PrevSpotID)
-			return err
-		}
-		return nil
+		spot, err = relinkPausedVehicle(r.Context(), tx, p)
+		return err
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "not found")
@@ -525,7 +533,7 @@ func (h *Handler) ReturnFromPause(w http.ResponseWriter, r *http.Request) {
 			"vehicle_id": p.VehicleID, "from": p.From.Format(dateLayout)})
 	} else {
 		spotAfter := any(nil)
-		if relinked {
+		if spot.Relinked {
 			spotAfter = *p.PrevSpotID
 		}
 		h.auditChange(r, "update", "vehicle_pause", id, "Ist zurück: Ruhezeit bis "+on.AddDate(0, 0, -1).Format("02.01.2006"),
@@ -536,8 +544,11 @@ func (h *Handler) ReturnFromPause(w http.ResponseWriter, r *http.Request) {
 	if hallStaff(r) {
 		newPaid = nil // „bezahlt bis“ gehört zum Geld (Ausbau 35)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"removed": removed, "relinked": relinked, "paid_through": newPaid,
-		"prev_spot_id": p.PrevSpotID, "vehicle_id": p.VehicleID})
+	writeJSON(w, http.StatusOK, struct {
+		Removed     bool       `json:"removed"`
+		PaidThrough *time.Time `json:"paid_through"`
+		relink
+	}{removed, newPaid, spot})
 }
 
 // CollectFromPause: POST /api/vehicle-pauses/{id}/collect — „Doch abgeholt“. Daraus
@@ -602,7 +613,8 @@ func (h *Handler) CollectFromPause(w http.ResponseWriter, r *http.Request) {
 }
 
 // DeletePause: DELETE /api/vehicle-pauses/{id} — Fehleintrag zurücknehmen. Nur ohne
-// abgerechnete Tage; „bezahlt bis“ und ein freigegebener Platz kehren zurück.
+// abgerechnete Tage; „bezahlt bis“ und ein freigegebener Platz kehren zurück (der Platz
+// unter denselben Bedingungen und mit denselben Angaben in der Antwort wie bei „Ist zurück“).
 func (h *Handler) DeletePause(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
@@ -610,6 +622,7 @@ func (h *Handler) DeletePause(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var p vehiclePause
+	var spot relink
 	err := h.pauseTx(r.Context(), func(tx pgx.Tx) error {
 		returnSpot, err := h.lockPauseReturnSpot(r.Context(), tx, id)
 		if err != nil {
@@ -657,11 +670,8 @@ func (h *Handler) DeletePause(w http.ResponseWriter, r *http.Request) {
 		if _, err := tx.Exec(r.Context(), `DELETE FROM vehicle_pauses WHERE id = $1`, id); err != nil {
 			return err
 		}
-		if p.PrevSpotID != nil {
-			_, err := relinkPausedVehicle(r.Context(), tx, p.VehicleID, *p.PrevSpotID)
-			return err
-		}
-		return nil
+		spot, err = relinkPausedVehicle(r.Context(), tx, p)
+		return err
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "not found")
@@ -673,7 +683,10 @@ func (h *Handler) DeletePause(w http.ResponseWriter, r *http.Request) {
 	}
 	h.auditDeleted(r, "vehicle_pause", id, "Ruhezeit gelöscht", map[string]any{
 		"vehicle_id": p.VehicleID, "from": p.From.Format(dateLayout), "until": dateOrNil(p.Until), "ended": p.Ended})
-	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+	writeJSON(w, http.StatusOK, struct {
+		Deleted bool `json:"deleted"`
+		relink
+	}{true, spot})
 }
 
 // PausePreview: GET /api/vehicles/{id}/pause-preview?from=&until= — was die Ruhezeit an
@@ -837,18 +850,78 @@ func (h *Handler) lockPauseReturnSpot(ctx context.Context, tx pgx.Tx, id int64) 
 	return lockPauseSpot(ctx, tx, prev)
 }
 
-// relinkPausedVehicle puts a returning vehicle back on the spot it gave up, if the
-// vehicle still stands nowhere and nobody else stands there. The caller holds the
-// spot (lockPauseSpot) and the vehicle: no assignment can slip in between this
-// check and the write.
-func relinkPausedVehicle(ctx context.Context, tx pgx.Tx, vehicleID, spotID int64) (bool, error) {
-	ct, err := tx.Exec(ctx,
-		`UPDATE vehicles SET spot_id = $2, updated_at = now() WHERE id = $1 AND spot_id IS NULL
-		   AND NOT EXISTS (SELECT 1 FROM vehicles o WHERE o.spot_id = $2)`, vehicleID, spotID)
-	if err != nil || ct.RowsAffected() != 1 {
+// relink is what became of the spot a vehicle gave up when its pause ends, as the answer
+// says it: whether the vehicle stands there again, else why not and in which hall the spot
+// is, where it can be placed.
+type relink struct {
+	VehicleID  int64  `json:"vehicle_id"`
+	PrevSpotID *int64 `json:"prev_spot_id"` // null: it gave up none
+	Relinked   bool   `json:"relinked"`
+	Refused    string `json:"relink_refused,omitempty"`
+	PrevHallID *int64 `json:"prev_hall_id,omitempty"` // only with a refusal
+}
+
+// Why a returning vehicle does not get back the spot it gave up.
+const (
+	relinkElsewhere = "elsewhere" // it has a place by now
+	relinkTaken     = "taken"     // somebody else stands there
+	relinkResized   = "resized"   // it is not as large any more as when it left
+)
+
+// relinkPausedVehicle puts a returning vehicle back on the spot it gave up
+// (p.PrevSpotID, nil: nothing to do), or it leaves it unplaced and says why. The spot has
+// the size the vehicle left with. Put back with another one, the plan would show it as
+// large as before, and nobody would have checked whether it fits: walls and areas are
+// known to the plan in the browser only. Whoever places it there does that.
+//
+// The caller holds the spot, the tariffs with it (lockPauseSpot), and the vehicle: no
+// assignment and no new size can slip in between these checks and the write.
+func relinkPausedVehicle(ctx context.Context, tx pgx.Tx, p vehiclePause) (relink, error) {
+	res := relink{VehicleID: p.VehicleID, PrevSpotID: p.PrevSpotID}
+	if p.PrevSpotID == nil {
+		return res, nil
+	}
+	var elsewhere, taken, resized bool
+	var hall *int64
+	err := tx.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM vehicles WHERE id = $1 AND spot_id IS NOT NULL),
+		        EXISTS (SELECT 1 FROM vehicles WHERE spot_id = $2),
+		        (SELECT hall_id FROM spots WHERE id = $2)`, p.VehicleID, *p.PrevSpotID).Scan(&elsewhere, &taken, &hall)
+	if err == nil {
+		resized, err = resizedSince(ctx, tx, p)
+	}
+	if err != nil {
+		return res, err
+	}
+	switch {
+	case elsewhere:
+		res.Refused = relinkElsewhere
+	case taken:
+		res.Refused = relinkTaken
+	case resized:
+		res.Refused = relinkResized
+	}
+	if res.Refused != "" {
+		res.PrevHallID = hall
+		return res, nil
+	}
+	if _, err := tx.Exec(ctx, `UPDATE vehicles SET spot_id = $2, updated_at = now() WHERE id = $1`, p.VehicleID, *p.PrevSpotID); err != nil {
+		return res, err
+	}
+	res.Relinked = true
+	return res, touchPauseSpot(ctx, tx, *p.PrevSpotID)
+}
+
+// resizedSince tells whether the plan would draw the vehicle with another size now than when
+// it gave up its spot. Of a pause that ran when the size was first noted (migration 110), the
+// length, the width or both may be unknown. Such a one is not compared.
+func resizedSince(ctx context.Context, tx pgx.Tx, p vehiclePause) (bool, error) {
+	length, width, err := vehicleSizeOnPlan(ctx, tx, p.VehicleID)
+	if err != nil {
 		return false, err
 	}
-	return true, touchPauseSpot(ctx, tx, spotID)
+	other := func(now float64, then *float64) bool { return then != nil && !sameToCentimeter(now, *then) }
+	return other(length, p.prevLength) || other(width, p.prevWidth), nil
 }
 
 func sameSpotID(a, b *int64) bool {

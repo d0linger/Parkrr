@@ -1,6 +1,6 @@
 const { test: base, expect } = require('@playwright/test');
 const AxeBuilder = require('@axe-core/playwright').default;
-const { mockUI, origin } = require('./helpers/ui-fixture');
+const { mockUI, origin, listen } = require('./helpers/ui-fixture');
 const { overrides, invoice } = require('./helpers/overhaul-fixture');
 
 // Eine geladene Seite gehört einem Konto, die Anmeldung dagegen dem ganzen Browser. Meldet sich
@@ -898,6 +898,37 @@ test('Eine Datensicherung wird nicht unter dem anderen Konto gezogen', async ({ 
   await download;
   expect(server.sent).toEqual([['anna', 'POST', '/backup']]);
 });
+
+// Eine Webseite, die an Stelle des Servers antwortet, ist keine Sicherung, und ein Gateway nennt keinen Grund.
+// Nennt der Server einen, steht er da.
+const withS3 = { '/backup/status': { ...overrides['/backup/status'], s3: true, s3_bucket: 'demo', s3_files: [] } };
+for (const [button, path, failed] of [['Sofort herunterladen', '/backup', 'Backup fehlgeschlagen'], ['Verbindung testen', '/backup/s3/test', 'S3-Verbindung fehlgeschlagen'], ['Jetzt in S3 sichern', '/backup/s3', 'S3-Upload fehlgeschlagen']])
+  test('Datensicherung, „' + button + '“: Antwortet statt des Servers eine Webseite, gilt das nicht als gelungen', async ({ page }) => {
+    const html = status => route => route.fulfill({ status, contentType: 'text/html', body: '<h1>Willkommen</h1>' }), reason = failed + ': Ziel unbekannt';
+    const answers = [html(200), html(502), json({ error: reason }, 502)], saved = [];
+    const server = await serve(page, { ...withS3, [path]: route => answers.shift()(route) }, account(1, 'anna', 'admin'));
+    page.on('download', file => saved.push(file.suggestedFilename()));
+    await open(page, 'backup');
+    for (const says of ['Keine Verbindung zum Server – bitte erneut versuchen.', failed, reason]) {
+      await page.getByRole('button', { name: button }).click();
+      await expect(page.locator('#toast')).toHaveText(says);
+      await expect(page.getByRole('button', { name: button })).toBeEnabled();
+    }
+    expect(server.sent).toEqual([0, 1, 2].map(() => ['anna', 'POST', path]));
+    expect(saved).toEqual([]);
+  });
+for (const [button, path] of [['Verbindung testen', '/backup/s3/test'], ['Jetzt in S3 sichern', '/backup/s3']])
+  test('Datensicherung, „' + button + '“: Dass die Sitzung endete, steht nur einmal da', async ({ page }) => {
+    await serve(page, { ...withS3, [path]: nobody }, account(1, 'anna', 'admin'));
+    await open(page, 'backup');
+    const said = await listen(page), toast = page.locator('#toast');
+    await page.getByRole('button', { name: button }).click();
+    await expect(toast).toHaveText('Sitzung abgelaufen – bitte erneut anmelden.');
+    await expect(toast).toBeHidden({ timeout: 15000 });
+    await page.waitForTimeout(500); // zwischen zwei Hinweisen liegen 150 ms
+    expect(await said()).toEqual(['Sitzung abgelaufen – bitte erneut anmelden.']);
+    expect(await toast.isVisible()).toBe(false);
+  });
 
 test.describe('auf dem Telefon', () => {
 test.use({ viewport: { width: 360, height: 740 }, hasTouch: true, isMobile: true });

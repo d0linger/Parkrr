@@ -152,6 +152,42 @@ func TestPlacementUndoBoundToItsRemoval(t *testing.T) {
 	wantConflict(t, "undo without a removal", w, "changed")
 }
 
+// A placement answers with the spot the vehicle had left last before. A client that takes it
+// back names, for the removal before it, the spot of that placement: the vehicle left it last.
+func TestPlacementNamesTheSpotLeftBefore(t *testing.T) {
+	h := testHandler(t)
+	garage, _ := testGarage(t, h)
+	hall := strconv.FormatInt(testHall(t, h, garage, "Left", `{}`), 10)
+	_, vid, _ := seasonFixture(t, h, "")
+	place := func(x int, undo string) *httptest.ResponseRecorder {
+		return callJSONRaw(h, h.PlaceVehicle, http.MethodPost, "/api/halls/x/placements", hall,
+			`{"vehicle_id":`+idStr(vid)+`,"geometry":{"x":`+strconv.Itoa(x)+`,"y":1,"w":5,"h":2,"rot":0}`+undo+`}`)
+	}
+	// Places the vehicle, checks what it had left last and takes it off again.
+	placedAndRemoved := func(what string, w *httptest.ResponseRecorder, before *int64) int64 {
+		t.Helper()
+		var got struct {
+			ID       int64  `json:"id"`
+			LeftSpot *int64 `json:"left_spot"`
+		}
+		if w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &got) != nil || !strings.Contains(w.Body.String(), `"left_spot"`) {
+			t.Fatalf("%s: %d %s", what, w.Code, w.Body.String())
+		}
+		if (before == nil) != (got.LeftSpot == nil) || (before != nil && *got.LeftSpot != *before) {
+			t.Fatalf("%s: left_spot is not the one left before: %s", what, w.Body.String())
+		}
+		if c := callJSONRaw(h, h.DeleteSpot, http.MethodDelete, "/api/spots/x", idStr(got.ID), "").Code; c != http.StatusOK && c != http.StatusNoContent {
+			t.Fatalf("%s: remove: %d", what, c)
+		}
+		return got.ID
+	}
+	first := placedAndRemoved("never placed before", place(1, ""), nil)
+	second := placedAndRemoved("placed again elsewhere", place(10, ""), &first)
+	// Both taken back: the removal of the first spot, by the name of the second one.
+	wantConflict(t, "by the name of the first spot", place(1, `,"undo_of_spot":`+idStr(first)), "changed")
+	placedAndRemoved("by the name of the second spot", place(1, `,"undo_of_spot":`+idStr(second)), &second)
+}
+
 // A batch move is checked where it ends up: an arrangement computed from an older
 // plan must not cover a spot placed since. Spots that trade places within the
 // batch are checked in their final positions and pass.

@@ -124,8 +124,8 @@ func TestPauseReturnLocksSpotBeforeVehicle(t *testing.T) {
 		h.ReturnFromPause(w, r)
 		return w
 	})
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"relinked":false`) {
-		t.Fatalf("return after the assignment: %d %s, want 200 without relink", w.Code, w.Body.String())
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"relinked":false`) || !strings.Contains(w.Body.String(), `"relink_refused":"taken"`) {
+		t.Fatalf("return after the assignment: %d %s, want 200 without relink, because the spot is taken", w.Code, w.Body.String())
 	}
 	if s := spotOf(t, h, vid); s != nil {
 		t.Fatalf("the returned vehicle stands on %d next to the assigned one", *s)

@@ -81,19 +81,18 @@ type removalUndo struct {
 	ExpectSize *vehicleSize `json:"expect_size"`
 }
 
-// lastLeftSpot reports whether spotID is the spot the vehicle stood on last and
-// has left (spot_occupancy_history, kept by a trigger on vehicles.spot_id). The
-// caller holds the vehicle row FOR UPDATE.
-func lastLeftSpot(ctx context.Context, tx pgx.Tx, vehicleID, spotID int64) (bool, error) {
-	var last int64
-	var ended bool
+// lastLeftSpot is the spot the vehicle stood on last and has left
+// (spot_occupancy_history, kept by a trigger on vehicles.spot_id), nil while it
+// stands on one or when it never did. The caller holds the vehicle row FOR UPDATE.
+func lastLeftSpot(ctx context.Context, tx pgx.Tx, vehicleID int64) (*int64, error) {
+	var left *int64
 	err := tx.QueryRow(ctx,
-		`SELECT spot_id, ended_at IS NOT NULL FROM spot_occupancy_history
-		  WHERE vehicle_id=$1 ORDER BY id DESC LIMIT 1`, vehicleID).Scan(&last, &ended)
+		`SELECT CASE WHEN ended_at IS NOT NULL THEN spot_id END FROM spot_occupancy_history
+		  WHERE vehicle_id=$1 ORDER BY id DESC LIMIT 1`, vehicleID).Scan(&left)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
+		return nil, nil
 	}
-	return err == nil && ended && last == spotID, err
+	return left, err
 }
 
 // spotLabelFor is the hall-unique label of a placement: the vehicle's display
@@ -190,7 +189,7 @@ func (h *Handler) PlaceVehicle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not place vehicle")
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"id": placed.ID, "label": placed.Label, "hall_id": hallID, "version": placed.Version})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": placed.ID, "label": placed.Label, "hall_id": hallID, "version": placed.Version, "left_spot": placed.LeftSpot})
 }
 
 // placedVehicle is one placement as the answer names it. Version is the new
@@ -201,6 +200,11 @@ type placedVehicle struct {
 	ID        int64     `json:"id"`
 	Label     string    `json:"label"`
 	Version   time.Time `json:"version"`
+	// LeftSpot is the spot the vehicle had left last before, if it ever stood on one. A
+	// client that takes this placement back and then the removal before it has to name the
+	// spot the vehicle left last by then (UndoOfSpot). By this one it knows that nobody
+	// placed the vehicle between the two.
+	LeftSpot *int64 `json:"-"`
 }
 
 // placeVehicleTx creates a spot with geom in the hall and links the vehicle to
@@ -229,12 +233,11 @@ func (h *Handler) placeVehicleTx(ctx context.Context, tx pgx.Tx, r *http.Request
 	if err != nil {
 		return p, err
 	}
-	if undo.UndoOfSpot != nil {
-		if same, err := lastLeftSpot(ctx, tx, vehicleID, *undo.UndoOfSpot); err != nil {
-			return p, err
-		} else if !same {
-			return p, changedConflict("the vehicle was placed or removed again since")
-		}
+	if p.LeftSpot, err = lastLeftSpot(ctx, tx, vehicleID); err != nil {
+		return p, err
+	}
+	if undo.UndoOfSpot != nil && (p.LeftSpot == nil || *p.LeftSpot != *undo.UndoOfSpot) {
+		return p, changedConflict("the vehicle was placed or removed again since")
 	}
 	if c := placeableConflict(archived, status, spotID); c != nil {
 		return p, c

@@ -171,6 +171,33 @@ test('a session that has run out, with its cookies or without them, leaves nothi
     }
 });
 
+// A refusal that means nothing but the end of the session says so (said) once the page has told its user: then
+// whoever sent the request keeps quiet. After a sign-out of the user's own nobody has told, and they report it.
+for (const [what, refusal, notice] of [
+    ['has run out', NOBODY, EXPIRED],
+    ['lacks its second factor again', [403, { error: '2fa_authentication_required' }], 'Bitte erneut mit Passkey oder Zwei-Faktor-Code anmelden.'],
+]) test('who tells that the session ' + what, async () => {
+    const page = signIn(), held = [];
+    page.seen.reply = (method, path) => (path === '/auth/logout' ? answer(200, ENDED) : new Promise(resolve => { held.push(status => resolve(status ? answer(status, { error: 'synthetic' }) : answer(...refusal))); }));
+    const send = async () => { const error = page.api.post('/vehicles', {}).then(() => null, caught => caught); await new Promise(setImmediate); return { error, reply: held.at(-1) }; };
+    page.signedIn(user(1, 'anna'), 'first');
+    const first = await send(), second = await send(), third = await send();
+    first.reply(); second.reply(); third.reply(409);
+    assert.deepEqual([(await first.error).said, (await second.error).said, (await third.error).said], [true, true, false]);
+    assert.deepEqual([page.seen.toasts, page.state.user], [[notice], null]);
+    // What is not even sent any more, with nobody signed in, goes by the same.
+    const unsent = async () => { const n = page.seen.sent.length, { signedOut, said } = await (await send()).error; return [signedOut, said, page.seen.sent.length - n]; };
+    assert.deepEqual(await unsent(), [true, true, 0]);
+    // Signed in again: what is refused now belongs to a sign-out nobody was told of.
+    page.signedIn(user(1, 'anna'), 'first');
+    const later = await send();
+    await page.logout();
+    later.reply();
+    assert.equal((await later.error).said, false);
+    assert.deepEqual(await unsent(), [true, false, 0]);
+    assert.equal(page.seen.toasts.length, 1);
+});
+
 // Safari 15 has no AbortSignal.timeout, and until 15.3 an aborted request does not say why.
 const hangs = why => ({ signal }) => new Promise((resolve, reject) => { signal.addEventListener('abort', () => reject(why || signal.reason)); });
 for (const [what, why] of [['', null], [', nor why a request was aborted', new DOMException('synthetic abort', 'AbortError')]]) test('a browser that knows no time limit' + what + ' waits no longer than others', async () => {
@@ -393,6 +420,20 @@ test('a refused sign-in says why, also when the browser has got a session meanwh
     assert.equal(page.seen.asked, 0);
 });
 
+test('a caller that gives up does not wait until the page knows whose the answer was; the others wait on', async () => {
+    let found;
+    const page = signIn({ me: [() => new Promise(resolve => { found = resolve; })] });
+    page.signedIn(user(1, 'anna'), 'first');
+    page.seen.reply = () => { page.jar.cookie = 'second'; return answer(200, [], '2'); };
+    const limit = new AbortController(), given = page.api.get('/vehicles', limit.signal), waiting = page.api.get('/persons');
+    while (!found) await new Promise(resolve => { setImmediate(resolve); });
+    limit.abort(new Error('synthetic deadline'));
+    await assert.rejects(given, /synthetic deadline/);
+    found(user(1, 'anna'));
+    await assert.rejects(waiting, { status: 412, message: CHANGED });
+    assert.equal(page.seen.asked, 1, 'one question for both');
+});
+
 test('an answer for another account does not say that the session of this page goes on', async () => {
     const page = signIn();
     // Before anybody has signed in on the page there is nothing to compare: that answer says who it is.
@@ -401,6 +442,22 @@ test('an answer for another account does not say that the session of this page g
     await assert.rejects(page.handle(answer(200, [], '2'), '/vehicles', 5));
     // An older request comes back: nobody is signed in. That counts, since nothing newer was for this page.
     await assert.rejects(page.handle(answer(...NOBODY, null), '/persons', 4));
+    assert.equal(page.state.user, null);
+});
+
+// Somebody in between can answer in the server's place, such as the sign-in page of a Wi-Fi.
+test('a web page in place of an answer counts as none, and does not say that the session goes on', async () => {
+    const page = signIn();
+    page.signedIn(user(1, 'anna'), 'first');
+    page.seen.reply = () => answer(200);
+    for (const ask of [api => api.get('/vehicles'), api => api.post('/spots/1/move', {}), api => api.put('/halls/1', {}), api => api.del('/vehicles/1'), api => api.upload('/planner-icons', 'synthetic')])
+        await assert.rejects(ask(page.api), found => { assert.deepEqual([found.network, found.status, found.message], [true, undefined, 'offline.unreachable']); return true; });
+    assert.equal(page.seen.down, 0, 'the strip does not claim that the server is away');
+    page.seen.reply = () => answer(204); // nothing to say, and that is from the server
+    assert.equal(await page.api.del('/vehicles/1'), null);
+    await assert.rejects(page.handle(answer(200), '/vehicles', 90));
+    // An older request comes back: nobody is signed in. Nothing newer was answered by the server.
+    await assert.rejects(page.handle(answer(...NOBODY), '/persons', 89));
     assert.equal(page.state.user, null);
 });
 
@@ -762,7 +819,7 @@ test('every request takes its token from the sign-in of its page; only the error
         for (const use of uses) found.push([name, use[1], text.slice(0, use.index).split('\n').slice(-2).join('\n')]);
     }
     const own = found.filter(([, token]) => ['token', 'await sessionToken()'].includes(token)), rest = found.filter(use => !own.includes(use));
-    assert.ok(own.length >= 8, 'the search finds them: ' + own.length);
+    assert.ok(own.length >= 6, 'the search finds them: ' + own.length);
     assert.deepEqual(rest.map(([name, token]) => [name, token]), [['app.js', "getCookie('parkrr_csrf')"]]);
     assert.match(rest[0][2], /\/api\/client-error/);
     // And no request goes past both: what is left names no account (the report, a restore's own key, the customer's portal).

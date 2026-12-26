@@ -80,6 +80,55 @@ test('Ist zurück, der alte Platz ist belegt: Das Angebot „Im Plan platzieren�
   await expect(toast).toContainText('markiert');
 });
 
+// Der Server nennt, warum das Gefährt nicht auf seinen Platz zurückkam, und die Halle des
+// Platzes: dorthin führt der Knopf, nicht in die zuletzt geöffnete Halle. Wird die Ruhezeit
+// gelöscht, ist es dasselbe.
+const plan = overrides['/halls/1/plan'], southHall = { ...plan, hall: { ...plan.hall, id: 2, name: 'Halle Süd' }, spots: [] };
+for (const [how, begins, path, done, says, end] of [
+  ['Ist zurück', '2026-10-01', '/vehicle-pauses/5/return', { removed: false }, 'Zurück', async page => {
+    await page.getByRole('button', { name: 'Demo Wohnmobil 1 ist zurück' }).first().click();
+  }],
+  ['Abgesagt', '2026-10-20', '/vehicle-pauses/5', { deleted: true }, 'Gelöscht', async page => {
+    await page.getByRole('button', { name: 'Ruhezeit von Demo Wohnmobil 1 absagen' }).first().click();
+    await page.locator('#confirm').getByRole('button', { name: 'Löschen' }).click();
+  }],
+]) {
+  const pause = { id: 5, from: begins + 'T00:00:00Z', until: '9999-12-31T00:00:00Z', planned: '2026-10-24T00:00:00Z', hold_spot: false };
+  for (const [why, text] of [['resized', 'Die Maße haben sich geändert, bitte neu einstellen'], ['taken', 'Der alte Platz ist belegt']]) {
+    test(how + ', aber nicht auf dem alten Platz (' + why + '): Die Meldung nennt den Grund, der Knopf öffnet seine Halle', async ({ page }) => {
+      const toast = page.locator('#toast');
+      await page.addInitScript(() => localStorage.setItem('parkrr-last-hall', '1'));
+      const requests = await mockUI(page, { role: 'editor', overrides: { ...overrides, '/vehicles': stored({ pauses: [pause] }), '/vehicles/unassigned': stored().slice(0, 1),
+        '/halls/2/plan': southHall, [path]: { ...done, relinked: false, relink_refused: why, prev_spot_id: 11, prev_hall_id: 2, vehicle_id: 1 } } });
+      await open(page, 'vehicle/1');
+      await end(page);
+      await expect(toast).toContainText(text, { timeout: 8000 });
+      const before = requests.length;
+      await toast.getByRole('button', { name: 'Im Plan platzieren' }).click();
+      await expect(page).toHaveURL(/#\/hall\/2$/);
+      await expect(page.locator('.hv-name')).toHaveText('Halle Süd');
+      await expect(page.locator('.hv-detail')).toContainText('Demo Wohnmobil 1'); // bereit zum Platzieren
+      // Der Plan ist das Erste, was geladen wird: Welche Halle es ist, wird nicht erst gesucht.
+      expect(requests.slice(before).map(r => r.path)[0]).toBe('/halls/2/plan');
+    });
+  }
+
+  for (const [what, answer] of [['steht aber längst woanders', { relink_refused: 'elsewhere', prev_spot_id: 11, prev_hall_id: 2 }], ['hatte den Platz behalten', { prev_spot_id: null }]])
+    test(how + ', ' + what + ': keine Meldung zum alten Platz', async ({ page }) => {
+      const toast = page.locator('#toast');
+      await page.clock.install({ time: new Date('2026-10-16T10:00:00Z') });
+      await mockUI(page, { role: 'editor', overrides: { ...overrides, '/vehicles': stored({ pauses: [pause] }), [path]: { ...done, relinked: false, vehicle_id: 1, ...answer } } });
+      await open(page, 'vehicle/1');
+      await page.clock.pauseAt(new Date('2026-10-16T10:30:00Z')); // ab hier vergeht Zeit nur mit runFor
+      await end(page);
+      await expect(toast).toContainText(says);
+      await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+      await page.clock.runFor(3500);
+      await expect(toast).not.toHaveClass(/show/);
+      await expect(toast.getByRole('button', { name: 'Im Plan platzieren' })).toHaveCount(0);
+    });
+}
+
 test('Heute-Liste: Rückkehr fällig führt zum Gefährt', async ({ page }) => {
   await mockUI(page, { role: 'editor', overrides: { ...overrides,
     '/pauses/due': [{ pause_id: 5, vehicle_id: 1, label: 'Demo Wohnmobil 1', person_name: 'Demo Berger 1', from: '2026-10-01T00:00:00Z', until: '2026-10-14T00:00:00Z', reason: 'return' }] } });

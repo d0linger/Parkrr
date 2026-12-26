@@ -258,6 +258,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // bekommen. Vorher meldete ein Formular nach Sitzungsablauf endlos "not
     // authenticated" inline, ohne Weg zurück zur Anmeldung.
     let sessionLoggingOut = false;
+    // Dass die Sitzung endete, meldet die Seite selbst, und zwar einmal. Fehler, die nur das besagen, tragen
+    // es dann (said). Die Hallenansicht, geschlossene Formulare und der Dialog der Icons schweigen dazu.
+    // Nach dem eigenen Abmelden hat die Seite nichts gemeldet.
+    let saidOver = false;
     // Anfragen sind durchnummeriert: ein 401 zählt nur, wenn danach keine JÜNGERE
     // Anfrage erfolgreich war (okSeq) und die Anfrage nicht aus einer früheren
     // Sitzung stammt (authFloor, beim Logout gesetzt). Sonst meldete eine späte
@@ -280,6 +284,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Abgelehnt wie vom Server, nur ist gar nichts gesendet. Ohne Status hielten es die Aufrufer für
     // eine verlorene Antwort, nach der offen ist, ob etwas ausgeführt wurde.
     const refusal = (message, status, more) => Object.assign(new Error(message), { status }, more);
+    // Keine Antwort, wie nach einem Abbruch der Verbindung. Dass der Server weg ist, steht damit nicht fest (api.js).
+    const unreachable = () => Object.assign(new Error(t('offline.unreachable')), { network: true });
     // token: nur, wenn feststeht, dass er zu diesem Konto gehört. Sonst klärt es die erste Anfrage;
     // zwischen einer Anmeldung und dem Lesen des Cookies könnte er schon einem anderen gehören.
     function signedIn(user, token = null) {
@@ -287,6 +293,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // was das vorige noch angefangen hat, etwa das zweite von mehreren Fotos.
         if (session && session.id !== user.id) { $('#login-view').hidden = true; location.reload(); return; }
         session = { id: user.id, name: user.username, token, other: '' };
+        saidOver = false;
         paintBanner();
         state.user = user;
         showApp();
@@ -306,7 +313,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // hat, dass sie demselben Konto gehört (Passwort geändert, neu angemeldet).
     async function ownToken(path, write) {
         const now = getCookie('parkrr_csrf'), signOut = path === '/auth/logout';
-        const signedOut = () => { if (!state.user && !needsNoUser(path, write)) throw refusal((write ? 'Nicht ausgeführt: ' : '') + 'Hier ist niemand mehr angemeldet', 401, { signedOut: true }); };
+        const signedOut = () => { if (!state.user && !needsNoUser(path, write)) throw refusal((write ? 'Nicht ausgeführt: ' : '') + 'Hier ist niemand mehr angemeldet', 401, { signedOut: true, said: saidOver }); };
         signedOut();
         if (!session || (!state.user && !signOut)) return now; // vor und bei der Anmeldung
         if (now === session.token) return now;
@@ -336,14 +343,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Frist für alles, denn bis zur Antwort geht hier nichts hinaus.
     async function confirmSession(limit = timeLimit(8000)) {
         const token = getCookie('parkrr_csrf');
-        const unreachable = () => Object.assign(new Error(t('offline.unreachable')), { network: true });
         let status = 0, data = null, error = null, whose = null;
         try {
             const res = await api.send('/api/auth/me', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' }, signal: limit });
             status = res.status;
             whose = res.headers.get('X-Parkrr-Account');
             data = await res.json().catch(() => null);
-        } catch (e) { error = e.network ? e : unreachable(); } // Auch nach der Frist. Dass der Server weg ist, steht damit nicht fest (api.js).
+        } catch (e) { error = e.network ? e : unreachable(); } // Auch nach der Frist.
         if (token !== getCookie('parkrr_csrf')) return confirmSession(limit); // die Antwort galt der Sitzung davor
         if (status === 200 && data && data.id) {
             const same = data.id === session.id;
@@ -362,22 +368,26 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         return { status, data, token, error };
     }
 
-    // write: ob die Anfrage etwas ändern sollte. token: der Schlüssel, mit dem sie hinausging.
-    async function handle(res, path, seq = 0, { write = false, token } = {}) {
+    // write: ob die Anfrage etwas ändern sollte. token: der Schlüssel, mit dem sie hinausging. until: wie
+    // lange die Nachfrage, wer angemeldet ist, dauern darf (sonst nur ihre eigene Frist).
+    async function handle(res, path, seq = 0, { write = false, token, until = (lookup) => lookup } = {}) {
         // Nach dem Blick auf den Schlüssel kann sich in einem anderen Tab jemand anmelden. Dann ist die
         // Antwort für ein anderes Konto (das sagt der Server dazu, eine ältere Version nicht), oder abgelehnt
         // hat eine Sitzung, die der Browser nicht mehr hat. Beides sagt nichts über die Sitzung von jetzt.
         // Ausgeführt ist davon nichts: Dazu hätte der Schlüssel zur Sitzung passen müssen.
         const whose = res.headers.get('X-Parkrr-Account');
         const drop = async () => {
-            await ownToken(path, write);
+            await until(ownToken(path, write));
             throw refusal((write ? 'Nicht ausgeführt: ' : '') + 'Die Anmeldung in diesem Browser hat sich gerade geändert, bitte erneut versuchen', 412);
         };
         if (session && whose && whose !== String(session.id)) await drop();
+        const ct = res.headers.get('content-type') || '';
+        // Was gelang, beantwortet der Server mit JSON, oder mit 204 und ohne Inhalt. Eine Webseite statt dessen ist
+        // von jemandem dazwischen, etwa die Anmeldeseite eines WLANs: Ob er die Anfrage bekommen hat, ist offen.
+        if (res.ok && res.status !== 204 && !ct.includes('application/json')) throw unreachable();
         if (res.ok && seq > okSeq) okSeq = seq;
         if (res.status === 204) return null;
         let data = null;
-        const ct = res.headers.get('content-type') || '';
         const total = res.headers.get('X-Total-Count');
         if (path && total != null && total !== '') {
             const n = Number(total);
@@ -391,17 +401,20 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         return data;
     }
     const lacksFactor = (status, data) => status === 403 && !!data && data.error === '2fa_authentication_required';
+    const sessionOver = (e) => e.status === 401 || lacksFactor(e.status, e.data);
+    // Warum etwas nicht ausgeführt ist, für einen Hinweis. Zum Ende der Sitzung hat der Server nur englische Worte.
+    const failText = (e, otherwise) => (sessionOver(e) && !e.signedOut ? 'Nicht ausgeführt, weil die Sitzung vorher endete' : e.message || otherwise);
     // Was eine Ablehnung für die ganze Seite heißt. Zurück kommt der Fehler für den Aufrufer.
     async function refused(status, data, path, seq) {
         if (status === 401 && state.user && !sessionLoggingOut && !twoFALoggingOut && !isAuthFlowPath(path)
             && seq > authFloor && seq >= okSeq) {
-            sessionLoggingOut = true;
+            sessionLoggingOut = saidOver = true;
             await logout();
             toast('Sitzung abgelaufen – bitte erneut anmelden.', 'warn');
         }
         if (lacksFactor(status, data)) {
             if (state.user && !twoFALoggingOut) {
-                twoFALoggingOut = true;
+                twoFALoggingOut = saidOver = true;
                 await logout();
                 toast('Bitte erneut mit Passkey oder Zwei-Faktor-Code anmelden.', 'warn');
             }
@@ -414,6 +427,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const err = new Error((data && data.error) || 'HTTP ' + status);
         err.status = status;
         err.data = data;
+        err.said = saidOver && sessionOver(err);
         return err;
     }
 
@@ -473,7 +487,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Toasts run through a small FIFO queue so several messages in quick succession are shown one
     // after another instead of the last one clobbering the rest. Rapid repeats of the same plain
     // message are deduped, and the backlog is capped so it can never flood (QW3).
-    let toastQ = [], toastBack = [], toastCur = null, toastDeadline = 0, toastRemaining = 0, toastNo = 0;
+    let toastQ = [], toastBack = [], toastCur = null, toastDeadline = 0, toastRemaining = 0, toastNo = 0, toastTop = 0, toastLeft = 0;
     function hideToast() { $('#toast').hidden = true; toastCur = null; clearTimeout(toastTimer); setTimeout(pumpToast, 150); }
     // Abgelaufen, ohne dass die Aktion gewählt wurde: erst JETZT darf onExpire laufen
     // (deleteWithUndo löscht dort). So endet das Rückgängig-Fenster nie vor dem Hinweis,
@@ -483,6 +497,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Strg+Z unter der nächsten Anmeldung im selben Tab die Änderung eines anderen zurück, und es
     // liefe eine Löschung, die dort niemand bestätigt hat. Was deshalb unterblieb, steht danach da.
     function leaveToasts() {
+        toastLeft++;
         const due = [toastCur, ...toastQ].filter((q) => q && q.onExpire);
         toastQ = toastQ.filter((q) => !q.action); toastBack = [];
         if (toastCur && toastCur.action) hideToast();
@@ -493,44 +508,65 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // signedOut: Hier wurde abgemeldet. Ob die Sitzung damit endet, sagt erst die Antwort des Servers.
     const leftUndone = (what, signedOut = false) => toast('Nicht ausgeführt, weil ' + (signedOut ? 'vorher abgemeldet wurde: ' : 'die Sitzung vorher endete: ') + what, 'warn');
     // Nur, wo es feststeht: Ohne Antwort oder nach einem Fehler des Servers kann es ausgeführt sein.
-    const sayUndone = (e, what) => { if (e.ended || e.status === 401 || lacksFactor(e.status, e.data)) leftUndone(what, e.signedOut); else toast(e.message, 'error'); };
+    const sayUndone = (e, what) => { if (e.ended || sessionOver(e)) leftUndone(what, e.signedOut); else toast(e.message, 'error'); };
     function armToast(ms) { clearTimeout(toastTimer); toastDeadline = Date.now() + ms; toastTimer = setTimeout(expireToast, ms); }
     // Lesezeit statt fester Dauer: ~60 ms pro Zeichen, nie unter der vom Aufrufer
     // verlangten Mindestdauer.
     const toastMs = (it) => Math.max(it.ms, 1200 + 60 * String(it.text || '').length);
-    function pumpToast() {
-        if (toastCur) return;
-        let it = toastQ.shift();
-        // Nichts Neues mehr: der zuletzt abgelöste (swapToast), dessen Zeit nicht um ist.
-        while (!it && toastBack.length) { const old = toastBack.pop(); if (old.until > Date.now()) it = old; }
-        if (it) showToast(it);
+    // Ob ein wartender neuer ist als old und jetzt schon kommen darf. Löschungen laufen der Reihe nach, denn eine
+    // kann die vorige voraussetzen (erst das letzte Gefährt, dann sein Tarif): von ihnen nur die erste.
+    const newerToast = (q, old) => q.no > old.no && (!q.onExpire || q === toastQ.find((d) => d.onExpire));
+    // Welcher als Nächstes kommt. Ist die Zeit eines abgelösten (swapToast) nicht um, zuerst, was neuer ist als
+    // er, dann er, und erst danach das Ältere, dessen Zeit noch nicht läuft. undo: nur einer mit „Rückgängig“.
+    function nextToast(undo) {
+        toastBack = toastBack.filter((old) => old.until > Date.now());
+        const old = toastBack[toastBack.length - 1], i = toastQ.findIndex((q) => (!undo || q.undo) && (!old || newerToast(q, old)));
+        return i < 0 ? toastBack.pop() : toastQ.splice(i, 1)[0];
     }
+    function pumpToast() { const it = toastCur ? null : nextToast(); if (it) showToast(it); }
     function showToast(it) {
-        toastCur = it; toastRemaining = 0; it.shownAt = Date.now(); const box = $('#toast');
+        toastCur = it; toastRemaining = 0; it.shownAt = Date.now(); it.shownNo = toastNo; const box = $('#toast');
+        it.late = it.no < toastTop; if (it.undo) toastTop = Math.max(toastTop, it.no); // nach einem späteren mit „Rückgängig“
         box.innerHTML = ''; box.className = 'toast' + (it.kind ? ' ' + it.kind : ''); box.hidden = false;
         box.append(document.createTextNode(it.text + (it.action ? '  ' : '')));
         if (it.action) {
             const btn = el('button', { class: 'toast-undo', type: 'button', title: it.undo ? it.actionLabel + ' (Strg+Z)' : null }, it.actionLabel);
-            btn.addEventListener('click', () => { it.action(); hideToast(); });
+            btn.addEventListener('click', () => useToast(it));
             box.append(btn);
         }
         armToast(it.until ? Math.max(it.until - Date.now(), 1500) : toastMs(it)); // abgelöst und wieder da: der Rest
+        if (toastMouse && box.matches(':hover')) pauseToast(); // unter der Maus gewechselt, dann meldet sie sich nicht neu
         if (it.onShow) { const f = it.onShow; it.onShow = null; f(); } // fire once, when the toast is actually visible
+    }
+    // Der Knopf im Hinweis, oder Strg+Z. Kam es diesmal zu nichts, weil der Server nicht zu erreichen war
+    // ({ again: der Satz dazu }), ist der Hinweis damit wieder da, und zwar an seinem Platz unter den anderen
+    // (no): Was später kam, geht weiterhin zuerst zurück. Endete die Sitzung unterdessen, ist er mit ihr
+    // gegangen (leaveToasts), und es bleibt bei dem Satz.
+    // Wartet so einer noch, weil gerade jemand einen älteren berührt (swapToast), ist er zuerst dran, und der
+    // gedrückte kommt danach: Sonst ginge die frühere Änderung vor der späteren zurück. Eine Löschung
+    // (onExpire) hält der Knopf dagegen immer gleich auf.
+    async function useToast(it) {
+        const due = it.undo && !it.onExpire ? toastQ.findIndex((q) => q.undo && q.kind === 'error' && q.no > it.no) : -1;
+        if (due >= 0) { showToast(toastQ.splice(due, 1)[0]); enqueueToast({ ...it, until: 0 }); return; }
+        const left = toastLeft, done = it.action();
+        hideToast();
+        const { again } = (await done) || {};
+        if (again && left === toastLeft) enqueueToast({ ...it, text: t(again), kind: 'error', until: 0 });
+        else if (again) toast(again, 'error');
     }
     // Knopf und Strg+Z nehmen zurück, was der sichtbare Hinweis nennt. Ein neuer mit „Rückgängig“
     // löst deshalb einen älteren gleich ab, statt dessen Ende abzuwarten: Bis dahin ginge sonst
     // eine frühere Änderung zurück statt der eben gemachten. Der ältere kommt wieder, wenn nichts
-    // Neues wartet und seine Zeit nicht um ist, und weicht dann auch einem Fehler: Ging das
-    // Zurücknehmen davor nicht, steht das gleich da.
+    // Neues wartet und seine Zeit nicht um ist. Dann weicht er auch einem Fehler, der danach kommt, ebenso
+    // einer, der erst nach dem späteren an die Reihe kam (late), und einer, der selbst einen Fehler nennt
+    // (useToast): Ging das Zurücknehmen davor nicht, steht das gleich da.
     // Stehen bleiben ein Angebot ohne „Rückgängig“ (etwa „Im Plan platzieren“), ein Hinweis, den
     // gerade jemand berührt (unter dem Finger wechselt kein Knopf), und einer, an dessen Ende
-    // gelöscht wird (onExpire). Löschungen laufen der Reihe nach, denn eine kann die vorige
-    // voraussetzen (erst das letzte Gefährt, dann sein Tarif): Von den wartenden kommt deshalb
-    // auch nur die erste vorzeitig dran.
+    // gelöscht wird (onExpire).
     function swapToast() {
         if (!toastCur || !toastCur.undo || toastCur.onExpire || toastRemaining) return;
-        const old = toastCur, due = toastQ.find((q) => q.onExpire);
-        const i = toastQ.findIndex((q) => q.no > old.no && (q.onExpire ? q === due : q.undo || (old.until && q.kind === 'error')));
+        const old = toastCur, yields = old.late || old.kind === 'error';
+        const i = toastQ.findIndex((q) => newerToast(q, old) && (q.undo || (yields && q.kind === 'error' && q.no > old.shownNo)));
         if (i < 0) return;
         old.until = toastDeadline;
         toastBack.push(old);
@@ -564,18 +600,28 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (e.target && e.target.closest && e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
         if (modalIsOpen() || document.querySelector('#page .he')) return;
         e.preventDefault();
-        it.action(); hideToast();
+        if (e.repeat) return; // gehalten: Ein Druck nimmt einen Schritt zurück
+        const before = toastNo;
+        useToast(it);
+        // Der Schritt davor steht gleich da, ohne die Pause und vor einfachen Hinweisen: Ein zweites
+        // Strg+Z kurz danach träfe sonst keinen Hinweis mit „Rückgängig“ und bliebe ohne Wirkung.
+        // Nur was dieser Schritt selbst gleich gesagt hat („Abgebrochen“), kommt noch davor, und einer, der zuerst dran ist.
+        if (toastCur || toastQ.some((q) => q.no > before)) return;
+        const next = nextToast(true);
+        if (next) showToast(next);
     });
     function enqueueToast(it) {
-        it.no = ++toastNo;
+        it.no = it.no || toastTurn(); // einer, der wieder da ist (useToast), behält seine
         const last = toastQ.length ? toastQ[toastQ.length - 1] : toastCur;
         if (!it.action && last && last.text === it.text && !last.action) return; // skip an immediate repeat
         // Action (undo) toasts jump ahead of plain toasts so the undo window isn't buried behind a
         // queue; plain toasts append. The 4-item cap trims only the OLDEST PLAIN toasts — never an
         // action toast (they sit at the front, so a plain splice-from-front must skip them).
-        // Mehrere anstehende Löschungen behalten ihre Reihenfolge (warum: swapToast).
-        if (it.action) { toastQ.splice(it.onExpire ? toastQ.map((q) => !!q.onExpire).lastIndexOf(true) + 1 : 0, 0, it); }
-        else {
+        // Mehrere anstehende Löschungen behalten ihre Reihenfolge (warum: newerToast). Sonst steht vorn, was später kam.
+        if (it.action) {
+            const at = it.onExpire ? toastQ.map((q) => !!q.onExpire).lastIndexOf(true) + 1 : toastQ.findIndex((q) => !q.action || q.no < it.no);
+            toastQ.splice(at < 0 ? toastQ.length : at, 0, it);
+        } else {
             toastQ.push(it);
             let plain = toastQ.filter((t) => !t.action).length;
             for (let i = 0; i < toastQ.length && plain > 4;) { if (!toastQ[i].action) { toastQ.splice(i, 1); plain--; } else i++; }
@@ -589,12 +635,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         swapToast(); pumpToast();
     }
     function toast(msg, kind = '') { enqueueToast({ text: t(msg), kind, ms: 3000 }); }
-    function toastAction(msg, actionLabel, onAction, ms = 4500, onShow = null, onExpire = null) {
-        const undo = actionLabel === 'Rückgängig';
-        // Kommt die Antwort erst nach dem Abmelden, ist niemand da, der es zurücknehmen könnte.
-        if (undo && !state.user) { toast(msg); return; }
-        enqueueToast({ text: t(msg), action: onAction, actionLabel: t(actionLabel), ms, onShow, onExpire, undo });
+    // no: sein Platz unter den anderen (toastTurn), wenn der schon vorher feststand.
+    function toastAction(msg, actionLabel, onAction, ms = 4500, onShow = null, onExpire = null, no = 0) {
+        offerToast({ text: t(msg), action: onAction, actionLabel: t(actionLabel), ms, onShow, onExpire, undo: actionLabel === 'Rückgängig', no });
     }
+    function toastTurn() { return ++toastNo; }
+    // Kommt die Antwort erst nach dem Abmelden, ist niemand da, der es zurücknehmen könnte.
+    function offerToast(it) { if (it.undo && !state.user) toast(it.text, it.kind); else enqueueToast(it); }
 
     // ---------- confirm ----------
     // Rot heisst "geht verloren oder ist nicht umkehrbar". Bisher war JEDE Rueckfrage
@@ -618,7 +665,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // ein Nein etwas tut. Mit askedNow gilt dasselbe für Dialoge, die selbst ausführen, was sich nicht
     // zurücknehmen lässt: Formulare mit roter Warnung (danger), die Sammel-Erinnerung und „Entwurf übernehmen?“.
     let leftPages = 0;
-    const openQuestions = new Set(); // je offener Rückfrage, womit sie abgelehnt wird
+    const openQuestions = new Set(); // je offener Rückfrage, womit sie abgelehnt wird; ebenso je Formular, das mit seiner Seite geht (ofPage)
     function leaveQuestions() { leftPages++; for (const decline of [...openQuestions]) decline(); }
     // Gerufen, wenn sie gestellt wird. Das Ergebnis sagt nach einem Ja, ob es noch gilt.
     function askedNow(title) {
@@ -817,7 +864,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Über der Anmeldung öffnet sich nichts: ein Formular, dessen Daten erst nach dem Abmelden
     // ankommen, gilt als abgebrochen (ebenso Rückfragen und contentModal). Sonst stünden dort
     // Kundendaten der beendeten Sitzung.
-    function formModal({ title, fields, submitLabel = 'Speichern', onRender = null, save = null, danger = null, guardDiscard = true }) {
+    // ofPage: Das Formular rechnet mit der Ansicht, aus der es kommt (hallApp), etwa mit ihrem Plan. Wird sie
+    // verlassen oder neu aufgebaut, geht es mit ihr zu wie eine Rückfrage, auch mit Eingaben und während es
+    // speichert. Jedes andere Formular steht für sich und bleibt offen.
+    function formModal({ title, fields, submitLabel = 'Speichern', onRender = null, save = null, danger = null, guardDiscard = true, ofPage = false }) {
         if (!state.user) return Promise.resolve(null);
         const holds = danger ? askedNow(title) : null; // mit roter Warnung ist es eine Rückfrage
         return new Promise((resolve) => {
@@ -870,7 +920,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 askP = (async () => {
                     const ok = await confirmDialog('Eingaben verwerfen?', 'Die Änderungen in diesem Formular sind noch nicht gespeichert.', 'Verwerfen', { anySession: true });
                     asking = false;
-                    if (ok && !settled && !pending) { cleanup(); settle(null); dlg.close(); }
+                    if (ok && !settled && !pending) leave();
                 })();
                 return askP;
             };
@@ -1002,7 +1052,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             else if (fields.some((f) => f.required && f.type !== 'checkbox')) body.append(el('p', { class: 'form-required-note', 'aria-hidden': 'true' }, '* Pflichtfeld'));
             const form = $('#modal-form');
             let settled = false;
-            const settle = (v) => { if (!settled) { settled = true; resolve(v); } };
+            const settle = (v) => { if (!settled) { settled = true; openQuestions.delete(leave); resolve(v); } };
+            const leave = () => { cleanup(); settle(null); dlg.close(); };
             const cleanup = () => {
                 form.removeEventListener('submit', onSubmit);
                 form.removeEventListener('invalid', onInvalid, true);
@@ -1022,7 +1073,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             // the shared #modal-form, and a single OK fires the save once per prior
             // open — e.g. two accidental backdrop-dismisses then OK = three saves.
             dlg.addEventListener('close', onDlgClose);
-            const onCancel = () => { if (pending) return; cleanup(); settle(null); dlg.close(); };
+            const onCancel = () => { if (!pending) leave(); };
             const onClose = () => { if (mayClose()) onCancel(); };
             // Escape wird schon am Tastendruck abgefangen: das cancel-Ereignis lässt sich
             // nur begrenzt aufhalten (der Browser erlaubt es je Dialog nicht beliebig oft,
@@ -1113,7 +1164,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                     const yes = await holds();
                     if (settled) return; // inzwischen mit der Seite geschlossen
                     setPending(false);
-                    if (!yes) { cleanup(); settle(null); dlg.close(); return; }
+                    if (!yes) { leave(); return; }
                 }
                 // settle() before dlg.close() so the close-event's settle(null) is a
                 // no-op and callers still receive the submitted data.
@@ -1123,10 +1174,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 setPending(true);
                 try {
                     await save(data);
-                    if (settled) return; // inzwischen mit der Sitzung geschlossen; hier kann schon ein anderes stehen
+                    if (settled) return; // inzwischen mit der Seite oder der Sitzung geschlossen; hier kann schon ein anderes stehen
                     cleanup(); settle(data); dlg.close();
                 } catch (err) {
-                    if (settled) return;
+                    // Mit der Seite geschlossen: Was nicht gespeichert ist, sagt ein Hinweis.
+                    if (settled) { if (!err.said) toast(title + ': ' + failText(err, 'Speichern fehlgeschlagen'), 'error'); return; }
                     formErr.textContent = err.message || 'Speichern fehlgeschlagen';
                     formErr.hidden = false;
                     setPending(false);
@@ -1138,6 +1190,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             $('#modal-close').addEventListener('click', onClose);
             if (typeof onRender === 'function') onRender(body);
             dlg.showModal();
+            if (ofPage) openQuestions.add(leave);
             // Erst jetzt mithören: was onRender beim Aufbau vorbelegt, ist keine Eingabe.
             // Capture: manche Bedienelemente melden ihre Änderung, ohne dass sie aufsteigt.
             body.addEventListener('input', markDirty, true);
@@ -5621,16 +5674,20 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Custom planner-icon library: upload PNG/JPEG top-view icons with a name/tag, list
     // and delete them. Uploaded icons become selectable per vehicle (planner_symbol =
     // 'custom:<id>'). Returns after the dialog closes so callers can refresh their selects.
+    // Er gehört zur Seite und geht mit ihr wie eine Rückfrage. Offen ist er sofort, nicht erst mit der Liste:
+    // Bis die da ist, kann schon eine andere Seite stehen.
     async function plannerIconsDialog() {
-        const dlg = el('dialog', { class: 'iconmodal' });
+        const dlg = el('dialog', { class: 'iconmodal', 'aria-labelledby': 'iconmodal-title' }), leave = () => dlg.close();
         const body = el('div', {});
         let editId = null, editName = ''; // when set, the top form renames / replaces that icon
+        // Ist der Dialog schon zu, nennt der Hinweis ihn.
+        const failed = (err, otherwise) => { if (!err.said) toast((dlg.open ? '' : 'Planer-Icons: ') + failText(err, otherwise), 'error'); };
         const render = async () => {
             body.innerHTML = '';
-            body.append(el('h3', {}, 'Planer-Icons verwalten'));
+            body.append(el('h3', { id: 'iconmodal-title' }, 'Planer-Icons verwalten'));
             body.append(el('p', { class: 'muted', style: 'font-size:var(--text-sm);margin:.1rem 0 .6rem' }, editId ? 'Bearbeiten: Name ändern und/oder neue Datei wählen — die ID (und damit alle Zuordnungen) bleibt erhalten.' : 'Eigene Draufsicht-Icons (PNG/JPEG) hochladen und benennen. Danach pro Gefährt unter „Planer-Symbol" wählbar.'));
-            const nameIn = el('input', { class: 'iconname', placeholder: 'Name / Tag, z. B. Pferdeanhänger', value: editId ? editName : '' });
-            const fileIn = el('input', { type: 'file', accept: 'image/png,image/jpeg' });
+            const nameIn = el('input', { class: 'iconname', 'aria-label': 'Name des Icons', placeholder: 'Name / Tag, z. B. Pferdeanhänger', value: editId ? editName : '' });
+            const fileIn = el('input', { type: 'file', 'aria-label': 'Bilddatei (PNG oder JPEG)', accept: 'image/png,image/jpeg' });
             const submit = el('button', {
                 class: 'btn btn-primary btn-sm', onclick: async () => {
                     const nm = nameIn.value.trim();
@@ -5638,21 +5695,31 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                         if (!nm && !fileIn.files[0]) { toast('Name oder Datei ändern', 'error'); return; }
                         const fd = new FormData(); if (nm) fd.append('name', nm); if (fileIn.files[0]) fd.append('file', fileIn.files[0]);
                         try { await api.upload('/planner-icons/' + editId, fd, 'PUT'); toast('Icon aktualisiert', 'success'); editId = null; await render(); }
-                        catch (err) { toast(err.message || 'Speichern fehlgeschlagen', 'error'); }
+                        catch (err) { failed(err, 'Speichern fehlgeschlagen'); }
                     } else {
                         if (!nm || !fileIn.files[0]) { toast('Name und Datei nötig', 'error'); return; }
                         const fd = new FormData(); fd.append('name', nm); fd.append('file', fileIn.files[0]);
                         try { await api.upload('/planner-icons', fd); toast('Icon hochgeladen', 'success'); await render(); }
-                        catch (err) { toast(err.message || 'Upload fehlgeschlagen', 'error'); }
+                        catch (err) { failed(err, 'Upload fehlgeschlagen'); }
                     }
                 }
             }, editId ? 'Speichern' : 'Hochladen');
             const row = el('div', { class: 'iconup' }, nameIn, fileIn, submit);
             if (editId) row.append(el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { editId = null; render(); } }, 'Abbrechen'));
-            body.append(row);
-            let icons = []; try { icons = await api.get('/planner-icons'); } catch (e) { /* offline */ }
-            const grid = el('div', { class: 'icongrid' });
-            if (!icons.length) grid.append(el('div', { class: 'muted', style: 'font-size:var(--text-base)' }, 'Noch keine eigenen Icons.'));
+            const grid = el('div', { class: 'icongrid' }, el('div', { class: 'muted' }, 'Wird geladen …'));
+            // Built-in category icons (read-only): always available per vehicle under
+            // „Planer-Symbol", not stored in the DB and therefore not editable/deletable.
+            const bgrid = el('div', { class: 'icongrid' });
+            Object.entries(CATICON).forEach(([cat, slug]) => bgrid.append(el('div', { class: 'iconcell builtin' },
+                el('img', { src: CATICON_BASE + slug + '.png', alt: cat }),
+                el('span', { title: cat }, cat))));
+            body.append(row, grid, el('h4', { class: 'iconh4' }, 'Eingebaute Icons'),
+                el('p', { class: 'muted', style: 'font-size:var(--text-sm);margin:0 0 .5rem' }, 'Immer verfügbar, pro Gefährt unter „Planer-Symbol" wählbar. Nicht löschbar.'),
+                bgrid, el('button', { class: 'btn btn-ghost btn-sm', style: 'margin-top:.7rem', onclick: leave }, 'Schließen'));
+            let icons = [], none = 'Noch keine eigenen Icons.';
+            try { icons = await api.get('/planner-icons'); } catch (e) { none = 'Die eigenen Icons konnten nicht geladen werden.'; }
+            grid.replaceChildren();
+            if (!icons.length) grid.append(el('div', { class: 'muted' }, none));
             // Gelöscht wird erst mit dem Ende des Hinweises, oft nach dem Schließen: Ein offener Plan
             // liest sich dann neu und bietet das Symbol nicht mehr an.
             icons.forEach((ic) => grid.append(el('div', { class: 'iconcell' + (editId === ic.id ? ' editing' : '') },
@@ -5660,24 +5727,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 el('span', { title: ic.name }, ic.name),
                 el('button', { class: 'btn btn-ghost btn-sm iconedit', title: 'Umbenennen / Bild ersetzen', 'aria-label': ic.name + ' umbenennen oder Bild ersetzen', onclick: () => { editId = ic.id; editName = ic.name; render(); } }, icon('edit', 14)),
                 el('button', { class: 'btn btn-ghost btn-sm icondel', title: 'Löschen', onclick: (e) => deleteWithUndo('Icon löschen?', `„${ic.name}" wird entfernt. Fahrzeuge, die es nutzen, fallen aufs Kategorie-Symbol zurück.`, '/planner-icons/' + ic.id, () => { if (editId === ic.id) editId = null; render(); if (reloadsInPlace()) routeReload.fn(); }, e.currentTarget.closest('.iconcell')) }, icon('close', 14)))));
-            body.append(grid);
-            // Built-in category icons (read-only): always available per vehicle under
-            // „Planer-Symbol", not stored in the DB and therefore not editable/deletable.
-            body.append(el('h4', { class: 'iconh4' }, 'Eingebaute Icons'));
-            body.append(el('p', { class: 'muted', style: 'font-size:var(--text-sm);margin:0 0 .5rem' }, 'Immer verfügbar, pro Gefährt unter „Planer-Symbol" wählbar. Nicht löschbar.'));
-            const bgrid = el('div', { class: 'icongrid' });
-            Object.entries(CATICON).forEach(([cat, slug]) => bgrid.append(el('div', { class: 'iconcell builtin' },
-                el('img', { src: CATICON_BASE + slug + '.png', alt: cat }),
-                el('span', { title: cat }, cat))));
-            body.append(bgrid);
-            body.append(el('button', { class: 'btn btn-ghost btn-sm', style: 'margin-top:.7rem', onclick: () => dlg.close() }, 'Schließen'));
         };
         dlg.append(body); document.body.append(dlg);
-        dlg.addEventListener('close', () => dlg.remove());
-        await render();
-        if (!state.user) { dlg.remove(); return; } // siehe formModal
+        const closed = new Promise((res) => dlg.addEventListener('close', () => { openQuestions.delete(leave); dlg.remove(); res(); }, { once: true }));
+        render();
         dlg.showModal();
-        await new Promise((res) => dlg.addEventListener('close', res, { once: true }));
+        openQuestions.add(leave);
+        await closed;
     }
 
     // Standort-Chip: quick link Gefährt → its Stellplatz in the planner (or a muted
@@ -5722,10 +5778,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         return (halls.find((hl) => hl.id === last) || halls[0]).id;
     }
     // Oeffnet den Planer; mit v steht das Gefaehrt dort schon bereit (Fläche antippen).
-    async function placeInPlan(v) {
-        let hallId;
-        try { hallId = await pickHall(); } catch (e) { toast(e.message, 'error'); return; }
-        if (hallId == null) return;
+    // hallId: in dieser Halle, sonst in der zuletzt geöffneten.
+    async function placeInPlan(v, hallId) {
+        if (hallId == null) {
+            try { hallId = await pickHall(); } catch (e) { toast(e.message, 'error'); return; }
+            if (hallId == null) return;
+        }
         pendingArmVehicle = v ? v.id : null;
         navigate('hall/' + hallId);
     }
@@ -5798,9 +5856,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (pauseFrom(p) > today()) return 'Kurz weg ab ' + fmtDate(pauseFrom(p)) + (ret ? ', zurück ' + fmtDate(ret) : '');
         return 'Unterwegs' + (ret ? ', Rückkehr ' + fmtDate(ret) : ', Rückkehr offen');
     }
+    // Wer „Kurz weg“ einträgt und für welches Gefährt: was der Server annimmt. Auch die
+    // Hallenansicht fragt hier.
+    const mayPause = (v) => canManage() && v.status === 'stored' && !v.archived;
     function pauseControls(v) {
         const p = openPause(v);
-        if (!p) return (canManage() && v.status === 'stored' && !v.archived)
+        if (!p) return mayPause(v)
             ? [el('button', { class: 'btn btn-ghost btn-sm', type: 'button', 'aria-label': 'Kurz weg: ' + vehicleTitle(v), onclick: () => pauseSheet(v) }, 'Kurz weg …')] : [];
         const nodes = [el('span', { class: 'badge badge-away', title: p.hold_spot ? 'Platz bleibt reserviert' : 'Platz freigegeben' }, pauseLabel(p))];
         const name = vehicleTitle(v);
@@ -5809,7 +5870,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (isHall() && pauseFrom(p) <= today()) nodes.push(el('button', { class: 'btn btn-ghost btn-sm', type: 'button', 'aria-label': name + ' ist zurück', onclick: () => pauseReturn(v, p) }, 'Ist zurück'));
         if (!canManage()) return nodes;
         if (pauseFrom(p) > today()) {
-            nodes.push(el('button', { class: 'btn btn-ghost btn-sm', type: 'button', 'aria-label': 'Ruhezeit von ' + name + ' absagen', onclick: () => pauseCancel(p) }, 'Absagen'));
+            nodes.push(el('button', { class: 'btn btn-ghost btn-sm', type: 'button', 'aria-label': 'Ruhezeit von ' + name + ' absagen', onclick: () => pauseCancel(v, p) }, 'Absagen'));
             return nodes;
         }
         nodes.push(
@@ -5875,8 +5936,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             const r = await api.post('/vehicle-pauses/' + p.id + '/return', {});
             toast(r.removed ? 'Am selben Tag zurück – keine Ruhetage' : 'Zurück' + (r.paid_through ? ' · bezahlt bis ' + fmtDate(String(r.paid_through).slice(0, 10)) : ''), 'success');
             await render();
-            if (!r.relinked && r.prev_spot_id) toastAction('Der alte Platz ist belegt', 'Im Plan platzieren', () => placeInPlan(v), 8000);
+            offerPlace(v, r);
         } catch (e) { toast(e.message, 'error'); }
+    }
+    // Die Ruhezeit ist vorbei oder gelöscht (r: die Antwort darauf), aber das Gefährt steht nicht wieder auf
+    // dem Platz, den es dafür freigegeben hatte. Hat es inzwischen einen anderen, ist nichts mehr zu tun. Ein
+    // älterer Server nennt bei „Ist zurück“ keinen Grund: dort war es meist der belegte Platz.
+    function offerPlace(v, r) {
+        if (!r || r.relinked || !r.prev_spot_id || r.relink_refused === 'elsewhere') return;
+        toastAction(r.relink_refused === 'resized' ? 'Die Maße haben sich geändert, bitte neu einstellen' : 'Der alte Platz ist belegt',
+            'Im Plan platzieren', () => placeInPlan(v, r.prev_hall_id), 8000);
     }
     async function pauseExtend(p) {
         const until = addDaysYmd(pausePlanned(p) || addDaysYmd(today(), -1), 7);
@@ -5888,10 +5957,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         try { await api.post('/vehicle-pauses/' + p.id + '/collect', {}); toast('Als abgeholt eingetragen', 'success'); render(); }
         catch (e) { toast(e.message, 'error'); }
     }
-    async function pauseCancel(p) {
+    async function pauseCancel(v, p) {
         if (!await confirmDialog('Ruhezeit löschen?', 'Die geplante Ruhezeit ab ' + fmtDate(pauseFrom(p)) + ' wird gelöscht.', 'Löschen')) return;
-        try { await api.del('/vehicle-pauses/' + p.id); toast('Gelöscht', 'success'); render(); }
-        catch (e) { toast(e.message, 'error'); }
+        try {
+            const r = await api.del('/vehicle-pauses/' + p.id);
+            toast('Gelöscht', 'success');
+            await render();
+            offerPlace(v, r);
+        } catch (e) { toast(e.message, 'error'); }
     }
 
     function vehicleControls(v) {
@@ -8553,6 +8626,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 try { const j = await res.json(); if (j && j.error) msg = j.error; } catch (e) { /* non-JSON */ }
                 throw new Error(msg);
             }
+            // Eine Webseite statt dessen ist keine Sicherung (von wem sie ist: handle).
+            if (!(res.headers.get('content-type') || '').includes('application/octet-stream')) throw unreachable();
             const blob = await res.blob();
             const cd = res.headers.get('Content-Disposition') || '';
             const m = cd.match(/filename="([^"]+)"/);
@@ -9055,23 +9130,22 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             await new Promise((resolve) => setTimeout(resolve, 1000));
         }
     }
+    // Ein Gateway an Stelle des Servers nennt keinen Grund.
+    const s3Failed = (e, otherwise) => { if (!e.said) toast(e.status && !e.data ? otherwise : failText(e), 'error'); };
     async function testS3Connection(btn) {
         const o = btn.textContent; btn.disabled = true; btn.textContent = 'Teste …';
         try {
-            const res = await fetch('/api/backup/s3/test', { method: 'POST', headers: { 'X-CSRF-Token': await sessionToken() }, credentials: 'same-origin' });
-            const j = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(j.error || 'S3-Verbindung fehlgeschlagen');
-            toast('S3-Verbindung ok — Bucket „' + (j.bucket || '') + '" erreichbar', 'success');
-        } catch (e) { toast(e.message, 'error'); }
+            const { bucket } = await api.post('/backup/s3/test');
+            toast('S3-Verbindung ok — Bucket „' + (bucket || '') + '" erreichbar', 'success');
+        } catch (e) { s3Failed(e, 'S3-Verbindung fehlgeschlagen'); }
         finally { btn.disabled = false; btn.textContent = o; }
     }
     async function uploadToS3(btn) {
         const o = btn.textContent; btn.disabled = true; btn.textContent = 'Lade hoch …';
         try {
-            const res = await fetch('/api/backup/s3', { method: 'POST', headers: { 'X-CSRF-Token': await sessionToken() }, credentials: 'same-origin' });
-            if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.error || 'S3-Upload fehlgeschlagen'); }
+            await api.post('/backup/s3');
             toast('In S3 gesichert', 'success'); render();
-        } catch (e) { toast(e.message, 'error'); btn.disabled = false; btn.textContent = o; }
+        } catch (e) { s3Failed(e, 'S3-Upload fehlgeschlagen'); btn.disabled = false; btn.textContent = o; }
     }
     async function restoreFromS3(name) {
         let key = '';
@@ -10084,13 +10158,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // erst an, nachdem eine neuere Route übernommen hat, wird sofort aufgeräumt statt
     // es an die neue Seite zu hängen.
     const hallApp = (seq) => ({
-        el, api, toast, toastAction, confirmDialog, askedNow, formModal, navigate, canManage, canHall, catFoot, fmtDate, today,
-        userId: state.user ? state.user.id : null, vehIcon: hallVehIcon, symbols: SYMBOLS, symbolOptions, withSymbol, handoverForm, pauseSheet, iconsDialog: plannerIconsDialog,
+        el, api, toast, toastAction, toastTurn, confirmDialog, askedNow, sessionMark, formModal: (form) => formModal({ ...form, ofPage: true }), navigate, canManage, canHall, catFoot, fmtDate, today,
+        userId: state.user ? state.user.id : null, failText, timeLimit, vehIcon: hallVehIcon, symbols: SYMBOLS, symbolOptions, withSymbol, handoverForm, mayPause, pauseSheet, iconsDialog: plannerIconsDialog,
         setCleanup: (fn) => { if (seq !== renderSeq) { fn(); return; } const prev = routeLayoutCleanup; routeLayoutCleanup = () => { if (prev) prev(); fn(); }; },
         onReload: (fn) => { if (seq === renderSeq) routeReload = { fn, at: location.hash }; },
         // Baut die Seite neu auf. Für eine Halle, die es nicht mehr gibt: Der Aufbau sagt es. Eine
-        // offene Rückfrage gehörte zur alten Seite und gilt wie beim Verlassen als abgelehnt.
+        // offene Rückfrage gehörte zur alten Seite und gilt wie beim Verlassen als abgelehnt, ein
+        // Formular der Halle geht zu.
         rebuild: () => { if (seq === renderSeq) { leaveQuestions(); renderRoute(); } },
+        // Zeigt die gerade offene Seite neu, auch wenn die Ansicht, die das verlangt, längst verlassen ist.
+        render: () => (state.user ? render() : undefined),
         openView: (hallId) => navigate('hall/' + hallId),
         openEditor: (hallId) => navigate('hall/' + hallId + '?grundriss=1'),
     });
@@ -10098,7 +10175,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // wer während des Ladens weitergeht, bekäme sonst eine Ansicht in eine Seite, die
     // nicht mehr im Dokument hängt, samt ihrer Dialoge (Entwurf übernehmen) und Lauscher.
     async function hallViewRoute(page, id, query) {
-        const seq = renderSeq;
+        const seq = renderSeq, asked = performance.now(); // seit wann der Plan unterwegs ist
         const [{ mountHallView }, data] = await Promise.all([loadRouteModule(loadHallView), api.get('/halls/' + id + '/plan')]);
         if (seq !== renderSeq) return;
         try { localStorage.setItem('parkrr-last-hall', String(id)); } catch (e) { /* storage blocked */ }
@@ -10107,7 +10184,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (seq !== renderSeq) return;
         const start = { vehicle: query && query.get('fz') ? Number(query.get('fz')) : null, spot: pendingSpotFocus, arm: pendingArmVehicle, place: query ? query.get('platz') : null };
         pendingSpotFocus = null; pendingArmVehicle = null;
-        mountHallView(page, { hallId: id, data, unplaced, halls, start, app: hallApp(seq) });
+        mountHallView(page, { hallId: id, data, asked, unplaced, halls, start, app: hallApp(seq) });
     }
     async function hallEditorRoute(page, id) {
         const seq = renderSeq;
@@ -10651,7 +10728,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         try {
             const { status, ended } = await Promise.race([api.post('/auth/logout', undefined, {}, unconfirmed, abort.signal), deadline]) || {};
             // no_session: Unterwegs war das Cookie weg, und der Server hatte nichts zu beenden. Alles andere
-            // ist nicht von ihm, etwa die Anmeldeseite eines WLANs.
+            // ist nicht von ihm.
             logoutFailed = status !== 'ok' && status !== 'no_session';
             // Dass es die Sitzung nicht mehr gibt, sagt nur ended: Eine ältere Version antwortet auch dann „ok“,
             // wenn keine ankam. Und bei der Ausnahme in ownToken kann es die eines anderen Kontos gewesen sein.

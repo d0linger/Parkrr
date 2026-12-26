@@ -301,6 +301,25 @@ func storedSpotFootprint(ctx context.Context, tx pgx.Tx, spotID int64) (footprin
 	return spotFootprintOf(geom, length, width, typ), nil
 }
 
+// vehicleSizeOnPlan is how large the plan draws a vehicle that is put on it now: its own
+// length and width, else its tariff's, else its type's (spotFootprintOf). The caller
+// holds the vehicle and the tariffs.
+func vehicleSizeOnPlan(ctx context.Context, tx pgx.Tx, vehicleID int64) (length, width float64, err error) {
+	var l, w *float64
+	var typ string
+	if err := tx.QueryRow(ctx,
+		`SELECT COALESCE(v.length_m, cat.default_length_m), COALESCE(v.width_m, cat.default_width_m), COALESCE(cat.name, '')
+		   FROM vehicles v LEFT JOIN categories cat ON cat.id = v.category_id
+		  WHERE v.id = $1`, vehicleID).Scan(&l, &w, &typ); err != nil {
+		return 0, 0, err
+	}
+	fp := spotFootprintOf(nil, l, w, typ)
+	return fp.W, fp.H, nil
+}
+
+// sameToCentimeter compares two lengths as precisely as they are stored.
+func sameToCentimeter(a, b float64) bool { return math.Round(a*100) == math.Round(b*100) }
+
 // hasOwnSize reports whether a spot geometry stores its width and length; a spot
 // without them is drawn with its vehicle's dimensions (spotFootprintOf).
 func hasOwnSize(geometry []byte) bool {

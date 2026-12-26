@@ -44,8 +44,9 @@ export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, 
         }
         return response;
     };
-    // A caller that gives up stops waiting at once, also while the sign-in is still being looked up.
-    // Others may wait for the same answer, so the lookup itself goes on.
+    // A caller that gives up stops waiting at once, also while the sign-in is being looked up: before the
+    // request goes out, and after an answer that is not for this page's account (handle, until). Others
+    // may wait for the same lookup, so that goes on.
     const orAborted = (promise, signal) => (!signal ? promise : new Promise((resolve, reject) => {
         const stop = () => reject(signal.reason);
         if (signal.aborted) stop(); else signal.addEventListener('abort', stop, { once: true });
@@ -70,7 +71,8 @@ export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, 
             if (method !== 'GET') options.headers['X-CSRF-Token'] = token;
             if (signal) options.signal = signal;
             const sequence = nextSequence();
-            return handle(await send('/api' + path, options), path, sequence, { write: method !== 'GET', token });
+            return handle(await send('/api' + path, options), path, sequence,
+                { write: method !== 'GET', token, until: (lookup) => orAborted(lookup, signal) });
         },
         async upload(path, formData, method = 'POST') {
             // No veto on navigator.onLine here: the flag can be wrong while a route to the
@@ -88,11 +90,11 @@ export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, 
     };
     // Transport alone, without a token: how sessionToken asks the server whose session this is.
     api.send = send;
-    api.get = (path) => api.request('GET', path);
+    api.get = (path, signal) => api.request('GET', path, undefined, {}, false, signal);
     api.post = (path, body, headers, within, signal) => api.request('POST', path, body, headers, false, signal, within);
     // Keep imported JSON intact so server validation can detect duplicate keys.
     api.postJSONText = (path, text) => api.request('POST', path, text, {}, true);
-    api.put = (path, body) => api.request('PUT', path, body);
+    api.put = (path, body, within) => api.request('PUT', path, body, {}, false, undefined, within);
     api.del = (path, body, within) => api.request('DELETE', path, body, {}, false, undefined, within);
     return api;
 }

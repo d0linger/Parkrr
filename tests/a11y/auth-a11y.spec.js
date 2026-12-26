@@ -31,8 +31,11 @@ for (const [label, route] of views) {
     await page.waitForSelector('#page:not(:empty)', { timeout: 15000 });
     await page.waitForTimeout(400); // settle async list renders
     // The coloured slider under the chosen option is placed with the next frame, which a busy computer
-    // can take longer for. Before that its light text stands on the light track.
-    await page.waitForFunction(() => [...document.querySelectorAll('.seg-mini button.active')].every((b) => !b.offsetWidth || b.parentElement.querySelector('.seg-thumb').offsetWidth));
+    // can take longer for, and then fades in. Before that its light text stands on the light track.
+    await page.waitForFunction(() => [...document.querySelectorAll('.seg-mini button.active')].every((b) => {
+      const thumb = b.parentElement.querySelector('.seg-thumb');
+      return !b.offsetWidth || (thumb.offsetWidth && !thumb.getAnimations().length);
+    }));
 
     // Enforces every serious/critical WCAG 2 A/AA rule with no exclusions — the earlier
     // baseline (color-contrast, select-name, aria-prohibited-attr) has been remediated:

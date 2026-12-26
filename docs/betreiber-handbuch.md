@@ -572,7 +572,10 @@ abgeholt“.
   Haltegebühr. Unter einer Pauschale wird die Ruhezeit nur vermerkt.
 - Eine offene Ruhezeit ruht weiter, bis jemand „Ist zurück“ tippt; nichts springt
   von selbst auf volle Miete zurück. Die Heute-Liste meldet fällige Rückkehren.
-- Der Platz wird standardmäßig gehalten; freigeben geht erst am Abfahrtstag.
+- Der Platz wird standardmäßig gehalten; freigeben geht erst am Abfahrtstag. Bei „Ist
+  zurück“ steht das Gefährt wieder auf seinem freigegebenen Platz. Ist der inzwischen
+  belegt oder haben sich die Maße geändert, bleibt es ohne Platz: Der Hinweis führt in
+  die Halle, wo es neu einzustellen ist.
 - Abgerechnete Monate sind gesperrt. Vorab Bezahltes verschiebt „bezahlt bis“
   um die Ruhetage.
 
@@ -653,12 +656,19 @@ Jede Halle öffnet in der Hallenansicht:
   eines der verschobenen Gefährte kurz weg und sein Platz reserviert, geht es erst
   wieder, wenn es zurück ist; wurde der Platz dabei freigegeben, geht es nicht mehr.
   Haben sich Gefährte vorher überschnitten, gibt es kein Rückgängig.
+- **Zurücknehmen:** Der Hinweis nach einem Schritt bietet einige Sekunden „Rückgängig“
+  an, am PC geht auch Strg + Z. Mehrere Schritte gehen einzeln zurück, der neueste
+  zuerst. Das geht auch noch von einer anderen Seite aus; eine Meldung sagt dann, ob es
+  geklappt hat. Ist der Server gerade nicht zu erreichen, sagt sie das und bietet
+  „Rückgängig“ noch einmal an.
 - **Plätze bei „Kurz weg“:** Bleibt der Platz reserviert, steht das Gefährt weiter im
   Plan. Einzeln angetippt lässt es sich nach einer Rückfrage aus dem Plan nehmen; bei
   der Rückkehr braucht es dann einen neuen Platz. Wurde der Platz bei „Kurz weg“
   freigegeben, bleibt er als leerer Platz im Plan, weiter mit dem Namen des Gefährts. Er
   zählt als belegt, und ein anderes Gefährt lässt sich dort nicht einstellen. Umsetzen
-  lässt er sich; entfernen erst, wenn das Gefährt zurück oder „Doch abgeholt“ ist.
+  lässt er sich; entfernen erst, wenn das Gefährt zurück oder „Doch abgeholt“ ist. Mit
+  geänderten Maßen kommt es nicht von selbst auf ihn zurück, denn ob es dort noch
+  passt, prüft erst das Einstellen.
 - **Leere Plätze:** Nach einer Abholung bleibt der Platz leer im Plan stehen und zählt
   weiter als belegt. Antippen und „Aus dem Plan nehmen“ macht die Stelle für andere frei;
   den „Bisherigen Platz“ gibt es für das Gefährt dann nicht mehr.
@@ -675,7 +685,8 @@ Jede Halle öffnet in der Hallenansicht:
   füllt zuerst freie nummerierte Plätze, ordnet den Rest so an, dass jedes eingestellte
   Gefährt einen Weg hinaus behält. Wer keinen Platz findet, bleibt unter „Nicht
   platziert“; bereits platzierte bleiben stehen. Danach gibt es einige Sekunden
-  „Rückgängig“.
+  „Rückgängig“. Wer die Halle verlässt, bevor alle stehen, bricht das Einstellen ab: Der
+  Hinweis sagt dann, wie viele stehen, und bietet das „Rückgängig“ für diese an.
 - **Zahlen:** unten rechts im Plan (nicht am Telefon) freie, belegte und ausgenommene
   Fläche, Hallenmaße und Torhöhe.
 - **Einfärbung:** „Strom“ zeigt, wer Strom braucht und außerhalb des Strombereichs

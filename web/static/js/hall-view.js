@@ -17,6 +17,9 @@ import './geometry.js';
 // What survives a rebuild of the route (the app re-renders after its own dialogs), per
 // user and hall: signing out keeps the page, and the next user starts with nothing of it.
 const memo = new Map();
+// And per user, whichever the hall: what they did with each vehicle (trail), which can be taken off in
+// one hall and placed in another, and what their hall views are writing and taking back (line).
+const deeds = new Map();
 // How vehicles are drawn on the plan, kept per browser. The previous planner's key is read on.
 const SHOW = { symbol: 'Symbol', foto: 'Foto', rect: 'Rechteck' };
 const storedShow = () => { try { const v = localStorage.getItem('parkrr-plan-show') || localStorage.getItem('gp.render'); return SHOW[v] ? v : 'symbol'; } catch (e) { return 'symbol'; } };
@@ -37,9 +40,10 @@ const CONFLICT = {
     back: 'Das Gefährt ist inzwischen wieder da',
     resized: 'Das Gefährt wurde inzwischen neu vermessen',
     spots_changed: 'Der Plan war nicht mehr aktuell',
-    cancelled: 'Der Plan war nicht mehr aktuell',
+    cancelled: 'Der Server hat die Änderung nicht mehr angenommen', // called off, or one before it was, unheard here
     other_user: 'In diesem Browser ist inzwischen ein anderes Konto angemeldet',
 };
+const HALL_GONE = 'Diese Halle gibt es nicht mehr';
 const OLDER = 'Auf dem Server läuft inzwischen eine andere Version, bitte die Seite neu laden';
 // A server of an older version refuses what it does not know (400). The plan just loaded tells.
 // So does its answer when it cannot read the request at all: what this page sends is well-formed.
@@ -55,6 +59,13 @@ const conflictText = (err) => (err && err.status === 409 && err.data && CONFLICT
 // everything was stored. Either way only the server knows what became of it.
 const noAnswer = (err) => !err || !err.status || ([404, 405, 502, 503, 504].includes(err.status) && !(err.data && err.data.error));
 const unclear = (err) => noAnswer(err) || err.status >= 500;
+const silence = (err) => (noAnswer(err) ? 'Keine Antwort vom Server' : 'Der Server meldet einen Fehler');
+// Whether the same request may go well the next time: the server could not be reached, had a failure of its
+// own or could not confirm the sign-in (412), unless that is another account's by now.
+const passing = (err) => unclear(err) || (err.status === 412 && !err.otherAccount);
+
+// How long something may be without an answer (ms) until nothing waits for it any more.
+const HANGS = 10000;
 
 export function mountHallView(page, ctx) {
     const { app, hallId } = ctx;
@@ -64,19 +75,42 @@ export function mountHallView(page, ctx) {
     const slim = (list) => list.map((h) => ({ id: h.id, name: h.name }));
     let m = null, unplaced = [], halls = slim(ctx.halls || []);
     let sel = mem.sel || null, mode = null, q = '', tab = mem.tab || 'plan', overlay = mem.overlay || 'belegung';
-    let conflicts = new Map(), placeHi = null, stale = null, alive = true, firstFit = true, wallsC = null, busyAll = false;
-    let loadSeq = 0, latest = null;
-    // The batch_epoch of this user in the hall as last heard: a request of an older one is
+    let conflicts = new Map(), placeHi = null, stale = null, alive = true, firstFit = true, wallsC = null, busyAll = 0;
+    // failed: why the plan could not be read the last time. gone: the page was built anew because
+    // the hall is, and says so.
+    let loadSeq = 0, latest = null, failed = null, gone = false, readAt = null;
+    // epoch: the batch_epoch of this user in the hall as last heard. A request of an older one is
     // refused, because one of theirs was cancelled since (settle, also in another window) or old
-    // results were cleared away. A plan asked for before the newest such answer may have an
+    // results were cleared away. A plan asked for before the newest answer with one (at) may have an
     // older one, so that does not lower it; one asked for after it is the truth.
-    // Without one the server is of an older version, which takes no named requests (older).
-    // batchSeq: the highest number of a result there, as heard with this epoch. The two belong
+    // seq: the highest number of a result there, as heard with this epoch. The two belong
     // together: after a restore the epoch is a higher one, but the numbers begin lower again.
-    let epoch = 0, answers = 0, older = false, batchSeq = 0;
-    const hear = (e = 0, n = 0) => { if (e >= epoch) { batchSeq = e > epoch ? n : Math.max(batchSeq, n); epoch = e; } };
-    let silent = 'Keine Antwort vom Server'; // why askBatch had no answer the last time
-    const heard = (res) => { if (res && res.batch_epoch != null) { answers++; hear(res.batch_epoch, res.batch_seq); } return res; };
+    // Kept with the hall: a view that was left may still ask, and the next one has to know what it heard.
+    const batch = mem.batch = mem.batch || { epoch: 0, seq: 0, at: 0 };
+    let older = false; // without an epoch the server is of an older version, which takes no named requests
+    const hear = (e = 0, n = 0) => {
+        if (e >= batch.epoch) { batch.seq = e > batch.epoch ? n : Math.max(batch.seq, n); batch.epoch = e; }
+        batch.at = performance.now();
+    };
+    let unheard = null; // why askBatch had no answer the last time
+    const heard = (res) => { if (res && res.batch_epoch != null) hear(res.batch_epoch, res.batch_seq); return res; };
+    // line: what is being written, { hallId, of: whose, last: when it began or last got on }, and what was
+    // pressed to be taken back (undo), from then on until it is done. idle: who waits for a change of that. See
+    // takeBack. trail: see there. open: has the hall view that is open now read its plan again. written: when
+    // a write last ended whose view was left by then.
+    if (!deeds.has(app.userId)) deeds.set(app.userId, { line: new Set(), idle: [], trail: new Map(), open: null, written: 0 });
+    const mine = deeds.get(app.userId), { line, idle, trail } = mine;
+    const wake = () => idle.splice(0).forEach((go) => go());
+    const goesOn = (work) => { work.last = performance.now(); wake(); };
+    const began = (of) => { const work = { hallId, of }; line.add(work); goesOn(work); return work; };
+    // Ended after this view was left, a write concerns the one that is open by now, of this hall or of the one
+    // its vehicle came from. One that is only being built may have asked for its plan before that (ctx.asked).
+    const ended = (work) => {
+        line.delete(work); wake();
+        if (alive || work.undo) return;
+        mine.written = performance.now();
+        if (mine.open) mine.open();
+    };
     // Several vehicles selected together (spot ids). While it is filled, sel is empty.
     // picking: a plain press adds and takes out, as with Shift.
     let group = [], picking = false, show = storedShow();
@@ -209,13 +243,17 @@ export function mountHallView(page, ctx) {
     const dueDays = (d) => (d ? Math.round((new Date(d + 'T00:00:00') - new Date(app.today() + 'T00:00:00')) / DAY) : null);
     const isDue = (s) => { const d = dueDays(s.endDate); return d != null && d <= 14 && s.vehStatus !== 'collected'; };
 
-    // asked: the answers heard when this plan was asked for.
-    function apply(data, free, asked) {
+    // What the server says now. asked: when it was asked for this plan.
+    function take(data, free, asked) {
         m = parseHall(data, { catFoot: app.catFoot });
         older = data.batch_epoch == null;
-        if (asked === answers) epoch = -1;
+        if (asked > batch.at) batch.epoch = -1;
         hear(data.batch_epoch, data.batch_seq);
         unplaced = free || [];
+        readAt = new Date();
+    }
+    function apply(data, free, asked) {
+        take(data, free, asked);
         const walls = wallBodies(m);
         wallsC = walls;
         // The vehicle being placed, as the list names it now.
@@ -235,38 +273,50 @@ export function mountHallView(page, ctx) {
     }
     // Somebody else placed it meanwhile, or it was collected: there is nothing left to place.
     // Standing in this hall, it is shown where it stands.
+    const spotWith = (v) => m.spots.find((s) => s.vehId === v.id);
+    const notToPlace = (v) => v.label + (spotWith(v) ? ' steht inzwischen schon im Plan' : ' kann nicht mehr eingestellt werden');
     function placedElsewhere(v) {
         leave();
-        const s = m.spots.find((x) => x.vehId === v.id);
+        const s = spotWith(v);
         if (s) { tab = 'plan'; paintTabs(); paintList(); select(s.id); }
-        toast(v.label + (s ? ' steht inzwischen schon im Plan' : ' kann nicht mehr eingestellt werden'), '');
+        toast(notToPlace(v), '');
     }
     // Only the newest reload counts: an older one that answers late (started before a
     // write, say) must neither put the old plan back nor report a failure. Its caller
     // gets the outcome of the newest instead.
+    // What waits for it has to go on some time, the notice with the way back of a step above all. Without an
+    // answer for so long (HANGS), the plan counts as not loaded. On a slow network it may still come, and is
+    // shown then. So long from the caller's own question: overtaken, it does not wait for the newest any longer.
     function refresh(opts) { const seq = ++loadSeq, p = load(seq, opts); latest = p; return p; }
-    async function load(seq, { quiet = false } = {}) {
-        const asked = answers;
-        try {
-            const [data, free] = await Promise.all([api.get('/halls/' + hallId + '/plan'), api.get('/vehicles/unassigned')]);
-            if (!alive) return false;
+    function load(seq, { quiet = false } = {}) {
+        const asked = performance.now();
+        const use = ([data, free]) => {
             if (seq !== loadSeq) return latest;
+            // Left by now there is nothing to draw, but an undo may still be pressed (mem.undo).
+            if (!alive) { take(data, free, asked); return true; }
             apply(data, free, asked);
             settle();
             if (symbolsDue) loadSymbols();
             return true;
-        } catch (err) {
+        };
+        const fail = (err) => {
+            if (seq !== loadSeq) return err && err.late ? Promise.race([latest, null]).then((r) => { if (r !== null) return r; failed = err; return false; }) : latest;
+            failed = err;
             if (!alive) return false;
-            if (seq !== loadSeq) return latest;
             // Signed out, or another account is signed in by now: the app itself says so.
             if (err && (err.status === 401 || err.otherAccount)) return false;
             // There is no plan left to keep on screen. The page is built anew and says why.
-            if (isGone(err)) { app.rebuild(); return false; }
-            stale = { at: stale ? stale.at : new Date(), why: err && err.status === 412 ? err.message + '.' : noAnswer(err) ? 'Keine Verbindung.' : 'Der Server meldet einen Fehler.' };
+            if (isGone(err)) { gone = true; app.rebuild(); return false; }
+            stale = err && err.late ? 'Noch keine Antwort vom Server.' : err && err.status === 412 ? err.message + '.' : noAnswer(err) ? 'Keine Verbindung.' : 'Der Server meldet einen Fehler.';
             paintOffline();
             if (!quiet) toast('Der Plan konnte nicht neu geladen werden', 'error');
+            quiet = true; // once
             return false;
-        }
+        };
+        let timer;
+        const late = new Promise((go) => { timer = setTimeout(() => go(fail({ late: true })), HANGS); });
+        const read = Promise.all([api.get('/halls/' + hallId + '/plan'), api.get('/vehicles/unassigned')]).then(use).catch(fail);
+        return Promise.race([read.finally(() => clearTimeout(timer)), late]);
     }
     // A list that is read beside the plan, not with every write. The newest answer counts, and
     // when the request fails, the list shown so far stays. use: called when it is another one.
@@ -301,29 +351,38 @@ export function mountHallView(page, ctx) {
         offline.hidden = !stale;
         if (!stale) return;
         offline.replaceChildren(
-            el('span', {}, stale.why + ' Der Plan zeigt den Stand von ' + stale.at.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) + ' Uhr.'),
+            el('span', {}, stale + ' Der Plan zeigt den Stand von ' + readAt.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) + ' Uhr.'),
             el('button', { type: 'button', class: 'btn btn-sm', onclick: () => reload({}) }, 'Erneut laden'));
     }
-    // One write, then the truth from the server. `fn` returns a promise.
-    async function act(fn, okText) {
-        try { const res = await fn(); if (okText) toast(okText, 'success'); await refresh({ quiet: true }); return res === undefined ? true : res; }
+    // What a message adds about the plan on screen: once the view was left, there is none.
+    const reloaded = (fresh) => (!alive ? '' : fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden');
+    // Why something was not done. what: what it is about, named once the view was left and another page is open.
+    // undo: the press that it was, if it may go well the next time: its notice is back then, with the reason.
+    const refused = (what, text, undo) => { if (undo) undo.again = what + ': ' + text; else toast((alive ? '' : what + ': ') + text, 'error'); };
+    // For its own failures the server has English words only, and a gateway none.
+    const failText = (err) => (err && err.status && unclear(err) ? silence(err) : app.failText(err, 'Das hat nicht geklappt'));
+    // One write, then the truth from the server. `fn` returns a promise. what, undo: as in refused(). of: on whom.
+    async function act(what, of, fn, okText, undo) {
+        const work = began(of);
+        try { const res = await fn(); if (okText) toast(okText, 'success'); if (alive) await refresh({ quiet: true }); return res === undefined ? true : res; }
         catch (err) {
+            if (err && err.said) return false; // the app told that the session ended
             if (err && err.status === 409) {
                 // Said after the reload, so the sentence is true: a failed reload leaves the old plan up.
                 const fresh = await refresh({ quiet: true });
-                if (alive) toast((conflictText(err) || err.message || 'Inzwischen geändert') + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
+                refused(what, (conflictText(err) || err.message || 'Inzwischen geändert') + reloaded(fresh), mayGo(undo, err) ? undo : null);
             }
             else if (err && err.status === 400) {
                 await refresh({ quiet: true });
-                toast(refusedText(err, older), 'error');
+                refused(what, refusedText(err, older));
             }
             else {
-                toast((err && err.message) || 'Das hat nicht geklappt', 'error');
+                refused(what, (isGone(err) && 'Das gibt es inzwischen nicht mehr') || failText(err), mayGo(undo, err) ? undo : null);
                 // Maybe carried out, or what it was about is gone: the spot or the whole hall.
                 if (unclear(err) || isGone(err)) refresh({ quiet: true });
             }
             return false;
-        }
+        } finally { ended(work); }
     }
 
     // ---------- painting ----------
@@ -421,7 +480,7 @@ export function mountHallView(page, ctx) {
             const h = hits();
             if (canAct && !t && (lastArranged() || m.spots.filter((s) => s.vehId).length > 1)) {
                 const arr = el('button', { type: 'button', class: 'btn btn-sm hv-arrange', 'data-focus': 'tools', title: 'Sucht für die Gefährte im Plan eine neue, platzsparende Anordnung. Wer auf einem nummerierten Platz oder bei Bedarf im Strombereich steht oder kurz weg ist, bleibt.', onclick: rearrangeAll }, 'Neu anordnen');
-                const last = lastArranged(), back = last ? el('button', { type: 'button', class: 'btn btn-sm btn-ghost hv-unarrange', 'data-focus': 'tools', title: 'Stellt alle Gefährte dorthin zurück, wo sie vorher standen', onclick: () => undoArrange() }, last.what + ' rückgängig') : null;
+                const last = lastArranged(), back = last ? el('button', { type: 'button', class: 'btn btn-sm btn-ghost hv-unarrange', 'data-focus': 'tools', title: 'Zurück an den vorigen Platz: ' + last.names, onclick: () => pressArranged(last) }, backLabel(last)) : null;
                 const many = el('button', { type: 'button', class: 'btn btn-sm hv-many' + (picking ? ' on' : ''), 'data-focus': 'tools', 'aria-pressed': String(picking), title: 'Mehrere Gefährte gemeinsam verschieben oder aus dem Plan nehmen. Am PC geht auch Umschalt + Klick oder ein Rahmen mit Umschalt + Ziehen.', onclick: () => { if (picking) select(null); else { picking = true; if (isVeh(sel)) group = [sel]; sel = null; placeHi = null; } paintDetail(); paintPlanState(); paintList(); } }, picking ? 'Auswahl beenden' : 'Mehrere wählen');
                 arr.disabled = many.disabled = busyAll; if (back) back.disabled = busyAll;
                 put(list, el('div', { class: 'hv-acts hv-arr' }, arr, many, back));
@@ -569,7 +628,8 @@ export function mountHallView(page, ctx) {
         if (canAct) {
             acts.append(btn('Umsetzen', () => startMove(s), 'btn-primary hv-act-move'));
             if (s.vehId) acts.append(btn('Übergabe', (e) => handover(s, e.currentTarget)));
-            if (s.vehId) acts.append(s.pauseId ? btn('Wieder da', () => comeBack(s)) : btn('Kurz weg', () => app.pauseSheet({ id: s.vehId, label: s.label, license_plate: s.plate })));
+            if (s.vehId && s.pauseId) acts.append(btn('Wieder da', () => comeBack(s)));
+            else if (s.vehId && app.mayPause({ status: s.vehStatus, archived: s.closed })) acts.append(btn('Kurz weg', () => app.pauseSheet({ id: s.vehId, label: s.label, license_plate: s.plate })));
             if (s.vehId) acts.append(btn('Maße', () => dimForm(s)));
         }
         if (s.vehId) acts.append(el('a', { class: 'btn btn-sm', href: '/api/vehicles/' + s.vehId + '/label', target: '_blank', rel: 'noopener' }, 'Etikett'));
@@ -601,7 +661,7 @@ export function mountHallView(page, ctx) {
     // Need for power or symbol. Only what was changed goes out: the server keeps the other as
     // it stands, whoever set it last.
     async function saveAttrs(s, change, shown) {
-        const saved = await act(async () => {
+        const saved = await act(s.label, [whom(s)], async () => {
             const res = await api.put('/vehicles/' + s.vehId + '/planner', { ...change, partial: true });
             // The saved value goes into the plan at once: the reload after it may fail.
             for (const x of m.spots) if (x.vehId === s.vehId) Object.assign(x, shown);
@@ -645,13 +705,20 @@ export function mountHallView(page, ctx) {
     async function pickForPlace(p) {
         const fitting = unplaced.filter((v) => { const f = app.catFoot(v.type); return fitInZone(p.zone, v.length_m || f[0], v.width_m || f[1]).fits; });
         const pool = fitting.length ? fitting : unplaced;
-        let chosen = null;
+        let go = null;
         await app.formModal({
             title: 'Platz ' + p.name + ' belegen', submitLabel: 'Weiter',
             fields: [{ name: 'veh', label: fitting.length ? 'Gefährt (passt auf den Platz)' : 'Gefährt (keines passt genau)', type: 'select', value: String(pool[0].id), options: pool.map((v) => ({ value: String(v.id), label: v.label + (v.person_name ? ' · ' + v.person_name : '') })) }],
-            save: async (d) => { chosen = unplaced.find((v) => String(v.id) === d.veh); },
+            // The plan may have been loaded again while the form was open: vehicle and place count
+            // as they are now. If it cannot be done any more, the form stays and says so.
+            save: async (d) => {
+                const is = (v) => String(v.id) === d.veh, v = unplaced.find(is), now = places(m).list.find((x) => x.name === p.name);
+                if (!v) throw new Error(notToPlace(pool.find(is)));
+                if (!now || now.spots.length) throw new Error('Platz ' + p.name + (now ? ' ist inzwischen belegt' : ' gibt es nicht mehr'));
+                go = () => startPlace(v, now);
+            },
         });
-        if (chosen) startPlace(chosen, p);
+        if (go) go();
     }
 
     // ---------- modes: einstellen, umsetzen, aus anderer Halle ----------
@@ -860,17 +927,22 @@ export function mountHallView(page, ctx) {
         if (under) {
             // Cut to the footprint and linked in one request: the server writes both or neither.
             leave();
-            const res = await act(() => api.put('/spots/' + under.id + '/vehicle', { vehicle_id: md.veh.id, geometry: { ...geom, status: 'busy', noBuf: under.noBuf || undefined }, hall_rev: rev, expect_version: under.version || undefined, expect_empty: true, expect_unplaced: true, expect_size: sizeOf(md.veh) }),
+            const res = await act(md.veh.label, [whom({ vehId: md.veh.id })], () => api.put('/spots/' + under.id + '/vehicle', { vehicle_id: md.veh.id, geometry: { ...geom, status: 'busy', noBuf: under.noBuf || undefined }, hall_rev: rev, expect_version: under.version || undefined, expect_empty: true, expect_unplaced: true, expect_size: sizeOf(md.veh) }),
                 md.veh.label + (md.veh.prev_from_copy ? ' steht wieder auf dem Platz vom Vorjahr' : ' steht wieder auf dem bisherigen Platz'));
             if (res) { tab = 'plan'; paintTabs(); paintList(); select(under.id); }
         } else if (md.type === 'place') {
             leave();
-            const res = await act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: md.veh.id, geometry: { ...geom, status: 'busy' }, hall_rev: rev, expect_size: sizeOf(md.veh) }), md.veh.label + ' steht im Plan');
+            const res = await act(md.veh.label, [whom({ vehId: md.veh.id })], () => api.post('/halls/' + hallId + '/placements', { vehicle_id: md.veh.id, geometry: { ...geom, status: 'busy' }, hall_rev: rev, expect_size: sizeOf(md.veh) }), md.veh.label + ' steht im Plan');
             if (res && res.id) { tab = 'plan'; paintTabs(); paintList(); select(res.id); }
         } else if (md.type === 'move') {
             const s = md.spot, before = { x: s.x, y: s.y, w: s.w, h: s.h, rot: s.rot, status: s.status, noBuf: s.noBuf || undefined };
+            const step = stepOf('Umsetzen von ' + s.label, s);
             leave();
-            const res = await act(() => api.post('/spots/' + s.id + '/move', { geometry: { ...geom, status: s.status, noBuf: s.noBuf || undefined }, ...held(s), hall_rev: rev }));
+            const res = await act(s.label, [whom(s)], async () => {
+                const r = await api.post('/spots/' + s.id + '/move', { geometry: { ...geom, status: s.status, noBuf: s.noBuf || undefined }, ...held(s), hall_rev: rev });
+                ledTo(step, { id: s.id, version: r && r.version });
+                return r;
+            });
             // Undo takes back this move only. The version the move answered with names this very
             // write, so a vehicle moved away and back again is noticed too; an answer without one
             // falls back to `expect`, where the move put the vehicle. If someone moved it again
@@ -878,13 +950,13 @@ export function mountHallView(page, ctx) {
             // The place it goes back to must be valid in the layout of the move, the one `rev` names:
             // the plan may have been reloaded while the vehicle was being moved, with a wall where it
             // stood. Then there is no way back to offer.
-            const mine = res && res.version != null ? { expect_version: res.version } : { expect: geom };
-            if (res && checkPlacement(lay, before, s.id, layWalls).ok) app.toastAction(s.label + ' umgesetzt', 'Rückgängig', () => act(() => api.post('/spots/' + s.id + '/move', { geometry: before, ...mine, ...occupant(s), ...stillThere(s), hall_rev: rev })));
+            const back = (at, within) => api.post('/spots/' + at.id + '/move', { geometry: before, ...(at.version ? { expect_version: at.version } : { expect: geom }), ...occupant(s), ...stillThere(s), hall_rev: rev }, undefined, within);
+            if (res && checkPlacement(lay, before, s.id, layWalls).ok) offerStep(s.label + ' umgesetzt', step, back);
             else if (res) toast(s.label + ' umgesetzt', 'success');
         } else {
             const s = md.spot;
             leave(); incoming = null;
-            const res = await act(() => api.post('/spots/' + md.spotId + '/move', { hall_id: hallId, geometry: { ...geom, status: s.status, noBuf: s.noBuf || undefined }, ...held(s), hall_rev: rev }), s.label + ' steht jetzt in ' + m.name);
+            const res = await act(s.label, [whom(s)], () => api.post('/spots/' + md.spotId + '/move', { hall_id: hallId, geometry: { ...geom, status: s.status, noBuf: s.noBuf || undefined }, ...held(s), hall_rev: rev }), s.label + ' steht jetzt in ' + m.name);
             if (res && res.id) select(res.id);
         }
     }
@@ -892,12 +964,14 @@ export function mountHallView(page, ctx) {
     // ---------- alle einstellen ----------
     // Places every unplaced vehicle at once (packVehicles: free numbered places first, a way
     // out for everyone). Vehicles already on the plan are not moved.
-    // The buttons above the list and those of a chosen group wait while the plan is changed.
-    function setBusy(on) { busyAll = on; if (alive) { paintList(); if (!mode) paintDetail(); } }
+    // The buttons above the list and those of a chosen group wait while the plan is changed. Counted: something
+    // may be taken back while a change still hangs (takeBack).
+    function setBusy(on) { busyAll += on ? 1 : -1; if (alive) { paintList(); if (!mode) paintDetail(); } }
     let asking = false; // the question of this run is the one open in the app's confirm dialog
     async function placeAll() {
         const PG = window.PG;
         if (!PG || busyAll || mode || !unplaced.length) return;
+        let work = null;
         setBusy(true);
         try {
             const walls = wallsC, pad = m.settings.buffer ? m.settings.bufferM : 0.3;
@@ -919,18 +993,21 @@ export function mountHallView(page, ctx) {
             try { ok = await app.confirmDialog('Alle automatisch einstellen', msg, 'Einstellen', { valid: () => (asking = alive) }); }
             finally { asking = false; }
             if (!ok || !alive) return;
-            const made = [];
-            let failed = 0, stopped = null;
+            work = began(plan.map(({ v }) => whom({ vehId: v.id })));
+            const name = 'Alle einstellen', made = [], no = app.toastTurn();
+            let failed = 0, stopped = null, cut = false;
             for (const { v, g } of plan) {
                 // The way out holds for the hall as it was, with the ones this run has placed. One
                 // whose answer named no version cannot be told from someone else's.
-                const spots_seen = made.every((u) => u.version) ? [...seen, ...made.map((u) => ({ id: u.id, version: u.version }))] : undefined;
-                // Left in the middle of the run: the request under way may finish, no further one
-                // starts. What was placed shows in the plan when the hall is opened again.
-                if (!alive) return;
-                // The version in the answer names this very write; Undo deletes on that condition only.
-                try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' }, hall_rev: rev, spots_seen, expect_size: sizeOf(v) }); if (r && r.id) made.push({ id: r.id, v, version: r.version }); }
+                const spots_seen = made.every((u) => u.to.version) ? [...seen, ...made.map((u) => u.to)] : undefined;
+                // Left in the middle of the run: the request under way may finish, no further one starts.
+                if (!alive) { cut = true; break; }
+                goesOn(work);
+                // The version in the answer names this very write; Undo deletes on that condition only. Without
+                // an answer for so long (HANGS), it counts as none: what was placed before could not be taken back.
+                try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' }, hall_rev: rev, spots_seen, expect_size: sizeOf(v) }, undefined, undefined, app.timeLimit(HANGS)); if (r && r.id) made.push(ledTo({ what: 'Einstellen von ' + v.label, no, x: { vehicle_id: v.id }, was: { left: r.left_spot } }, { id: r.id, version: r.version })); }
                 catch (err) {
+                    if (err && err.said) { cut = true; break; } // the app told that the session ended
                     // Any conflict means the plan is no longer the one this run was worked out for:
                     // the rest of it is void. The code only chooses the words. 412: not carried out, since the
                     // sign-in is another account's, another one or was not confirmed; so it would be with the rest.
@@ -943,39 +1020,189 @@ export function mountHallView(page, ctx) {
                 }
             }
             const fresh = await refresh({ quiet: true });
-            if (!alive) return;
-            // What Undo may take back: the placements whose answer named their version. A spot
-            // someone changed since has another version by then, and the server refuses its delete.
-            const undo = made.filter((u) => u.version), skipped = made.length - undo.length;
+            if (gone) return; // the page says so, and there is nothing left to take back
+            // What Undo may take back, also when the hall was left: the placements whose answer named their
+            // version. A spot someone changed since has another version by then, and the server refuses its delete.
+            const undo = made.filter((u) => u.to.version), skipped = made.length - undo.length;
             // Whether it was "kurz weg" as the run ended, where the plan just loaded tells.
-            const wasAway = new Map(undo.map((u) => [u.id, fresh && vehOf(u.id) ? vehOf(u.id).away : undefined]));
-            tab = 'plan'; paintTabs(); paintList();
-            if (stopped) toast(stopped + '. ' + made.length + ' von ' + n + (n === 1 ? ' Gefährt' : ' Gefährten') + ' eingestellt' + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
-            const cannot = (k, what) => k + (k === 1 ? ' Gefährt konnte' : ' Gefährte konnten') + ' nicht ' + what + ' werden' + (older ? '. ' + OLDER : '');
-            if (failed) toast(cannot(failed, 'gespeichert'), 'error');
-            const done = made.length + (made.length === 1 ? ' Gefährt eingestellt' : ' Gefährte eingestellt')
+            for (const u of undo) { const s = fresh && vehOf(u.to.id); if (s) u.away = s.away; }
+            if (alive) { tab = 'plan'; paintTabs(); paintList(); }
+            const some = made.length + ' von ' + n + (n === 1 ? ' Gefährt' : ' Gefährten') + ' eingestellt';
+            if (stopped) refused(name, stopped + '. ' + some + reloaded(fresh));
+            if (failed) refused(name, cannot(failed, 'gespeichert'));
+            const done = (cut ? 'Abgebrochen: ' + some : count(made.length) + ' eingestellt')
                 + (!skipped ? '' : undo.length ? '. ' + skipped + ' davon ' + (skipped === 1 ? 'lässt' : 'lassen') + ' sich nicht zurücknehmen' : '. Zurücknehmen ist hier nicht möglich');
-            if (undo.length) app.toastAction(done, 'Rückgängig', async () => {
-                // Refused, or without an answer (open): the server may have carried it out then.
-                const failed = [];
-                for (const u of undo) {
-                    // The app's toast outlives the view and cannot be taken down from here: once
-                    // the hall is left, its Undo does nothing, and a running one starts no further delete.
-                    if (!alive) return;
-                    try { await delSpot(u.id, u.version, u.v.id, wasAway.get(u.id)); }
-                    catch (err) { failed.push({ u, open: unclear(err) }); }
-                }
-                // The reload tells what became of those: a vehicle whose spot is gone and which is
-                // unplaced again is taken back, by whomever. Any other was kept, or stays open.
-                const now = await refresh({ quiet: true });
-                if (!alive) return;
-                const back = (u) => now && !vehOf(u.id) && unplaced.some((v) => v.id === u.v.id);
-                const left = failed.filter((x) => !back(x.u)), unsure = left.filter((x) => x.open).length, kept = skipped + left.length - unsure;
-                if (kept) toast(cannot(kept, 'zurückgenommen'), 'error');
-                if (unsure) toast(unsure === 1 ? 'Bei 1 Gefährt ist offen, ob es zurückgenommen wurde – bitte im Plan prüfen' : 'Bei ' + unsure + ' Gefährten ist offen, ob sie zurückgenommen wurden – bitte im Plan prüfen', 'error');
-            }, 9000);
+            if (undo.length) offerUndo(done, 'Einstellen von ' + undo.length + (undo.length === 1 ? ' Gefährt' : ' Gefährten'), undo,
+                (view, name, press) => view.undoPlaced(undo, skipped, name, press), 9000);
             else if (made.length) toast(done, skipped ? '' : 'success');
+        } finally { setBusy(false); if (work) ended(work); }
+    }
+    const cannot = (k, what) => k + (k === 1 ? ' Gefährt konnte' : ' Gefährte konnten') + ' nicht ' + what + ' werden' + (older ? '. ' + OLDER : '');
+    // Takes the placements of a run back, one by one. skipped: how many of them cannot be. True when
+    // all are, otherwise it says how many stay. Pressed again after that, only those are sent.
+    async function undoPlaced(placed, skipped, name, press) {
+        setBusy(true);
+        try {
+            if (!await allSettled(name, press)) return false;
+            // off: how it would have left the plan, as far as this page knows: by this request or the one of an
+            // earlier press, which the server may have carried out although no answer came (open), or by a later
+            // step. One that a later step moved on is not sent, nor are the rest once nobody or another account
+            // is signed in here, or the server cannot say who is (out). retry: whether those may go the next time.
+            const due = placed.filter((p) => !p.undone), failed = [];
+            let out = false, retry = false;
+            for (const p of due) {
+                const { id, version } = nowAt(p.x, p.to), led = end(p.x, p.to), off = { left: id }, later = since(p.x, p.to), open = p.open;
+                if (later) { p.open = false; retry = retry || press.ahead; } // went on from there
+                if (out || later) { failed.push({ p, id, off: led.left ? led : p.open ? off : {}, why: later && blocked(later) + '. ' }); continue; }
+                p.open = true;
+                goesOn(press);
+                try { await delSpot(id, version, p.x.vehicle_id, p.away, false, press.within); putBack(p, off); }
+                catch (err) {
+                    const lost = unclear(err);
+                    p.open = open || lost;
+                    failed.push({ p, id, off: p.open ? off : {}, lost, why: reason(err) + '. ' });
+                    retry = retry || (!lost && mayGo(press, err));
+                    if (err && [401, 412].includes(err.status)) out = true;
+                }
+            }
+            // The reload tells what became of those: a vehicle whose spot is gone and which is
+            // unplaced again is taken back, by whomever. Any other was kept, or stays open.
+            // It also tells for one that was refused what became of an earlier press without an answer.
+            const now = await refresh({ quiet: true });
+            if (now) failed.forEach((x) => { if (x.lost === false) x.p.open = false; });
+            const isOff = ({ p, id }) => now && !vehOf(id) && unplaced.some((v) => v.id === p.x.vehicle_id);
+            failed.filter(isOff).forEach((x) => putBack(x.p, x.off));
+            // All of them were off before, by a later step or by somebody else: nothing on the plan shows the press.
+            if (failed.length === due.length && failed.every((x) => isOff(x) && !x.p.open)) {
+                refused(name, due.length === 1 ? 'Das Gefährt steht schon nicht mehr im Plan' : 'Die Gefährte stehen schon nicht mehr im Plan');
+                return false;
+            }
+            const left = failed.filter((x) => !isOff(x)), unsure = left.filter((x) => x.p.open).length, kept = skipped + left.length - unsure;
+            const why = (open) => [...new Set(left.filter((x) => x.why && x.p.open === open).map((x) => x.why))].join('');
+            if (kept) refused(name, why(false) + cannot(kept, 'zurückgenommen'), retry && !unsure ? press : null);
+            if (unsure) refused(name, why(true) + (unsure === 1 ? 'Bei 1 Gefährt ist offen, ob es zurückgenommen wurde' : 'Bei ' + unsure + ' Gefährten ist offen, ob sie zurückgenommen wurden') + ' – bitte im Plan prüfen', press);
+            return !kept && !unsure;
         } finally { setBusy(false); }
+    }
+
+    // ---------- taking back ----------
+    // A notice with "Rückgängig" belongs to the app and is still there on the next page, also when the hall was
+    // left and opened again meanwhile. An earlier step often needs the later one to be taken back first, for its
+    // place is free again and where its vehicles stand is known only then. So what is pressed waits for the
+    // presses before it and for what is being written, in this hall or on one of its vehicles in another. The
+    // plan on screen shows what came of it, or a message says so. If the server could not be reached, that
+    // message offers it again (press.again), and nothing is sent for the ones pressed after it: they are
+    // offered again as well, to go in the same order.
+    // A request that hangs holds nothing up for good: some time after it began or last got on (HANGS), it no
+    // longer counts. What became of a change of several on one of these vehicles the server is asked then
+    // (allSettled), and by the versions it refuses what does not fit any more.
+    // The step goes to the newest view of this hall by then, open or left: that one shows what comes of it.
+    // steps: what is taken back. run(view, name, press): with the functions of that view, what its messages call
+    // it, and the press, whose vehicles they are (of) and which goes on with each request.
+    // It is for the session it was pressed in (within): after a new sign-in, also of the same account, its
+    // request is not sent. Offered again it is only where the notices stayed (useToast in app.js).
+    async function takeBack(what, steps, run) {
+        const of = steps.map((s) => who(s.x)), before = [...line].filter((w) => w.undo && touches(w, of));
+        const press = { hallId, of, undo: true, what, steps, before, last: Infinity, within: app.sessionMark() }; // last: until its turn, as long as it takes
+        const first = (w) => (w.undo ? before.includes(w) : touches(w, of));
+        line.add(press);
+        for (let ms; (ms = Math.max(0, ...[...line].filter(first).map((w) => w.last + HANGS - performance.now())));) {
+            await new Promise((go) => { const t = ms < Infinity ? setTimeout(go, ms) : 0; idle.push(() => { clearTimeout(t); go(); }); });
+        }
+        press.ahead = before.some((w) => line.has(w)); // of one that hangs: it may need that one to go first
+        goesOn(press);
+        try { await memo.get(memKey).undo(what, run, press); } finally { ended(press); }
+        return press;
+    }
+    // Whether it is in this hall or on one of these vehicles.
+    const touches = (w, of) => w.hallId === hallId || w.of.some((v) => of.includes(v));
+    // In the order the steps were made: on a slow line their answers, and the plans after them, come in any other.
+    const offer = (text, steps, action, ms) => app.toastAction(text, 'Rückgängig', action, ms, null, null, steps[0].no);
+    const offerUndo = (text, what, steps, run, ms) => offer(text, steps, () => takeBack(what, steps, run), ms);
+    mem.undo = async (what, run, press) => {
+        const name = what + ' zurücknehmen', due = press.before.find((w) => w.again && w.steps !== press.steps);
+        // One pressed before it is offered again, and goes first. The same one pressed twice is just tried again.
+        if (due) { notSent(name, '„' + due.what + '“ ließ sich davor nicht zurücknehmen', press, true); return; }
+        // Left, this view has heard of nothing since: neither the user's epoch, which the name of
+        // the request begins with, nor that the hall is gone.
+        if (!alive && !await refresh({ quiet: true })) { unasked(name, failed, press); return; }
+        const took = await run({ undoStep, undoArrange, undoPlaced }, name, press);
+        if (alive) return;
+        // Nothing on the page open by now shows that it went well, and it may show the old stand.
+        if (took) toast(what + ' zurückgenommen', 'success');
+        app.render();
+    };
+    // Nothing was sent now. An earlier press without an answer may have been carried out all the same, and since
+    // then the page may have heard of it. again: offered again.
+    const maybeBack = (s) => !s.undone && (s.open || (s.rec && s.rec.undo));
+    const notSent = (name, why, press, again) => (press.steps.every((s) => s.undone) ? toast(press.what + ' ist schon zurückgenommen', 'error')
+        : refused(name, why + '. ' + (press.steps.some(maybeBack) ? 'Es ist weiter offen, ob die Änderung schon zurückgenommen wurde.' : 'Es wurde nichts geändert.'), again ? press : null));
+    // For the server could not be asked first. err: why.
+    const unasked = (name, err, press) => { if (!err.said) notSent(name, reason(err), press, mayGo(press, err)); };
+    const reason = (err) => conflictText(err) || unread(err);
+    // Why the plan could not be read. What the page itself found out about the sign-in it says in German.
+    const unread = (err) => (isGone(err) ? HALL_GONE : [401, 412].includes(err.status) ? app.failText(err) : silence(err));
+
+    // The trail of each vehicle: where the steps of this page led it, whichever the hall.
+    // It stands on a spot under a version ({ id, version }) or, off the plan, has left a spot last
+    // ({ left }). A step { what: its name, x: whose, was, to } led from one stand to the next, for one
+    // vehicle or for each of several changed together (rec: that change).
+    // Taken back, a step leaves the vehicle as it stood before, but under a new version, on a new spot
+    // or with another one left last ({ again: that stand }). The steps before it go by that: nowAt() is
+    // where they find the vehicle they left somewhere, since() the later step that still stands and has
+    // to go first. Of these two the trail holds, for each stand, the one that came last.
+    // Changed by anybody else, a vehicle stands where none of these leads, and the server refuses.
+    const who = (x) => (x.vehicle_id ? 'v' + x.vehicle_id : 's' + x.id); // an empty spot stands for itself
+    const whom = (s) => who({ id: s.id, vehicle_id: s.vehId });
+    const key = (x, at) => who(x) + ' ' + (at.version || 'off ' + at.left);
+    const known = (at) => !!(at.version || at.left); // a server of an older version does not always say
+    const nowAt = (x, at) => { for (let n; (n = trail.get(key(x, at))) && n.again;) at = n.again; return at; };
+    const since = (x, at) => trail.get(key(x, nowAt(x, at)));
+    // Where everything this page did with it has led it.
+    const end = (x, at) => { for (let s; (s = since(x, at));) at = s.to; return nowAt(x, at); };
+    // A step from the spot it stands on. One that was kept without its vehicle ("Kurz weg", collected) can
+    // be left a second time: what followed when it was left before is over, for the vehicle is back on it,
+    // and that step enters nothing any more. no: its place among the steps, for its notice.
+    function stepOf(what, s) {
+        const x = { id: s.id, vehicle_id: s.vehId }, k = key(x, { left: s.id }), over = trail.get(k);
+        if (over) { over.was = {}; trail.delete(k); }
+        return { what, no: app.toastTurn(), x, was: { id: s.id, version: s.version }, to: {} };
+    }
+    // Carried out: it led there. Before the plan is painted, which offers what can be taken back.
+    function ledTo(step, to) {
+        step.to = to;
+        if (known(step.was) && known(to)) trail.set(key(step.x, step.was), step);
+        return step;
+    }
+    // Taken back: the vehicle stands there now. Not known where, the steps before it go by nothing, and
+    // the server refuses them.
+    function putBack(step, at) {
+        step.undone = true;
+        if (!known(step.was)) return;
+        const k = key(step.x, step.was);
+        if (known(at)) trail.set(k, { again: at }); else trail.delete(k);
+    }
+    // Why a step cannot be taken back while a later one stands.
+    const blocked = (later) => (later.rec && later.rec === lastArranged() ? 'Zuerst die spätere Änderung zurücknehmen („' + backLabel(later.rec) + '“ in der Hallenansicht)'
+        : 'Das geht nicht, solange ' + (later.open ? 'bei einer späteren Änderung offen ist, ob sie zurückgenommen wurde' : 'eine spätere Änderung noch steht') + ' („' + later.what + '“)');
+    const inTheWay = (name, later, press) => refused(name, blocked(later), press.ahead ? press : null);
+    // Whether a press may go well the next time, after err.
+    const mayGo = (press, err) => !!press && (passing(err) || (err.status === 409 && press.ahead));
+    // Offers to take a step of a single vehicle back. back(at): the request for that, from where it stands.
+    const offerStep = (text, step, back, ms) => offerUndo(text, step.what, [step], (view, name, press) => view.undoStep(step, back, name, press), ms);
+    async function undoStep(step, back, name, press) {
+        if (!await allSettled(name, press)) return false;
+        const later = since(step.x, step.to), open = step.open;
+        if (later) { inTheWay(name, later, press); return false; }
+        return act(name, press.of, async () => {
+            let res;
+            // Until an answer tells, it may have been carried out or not: then the steps before it wait. Refused
+            // after a try without an answer, that may have been the one.
+            step.open = true;
+            try { res = await back(nowAt(step.x, step.to), press.within); } catch (err) { step.open = open || unclear(err); throw err; }
+            putBack(step, { id: res && res.id, version: res && res.version });
+            return res;
+        }, null, press);
     }
 
     // ---------- neu anordnen ----------
@@ -986,117 +1213,123 @@ export function mountHallView(page, ctx) {
     // old one can do no harm.
     const count = (n) => n + (n === 1 ? ' Gefährt' : ' Gefährte');
     const names = (l) => l.slice(0, 6).map((s) => s.label).join(', ') + (l.length > 6 ? ' …' : '');
-    // The arrangements of this hall, oldest first, one record each, from before the request
-    // goes out. A view left meanwhile and the next one share the list, and every outcome
+    // The changes of several together in this hall, oldest first, one record each, from before the
+    // request goes out. A view left meanwhile and the next one share the list, and every outcome
     // concerns its own record only, once: a late one cannot take away the way back of a newer
-    // arrangement. state: 'sent'; 'lost' (no answer); 'done' (spots holds the way back). undo:
-    // the same for the request that takes it back. was: the version each moved or removed spot
-    // had before. An older one can be taken back once the newer one was (undone).
+    // change. state: 'sent'; 'lost' (no answer); 'done' (it can be taken back). undo: the same for
+    // the request that takes it back. steps: the step of each of its vehicles, with what the way
+    // back needs (back); off: it was taken off the plan.
     const arrangements = mem.arrangements = mem.arrangements || [];
     // The name of a request begins with the epoch: made right before it is sent. The number of
     // results last heard by then stays known (sentAfter), also to the next view: by that the
     // server tells whether it may have removed the one of this request (askBatch).
     const sentAfter = mem.sentAfter = mem.sentAfter || new Map();
     const newOp = () => {
-        const op = epoch + '-' + Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
-        sentAfter.set(op, batchSeq);
+        const op = batch.epoch + '-' + Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+        sentAfter.set(op, batch.seq);
         return op;
     };
-    const lastArranged = () => { const r = arrangements[arrangements.length - 1]; return r && r.state === 'done' ? r : null; };
+    const whose = (rec) => rec.steps.map((s) => who(s.x));
+    // A later step that still stands on one of its vehicles: until that is taken back, rec cannot be.
+    const laterThan = (rec) => rec.steps.map((s) => since(s.x, s.to)).find(Boolean);
+    // Whether the plan on screen shows a vehicle there. Not where the steps of this page led it, somebody
+    // else changed it since, or its user in a way that no step tells of.
+    const shows = (x, at) => (at.version ? m.spots.some((s) => s.id === at.id && s.version === at.version && s.vehId === x.vehicle_id)
+        : unplaced.some((v) => v.id === x.vehicle_id));
+    // The newest one that can be taken back, for the button above the list. While one is open, it is not
+    // passed over: what came of that decides about the older ones.
+    function lastArranged() {
+        const r = arrangements.filter((o) => o.state !== 'done' || (!laterThan(o) && o.steps.every((s) => shows(s.x, nowAt(s.x, s.to))))).pop();
+        return r && r.state === 'done' ? r : null;
+    }
+    // What the button says. Not the newest one while a later step stands on that: it has to say so,
+    // or it would set others back than expected.
+    const backLabel = (rec) => (rec === arrangements[arrangements.length - 1] ? rec.what + ' rückgängig' : 'Frühere Änderung rückgängig');
+    const undoArranged = (rec) => takeBack(rec.what, rec.steps, (view, name, press) => view.undoArrange(rec, name, press));
+    // By the button above the list, which stays: only the reason is left to say.
+    const pressArranged = async (rec) => { const { again } = await undoArranged(rec); if (again) toast(again, 'error'); };
     const dropArranged = (rec) => { const i = arrangements.indexOf(rec); if (i >= 0) arrangements.splice(i, 1); };
-    // Gone for good, and with it the older ones on the same spots, on theirs and so on: what
-    // they wrote was overwritten. The ones on other spots stay.
+    // Gone for good, and with it the older ones of the same vehicles, of theirs and so on: what
+    // they wrote was overwritten. The ones of other vehicles stay.
     function dropWithOlder(i) {
-        const at = new Set(arrangements[i].was.keys());
-        const older = arrangements.slice(0, i).reverse().filter((o) => { const ids = [...o.was.keys()]; if (!ids.some((id) => at.has(id))) return true; ids.forEach((id) => at.add(id)); return false; }).reverse();
+        const at = new Set(whose(arrangements[i]));
+        const older = arrangements.slice(0, i).reverse().filter((o) => { const all = whose(o); if (!all.some((w) => at.has(w))) return true; all.forEach((w) => at.add(w)); return false; }).reverse();
         arrangements.splice(0, i + 1, ...older);
     }
     // Carried out: only a way back that names each write it takes back.
     function settleArranged(rec, versions) {
         const i = arrangements.indexOf(rec);
         if (i < 0 || rec.state === 'done') return;
-        // An older one stays behind it and can be taken back after it (undone).
-        const whole = rec.undoable && rec.moved.every((x) => versions[x.id]);
-        if (!whole) dropWithOlder(i);
-        else Object.assign(rec, { state: 'done', spots: rec.moved.map((x) => ({ ...x, expect_version: versions[x.id] })) });
+        rec.steps.forEach((s) => ledTo(s, s.off ? { left: s.was.id } : { id: s.was.id, version: versions[s.was.id] }));
+        // An older one stays behind it and can be taken back after it.
+        if (rec.undoable && rec.steps.every((s) => known(s.to))) rec.state = 'done'; else dropWithOlder(i);
     }
-    // Taken back, a spot stands where the older arrangement put it, but under a new version,
-    // and a vehicle put back on a new spot: the newest older way back that concerns it names
-    // these from now on, the ones before it the new spot. Each must have been followed directly
-    // by the next one on its spots, else something else came between: then it and the older
-    // ones on those spots cannot be taken back (dead). The ones on other spots stay as they are.
+    // Taken back. Whether an older one of the same vehicles can be next, the trail and the plan tell.
     function undone(rec, { versions = {}, placed = [] }) {
-        const i = arrangements.indexOf(rec);
-        if (i < 0) return;
+        if (!arrangements.includes(rec)) return;
         rec.undone = true;
-        const now = new Map(rec.spots.map((x) => [x.id, { id: x.id, version: versions[x.id] }]));
-        rec.place.forEach((p) => { const n = placed.find((x) => x.vehicle_id === p.vehicle_id); now.set(p.undo_of_spot, { id: n && n.id, version: n && n.version }); });
-        const before = new Map(rec.was), fresh = new Set(now.keys()), dead = new Set(), older = [];
-        for (const o of arrangements.slice(0, i).reverse()) {
-            const ids = [...o.was.keys()];
-            if (!ids.some((id) => before.has(id) || dead.has(id))) { older.unshift(o); continue; }
-            if (o.state !== 'done' || ids.some((id) => dead.has(id)) || !o.spots.every((x) => !before.has(x.id) || (before.get(x.id) === x.expect_version && (!fresh.has(x.id) || now.get(x.id).version)))) { ids.forEach((id) => dead.add(id)); continue; }
-            const was = new Map(o.was);
-            for (const x of o.spots) {
-                const id = x.id, n = now.get(id);
-                before.set(id, o.was.get(id));
-                if (!n) continue;
-                if (fresh.delete(id)) x.expect_version = n.version;
-                x.id = n.id; was.delete(id); was.set(n.id, o.was.get(id));
-            }
-            o.was = was;
-            older.unshift(o);
+        for (const s of rec.steps) {
+            const n = s.off ? placed.find((p) => p.vehicle_id === s.x.vehicle_id) || {} : { id: s.at.id, version: versions[s.at.id] };
+            putBack(s, { id: n.id, version: n.version });
         }
-        arrangements.splice(0, i + 1, ...older);
+        dropArranged(rec);
     }
     // The server refused to take rec back. Someone merely in the way or "kurz weg", another
-    // account signed in by now, or a failure: it can be tried again. A newer arrangement of the same spots came first: again after that one.
-    // Else what it wrote was changed since, for good, and the older ones on those spots go with
-    // it: theirs was overwritten before. After a new layout none of them can be taken back.
+    // account signed in by now, or a failure: it can be tried again. After a new layout none can be taken back.
+    // Else what it wrote was changed since. By a step of this page that came first, one that stands by now or is
+    // still on its way: then rec can go once that was taken back. By anybody else it is for good, and
+    // the older ones of those vehicles go with it: theirs was overwritten before.
     function refusedUndo(rec, code) {
         const i = arrangements.indexOf(rec);
         rec.undo = null;
         if (i < 0 || ['occupied', 'away', 'error', 'other_user'].includes(code)) return;
         if (code === 'layout_changed') arrangements.splice(0, i + 1);
-        else if (!arrangements.slice(i + 1).some((o) => [...o.was.keys()].some((id) => rec.was.has(id)))) dropWithOlder(i);
+        else if (!laterThan(rec) && !arrangements.some((r) => r !== rec && waits(r, true)) && ![...line].some((w) => !w.undo && touches(w, whose(rec)))) dropWithOlder(i);
     }
-    // Left while the request was under way: the view open by now is told.
-    const tellNext = () => { const cur = memo.get(memKey); if (cur && cur !== mem && cur.told) cur.told(); };
-    mem.told = () => { if (alive) refresh({ quiet: true }); };
     // What became of a request, for good: { done, versions, placed }, or null without an answer
     // to that either. Not done means never: the server refuses it should it still arrive.
+    // There is a time limit, for an undo waits for it: a question that hangs counts as one without an answer.
     // unknown: nobody can say any more. The server has removed old results since, or went back to
     // a version without this question, or the hall is gone (gone). It names whose request it was: with another account signed in by
     // now in this browser there is no answer either, until this one is back.
-    async function askBatch(op) {
-        silent = 'Keine Antwort vom Server';
-        try { return heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', { user_id: app.userId, after_seq: sentAfter.get(op) || 0 })); }
-        catch (err) { if (!err || ![404, 405].includes(err.status)) { silent = conflictText(err) || (err && err.status === 412 ? err.message : silent); return null; } }
+    // within: asked for a press, which counts for its session only (takeBack), not to know about a request of the page's own.
+    async function askBatch(op, within) {
+        const limit = app.timeLimit(HANGS);
+        let err = {}; // stays so for an empty answer, which is none
+        try { const res = heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', { user_id: app.userId, after_seq: sentAfter.get(op) || 0 }, undefined, within, limit)); if (res) return res; }
+        catch (e) { err = e || err; }
         // That says an older version, but also a proxy or a maintenance page in its place. The
         // plan tells them apart: only the server has one, and an older one's has no batch_epoch.
-        try { const plan = await api.get('/halls/' + hallId + '/plan'); return plan && plan.hall && plan.batch_epoch == null ? { unknown: true } : null; }
-        catch (err) { return err && err.status === 404 && err.data && err.data.error ? { unknown: true, gone: true } : null; }
+        if ([404, 405].includes(err.status)) {
+            try { const plan = await api.get('/halls/' + hallId + '/plan', limit); if (plan && plan.hall && plan.batch_epoch == null) return { unknown: true }; }
+            catch (e) { err = e || {}; if (err.status === 404 && err.data && err.data.error) return { unknown: true, gone: true }; }
+        }
+        unheard = err;
+        return null;
     }
     // Enters the answer. A cancelled undo can be tried again, under a new name (undoArrange).
-    // Unknown, neither it nor the older ones on its spots can be taken back: what stands there
-    // may be either.
+    // Unknown, neither it nor the older ones of its vehicles can be taken back: they may stand
+    // either way.
     function conclude(rec, op, res) {
         if (res.unknown) {
             const i = arrangements.indexOf(rec);
             if (i < 0 || (rec.state === 'done' ? rec.undoOp : rec.op) !== op) return;
             dropWithOlder(i);
-            if (alive) toast(res.gone ? 'Diese Halle gibt es nicht mehr.' : 'Ob ' + (rec.state === 'done' ? 'das Zurücknehmen' : 'die letzte Änderung') + ' gespeichert ist, lässt sich nicht mehr feststellen, bitte im Plan nachsehen. Zurücknehmen geht dafür nicht mehr.', 'error');
+            rec.unknown = true;
+            rec.steps.forEach((s) => { s.open = true; });
+            toast(res.gone ? HALL_GONE + '.' : 'Ob ' + (rec.state === 'done' ? 'das Zurücknehmen' : 'die letzte Änderung') + ' gespeichert ist, lässt sich nicht mehr feststellen, bitte im Plan nachsehen. Zurücknehmen geht dafür nicht mehr.', 'error');
         } else if (rec.op === op && rec.state !== 'done') { if (res.done) settleArranged(rec, res.versions || {}); else dropArranged(rec); }
         else if (rec.undoOp === op) { if (res.done) undone(rec, res); else Object.assign(rec, { undo: null, undoOp: null }); }
     }
     // Settles the requests without an answer, at once if the server can be reached, else with
-    // the next plan that loads. all: also those a view left meanwhile still waits for; one that
-    // has not reached the server is cancelled by that. False when the server gave no answer.
+    // the next plan that loads. False when the server gave no answer. all: also one that is still on its way.
+    // Asked for that, the server calls it off if it has not arrived, and with it every other one of this
+    // user in this hall that has not: their names begin with an older epoch then.
     const waits = (r, all) => (r.state !== 'done' ? all || r.state === 'lost' : r.undo && (all || r.undo === 'lost'));
-    async function settle(all = false) {
+    async function settle(due = (r) => waits(r), within = undefined) {
         let done = false, r;
-        while ((r = arrangements.find((x) => waits(x, all)))) {
-            const op = r.state === 'done' ? r.undoOp : r.op, res = await askBatch(op);
+        while ((r = arrangements.find(due))) {
+            const op = r.state === 'done' ? r.undoOp : r.op, res = await askBatch(op, within);
             if (!res) break;
             done = done || res.done || res.unknown;
             conclude(r, op, res);
@@ -1106,22 +1339,32 @@ export function mountHallView(page, ctx) {
         if (done && alive) refresh({ quiet: true });
         return !r;
     }
+    // What became of every change of several on one of these vehicles has to be known: it decides whether the
+    // step can still be taken back, and from where. Otherwise it says that nothing was sent. The requests for
+    // other vehicles go their way.
+    async function allSettled(name, press) {
+        const due = (r) => waits(r, true) && whose(r).some((w) => press.of.includes(w));
+        if (!arrangements.some(due) || await settle(due, press.within)) return true;
+        unasked(name, unheard, press);
+        return false;
+    }
     const MAX_BATCH = 500; // the server takes no more entries in one request
     // One request that changes many spots, then the truth from the server: after an unclear
-    // error it is asked whether the request was carried out.
+    // error it is asked whether the request was carried out. what, undo: as in refused(). moot: whether nobody
+    // needs to hear any more why it was not.
     // Returns { versions, placed }, { refused: code } or { lost: true }.
-    async function writeBatch(body) {
+    async function writeBatch(what, body, moot = () => false, undo = null) {
         let err;
-        try { const res = await api.put('/halls/' + hallId + '/spots/geometry', { ...body, user_id: app.userId }); return { versions: (res && res.versions) || {}, placed: (res && res.placed) || [] }; }
+        try { const res = await api.put('/halls/' + hallId + '/spots/geometry', { ...body, user_id: app.userId }, undo ? undo.within : undefined); return { versions: (res && res.versions) || {}, placed: (res && res.placed) || [] }; }
         catch (e) { err = e || {}; }
-        const lost = unclear(err), said = lost ? await askBatch(body.op) : null, was = said && !said.unknown ? said : null;
+        const lost = unclear(err), said = lost ? await askBatch(body.op) : null, unknown = !!said && said.unknown, was = unknown ? null : said;
         if (was && was.done) return { versions: was.versions || {}, placed: was.placed || [] };
         const fresh = await refresh({ quiet: true });
-        if (alive) {
-            const none = noAnswer(err) ? 'Keine Antwort vom Server. ' : 'Der Server meldet einen Fehler. ';
-            const why = was ? none + 'Es wurde nichts geändert' : !lost ? (conflictText(err) || (older && OLDER) || (err.status === 409 ? 'Der Plan wurde inzwischen geändert' : err.message) || 'Das hat nicht geklappt') + '. Es wurde nichts geändert'
+        if (!gone && !err.said && !moot()) {
+            const none = silence(err) + '. ';
+            const why = was ? none + 'Es wurde nichts geändert' : !lost ? (conflictText(err) || (isGone(err) && HALL_GONE) || (older && OLDER) || (err.status === 409 ? 'Der Plan wurde inzwischen geändert' : failText(err))) + '. Es wurde nichts geändert'
                 : none + 'Ob die Änderung gespeichert ist, zeigt der Plan';
-            toast(why + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden'), 'error');
+            refused(what, why + reloaded(fresh), !unknown && mayGo(undo, err) ? undo : null);
         }
         return was ? { refused: 'cancelled' } : lost ? { lost: true } : { refused: err.status === 409 ? (err.data && err.data.code) || 'conflict' : [400, 404].includes(err.status) ? 'gone' : 'error' };
     }
@@ -1129,27 +1372,29 @@ export function mountHallView(page, ctx) {
     // removed [s]; undoable as in rearrange; seen: the spots of the whole hall, where the
     // others count as well (the way out of every vehicle). Returns the record when it was carried out.
     async function writeArranged(what, rev, { moved, removed, undoable, seen }) {
-        const rec = { what, op: newOp(), undoOp: null, state: 'sent', rev, undoable,
-            was: new Map(moved.map((x) => x.s).concat(removed).map((s) => [s.id, s.version])),
-            moved: moved.map(({ s }) => ({ id: s.id, geometry: spotGeom(s), ...occupant(s), ...stillThere(s) })),
-            place: removed.map((s) => ({ vehicle_id: s.vehId, geometry: spotGeom(s), label: s.spotLabel || undefined, ...undoOf(s) })) };
+        const rec = { what, op: newOp(), undoOp: null, state: 'sent', rev, undoable, names: names([...moved.map(({ s }) => s), ...removed]) };
+        rec.steps = [...moved.map(({ s }) => ({ ...stepOf(what, s), rec, back: { geometry: spotGeom(s), ...occupant(s), ...stillThere(s) } })),
+            ...removed.map((s) => ({ ...stepOf(what, s), rec, off: true, back: { vehicle_id: s.vehId, geometry: spotGeom(s), label: s.spotLabel || undefined, expect_size: sizeWas(s) } }))];
         arrangements.push(rec);
-        const out = await writeBatch({ op: rec.op, hall_rev: rev, spots_seen: seen,
-            spots: moved.map(({ s, g }) => ({ id: s.id, geometry: spotGeom(s, g), ...held(s) })),
-            remove: removed.map((s) => ({ id: s.id, ...held(s), ...placeable(s) })) });
-        if (out.versions) settleArranged(rec, out.versions);
-        else if (out.lost) { if (rec.state === 'sent') rec.state = 'lost'; settle(); }
-        else if (rec.state !== 'done') dropArranged(rec);
-        tellNext();
-        if (!out.versions) return null;
-        if (alive) await refresh({ quiet: true });
-        return rec;
+        const work = began(whose(rec));
+        try {
+            const out = await writeBatch(what, { op: rec.op, hall_rev: rev, spots_seen: seen,
+                spots: moved.map(({ s, g }) => ({ id: s.id, geometry: spotGeom(s, g), ...held(s) })),
+                remove: removed.map((s) => ({ id: s.id, ...held(s), ...placeable(s) })) });
+            if (out.versions) settleArranged(rec, out.versions);
+            else if (out.lost) { if (rec.state === 'sent') rec.state = 'lost'; settle(); }
+            else if (rec.state !== 'done') dropArranged(rec);
+            if (!out.versions) return null;
+            if (alive) await refresh({ quiet: true });
+            return rec;
+        } finally { ended(work); }
     }
     // Whether the old positions could be put back: the server takes no overlap back in, nor a
     // vehicle archived by now, and a spot without a vehicle cannot be placed again. By id: the plan may have been loaded
     // again since the vehicles were chosen.
     const canUndo = (changed, removed) => removed.every((s) => s.vehId && !s.closed) && changed.every((s) => m.spots.every((o) => o.id === s.id || !window.PG.serverOverlap(s, o)));
-    const undoToast = (text, rec) => (rec.state === 'done' ? app.toastAction(text, 'Rückgängig', () => undoArrange(rec), 7000) : toast(text, 'success'));
+    // Answered late, it may have been taken back by now, in the hall as it was opened again.
+    const undoToast = (text, rec) => { if (rec.undone) return; if (rec.state === 'done') offer(text, rec.steps, () => undoArranged(rec), 7000); else toast(text, 'success'); };
     async function confirmGroup() {
         const md = mode, d = shiftOf(md.cand);
         if (!d.dx && !d.dy) { leave(); return; }
@@ -1158,10 +1403,10 @@ export function mountHallView(page, ctx) {
         // Under a layout loaded during the move the old positions must still be free of walls
         // and areas. Under the one they stood in they may be taken back as they were.
         const bare = { ...m, spots: [] }, undoable = canUndo(md.items, []) && (m.rev === md.rev || md.items.every((s) => checkPlacement(bare, s, s.id, wallsC).ok));
-        busyAll = true; leave(); paintList();
+        setBusy(true); leave();
         try {
             const rec = await writeArranged('Verschieben', rev, { moved, removed: [], undoable });
-            if (rec && alive) undoToast(count(moved.length) + ' verschoben', rec);
+            if (rec) undoToast(count(moved.length) + ' verschoben', rec);
         } finally { setBusy(false); }
     }
     async function removeGroup() {
@@ -1184,7 +1429,7 @@ export function mountHallView(page, ctx) {
             finally { asking = false; }
             if (!ok || !alive) return;
             const rec = await writeArranged('Entfernen', rev, { moved: [], removed, undoable });
-            if (rec && alive) undoToast(count(removed.length) + ' aus dem Plan genommen', rec);
+            if (rec) undoToast(count(removed.length) + ' aus dem Plan genommen', rec);
         } finally { setBusy(false); }
     }
     async function rearrangeAll() {
@@ -1209,36 +1454,40 @@ export function mountHallView(page, ctx) {
             toast(done, 'success');
         } finally { setBusy(false); }
     }
-    async function undoArrange(only = null) {
-        const u = lastArranged();
-        if (!u || busyAll || !alive || (only && only !== u)) return;
-        if (mode) { toast('Erst das Umsetzen abschließen oder abbrechen.', ''); return; }
+    // Takes u back, the change its button names, and never another one.
+    async function undoArrange(u, name, press) {
+        if (alive && mode) { refused(name, 'Erst das ' + ({ place: 'Einstellen', group: 'Verschieben' }[mode.type] || 'Umsetzen') + ' abschließen oder abbrechen.', press); return; }
+        // Said once: pressed again, what became of the first request may be known before its answer comes.
+        const taken = () => { if (!u.told) toast(u.what + ' zurückgenommen', 'success'); u.told = true; };
         setBusy(true);
         try {
-            // What became of every request before this one has to be known: it decides which
-            // older ones can still be taken back after it, and with which versions.
-            if (arrangements.some((x) => waits(x, true))) {
-                if (!await settle(true)) { toast(silent + '. Es wurde nichts geändert.', 'error'); return; }
-                if (!alive) return;
-                if (lastArranged() !== u) {
-                    if (u.undone) toast(u.what + ' zurückgenommen', 'success');
-                    else { await refresh({ quiet: true }); if (alive) toast('Inzwischen hat sich etwas geändert. Bitte den Plan ansehen.', ''); }
-                    return;
-                }
+            const before = u.undone;
+            if (!await allSettled(name, press)) return;
+            const later = laterThan(u);
+            if (later || !arrangements.includes(u)) {
+                if (before) toast(u.what + ' ist schon zurückgenommen', 'error');
+                else if (u.undone) taken();
+                else if (arrangements.includes(u)) inTheWay(name, later, press);
+                // Unknown, conclude() has said so.
+                else if (!u.unknown) toast(u.what + ' lässt sich nicht mehr zurücknehmen, der Plan wurde inzwischen geändert', 'error');
+                if (alive) await refresh({ quiet: true });
+                return;
             }
-            const op = u.undoOp = newOp();
+            const op = u.undoOp = newOp(), again = () => u.undone || (u.undoOp && u.undoOp !== op); // by another press, which tells
             u.undo = 'sent';
-            const out = await writeBatch({ op, undo_of: u.op, hall_rev: u.rev, spots: u.spots, place: u.place });
+            u.steps.forEach((s) => { s.at = nowAt(s.x, s.to); });
+            const out = await writeBatch(name, { op, undo_of: u.op, hall_rev: u.rev,
+                spots: u.steps.filter((s) => !s.off).map((s) => ({ id: s.at.id, ...s.back, expect_version: s.at.version })),
+                place: u.steps.filter((s) => s.off).map((s) => ({ ...s.back, undo_of_spot: s.at.left })) }, again, press);
             // A view opened meanwhile may have settled it already.
             if (out.versions) undone(u, out);
             else if (u.undoOp !== op) { /* settled */ }
             else if (out.lost) { u.undo = 'lost'; settle(); }
             else if (out.refused === 'cancelled') conclude(u, op, { done: false });
             else refusedUndo(u, out.refused);
-            tellNext();
-            if (!out.versions || !alive) return;
-            await refresh({ quiet: true });
-            if (alive) toast(u.what + ' zurückgenommen', 'success');
+            if (!out.versions) return;
+            if (alive) await refresh({ quiet: true });
+            taken();
         } finally { setBusy(false); }
     }
 
@@ -1250,7 +1499,7 @@ export function mountHallView(page, ctx) {
     // The new version goes with the fields this write stored, never alone: should the reload
     // fail, the next write sends the spot as saved, not the old status under the new version
     // (which the server would accept and so take the saved change back).
-    const saveSpot = (s, patch) => act(async () => {
+    const saveSpot = (s, patch) => act(s.label, [whom(s)], async () => {
         const g = spotGeom(s, patch);
         const res = await api.put('/spots/' + s.id, { label: s.spotLabel || s.label, geometry: g, expect_version: s.version || undefined, hall_rev: m.rev, ...occupant(s) });
         if (res && res.version) Object.assign(s, { version: res.version, x: g.x, y: g.y, w: g.w, h: g.h, rot: g.rot, status: g.status, noBuf: !!g.noBuf });
@@ -1275,13 +1524,13 @@ export function mountHallView(page, ctx) {
     // closed: that it cannot be placed again.
     // As a batch of one, not as a DELETE with these in the address: a server of an older version
     // passes over a condition in an address it does not know, and refuses one in a body.
-    function delSpot(id, version, vehId, away, closed = false) {
+    function delSpot(id, version, vehId, away, closed = false, within = undefined) {
         const s = { vehId, away, closed };
-        return api.put('/halls/' + hallId + '/spots/geometry', { remove: [{ id, expect_version: version || undefined, ...occupant(s), ...(away == null ? {} : awayOf(s)), ...placeable(s) }] });
+        return api.put('/halls/' + hallId + '/spots/geometry', { remove: [{ id, expect_version: version || undefined, ...occupant(s), ...(away == null ? {} : awayOf(s)), ...placeable(s) }] }, within);
     }
-    // Binds putting a vehicle back to its removal: the spot it was taken from and the size it
-    // had. Placed elsewhere or measured anew since, the server refuses.
-    const undoOf = (s) => ({ undo_of_spot: s.id, expect_size: { length_m: s.L, width_m: s.W } });
+    // Putting a vehicle back names the spot it left last (undo_of_spot) and the size it had. Placed
+    // by somebody else or measured anew since, the server refuses.
+    const sizeWas = (s) => ({ length_m: s.L, width_m: s.W });
     async function removeSpot(s) {
         const geom = spotGeom(s), rev = m.rev;
         if (s.held) { toast('Dieser Platz ist für ein Gefährt gehalten, das nur kurz weg ist.', 'error'); return; }
@@ -1292,10 +1541,12 @@ export function mountHallView(page, ctx) {
             finally { asking = false; }
             if (!ok || !alive) return;
         }
-        const ok = await act(() => delSpot(s.id, s.version, s.vehId, !!s.away, !!s.closed));
+        const step = stepOf('Entfernen von ' + s.label, s);
+        const ok = await act(s.label, [whom(s)], async () => { const r = await delSpot(s.id, s.version, s.vehId, !!s.away, !!s.closed); ledTo(step, { left: s.id }); return r; });
         if (!ok) return;
         if (s.closed) toast(s.label + ' aus dem Plan genommen', 'success');
-        else if (s.vehId) app.toastAction(s.label + ' aus dem Plan genommen', 'Rückgängig', () => act(() => api.post('/halls/' + hallId + '/placements', { vehicle_id: s.vehId, geometry: geom, hall_rev: rev, ...undoOf(s) })), 7000);
+        else if (s.vehId) offerStep(s.label + ' aus dem Plan genommen', step,
+            (at, within) => api.post('/halls/' + hallId + '/placements', { vehicle_id: s.vehId, geometry: geom, hall_rev: rev, undo_of_spot: at.left, expect_size: sizeWas(s) }, undefined, within), 7000);
         else toast('Stellplatz entfernt', 'success');
     }
     // The form loads first: it opens only while the same vehicle is still selected.
@@ -1309,7 +1560,7 @@ export function mountHallView(page, ctx) {
         finally { button.removeAttribute('aria-busy'); }
         refresh({ quiet: true });
     }
-    const comeBack = (s) => act(() => api.post('/vehicle-pauses/' + s.pauseId + '/return', {}), s.label + ' ist wieder da');
+    const comeBack = (s) => act(s.label, [whom(s)], () => api.post('/vehicle-pauses/' + s.pauseId + '/return', {}), s.label + ' ist wieder da');
     // Resolves with the sizes saved, or null if the form was closed without.
     async function dimForm(s) {
         let saved = null;
@@ -1320,13 +1571,16 @@ export function mountHallView(page, ctx) {
         const ver = s.version, rev = m.rev, lay = m;
         // Why a write failed, in German; a refusal reloads the plan first, so the sentence is true.
         const reason = async (err) => {
-            const fresh = err && [400, 409].includes(err.status) && await refresh({ quiet: true });
-            if (!(err && err.status === 409)) return refusedText(err, older);
+            const fresh = (isGone(err) || (err && [400, 409].includes(err.status))) && await refresh({ quiet: true });
+            if (gone) return HALL_GONE;
+            if (isGone(err)) return 'Das Gefährt gibt es nicht mehr';
+            if (!(err && err.status === 409)) return err && err.status === 400 ? refusedText(err, older) : failText(err);
             // The form keeps the stand it was opened on, so saving again from it cannot work. With
-            // another vehicle in the way the stand still holds, and a smaller size may do.
+            // another vehicle in the way the stand still holds, and a smaller size may do. Once the
+            // view was left, the form is closed.
             const code = err.data && err.data.code;
-            return (conflictText(err) || err.message || 'Inzwischen geändert') + (fresh ? ' – Plan neu geladen' : ' – der Plan konnte nicht neu geladen werden')
-                + (code === 'occupied' ? '' : '. Bitte schließen und ' + (code === 'already_placed' ? 'die Maße an seinem Platz ändern.' : 'neu öffnen.'));
+            return (conflictText(err) || err.message || 'Inzwischen geändert') + reloaded(fresh)
+                + (!alive || code === 'occupied' ? '' : '. Bitte schließen und ' + (code === 'already_placed' ? 'die Maße an seinem Platz ändern.' : 'neu öffnen.'));
         };
         await app.formModal({
             title: 'Maße · ' + s.label, submitLabel: 'Speichern',
@@ -1356,7 +1610,7 @@ export function mountHallView(page, ctx) {
                 }
                 // The answer names what counts now, the category's default for a size left empty.
                 try { const res = await api.put('/vehicles/' + s.vehId + '/dimensions', req); saved = { ...body, ...(res && res.dims) }; }
-                catch (err) { throw new Error(await reason(err)); }
+                catch (err) { throw err && err.said ? err : new Error(await reason(err)); }
             },
         });
         if (alive) refresh({ quiet: true });
@@ -1390,13 +1644,15 @@ export function mountHallView(page, ctx) {
                 // a copy of the plan from here could put back something changed since it was loaded.
                 try { await api.put('/halls/' + hallId + '/settings', { settings: { buffer: !!d.buffer, bufferM: Math.max(0, Math.min(5, Number(d.bufferM) || 0)) }, rev }); }
                 catch (err) {
+                    // The page says that the hall is gone, and the form goes with it.
+                    if (isGone(err)) { await refresh({ quiet: true }); throw new Error(HALL_GONE); }
                     // Trying again from this form cannot work: it keeps the revision it opened with.
-                    if (err && err.status === 409) throw new Error(CONFLICT.layout_changed + '. Bitte abbrechen und neu öffnen.');
-                    throw err;
+                    if (err && err.status === 409) throw new Error(CONFLICT.layout_changed + (alive ? '. Bitte abbrechen und neu öffnen.' : ''));
+                    throw err && err.said ? err : new Error(failText(err));
                 }
             },
         });
-        refresh({ quiet: true });
+        if (alive) refresh({ quiet: true });
     }
 
     // ---------- scanner ----------
@@ -1492,13 +1748,15 @@ export function mountHallView(page, ctx) {
     window.addEventListener('online', onOnline);
     // A question of "Alle platzieren" still open is closed with the view, which answers it with no.
     const closeAsk = () => { const c = asking && document.getElementById('confirm'); if (c && c.open) c.close(); };
-    app.setCleanup(() => { alive = false; closeAsk(); if (stopScan) stopScan(); ro.disconnect(); document.removeEventListener('keydown', onKey); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('online', onOnline); memo.set(memKey, { ...mem, sel, tab, overlay, pane: root.dataset.pane }); });
+    const again = mine.open = () => refresh({ quiet: true });
+    app.setCleanup(() => { alive = false; if (mine.open === again) mine.open = null; closeAsk(); if (stopScan) stopScan(); ro.disconnect(); document.removeEventListener('keydown', onKey); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('online', onOnline); memo.set(memKey, { ...mem, sel, tab, overlay, pane: root.dataset.pane }); });
     app.onReload(() => reload());
     memo.set(memKey, mem);
 
     // ---------- start ----------
-    apply(ctx.data, ctx.unplaced);
+    apply(ctx.data, ctx.unplaced, ctx.asked);
     settle();
+    if (mine.written >= ctx.asked) again(); // the plan may be from before that
     if (symbolsDue) loadSymbols();
     const start = ctx.start || {};
     if (incoming && incoming.by === app.userId && incoming.target === hallId && canAct) {
