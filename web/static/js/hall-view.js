@@ -1050,15 +1050,18 @@ export function mountHallView(page, ctx) {
                 goesOn(press);
                 try { await delSpot(id, version, p.x.vehicle_id, p.away); putBack(p, off); }
                 catch (err) {
-                    p.open = unclear(err);
-                    failed.push({ p, id, off: open || p.open ? off : {} });
-                    retry = retry || (!p.open && mayGo(press, err));
+                    const lost = unclear(err);
+                    p.open = open || lost;
+                    failed.push({ p, id, off: p.open ? off : {}, lost });
+                    retry = retry || (!lost && mayGo(press, err));
                     if (err && [401, 412].includes(err.status)) out = true;
                 }
             }
             // The reload tells what became of those: a vehicle whose spot is gone and which is
             // unplaced again is taken back, by whomever. Any other was kept, or stays open.
+            // It also tells for one that was refused what became of an earlier press without an answer.
             const now = await refresh({ quiet: true });
+            if (now) failed.forEach((x) => { if (x.lost === false) x.p.open = false; });
             const isOff = ({ p, id }) => now && !vehOf(id) && unplaced.some((v) => v.id === p.x.vehicle_id);
             failed.filter(isOff).forEach((x) => putBack(x.p, x.off));
             // All of them were off before, by a later step or by somebody else: nothing on the plan shows the press.

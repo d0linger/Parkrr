@@ -483,7 +483,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Toasts run through a small FIFO queue so several messages in quick succession are shown one
     // after another instead of the last one clobbering the rest. Rapid repeats of the same plain
     // message are deduped, and the backlog is capped so it can never flood (QW3).
-    let toastQ = [], toastBack = [], toastCur = null, toastDeadline = 0, toastRemaining = 0, toastNo = 0;
+    let toastQ = [], toastBack = [], toastCur = null, toastDeadline = 0, toastRemaining = 0, toastNo = 0, toastLeft = 0;
     function hideToast() { $('#toast').hidden = true; toastCur = null; clearTimeout(toastTimer); setTimeout(pumpToast, 150); }
     // Abgelaufen, ohne dass die Aktion gewählt wurde: erst JETZT darf onExpire laufen
     // (deleteWithUndo löscht dort). So endet das Rückgängig-Fenster nie vor dem Hinweis,
@@ -493,6 +493,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Strg+Z unter der nächsten Anmeldung im selben Tab die Änderung eines anderen zurück, und es
     // liefe eine Löschung, die dort niemand bestätigt hat. Was deshalb unterblieb, steht danach da.
     function leaveToasts() {
+        toastLeft++;
         const due = [toastCur, ...toastQ].filter((q) => q && q.onExpire);
         toastQ = toastQ.filter((q) => !q.action); toastBack = [];
         if (toastCur && toastCur.action) hideToast();
@@ -529,12 +530,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     }
     // Der Knopf im Hinweis, oder Strg+Z. Kam es diesmal zu nichts, weil der Server nicht zu erreichen war
     // ({ again: der Satz dazu }), ist der Hinweis damit wieder da, und zwar an seinem Platz unter den anderen
-    // (no): Was später kam, geht weiterhin zuerst zurück.
+    // (no): Was später kam, geht weiterhin zuerst zurück. Endete die Sitzung unterdessen, ist er mit ihr
+    // gegangen (leaveToasts), und es bleibt bei dem Satz.
     async function useToast(it) {
-        const done = it.action();
+        const left = toastLeft, done = it.action();
         hideToast();
         const { again } = (await done) || {};
-        if (again) offerToast({ ...it, text: t(again), kind: 'error', until: 0 });
+        if (again && left === toastLeft) enqueueToast({ ...it, text: t(again), kind: 'error', until: 0 });
+        else if (again) toast(again, 'error');
     }
     // Knopf und Strg+Z nehmen zurück, was der sichtbare Hinweis nennt. Ein neuer mit „Rückgängig“
     // löst deshalb einen älteren gleich ab, statt dessen Ende abzuwarten: Bis dahin ginge sonst

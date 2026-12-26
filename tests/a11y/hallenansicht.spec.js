@@ -1967,19 +1967,28 @@ test('three steps taken back at once from another page without a connection: all
   expect(sent.length).toBe(4 + 4);
   expect((await said()).join()).not.toContain('lässt sich nicht');
 });
-// Hier ist dann niemand, der es noch einmal versuchen könnte.
-test('signed out while taking back hangs, and it stays without an answer: that is said, without a way to try again', async ({ page }) => {
+// Hier ist dann niemand, der es noch einmal versuchen könnte, und auch einer neuen Anmeldung gehört der Hinweis nicht.
+// (Ein anderes Konto beginnt ohnehin mit einer frischen Seite, siehe page-account.spec.js.)
+for (const back of [false, true]) test('signed out ' + (back ? 'and in again ' : '') + 'while taking back hangs, and it stays without an answer: that is said, without a way to try again', async ({ page }) => {
   const w = world(), sent = versioned(w), [held, go] = hold();
-  w.overrides['/auth/logout'] = { status: 'ok', ended: true };
+  Object.assign(w.overrides, { '/auth/logout': { status: 'ok', ended: true }, '/auth/login': { id: 1, username: 'Demo', role: 'admin', is_admin: true } });
   await open(page, w);
   await STEPS.move(page);
   w.gate = (n, route) => (n === 2 ? held.then(() => route.abort()).then(() => true) : null);
   await page.keyboard.press('Control+z');
   await expect.poll(() => sent.length).toBe(2);
   await signOut(page);
+  if (back) {
+    await page.locator('#login-username').fill('Demo');
+    await page.locator('#login-password').fill('x');
+    await page.locator('#login-form button[type="submit"]').click();
+    await expect(page.locator('#app-view')).toBeVisible();
+    await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+  }
   const said = await listen(page);
   go();
   await expect.poll(said).toContain('Umsetzen von Demo Hobby zurücknehmen: ' + LOST);
+  expect((await said()).join()).not.toContain('Rückgängig');
 });
 
 test('two together: the hall is gone by the time it is taken back there, and the page says so', async ({ page }) => {
@@ -4391,6 +4400,28 @@ test('place all: one of two is taken back, the other one stays without an answer
   await page.keyboard.press('Control+z');
   await expect.poll(() => standing(w)).toEqual(start);
   expect(sent.slice(4).map((b) => b.remove[0].vehicle_id)).toEqual([sent[3].remove[0].vehicle_id]);
+});
+// Beim ersten Mal ausgeführt, nur weiß das niemand: Dann sagt eine Ablehnung nichts, bis ein Plan es zeigt.
+test('place all: taken back without an answer, then refused, and the plan cannot be read: that stays open, and later the step before goes back as well', async ({ page }) => {
+  const w = world(), sent = versioned(w), start = standing(w), toast = page.locator('#toast');
+  await page.clock.setFixedTime(Date.now()); // das Angebot des Schritts davor läuft unterdessen nicht ab
+  await open(page, w);
+  await STEPS.off(page); await STEPS.all(page);
+  const n = sent.length, name = 'Einstellen von 2 Gefährten zurücknehmen: ';
+  w.late = (k, route) => (k > n && k <= n + 2 ? route.abort().then(() => true) : null);
+  w.failPlan = true;
+  const said = await listen(page);
+  for (let i = 1; i <= 2; i++) {
+    await page.keyboard.press('Control+z');
+    await expect.poll(() => sent.length).toBe(n + 2 * i);
+    await expect(toast).toBeVisible();
+    await expect(toast).toHaveText(name + 'Bei 2 Gefährten ist offen, ob sie zurückgenommen wurden – bitte im Plan prüfen' + AGAIN);
+  }
+  w.failPlan = false;
+  await page.keyboard.press('Control+z'); await page.keyboard.press('Control+z'); // und das Entfernen davor
+  await expect.poll(() => standing(w)).toEqual(start);
+  expect(await said()).toContain('Die Gefährte stehen schon nicht mehr im Plan');
+  expect((await said()).join()).not.toContain('konnte');
 });
 test('place all: one was taken back without an answer, the other one is refused: that is said, and not offered again', async ({ page }) => {
   const w = world(), sent = versioned(w), toast = page.locator('#toast');
