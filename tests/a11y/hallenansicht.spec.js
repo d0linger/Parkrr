@@ -2794,6 +2794,31 @@ for (const [what, says] of [['move', 'Umsetzen von Demo Hobby zurücknehmen: ' +
     await expect.poll(() => standing(w)).toEqual(start);
     expect(sent.length).toBe(2 * n);
   });
+// Auch die Frage davor gehört dazu: Sie sagt beim Server ab, was in der neuen Sitzung gerade unterwegs ist.
+test('taking back waits for the plan while the same account signs in anew in another tab, and a change of several is open: the server is asked about that only by the next press', async ({ page }) => {
+  const w = world(), late = latePlan(w), sent = versioned(w), start = standing(w), signIn = accounts(page, w), toast = page.locator('#toast'), [held, go] = hold();
+  let asked = 0, away = true;
+  await open(page, w);
+  await page.route('**/spots/batches/**', (route) => { asked++; return away ? route.abort() : w.json(route, 200, { done: false, batch_epoch: ++w.epoch, batch_seq: 0 }); });
+  await STEPS.move(page);
+  w.gate = (n, route) => (n === 2 ? route.abort().then(() => true) : null);
+  await DO.group(page);
+  await expect.poll(() => asked).toBeGreaterThan(0);
+  await leaveTo(page, '#/persons');
+  await pause(page);
+  const reads = late.asked, before = asked;
+  await expect(toast).toHaveText('Demo Hobby umgesetzt' + AGAIN);
+  late.next = () => held; away = false;
+  await page.keyboard.press('Control+z');
+  await expect.poll(() => late.asked).toBe(reads + 1);
+  await signIn(1, 'Demo');
+  go();
+  await expect(toast).toHaveText('Umsetzen von Demo Hobby zurücknehmen: ' + NOT_DONE + UNCHANGED + AGAIN);
+  expect([asked, sent.length]).toEqual([before, 2]);
+  await page.keyboard.press('Control+z');
+  await expect.poll(() => standing(w)).toEqual(start);
+  expect([asked, sent.length]).toEqual([before + 1, 3]);
+});
 test('taking back waits for the plan while somebody signs out and in again here, the same account: it is not sent, and only that is said', async ({ page }) => {
   const w = world(), late = latePlan(w), sent = versioned(w), signIn = accounts(page, w), [held, go] = hold();
   w.overrides['/auth/logout'] = { status: 'ok', ended: true };

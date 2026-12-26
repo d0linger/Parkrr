@@ -1292,15 +1292,16 @@ export function mountHallView(page, ctx) {
     // unknown: nobody can say any more. The server has removed old results since, or went back to
     // a version without this question, or the hall is gone (gone). It names whose request it was: with another account signed in by
     // now in this browser there is no answer either, until this one is back.
-    async function askBatch(op) {
-        const within = app.timeLimit(HANGS);
+    // within: asked for a press, which counts for its session only (takeBack), not to know about a request of the page's own.
+    async function askBatch(op, within) {
+        const limit = app.timeLimit(HANGS);
         let err;
-        try { return heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', { user_id: app.userId, after_seq: sentAfter.get(op) || 0 }, undefined, undefined, within)); }
+        try { return heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', { user_id: app.userId, after_seq: sentAfter.get(op) || 0 }, undefined, within, limit)); }
         catch (e) { err = e || {}; }
         // That says an older version, but also a proxy or a maintenance page in its place. The
         // plan tells them apart: only the server has one, and an older one's has no batch_epoch.
         if ([404, 405].includes(err.status)) {
-            try { const plan = await api.get('/halls/' + hallId + '/plan', within); if (plan && plan.hall && plan.batch_epoch == null) return { unknown: true }; }
+            try { const plan = await api.get('/halls/' + hallId + '/plan', limit); if (plan && plan.hall && plan.batch_epoch == null) return { unknown: true }; }
             catch (e) { err = e || {}; if (err.status === 404 && err.data && err.data.error) return { unknown: true, gone: true }; }
         }
         unheard = err;
@@ -1325,10 +1326,10 @@ export function mountHallView(page, ctx) {
     // Asked for that, the server calls it off if it has not arrived, and with it every other one of this
     // user in this hall that has not: their names begin with an older epoch then.
     const waits = (r, all) => (r.state !== 'done' ? all || r.state === 'lost' : r.undo && (all || r.undo === 'lost'));
-    async function settle(due = (r) => waits(r)) {
+    async function settle(due = (r) => waits(r), within = undefined) {
         let done = false, r;
         while ((r = arrangements.find(due))) {
-            const op = r.state === 'done' ? r.undoOp : r.op, res = await askBatch(op);
+            const op = r.state === 'done' ? r.undoOp : r.op, res = await askBatch(op, within);
             if (!res) break;
             done = done || res.done || res.unknown;
             conclude(r, op, res);
@@ -1343,7 +1344,7 @@ export function mountHallView(page, ctx) {
     // other vehicles go their way.
     async function allSettled(name, press) {
         const due = (r) => waits(r, true) && whose(r).some((w) => press.of.includes(w));
-        if (!arrangements.some(due) || await settle(due)) return true;
+        if (!arrangements.some(due) || await settle(due, press.within)) return true;
         unasked(name, unheard, press);
         return false;
     }
