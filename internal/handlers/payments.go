@@ -306,7 +306,8 @@ func recordPeriodPaymentTx(ctx context.Context, tx pgx.Tx, personID int64, kind 
 }
 
 // deletePeriodPaymentTx only permits a flag-only reset when no real payment
-// history exists. It deliberately never deletes an accounting receipt.
+// history exists and no closed tax year waits for the payment. To be asked before
+// the flag is reset. It deliberately never deletes an accounting receipt.
 func deletePeriodPaymentTx(ctx context.Context, tx pgx.Tx, kind string, refID int64, period string) error {
 	return preservePeriodPaymentHistoryTx(ctx, tx, kind, refID, period)
 }

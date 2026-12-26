@@ -12,9 +12,10 @@ const periodPaymentHistoryMessage = "Zu diesem Zeitraum besteht bereits Zahlungs
 
 // preservePeriodPaymentHistoryTx is the interim safety boundary for period
 // sliders. Until a replacement-aware reversal workflow exists, neither active
-// nor reversed receipts may be removed to reset or replace a settlement.
-// Callers hold the person's settlement lock and roll back all flag changes on
-// conflict. Existing tax-year locks retain their more specific response.
+// nor reversed receipts may be removed to reset or replace a settlement, nor a
+// mark that a closed tax year still waits for (protectPrepaidMarksTx).
+// Callers hold the person's settlement lock, ask before they change any flag and
+// roll back on conflict. Existing tax-year locks retain their more specific response.
 func preservePeriodPaymentHistoryTx(ctx context.Context, tx pgx.Tx, kind string, refID int64, periods ...string) error {
 	if err := protectPeriodPaymentsTx(ctx, tx, kind, refID, periods...); err != nil {
 		return err
@@ -30,5 +31,5 @@ func preservePeriodPaymentHistoryTx(ctx context.Context, tx pgx.Tx, kind string,
 	if exists {
 		return &settlementConflictError{msg: periodPaymentHistoryMessage}
 	}
-	return nil
+	return protectPrepaidMarksTx(ctx, tx, kind, refID, periods...)
 }

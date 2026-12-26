@@ -20,6 +20,9 @@ der Implementierung („neue Spalte in export.go").
   sagt es, wenn das nicht bei allem gelingt.
 - In einem abgeschlossenen Steuerjahr lässt sich eine laufende Periode nicht mehr als ganz
   bezahlt markieren. Bisher ging das, und auch diese Zahlung fehlte dann ohne Hinweis.
+  Fehlt dem abgeschlossenen Jahr die Zahlung einer Markierung, lässt sich diese dort nicht
+  mehr zurücknehmen oder ersetzen, und auch ihre Position und ihre Person lassen sich nicht
+  löschen.
 - Ist die Seite geladen, und der Server antwortet nicht auf ihre ersten Anfragen, steht das
   nach vier Sekunden da, auch im Kundenportal. Bisher blieb die Seite leer, im Portal bei
   den Platzhaltern. Kommt die Antwort doch noch, geht es von selbst weiter.

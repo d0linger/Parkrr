@@ -1472,18 +1472,10 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusInternalServerError, "could not update payment")
 			return
 		}
-		// amount NULL = whole period (prepaid); a value = fixed partial. Upsert so
-		// re-marking switches between the two. The time moves along: it ties the flag to
-		// the audit entry of its latest mark (markedPaidAt), whichever request began first.
-		if _, err := tx.Exec(r.Context(),
-			`INSERT INTO flat_rate_period_payments (period_id, period_key, amount) VALUES ($1,$2,$3)
-			 ON CONFLICT (period_id, period_key) DO UPDATE SET amount = EXCLUDED.amount, created_at = now()`, id, key, req.Amount); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not update payment")
-			return
-		}
 		// Book the real Zahlungseingang mirroring this off-book settlement (Fix 1): a
 		// completed whole period or an explicit partial. A still-running whole period
 		// stays off-book (its cost isn't final); its payment is booked once complete.
+		// Before the flag changes: a mark that it replaces may have to stay.
 		if amt, ok := periodPaymentAmount(a, key, req.Amount, now); ok {
 			if err := recordPeriodPaymentTx(r.Context(), tx, a.PersonID, "agreement", id, key, amt, createdByFrom(r.Context())); err != nil {
 				if writeSettlementConflict(w, err) {
@@ -1499,7 +1491,26 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusInternalServerError, "could not update payment")
 			return
 		}
+		// amount NULL = whole period (prepaid); a value = fixed partial. Upsert so
+		// re-marking switches between the two. The time moves along: it ties the flag to
+		// the audit entry of its latest mark (markedPaidAt), whichever request began first.
+		if _, err := tx.Exec(r.Context(),
+			`INSERT INTO flat_rate_period_payments (period_id, period_key, amount) VALUES ($1,$2,$3)
+			 ON CONFLICT (period_id, period_key) DO UPDATE SET amount = EXCLUDED.amount, created_at = now()`, id, key, req.Amount); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not update payment")
+			return
+		}
 	} else {
+		// A real Zahlungseingang that this period's settlement had booked (Fix 1) stays, and
+		// so does a mark that a closed tax year waits for. Periods materialized from a cleared
+		// master flag are off-book: they have neither.
+		if err := deletePeriodPaymentTx(r.Context(), tx, "agreement", id, key); err != nil {
+			if writeSettlementConflict(w, err) {
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "could not update payment")
+			return
+		}
 		if a.Paid {
 			if _, err := tx.Exec(r.Context(),
 				`INSERT INTO flat_rate_period_payments (period_id, period_key)
@@ -1516,16 +1527,6 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 		}
 		if _, err := tx.Exec(r.Context(),
 			`DELETE FROM flat_rate_period_payments WHERE period_id=$1 AND period_key=$2`, id, key); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not update payment")
-			return
-		}
-		// Remove the real Zahlungseingang this period's settlement had booked (Fix 1).
-		// Periods materialized from a cleared master flag stay off-book (no payment to
-		// delete), so this only drops the one the toggle created.
-		if err := deletePeriodPaymentTx(r.Context(), tx, "agreement", id, key); err != nil {
-			if writeSettlementConflict(w, err) {
-				return
-			}
 			writeError(w, http.StatusInternalServerError, "could not update payment")
 			return
 		}

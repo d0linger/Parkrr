@@ -288,6 +288,11 @@ func (h *Handler) deletePersonTx(r *http.Request, tx pgx.Tx, id int64, expect *[
 	// BAO §132: recorded payments are money-in Grundaufzeichnungen and must be kept.
 	// The payments/charges FKs cascade, so a person with a booked payment would have
 	// it silently wiped on delete — block that (invoices are already FK-RESTRICTed).
+	// The person lock comes before the row, as in every settlement: a mark or a booking
+	// in progress finishes first, and none can join before the deletion commits.
+	if e := lockInvoicePersonTx(ctx, tx, id); e != nil {
+		return openLoans, e
+	}
 	var lockedID int64
 	if e := tx.QueryRow(ctx, `SELECT id FROM persons WHERE id=$1 FOR UPDATE`, id).
 		Scan(&lockedID); e != nil {
@@ -350,6 +355,10 @@ func (h *Handler) deletePersonTx(r *http.Request, tx pgx.Tx, id int64, expect *[
 	if accepted {
 		return openLoans, errPersonAcceptedContract
 	}
+	// The cascade would also take a mark whose payment a closed tax year lacks.
+	if e := protectPrepaidMarksTx(ctx, tx, "person", id); e != nil {
+		return openLoans, e
+	}
 	if e := anonymizeUnlinkedTraces(ctx, tx, id); e != nil {
 		return openLoans, e
 	}
@@ -387,7 +396,10 @@ func sameVehicleSet(vehicles []deleteCheckVehicle, expect []int64) bool {
 // personDeleteBlock turns a refusal from deletePersonTx into the sentence the
 // operator reads. ok is false for errors that are not a refusal.
 func personDeleteBlock(err error, openLoans string) (msg string, ok bool) {
+	var conflict *settlementConflictError
 	switch {
+	case errors.As(err, &conflict):
+		return "Person hat eine im Voraus bezahlte Periode, die noch nicht gebucht ist. " + conflict.msg, true
 	case errors.Is(err, errPersonPayments):
 		return "Person hat erfasste Zahlungen und kann nicht gelöscht werden (Aufbewahrungspflicht).", true
 	case errors.Is(err, errPersonLoans):

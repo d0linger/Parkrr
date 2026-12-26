@@ -763,7 +763,8 @@ func (h *Handler) SetRecurringChargePaid(w http.ResponseWriter, r *http.Request)
 }
 
 // clearRecurringSettlementTx refuses source deletion when a period has receipts,
-// including reversed history. No accounting evidence is removed by this helper.
+// including reversed history, or a mark that a closed tax year waits for. No
+// accounting evidence is removed by this helper.
 func clearRecurringSettlementTx(ctx context.Context, tx pgx.Tx, id int64) error {
 	return preservePeriodPaymentHistoryTx(ctx, tx, "recurring", id)
 }
@@ -866,17 +867,12 @@ func (h *Handler) SetRecurringChargePeriodPaid(w http.ResponseWriter, r *http.Re
 				fixed[req.PeriodKey] = *req.Amount // fixed partial (validated > 0 above)
 			}
 		}
-		fixedJSON, _ := json.Marshal(fixed)
-		if _, err := tx.Exec(r.Context(),
-			`UPDATE recurring_charges SET paid_periods=$1, paid_fixed=$2, updated_at=now() WHERE id=$3`,
-			periods, string(fixedJSON), id); err != nil {
-			return err
-		}
 		// Book/remove the real Zahlungseingang mirroring the off-book flag (Fix 1): a
 		// completed whole period or an explicit partial becomes a payments row; a
 		// toggle-off now preserves it by rejecting the reset. The off-book credit
 		// skips periods with such a payment,
-		// so the balance never double-counts.
+		// so the balance never double-counts. Before the flags change: a mark that is
+		// cleared or replaced may have to stay for a closed tax year.
 		if req.Paid {
 			if amt, ok := periodPaymentAmount(rc.AsPeriod(), req.PeriodKey, req.Amount, now); ok {
 				if err := recordPeriodPaymentTx(r.Context(), tx, rc.PersonID, "recurring", id, req.PeriodKey, amt, createdByFrom(r.Context())); err != nil {
@@ -886,6 +882,12 @@ func (h *Handler) SetRecurringChargePeriodPaid(w http.ResponseWriter, r *http.Re
 				return err
 			}
 		} else if err := deletePeriodPaymentTx(r.Context(), tx, "recurring", id, req.PeriodKey); err != nil {
+			return err
+		}
+		fixedJSON, _ := json.Marshal(fixed)
+		if _, err := tx.Exec(r.Context(),
+			`UPDATE recurring_charges SET paid_periods=$1, paid_fixed=$2, updated_at=now() WHERE id=$3`,
+			periods, string(fixedJSON), id); err != nil {
 			return err
 		}
 		return h.auditChangeTx(r.Context(), tx, r, "update", "recurring_charge", id,

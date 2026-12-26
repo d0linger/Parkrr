@@ -277,7 +277,11 @@ vorher, was fällig ist. Läuft noch eine Periode, warnt der Dialog; wer trotzde
 dem fehlt diese Zahlung im Jahr. Nach „Jahr entsperren“ bucht Parkrr fehlende Zahlungen
 sofort, sofern ihre Periode vorbei ist. Gelingt das nicht bei allen, sagt es die Meldung,
 und Parkrr versucht es stündlich weiter. In einem abgeschlossenen Jahr lässt sich eine
-laufende Periode nicht als ganz bezahlt markieren.
+laufende Periode nicht als ganz bezahlt markieren. Fehlt ihm die Zahlung einer Markierung,
+lässt sich diese dort weder zurücknehmen noch ersetzen, und ihre Position und ihre Person
+lassen sich nicht löschen. Nach „Jahr entsperren“ lässt sie sich nur ändern, solange ihre
+Periode noch läuft. Ist die Periode vorbei, wird die Zahlung dabei gebucht und ist dann
+geschützt wie jede andere (siehe „Schutz bestehender Preise und Periodenzahlungen“).
 
 Die Aktivierung ist keine steuerliche Abnahme. E1b bleibt eine Vorschau,
 KU-Voraussetzungen und maßgebliche Jahres-/Vorjahresumsätze müssen fachlich
