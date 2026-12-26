@@ -1294,10 +1294,9 @@ export function mountHallView(page, ctx) {
     // now in this browser there is no answer either, until this one is back.
     async function askBatch(op) {
         const within = app.timeLimit(HANGS);
-        let res = null, err = {}; // neither: something else answered in its place, such as the sign-in page of a Wi-Fi
-        try { res = heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', { user_id: app.userId, after_seq: sentAfter.get(op) || 0 }, undefined, undefined, within)); }
+        let err;
+        try { return heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', { user_id: app.userId, after_seq: sentAfter.get(op) || 0 }, undefined, undefined, within)); }
         catch (e) { err = e || {}; }
-        if (res) return res;
         // That says an older version, but also a proxy or a maintenance page in its place. The
         // plan tells them apart: only the server has one, and an older one's has no batch_epoch.
         if ([404, 405].includes(err.status)) {
