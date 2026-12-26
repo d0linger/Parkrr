@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -34,13 +33,7 @@ type prepaidPeriod struct {
 // skipped counts periods whose tax year is closed. A period that fails is reported
 // in err and does not hold up the others.
 func (h *Handler) BookPrepaidPeriods(ctx context.Context) (booked, skipped int, err error) {
-	return h.bookPrepaidPeriods(ctx, 0)
-}
-
-// bookPrepaidPeriods is BookPrepaidPeriods for the periods of one calendar year, or for
-// all with year 0.
-func (h *Handler) bookPrepaidPeriods(ctx context.Context, year int) (booked, skipped int, err error) {
-	candidates, err := prepaidCandidates(ctx, h.Pool, year)
+	candidates, err := prepaidCandidates(ctx, h.Pool, 0)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -65,26 +58,6 @@ func (h *Handler) bookPrepaidPeriods(ctx context.Context, year int) (booked, ski
 		}
 	}
 	return booked, skipped, errors.Join(failed...)
-}
-
-// bookPrepaidYear books at once what the hourly run would book into the given year, and
-// returns how many payments that were. What fails is logged and left to the hourly run.
-func (h *Handler) bookPrepaidYear(ctx context.Context, year int) int {
-	booked, _, err := h.bookPrepaidPeriods(ctx, year)
-	if err != nil {
-		slog.Warn("prepaid period booking failed", "tax_year", year, "err", err)
-	}
-	return booked
-}
-
-// prepaidDue reports whether a payment of the given year is due and not booked, for whatever
-// reason, or whether that cannot be told.
-func (h *Handler) prepaidDue(ctx context.Context, year int) bool {
-	open, err := h.openPrepaidPeriods(ctx, h.Pool, year)
-	if err != nil {
-		slog.Warn("prepaid periods not checked", "tax_year", year, "err", err)
-	}
-	return err != nil || slices.ContainsFunc(open, func(p openPrepaidPeriod) bool { return !p.Running })
 }
 
 // fullMarks are the periods marked paid in full, with or without a payment.
@@ -126,10 +99,10 @@ func scanPrepaidPeriods(rows pgx.Rows) ([]prepaidPeriod, error) {
 
 // openPrepaidPeriod is a period paid in advance whose payment is not in the books yet.
 type openPrepaidPeriod struct {
-	Key      string    `json:"key"` // names the entry when the year is closed (LockTaxYear), with the day and the amount shown
 	PersonID int64     `json:"person_id"`
 	Person   string    `json:"person"`
 	Kind     string    `json:"kind"`
+	RefID    int64     `json:"ref_id"`
 	Period   string    `json:"period"`
 	MarkedOn time.Time `json:"marked_on"`
 	Amount   float64   `json:"amount"`  // what the period costs when it is over, as things stand now
@@ -161,7 +134,7 @@ func (h *Handler) openPrepaidPeriods(ctx context.Context, q dbQuerier, year int)
 		open[i].Running = !over
 	}
 	slices.SortFunc(open, func(a, b openPrepaidPeriod) int {
-		return cmp.Or(strings.Compare(a.Period, b.Period), strings.Compare(a.Person, b.Person), strings.Compare(a.Key, b.Key))
+		return cmp.Or(strings.Compare(a.Period, b.Period), strings.Compare(a.Person, b.Person), strings.Compare(a.Kind, b.Kind), cmp.Compare(a.RefID, b.RefID))
 	})
 	return open, nil
 }
@@ -183,18 +156,34 @@ func waitingPrepaid(ctx context.Context, q rowQuerier, c prepaidPeriod) (p model
 		return p, nil, err
 	}
 	return p, &openPrepaidPeriod{
-		Key:      fmt.Sprintf("%s:%s:%.2f", lockKey(c.kind, c.refID, c.key), markedOn.Format(dateLayout), amount),
-		PersonID: c.personID, Person: c.person, Kind: c.kind, Period: c.key, MarkedOn: markedOn, Amount: amount,
+		PersonID: c.personID, Person: c.person, Kind: c.kind, RefID: c.refID, Period: c.key, MarkedOn: markedOn, Amount: amount,
 	}, nil
+}
+
+// prepaidKeepsOpen says why a tax year cannot be closed yet: a payment of it is still to be
+// booked, and the closed year would lack it. It is silent about a year that is closed already.
+// The caller holds the lock of the year, so a mark that is being set is listed here, or
+// refused because the year is closed.
+func (h *Handler) prepaidKeepsOpen(ctx context.Context, tx pgx.Tx, year int) (string, error) {
+	if locked, err := taxYearLockStatus(ctx, tx, year); err != nil || locked {
+		return "", err
+	}
+	open, err := h.openPrepaidPeriods(ctx, tx, year)
+	switch {
+	case err != nil || len(open) == 0:
+		return "", err
+	case len(open) == 1:
+		return fmt.Sprintf("%d lässt sich noch nicht abschließen: Eine im Voraus bezahlte Periode ist noch nicht gebucht. Parkrr bucht sie von selbst, sobald sie vorbei ist, und sieht dafür stündlich nach.", year), nil
+	}
+	return fmt.Sprintf("%d lässt sich noch nicht abschließen: %d im Voraus bezahlte Perioden sind noch nicht gebucht. Parkrr bucht sie von selbst, sobald sie vorbei sind, und sieht dafür stündlich nach.", year, len(open)), nil
 }
 
 // protectPrepaidMarksTx refuses to clear or replace a mark whose payment has yet to be booked
 // if its period is over or its tax year is closed. Once the period is over, the mark stands
-// for money that came in, and a booked payment cannot be taken back either. Until it is booked,
-// by the hourly run or when a closed year is opened, nothing but the mark says so. A closed
-// year has named what it lacks, and a mark that is gone cannot be set again there. Sharing the
-// lock of the year, as a booking does, also keeps LockTaxYear from counting on a mark that is
-// about to go. Without periods it looks at every mark of the position; the kind "person" stands
+// for money that came in, and a booked payment cannot be taken back either. Until the hourly
+// run has booked it, nothing but the mark says so. A year that an older version closed without
+// a payment gets it from the mark once it is opened, and a mark that is gone cannot be set
+// again there. Without periods it looks at every mark of the position; the kind "person" stands
 // for all positions of that person. The caller holds the person lock and knows that no payment
 // exists.
 func protectPrepaidMarksTx(ctx context.Context, tx pgx.Tx, now time.Time, kind string, refID int64, periods ...string) error {

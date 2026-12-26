@@ -14,10 +14,9 @@ der Implementierung („neue Spalte in export.go").
 ### Steuerjahr abschließen, Start und 2FA · 26. Dezember 2026
 
 - Die Steuerseite nennt im Voraus bezahlte Perioden, deren Zahlung noch nicht gebucht ist
-  und die deshalb in den Zahlen des Jahres fehlen. „Jahr abschließen“ bucht vorher, was
-  fällig ist, und warnt, wenn eine solche Periode noch läuft. Bisher fehlte die Zahlung
-  danach ohne Hinweis. „Jahr entsperren“ bucht sofort nach, was schon fällig ist, und
-  sagt es, wenn das nicht bei allem gelingt.
+  und die deshalb in den Zahlen des Jahres fehlen. Solange es eine gibt, lässt sich das
+  Jahr nicht abschließen; Parkrr bucht jede von selbst, sobald sie vorbei ist. Bisher ging
+  das Abschließen trotzdem, und die Zahlung fehlte danach ohne Hinweis.
 - In einem abgeschlossenen Steuerjahr lässt sich eine laufende Periode nicht mehr als ganz
   bezahlt markieren. Bisher ging das, und auch diese Zahlung fehlte dann ohne Hinweis.
 - Eine Markierung „bezahlt“, deren Zahlung noch nicht gebucht ist, lässt sich nur noch

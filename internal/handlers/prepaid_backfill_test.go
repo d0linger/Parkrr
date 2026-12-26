@@ -113,28 +113,6 @@ func TestBackfillLeavesPrepaidPeriodsAlone(t *testing.T) {
 	}
 }
 
-// refusePaymentsFor makes the database refuse payments for one agreement or charge, until
-// the returned function is called or the test ends.
-func refusePaymentsFor(t *testing.T, h *Handler, id int64) (accept func()) {
-	t.Helper()
-	accept = func() {
-		if _, err := h.Pool.Exec(context.Background(), `DROP TRIGGER IF EXISTS test_refuse_first ON payments; DROP FUNCTION IF EXISTS test_refuse_first()`); err != nil {
-			t.Error(err)
-		}
-	}
-	t.Cleanup(accept)
-	for _, q := range []string{
-		`CREATE OR REPLACE FUNCTION test_refuse_first() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN
-		   IF NEW.settles_ref = TG_ARGV[0]::bigint THEN RAISE EXCEPTION 'refused by the test'; END IF; RETURN NEW; END $f$`,
-		`CREATE TRIGGER test_refuse_first BEFORE INSERT ON payments FOR EACH ROW EXECUTE FUNCTION test_refuse_first('` + itoa(id) + `')`,
-	} {
-		if _, err := h.Pool.Exec(t.Context(), q); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return accept
-}
-
 // One period that cannot be booked must not hold up the others.
 func TestPrepaidBookingContinuesAfterAnError(t *testing.T) {
 	h := testHandler(t)
@@ -146,7 +124,20 @@ func TestPrepaidBookingContinuesAfterAnError(t *testing.T) {
 		setPeriodPaid(t, h, "agreement", id, key, true)
 		ids = append(ids, id)
 	}
-	refusePaymentsFor(t, h, ids[0])
+	for _, q := range []string{
+		`CREATE OR REPLACE FUNCTION test_refuse_first() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN
+		   IF NEW.settles_ref = TG_ARGV[0]::bigint THEN RAISE EXCEPTION 'refused by the test'; END IF; RETURN NEW; END $f$`,
+		`CREATE TRIGGER test_refuse_first BEFORE INSERT ON payments FOR EACH ROW EXECUTE FUNCTION test_refuse_first('` + itoa(ids[0]) + `')`,
+	} {
+		if _, err := h.Pool.Exec(t.Context(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		if _, err := h.Pool.Exec(context.Background(), `DROP TRIGGER IF EXISTS test_refuse_first ON payments; DROP FUNCTION IF EXISTS test_refuse_first()`); err != nil {
+			t.Error(err)
+		}
+	})
 	h.Now = func() time.Time { return start.AddDate(0, 1, 2) }
 	if _, _, err := h.BookPrepaidPeriods(t.Context()); err == nil {
 		t.Error("the refused booking must be reported")

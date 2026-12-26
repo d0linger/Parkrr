@@ -4437,6 +4437,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             + (rep.locked ? (one ? 'fehlt' : 'fehlen') + ' in diesem Jahr' : 'noch nicht gebucht');
         const why = !rep.locked
             ? 'In den Zahlen dieser Seite ist das Geld noch nicht enthalten. Parkrr bucht jede Zahlung, sobald ihre Periode vorbei ist, mit dem Tag, an dem sie als bezahlt markiert wurde.'
+                + (taxWritesEnabled(rep) ? ' Erst danach lässt sich das Jahr abschließen.' : '')
             : 'Das Jahr wurde abgeschlossen, bevor das Geld gebucht war.'
                 + (taxWritesEnabled(rep) ? ' Ist das Jahr wieder entsperrt, bucht Parkrr jede Zahlung nach, deren Periode vorbei ist.' : '');
         const list = el('ul', { class: 'tax-shift' });
@@ -4445,16 +4446,6 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 + ' · bezahlt am ' + fmtDate(p.marked_on) + (p.running ? ' · läuft noch' : rep.locked ? '' : ' · wird in Kürze gebucht')))));
         return el('details', { class: 'card tax-details', open: rep.locked },
             el('summary', {}, what + ' · ' + eur(open.reduce((sum, p) => sum + p.amount, 0))), el('p', { class: 'card-meta' }, why), list);
-    }
-    /** Was beim Abschließen mit den im Voraus bezahlten Perioden geschieht. */
-    function taxPrepaidOnClose(open) {
-        const say = (list, text) => (list.length ? '\n\n' + text(list.length === 1, list.length, eur(list.reduce((sum, p) => sum + p.amount, 0))) : '');
-        return say(open.filter((p) => !p.running), (one, n, sum) => (one
-            ? 'Eine im Voraus bezahlte Periode ist vorbei. Ihre Zahlung (' + sum + ') wird vorher noch gebucht.'
-            : n + ' im Voraus bezahlte Perioden sind vorbei. Ihre Zahlungen (zusammen ' + sum + ') werden vorher noch gebucht.'))
-        + say(open.filter((p) => p.running), (one, n, sum) => (one
-            ? 'Eine im Voraus bezahlte Periode läuft noch. Ihre Zahlung (' + sum + ') fehlt dann in diesem Jahr, bis es wieder entsperrt wird. Besser erst abschließen, wenn die Periode vorbei ist: Dann bucht Parkrr die Zahlung von selbst.'
-            : n + ' im Voraus bezahlte Perioden laufen noch. Ihre Zahlungen (zusammen ' + sum + ') fehlen dann in diesem Jahr, bis es wieder entsperrt wird. Besser erst abschließen, wenn die Perioden vorbei sind: Dann bucht Parkrr die Zahlungen von selbst.'));
     }
     /** Wraps a tax form control with its label and optional help text. */
     function taxField(label, control, help) {
@@ -4757,22 +4748,23 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
 
         const lock = el('button', { class: 'btn ' + (rep.locked ? 'btn-ghost' : 'btn-primary') + ' btn-sm', disabled: !taxWritesEnabled(rep) }, rep.locked ? 'Jahr entsperren' : 'Jahr abschließen');
         lock.addEventListener('click', async () => {
+            // Solange eine Zahlung des Jahres noch zu buchen ist, schließt der Server es nicht ab. Dann gar nicht erst
+            // fragen, und danach neu laden: Womöglich ist sie inzwischen gebucht.
+            const unbooked = rep.locked ? 0 : (rep.prepaid_open || []).length;
+            if (unbooked) {
+                if (await confirmDialog('Jahr noch nicht abschließbar', (unbooked === 1 ? 'Eine im Voraus bezahlte Periode ist' : unbooked + ' im Voraus bezahlte Perioden sind')
+                    + ' noch nicht gebucht. Parkrr bucht jede Zahlung von selbst, sobald ihre Periode vorbei ist, und sieht dafür stündlich nach. Danach lässt sich das Jahr abschließen.',
+                'Verstanden', { tone: 'neutral', single: true })) render();
+                return;
+            }
             const title = rep.locked ? 'Steuerjahr entsperren?' : 'Steuerjahr abschließen?';
-            const prepaid = rep.prepaid_open || [], incomplete = !rep.locked && prepaid.some((p) => p.running);
             const message = rep.locked ? 'Danach sind wieder Änderungen an Buchungen und Zuflussdaten möglich.'
-                : 'Buchungen, Belege, AfA und Zuflussdaten dieses Jahres werden gegen Änderungen gesperrt.' + taxPrepaidOnClose(prepaid);
-            if (!await confirmDialog(title, message, rep.locked ? 'Entsperren' : incomplete ? 'Trotzdem abschließen' : 'Abschließen',
-                { tone: incomplete ? 'danger' : 'neutral' })) return;
+                : 'Buchungen, Belege, AfA und Zuflussdaten dieses Jahres werden gegen Änderungen gesperrt.';
+            if (!await confirmDialog(title, message, rep.locked ? 'Entsperren' : 'Abschließen', { tone: 'neutral' })) return;
             try {
-                // Der Server schließt nur ab, wenn hier alles genannt ist, was dem Jahr dann fehlt: was noch läuft. Ließ sich
-                // eine Zahlung nicht buchen, die fällig ist, soll er es sagen.
-                const done = rep.locked ? await api.del('/tax/years/' + rep.year + '/lock')
-                    : await api.post('/tax/years/' + rep.year + '/lock', { prepaid_open: prepaid.filter((p) => p.running).map((p) => p.key) });
-                // incomplete gibt es nur beim Entsperren: Abgeschlossen wird nicht, solange etwas zu buchen ist.
-                const booked = done?.booked || 0, leftOut = !!done?.incomplete;
-                toast((rep.locked ? 'Steuerjahr entsperrt' : 'Steuerjahr abgeschlossen')
-                    + (booked ? ' · ' + (booked === 1 ? 'eine Zahlung' : booked + ' Zahlungen') + (rep.locked ? ' nachgebucht' : ' vorher gebucht') : '')
-                    + (leftOut ? '. Nicht alles ließ sich nachbuchen, Parkrr versucht es stündlich weiter.' : ''), leftOut ? 'warn' : 'success'); render();
+                if (rep.locked) await api.del('/tax/years/' + rep.year + '/lock');
+                else await api.post('/tax/years/' + rep.year + '/lock', {});
+                toast(rep.locked ? 'Steuerjahr entsperrt' : 'Steuerjahr abgeschlossen', 'success'); render();
             } catch (err) { toast(err.message, 'error'); if (err.status === 409) render(); }
         });
         page.append(el('div', { class: 'tax-toolbar' },
