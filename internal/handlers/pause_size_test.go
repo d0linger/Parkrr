@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strconv"
 	"testing"
@@ -67,6 +68,19 @@ func TestPauseReturnComparesTheSize(t *testing.T) {
 			exec(t, `UPDATE vehicle_pauses SET prev_length_m=NULL, prev_width_m=NULL WHERE vehicle_id=$1`, vid)
 			measure(t, vid, "7", "2.2", "null")
 		}, ""},
+		// Or only one of the two was known at the update: that one counts.
+		{"only its length known, and that is another one", own, func(t *testing.T, vid int64) {
+			exec(t, `UPDATE vehicle_pauses SET prev_width_m=NULL WHERE vehicle_id=$1`, vid)
+			measure(t, vid, "7", "2.2", "null")
+		}, "resized"},
+		{"only its width known, and that is another one", own, func(t *testing.T, vid int64) {
+			exec(t, `UPDATE vehicle_pauses SET prev_length_m=NULL WHERE vehicle_id=$1`, vid)
+			measure(t, vid, "6", "2.4", "null")
+		}, "resized"},
+		{"only its length known, and the width is another one", own, func(t *testing.T, vid int64) {
+			exec(t, `UPDATE vehicle_pauses SET prev_width_m=NULL WHERE vehicle_id=$1`, vid)
+			measure(t, vid, "6", "2.4", "null")
+		}, ""},
 		{"somebody else stands there", own, func(t *testing.T, vid int64) {
 			_, other := pauseFixture(t, h)
 			exec(t, `UPDATE vehicles SET spot_id=(SELECT prev_spot_id FROM vehicle_pauses WHERE vehicle_id=$2) WHERE id=$1`, other, vid)
@@ -74,9 +88,10 @@ func TestPauseReturnComparesTheSize(t *testing.T) {
 		}, "taken"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// The three ways share what they do with the spot: one case each for back and not back.
+			// The three ways share what they do with the spot and say about it: one case each for back
+			// and for every reason not to be back.
 			ways := []string{"return"}
-			if tc.name == "unchanged" || tc.name == "measured anew" {
+			if tc.name == "unchanged" || tc.name == "measured anew" || tc.name == "somebody else stands there" {
 				ways = append(ways, "return on the same day", "delete")
 			}
 			for _, how := range ways {
@@ -97,28 +112,33 @@ func TestPauseReturnComparesTheSize(t *testing.T) {
 					}
 					geom, version, hall := stand()
 					id := strconv.FormatInt(p.ID, 10)
+					var w *httptest.ResponseRecorder
 					if how == "delete" {
-						if w := callJSONRaw(h, h.DeletePause, http.MethodDelete, "/api/vehicle-pauses/x", id, ""); w.Code != http.StatusOK {
-							t.Fatalf("delete: %d %s", w.Code, w.Body.String())
-						}
+						w = callJSONRaw(h, h.DeletePause, http.MethodDelete, "/api/vehicle-pauses/x", id, "")
 					} else {
 						on := map[string]string{"return": "2026-07-12", "return on the same day": "2026-07-10"}[how]
-						w := callJSONRaw(h, h.ReturnFromPause, http.MethodPost, "/api/vehicle-pauses/x/return", id, `{"on":"`+on+`"}`)
-						var got struct {
-							Removed       bool   `json:"removed"`
-							Relinked      bool   `json:"relinked"`
-							RelinkRefused string `json:"relink_refused"`
-							PrevHallID    *int64 `json:"prev_hall_id"`
-						}
-						if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil {
-							t.Fatalf("return: %d %s", w.Code, w.Body.String())
-						}
-						if got.Removed != (how == "return on the same day") || got.Relinked != (tc.want == "") || got.RelinkRefused != tc.want {
-							t.Errorf("answer %s, want relink_refused %q", w.Body.String(), tc.want)
-						}
-						if (got.PrevHallID != nil) != (tc.want != "") || (got.PrevHallID != nil && *got.PrevHallID != hall) {
-							t.Errorf("hall of the spot in the answer: %v, want %d only with a refusal", got.PrevHallID, hall)
-						}
+						w = callJSONRaw(h, h.ReturnFromPause, http.MethodPost, "/api/vehicle-pauses/x/return", id, `{"on":"`+on+`"}`)
+					}
+					var got struct {
+						Removed       bool   `json:"removed"`
+						Deleted       bool   `json:"deleted"`
+						VehicleID     int64  `json:"vehicle_id"`
+						PrevSpotID    int64  `json:"prev_spot_id"`
+						Relinked      bool   `json:"relinked"`
+						RelinkRefused string `json:"relink_refused"`
+						PrevHallID    *int64 `json:"prev_hall_id"`
+					}
+					if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil {
+						t.Fatalf("%s: %d %s", how, w.Code, w.Body.String())
+					}
+					if got.Removed != (how == "return on the same day") || got.Deleted != (how == "delete") || got.VehicleID != vid || got.PrevSpotID != spot {
+						t.Errorf("answer %s, want what was done with vehicle %d and its spot %d", w.Body.String(), vid, spot)
+					}
+					if got.Relinked != (tc.want == "") || got.RelinkRefused != tc.want {
+						t.Errorf("answer %s, want relink_refused %q", w.Body.String(), tc.want)
+					}
+					if (got.PrevHallID != nil) != (tc.want != "") || (got.PrevHallID != nil && *got.PrevHallID != hall) {
+						t.Errorf("hall of the spot in the answer: %v, want %d only with a refusal", got.PrevHallID, hall)
 					}
 					now := spotOf(t, h, vid)
 					if stands := now != nil && *now == spot; stands != (tc.want == "") || (!stands && now != nil) {
@@ -134,6 +154,32 @@ func TestPauseReturnComparesTheSize(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// One that kept its spot, or had none, has nothing to get back: the answers say so.
+func TestPauseEndsWithoutASpotToReturnTo(t *testing.T) {
+	h := testHandler(t)
+	for _, how := range []string{"return", "delete"} {
+		_, vid, _ := pausedOnSpot(t, h)
+		p, code, msg := startPause(t, h, vid, `{"from":"2026-07-10","hold_spot":true}`)
+		if p == nil {
+			t.Fatalf("pause: %d %s", code, msg)
+		}
+		id := strconv.FormatInt(p.ID, 10)
+		var w *httptest.ResponseRecorder
+		if how == "delete" {
+			w = callJSONRaw(h, h.DeletePause, http.MethodDelete, "/api/vehicle-pauses/x", id, "")
+		} else {
+			w = callJSONRaw(h, h.ReturnFromPause, http.MethodPost, "/api/vehicle-pauses/x/return", id, `{"on":"2026-07-12"}`)
+		}
+		var got map[string]any
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil {
+			t.Fatalf("%s: %d %s", how, w.Code, w.Body.String())
+		}
+		if prev, told := got["prev_spot_id"]; !told || prev != nil || got["relinked"] != false || got["relink_refused"] != nil || got["prev_hall_id"] != nil {
+			t.Errorf("%s: %s, want no spot to return to", how, w.Body.String())
+		}
 	}
 }
 

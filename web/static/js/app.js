@@ -5840,7 +5840,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (isHall() && pauseFrom(p) <= today()) nodes.push(el('button', { class: 'btn btn-ghost btn-sm', type: 'button', 'aria-label': name + ' ist zurück', onclick: () => pauseReturn(v, p) }, 'Ist zurück'));
         if (!canManage()) return nodes;
         if (pauseFrom(p) > today()) {
-            nodes.push(el('button', { class: 'btn btn-ghost btn-sm', type: 'button', 'aria-label': 'Ruhezeit von ' + name + ' absagen', onclick: () => pauseCancel(p) }, 'Absagen'));
+            nodes.push(el('button', { class: 'btn btn-ghost btn-sm', type: 'button', 'aria-label': 'Ruhezeit von ' + name + ' absagen', onclick: () => pauseCancel(v, p) }, 'Absagen'));
             return nodes;
         }
         nodes.push(
@@ -5906,13 +5906,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             const r = await api.post('/vehicle-pauses/' + p.id + '/return', {});
             toast(r.removed ? 'Am selben Tag zurück – keine Ruhetage' : 'Zurück' + (r.paid_through ? ' · bezahlt bis ' + fmtDate(String(r.paid_through).slice(0, 10)) : ''), 'success');
             await render();
-            // Steht das Gefährt inzwischen woanders, ist nichts mehr zu tun. Ein älterer Server nennt
-            // keinen Grund: dort war es meist der belegte Platz.
-            if (!r.relinked && r.prev_spot_id && r.relink_refused !== 'elsewhere') {
-                toastAction(r.relink_refused === 'resized' ? 'Die Maße haben sich geändert, bitte neu einstellen' : 'Der alte Platz ist belegt',
-                    'Im Plan platzieren', () => placeInPlan(v, r.prev_hall_id), 8000);
-            }
+            offerPlace(v, r);
         } catch (e) { toast(e.message, 'error'); }
+    }
+    // Die Ruhezeit ist vorbei oder gelöscht (r: die Antwort darauf), aber das Gefährt steht nicht wieder auf
+    // dem Platz, den es dafür freigegeben hatte. Hat es inzwischen einen anderen, ist nichts mehr zu tun. Ein
+    // älterer Server nennt bei „Ist zurück“ keinen Grund: dort war es meist der belegte Platz.
+    function offerPlace(v, r) {
+        if (!r || r.relinked || !r.prev_spot_id || r.relink_refused === 'elsewhere') return;
+        toastAction(r.relink_refused === 'resized' ? 'Die Maße haben sich geändert, bitte neu einstellen' : 'Der alte Platz ist belegt',
+            'Im Plan platzieren', () => placeInPlan(v, r.prev_hall_id), 8000);
     }
     async function pauseExtend(p) {
         const until = addDaysYmd(pausePlanned(p) || addDaysYmd(today(), -1), 7);
@@ -5924,10 +5927,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         try { await api.post('/vehicle-pauses/' + p.id + '/collect', {}); toast('Als abgeholt eingetragen', 'success'); render(); }
         catch (e) { toast(e.message, 'error'); }
     }
-    async function pauseCancel(p) {
+    async function pauseCancel(v, p) {
         if (!await confirmDialog('Ruhezeit löschen?', 'Die geplante Ruhezeit ab ' + fmtDate(pauseFrom(p)) + ' wird gelöscht.', 'Löschen')) return;
-        try { await api.del('/vehicle-pauses/' + p.id); toast('Gelöscht', 'success'); render(); }
-        catch (e) { toast(e.message, 'error'); }
+        try {
+            const r = await api.del('/vehicle-pauses/' + p.id);
+            toast('Gelöscht', 'success');
+            await render();
+            offerPlace(v, r);
+        } catch (e) { toast(e.message, 'error'); }
     }
 
     function vehicleControls(v) {
