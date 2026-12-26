@@ -1965,6 +1965,7 @@ test('three steps taken back at once from another page without a connection: all
   }
   await expect.poll(() => standing(w)).toEqual(start);
   expect(sent.length).toBe(4 + 4);
+  expect((await said()).filter((text) => text.includes(' zurücknehmen: '))).toEqual(back.map((name, i) => name + ' zurücknehmen: ' + (i ? BEHIND(back[0]) : UNASKED + AGAIN)));
   expect((await said()).join()).not.toContain('lässt sich nicht');
 });
 // Hier ist dann niemand, der es noch einmal versuchen könnte, und auch einer neuen Anmeldung gehört der Hinweis nicht.
@@ -2375,7 +2376,7 @@ test('"Erneut laden" without an answer for ten seconds: that is said once, and t
   go();
   await expect(note).toContainText('Der Server meldet einen Fehler.');
   await pause(page, 400);
-  await expect(toast).toBeHidden();
+  expect(await toast.isVisible()).toBe(false); // toBeHidden() wartete, bis er wieder weg ist
 });
 test('a vehicle moved, and the hall left before the answer: the way back is offered at once, no plan is read for that', async ({ page }) => {
   const w = world(), late = latePlan(w), sent = versioned(w), [held, go] = hold();
@@ -4422,6 +4423,27 @@ test('place all: taken back without an answer, then refused, and the plan cannot
   await expect.poll(() => standing(w)).toEqual(start);
   expect(await said()).toContain('Die Gefährte stehen schon nicht mehr im Plan');
   expect((await said()).join()).not.toContain('konnte');
+});
+// Beim zweiten Mal endet es schon beim ersten Gefährt. Auch von den anderen, die nicht mehr gesendet werden,
+// weiß der Schritt davor dann, welchen Platz sie verlassen haben.
+test('place all: taken back without an answer, then the sign-in is not confirmed, and the plan shows them off: the step before goes back as well', async ({ page }) => {
+  const w = world(), sent = versioned(w), start = standing(w), toast = page.locator('#toast');
+  await page.clock.setFixedTime(Date.now());
+  await open(page, w);
+  await STEPS.groupOff(page); await STEPS.all(page);
+  const n = sent.length, all = Object.keys(standing(w)).length;
+  w.late = (k, route) => (k > n && k <= n + all ? route.abort().then(() => true) : null);
+  w.gate = (k, route) => (k === n + all + 1 ? w.json(route, 412, { error: 'not confirmed' }).then(() => true) : null);
+  w.failPlan = true;
+  await page.keyboard.press('Control+z');
+  await expect(toast).toContainText('ist offen, ob sie zurückgenommen wurden');
+  expect(sent.length).toBe(n + all);
+  w.failPlan = false;
+  await page.keyboard.press('Control+z');
+  await expect(page.locator('.pl-veh')).toHaveCount(0);
+  expect(sent.length).toBe(n + all + 1);
+  await page.keyboard.press('Control+z');
+  await expect.poll(() => standing(w)).toEqual(start);
 });
 test('place all: one was taken back without an answer, the other one is refused: that is said, and not offered again', async ({ page }) => {
   const w = world(), sent = versioned(w), toast = page.locator('#toast');

@@ -1045,7 +1045,7 @@ export function mountHallView(page, ctx) {
             for (const p of due) {
                 const { id, version } = nowAt(p.x, p.to), led = end(p.x, p.to), off = { left: id }, later = since(p.x, p.to), open = p.open;
                 if (later) { p.open = false; retry = retry || behind(press); } // went on from there
-                if (out || later) { failed.push({ p, id, off: led.left ? led : {} }); continue; }
+                if (out || later) { failed.push({ p, id, off: led.left ? led : p.open ? off : {} }); continue; }
                 p.open = true;
                 goesOn(press);
                 try { await delSpot(id, version, p.x.vehicle_id, p.away); putBack(p, off); }

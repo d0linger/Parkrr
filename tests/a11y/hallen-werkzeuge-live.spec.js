@@ -573,7 +573,8 @@ test('back from "Kurz weg" on the place it had freed, then taken off by hand: St
     await expect.poll(spot).toBeUndefined();
     await call('POST', '/vehicle-pauses/' + pause.id + '/return', {});
     expect(await spot()).toBe(place);
-    await page.evaluate(() => { window.dispatchEvent(new Event('online')); }); // der Plan, neu gelesen
+    await page.evaluate(() => { window.dispatchEvent(new Event('online')); });
+    await expect(page.locator('.hv-counts')).toContainText('1 Gefährt'); // der Plan, neu gelesen: vorher ist der Platz nur gehalten
     await page.locator('.hv-row', { hasText: 'W1 ' }).click();
     await page.locator('.hv-act-remove').click();
     await expect(page.locator('#toast')).toContainText('aus dem Plan genommen'); // vorher ist nichts zurückzunehmen
@@ -750,11 +751,11 @@ test('a single move in between ends the way back for the steps on that vehicle o
     };
     await step(['W3 ', 'W4 '], 'ArrowRight'); await step(['W1 ', 'W2 '], 'ArrowRight');
     const s = (await plan()).spots.find((x) => x.vehicle_id === vehicles[0].id);
+    const drawn = page.locator('.pl-veh[data-spot="' + s.id + '"]'), was = await drawn.getAttribute('transform');
     await call('PUT', '/halls/' + hall.id + '/spots/geometry', { spots: [{ id: s.id, geometry: { ...s.geometry, y: 2 } }] });
     const between = await where();
-    const loaded = page.waitForResponse((r) => r.url().endsWith('/plan'));
     await page.evaluate(() => { window.dispatchEvent(new Event('online')); });
-    await loaded;
+    await expect(drawn).not.toHaveAttribute('transform', was); // der Plan, neu gelesen
     await step(['W1 ', 'W2 '], 'ArrowDown');
     await page.locator('.hv-unarrange').click();
     await expect.poll(where).toEqual(between);
