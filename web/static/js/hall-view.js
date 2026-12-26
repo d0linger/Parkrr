@@ -1044,7 +1044,7 @@ export function mountHallView(page, ctx) {
             let out = false, retry = false;
             for (const p of due) {
                 const { id, version } = nowAt(p.x, p.to), led = end(p.x, p.to), off = { left: id }, later = since(p.x, p.to), open = p.open;
-                if (later) { p.open = false; retry = retry || behind(press); } // went on from there
+                if (later) { p.open = false; retry = retry || press.ahead; } // went on from there
                 if (out || later) { failed.push({ p, id, off: led.left ? led : p.open ? off : {} }); continue; }
                 p.open = true;
                 goesOn(press);
@@ -1052,7 +1052,7 @@ export function mountHallView(page, ctx) {
                 catch (err) {
                     const lost = unclear(err);
                     p.open = open || lost;
-                    failed.push({ p, id, off: p.open ? off : {}, lost });
+                    failed.push({ p, id, off: p.open ? off : {}, lost, why: reason(err) });
                     retry = retry || (!lost && mayGo(press, err));
                     if (err && [401, 412].includes(err.status)) out = true;
                 }
@@ -1070,8 +1070,9 @@ export function mountHallView(page, ctx) {
                 return false;
             }
             const left = failed.filter((x) => !isOff(x)), unsure = left.filter((x) => x.p.open).length, kept = skipped + left.length - unsure;
-            if (kept) refused(name, cannot(kept, 'zurückgenommen'), retry && !unsure ? press : null);
-            if (unsure) refused(name, unsure === 1 ? 'Bei 1 Gefährt ist offen, ob es zurückgenommen wurde – bitte im Plan prüfen' : 'Bei ' + unsure + ' Gefährten ist offen, ob sie zurückgenommen wurden – bitte im Plan prüfen', press);
+            const why = (open) => [...new Set(left.filter((x) => x.why && x.p.open === open).map((x) => x.why))].join('');
+            if (kept) refused(name, why(false) + cannot(kept, 'zurückgenommen'), retry && !unsure ? press : null);
+            if (unsure) refused(name, why(true) + (unsure === 1 ? 'Bei 1 Gefährt ist offen, ob es zurückgenommen wurde' : 'Bei ' + unsure + ' Gefährten ist offen, ob sie zurückgenommen wurden') + ' – bitte im Plan prüfen', press);
             return !kept && !unsure;
         } finally { setBusy(false); }
     }
@@ -1098,6 +1099,7 @@ export function mountHallView(page, ctx) {
         for (let ms; (ms = Math.max(0, ...[...line].filter(first).map((w) => w.last + HANGS - performance.now())));) {
             await new Promise((go) => { const t = ms < Infinity ? setTimeout(go, ms) : 0; idle.push(() => { clearTimeout(t); go(); }); });
         }
+        press.ahead = before.some((w) => line.has(w)); // of one that hangs: it may need that one to go first
         goesOn(press);
         try { await memo.get(memKey).undo(what, run, press); } finally { ended(press); }
         return press;
@@ -1119,7 +1121,8 @@ export function mountHallView(page, ctx) {
         app.render();
     };
     // Nothing of it was sent, for the server could not be asked first. err: why.
-    const notSent = (name, err, press) => { if (!err.said) refused(name, (conflictText(err) || unread(err)) + '. Es wurde nichts geändert.', mayGo(press, err) ? press : null); };
+    const notSent = (name, err, press) => { if (!err.said) refused(name, reason(err) + 'Es wurde nichts geändert.', mayGo(press, err) ? press : null); };
+    const reason = (err) => (conflictText(err) || unread(err)) + '. ';
     // Why the plan could not be read. What the page itself found out about the sign-in it says in German.
     const unread = (err) => (isGone(err) ? HALL_GONE : noAnswer(err) ? 'Keine Antwort vom Server' : [401, 412].includes(err.status) ? app.failText(err) : 'Der Server meldet einen Fehler');
 
@@ -1165,11 +1168,9 @@ export function mountHallView(page, ctx) {
     // Why a step cannot be taken back while a later one stands.
     const blocked = (what, later) => (later.rec && later.rec === lastArranged() ? 'Zuerst die spätere Änderung zurücknehmen („' + backLabel(later.rec) + '“ in der Hallenansicht)'
         : what + ' lässt sich nicht zurücknehmen, weil ' + (later.open ? 'bei einer späteren Änderung offen ist, ob sie zurückgenommen wurde' : 'eine spätere Änderung noch steht') + ' („' + later.what + '“)');
-    const inTheWay = (what, later, press) => { if (behind(press)) press.again = blocked(what, later); else toast(blocked(what, later), 'error'); };
-    // One pressed before it hangs, or has come to nothing by now: it may need that one to go first.
-    const behind = (press) => press.before.some((w) => w.again || line.has(w));
+    const inTheWay = (what, later, press) => { if (press.ahead) press.again = blocked(what, later); else toast(blocked(what, later), 'error'); };
     // Whether a press may go well the next time, after err.
-    const mayGo = (press, err) => !!press && (passing(err) || (err.status === 409 && behind(press)));
+    const mayGo = (press, err) => !!press && (passing(err) || (err.status === 409 && press.ahead));
     // Offers to take a step of a single vehicle back. back(at): the request for that, from where it stands.
     const offerStep = (text, step, back, ms) => offerUndo(text, step.what, [step], (view, name, press) => view.undoStep(step, back, name, press), ms);
     async function undoStep(step, back, name, press) {
@@ -1276,9 +1277,10 @@ export function mountHallView(page, ctx) {
     // now in this browser there is no answer either, until this one is back.
     async function askBatch(op) {
         const within = app.timeLimit(HANGS);
-        let err;
-        try { return heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', { user_id: app.userId, after_seq: sentAfter.get(op) || 0 }, undefined, undefined, within)); }
+        let res = null, err = {}; // neither: something else answered in its place, such as the sign-in page of a Wi-Fi
+        try { res = heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', { user_id: app.userId, after_seq: sentAfter.get(op) || 0 }, undefined, undefined, within)); }
         catch (e) { err = e || {}; }
+        if (res) return res;
         // That says an older version, but also a proxy or a maintenance page in its place. The
         // plan tells them apart: only the server has one, and an older one's has no batch_epoch.
         if ([404, 405].includes(err.status)) {
@@ -1436,7 +1438,7 @@ export function mountHallView(page, ctx) {
     }
     // Takes u back, the change its button names, and never another one.
     async function undoArrange(u, name, press) {
-        if (alive && mode) { toast('Erst das Umsetzen abschließen oder abbrechen.', 'error'); return; }
+        if (alive && mode) { refused(name, 'Erst das Umsetzen abschließen oder abbrechen.', press); return; }
         // Said once: pressed again, what became of the first request may be known before its answer comes.
         const taken = () => { if (!u.told) toast(u.what + ' zurückgenommen', 'success'); u.told = true; };
         setBusy(true);

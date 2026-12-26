@@ -23,7 +23,7 @@ der Implementierung („neue Spalte in export.go").
   nicht mehr an, sobald der Plan zeigt, dass eines ihrer Gefährte seither geändert wurde.
 - Ist der Server beim Zurücknehmen nicht zu erreichen, sagt die Meldung das und bietet
   „Rückgängig“ noch einmal an. Kommt nach einer Änderung der neue Plan nicht, steht das
-  nach zehn Sekunden darüber, und „Rückgängig“ gibt es trotzdem.
+  nach zehn Sekunden darüber, und der Hinweis mit „Rückgängig“ kommt trotzdem.
 - Hat ein Gefährt andere Maße bekommen, während es „Kurz weg“ und sein Platz freigegeben
   war, kommt es nicht mehr mit den alten Maßen in den Plan zurück: Der Hinweis führt zum
   Einstellen. Der Knopf „Kurz weg“ steht nur noch dort, wo es auch geht.

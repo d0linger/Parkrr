@@ -509,13 +509,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Lesezeit statt fester Dauer: ~60 ms pro Zeichen, nie unter der vom Aufrufer
     // verlangten Mindestdauer.
     const toastMs = (it) => Math.max(it.ms, 1200 + 60 * String(it.text || '').length);
-    // Der zuletzt abgelöste Hinweis (swapToast), dessen Zeit nicht um ist.
-    function olderToast() { while (toastBack.length) { const old = toastBack.pop(); if (old.until > Date.now()) return old; } return null; }
-    function pumpToast() {
-        if (toastCur) return;
-        const it = toastQ.shift() || olderToast(); // erst, wenn nichts Neues mehr wartet
-        if (it) showToast(it);
+    // Welcher als Nächstes kommt. Ein abgelöster (swapToast), dessen Zeit nicht um ist, erst, wenn nichts
+    // Neueres mehr wartet: Von denen mit „Rückgängig“ steht immer der neueste da. undo: nur ein solcher.
+    function nextToast(undo) {
+        const i = undo ? toastQ.findIndex((q) => q.undo) : 0, it = toastQ[i];
+        toastBack = toastBack.filter((old) => old.until > Date.now());
+        const old = toastBack[toastBack.length - 1];
+        return old && (!it || (it.undo && old.no > it.no)) ? toastBack.pop() : it && toastQ.splice(i, 1)[0];
     }
+    function pumpToast() { const it = toastCur ? null : nextToast(); if (it) showToast(it); }
     function showToast(it) {
         toastCur = it; toastRemaining = 0; it.shownAt = Date.now(); it.shownNo = toastNo; const box = $('#toast');
         box.innerHTML = ''; box.className = 'toast' + (it.kind ? ' ' + it.kind : ''); box.hidden = false;
@@ -526,13 +528,19 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             box.append(btn);
         }
         armToast(it.until ? Math.max(it.until - Date.now(), 1500) : toastMs(it)); // abgelöst und wieder da: der Rest
+        if (toastMouse && box.matches(':hover')) pauseToast(); // unter der Maus gewechselt, dann meldet sie sich nicht neu
         if (it.onShow) { const f = it.onShow; it.onShow = null; f(); } // fire once, when the toast is actually visible
     }
     // Der Knopf im Hinweis, oder Strg+Z. Kam es diesmal zu nichts, weil der Server nicht zu erreichen war
     // ({ again: der Satz dazu }), ist der Hinweis damit wieder da, und zwar an seinem Platz unter den anderen
     // (no): Was später kam, geht weiterhin zuerst zurück. Endete die Sitzung unterdessen, ist er mit ihr
     // gegangen (leaveToasts), und es bleibt bei dem Satz.
+    // Wartet so einer noch, weil gerade jemand einen älteren berührt (swapToast), ist er zuerst dran, und der
+    // gedrückte kommt danach: Sonst ginge die frühere Änderung vor der späteren zurück. Eine Löschung
+    // (onExpire) hält der Knopf dagegen immer gleich auf.
     async function useToast(it) {
+        const due = it.undo && !it.onExpire ? toastQ.findIndex((q) => q.undo && q.kind === 'error' && q.no > it.no) : -1;
+        if (due >= 0) { showToast(toastQ.splice(due, 1)[0]); enqueueToast({ ...it, until: 0 }); return; }
         const left = toastLeft, done = it.action();
         hideToast();
         const { again } = (await done) || {};
@@ -591,9 +599,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         useToast(it);
         // Der Schritt davor steht gleich da, ohne die Pause und vor einfachen Hinweisen: Ein zweites
         // Strg+Z kurz danach träfe sonst keinen Hinweis mit „Rückgängig“ und bliebe ohne Wirkung.
-        // Nur was dieser Schritt selbst gleich gesagt hat („Abgebrochen“), kommt noch davor.
-        if (toastQ.some((q) => q.no > before)) return;
-        const i = toastQ.findIndex((q) => q.undo), next = i >= 0 ? toastQ.splice(i, 1)[0] : olderToast();
+        // Nur was dieser Schritt selbst gleich gesagt hat („Abgebrochen“), kommt noch davor, und einer, der zuerst dran ist.
+        if (toastCur || toastQ.some((q) => q.no > before)) return;
+        const next = nextToast(true);
         if (next) showToast(next);
     });
     function enqueueToast(it) {
