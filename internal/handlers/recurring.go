@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -767,6 +768,11 @@ func clearRecurringSettlementTx(ctx context.Context, tx pgx.Tx, id int64) error 
 	return preservePeriodPaymentHistoryTx(ctx, tx, "recurring", id)
 }
 
+// badPeriodError is a request for a period that the stored terms do not allow.
+type badPeriodError struct{ msg string }
+
+func (e *badPeriodError) Error() string { return e.msg }
+
 // SetRecurringChargePeriodPaid settles a single elapsed sub-period: a whole
 // period (amount omitted) or a fixed partial amount, mirroring the agreements.
 func (h *Handler) SetRecurringChargePeriodPaid(w http.ResponseWriter, r *http.Request) {
@@ -799,28 +805,6 @@ func (h *Handler) SetRecurringChargePeriodPaid(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
 	}
-	// Only periods that have begun can be paid (guards against bogus keys).
-	valid := false
-	p := rc.AsPeriod()
-	for _, k := range p.ElapsedPeriodKeys(h.now()) {
-		if k == req.PeriodKey {
-			valid = true
-			break
-		}
-	}
-	if !valid {
-		writeError(w, http.StatusBadRequest, "invalid period")
-		return
-	}
-	// Cap a fixed partial at the period's cost (see the agreement path) — a mistyped
-	// Teilbetrag must not become a silent overpayment; a real prepayment is a regular
-	// Zahlung.
-	if req.Paid && req.Amount != nil {
-		if cost, ok := periodCostForKey(p, req.PeriodKey, h.now()); ok && *req.Amount > cost+0.005 {
-			writeError(w, http.StatusBadRequest, "Teilbetrag übersteigt die Periodenkosten – für eine Vorauszahlung eine reguläre Zahlung erfassen")
-			return
-		}
-	}
 	// Serialize the read-modify-write of the whole paid_periods/paid_fixed columns
 	// under FOR UPDATE (the agreement path is already tx-guarded); otherwise two
 	// concurrent per-period settlements clobber each other and lose one.
@@ -838,6 +822,25 @@ func (h *Handler) SetRecurringChargePeriodPaid(w http.ResponseWriter, r *http.Re
 			return err
 		} else if inv {
 			return &settlementConflictError{"Periode ist fakturiert – über die Rechnung begleichen"}
+		}
+		// Read the terms again: an edit that held the lock may have moved the start.
+		var err error
+		if rc, err = scanRecurring(tx.QueryRow(r.Context(), recurringSelect+` WHERE rc.id=$1 FOR UPDATE OF rc`, id)); err != nil {
+			return err
+		}
+		now := h.now() // after the lock: the day on which the request is accepted
+		p := rc.AsPeriod()
+		// Only periods that have begun can be paid (guards against bogus keys).
+		if !slices.Contains(p.ElapsedPeriodKeys(now), req.PeriodKey) {
+			return &badPeriodError{"invalid period"}
+		}
+		// Cap a fixed partial at the period's cost (see the agreement path) — a mistyped
+		// Teilbetrag must not become a silent overpayment; a real prepayment is a regular
+		// Zahlung.
+		if req.Paid && req.Amount != nil {
+			if cost, ok := periodCostForKey(p, req.PeriodKey, now); ok && *req.Amount > cost+0.005 {
+				return &badPeriodError{"Teilbetrag übersteigt die Periodenkosten – für eine Vorauszahlung eine reguläre Zahlung erfassen"}
+			}
 		}
 		var periodsRaw []string
 		var fixedRaw []byte
@@ -875,7 +878,7 @@ func (h *Handler) SetRecurringChargePeriodPaid(w http.ResponseWriter, r *http.Re
 		// skips periods with such a payment,
 		// so the balance never double-counts.
 		if req.Paid {
-			if amt, ok := periodPaymentAmount(rc.AsPeriod(), req.PeriodKey, req.Amount, h.now()); ok {
+			if amt, ok := periodPaymentAmount(rc.AsPeriod(), req.PeriodKey, req.Amount, now); ok {
 				if err := recordPeriodPaymentTx(r.Context(), tx, rc.PersonID, "recurring", id, req.PeriodKey, amt, createdByFrom(r.Context())); err != nil {
 					return err
 				}
@@ -887,8 +890,17 @@ func (h *Handler) SetRecurringChargePeriodPaid(w http.ResponseWriter, r *http.Re
 		}
 		return h.auditChangeTx(r.Context(), tx, r, "update", "recurring_charge", id,
 			"Nebenkosten-Periode "+req.PeriodKey+": "+periodPaidAuditState(req.Paid, req.Amount),
-			auditSnapshot(map[string]any{"period": req.PeriodKey, "paid": req.Paid}))
+			auditSnapshot(map[string]any{"period": req.PeriodKey, "paid": req.Paid, "marked_on": now.Format(dateLayout)}))
 	})
+	var bad *badPeriodError
+	if errors.As(txErr, &bad) {
+		writeError(w, http.StatusBadRequest, bad.msg)
+		return
+	}
+	if errors.Is(txErr, pgx.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "recurring charge not found")
+		return
+	}
 	var conflict *settlementConflictError
 	if errors.As(txErr, &conflict) {
 		writeError(w, http.StatusConflict, conflict.msg)

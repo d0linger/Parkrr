@@ -615,6 +615,9 @@ type Category struct {
 	ActiveVehicles int `json:"active_vehicles"`
 }
 
+// DayRange is the span of days [From, Until).
+type DayRange struct{ From, Until time.Time }
+
 // Vehicle is a stored conveyance belonging to a Person.
 //
 // Rate is normally the effective price per billing period, locked onto the
@@ -666,7 +669,8 @@ type Vehicle struct {
 	// FlatRateActive is true only when such an agreement's window includes today.
 	// UncoveredCost is what the vehicle owes individually: 0 for bound vehicles
 	// (ownership model — the Pauschale is the only charge), so the per-vehicle
-	// paid marker is redundant for them.
+	// paid marker is redundant for them. Rent invoiced outside the Pauschale is owed
+	// through its invoice and counts in the balance, not here.
 	FlatRateCovered bool    `json:"flat_rate_covered"`
 	FlatRateActive  bool    `json:"flat_rate_active"`
 	UncoveredCost   float64 `json:"uncovered_cost"`
@@ -676,6 +680,9 @@ type Vehicle struct {
 	// vehicle is settled through a paid invoice (shown as "bezahlt", archivable).
 	Invoiced    bool `json:"invoiced"`
 	InvoiceOpen bool `json:"invoice_open"`
+	// InvoicedRent are the days an active invoice bills as this vehicle's own rent.
+	// Loaded only where the balance is computed; see handlers.invoicedOwnRent.
+	InvoicedRent []DayRange `json:"-"`
 
 	// RateChanges: Preisänderungen der Wertsicherung (Ausbau 29); Rate bleibt der
 	// ursprünglich vereinbarte Satz, EffectiveRate zeigt den heute gültigen.

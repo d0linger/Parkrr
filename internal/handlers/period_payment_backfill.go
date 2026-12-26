@@ -18,7 +18,8 @@ import (
 // by NOT EXISTS on the (kind, ref, period) identity) and safe to run on every start:
 // only still-running whole periods and the standing master "paid" flag stay off-book
 // (no final money yet), matching the live toggle path. A reversed period payment is
-// left reversed — the guard sees the existing row and skips it.
+// left reversed — the guard sees the existing row and skips it. A period marked paid
+// while it was running is left to BookPrepaidPeriods, which dates it correctly.
 func (h *Handler) BackfillPeriodPayments(ctx context.Context) error {
 	now := h.now()
 	agByPerson, err := h.loadAllAgreements(ctx, 0)
@@ -73,10 +74,25 @@ func (h *Handler) backfillAccrualPayments(ctx context.Context, personID int64, k
 			if exists {
 				return nil
 			}
+			// The app serves requests meanwhile: take the terms and the mark as they are
+			// now, under the lock, before deciding whose period it is and what it is worth.
+			c := prepaidPeriod{personID: personID, refID: refID, kind: kind, key: key}
+			cur, partial, paid, err := periodMarkTx(ctx, tx, c)
+			if err != nil || !paid {
+				return err
+			}
+			if amt, ok = periodPaymentAmount(cur, key, partial, now); !ok || amt < 0.005 {
+				return nil
+			}
+			if partial == nil {
+				if _, _, prepaid, err := markedWhileRunning(ctx, tx, c, cur); err != nil || prepaid {
+					return err
+				}
+			}
 			if err := protectCurrentReceiptTx(ctx, tx, kind, key); err != nil {
 				return err
 			}
-			_, err := tx.Exec(ctx,
+			_, err = tx.Exec(ctx,
 				`INSERT INTO payments (person_id, amount, method, note, auto, settles_kind, settles_ref, settles_period)
 			 SELECT $1,$2,'bar',$3,true,$4,$5,$6
 			 WHERE NOT EXISTS (SELECT 1 FROM payments WHERE settles_kind=$4 AND settles_ref=$5 AND settles_period=$6)

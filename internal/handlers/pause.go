@@ -54,13 +54,17 @@ func (p vehiclePause) billingEnd() time.Time {
 
 // pauseLockedThrough: letzter Tag, den eine nicht stornierte Rechnung für die Miete
 // des Gefährts oder seine gebundenen Nebenkosten schon abgerechnet hat. Eine Ruhezeit
-// darf davor nichts ändern — eine gestellte Rechnung bleibt, wie sie ist.
+// darf davor nichts ändern — eine gestellte Rechnung bleibt, wie sie ist. Alte
+// Positionen ohne Periode haben bis zum Rechnungstag abgerechnet (invoicedDays).
 func (h *Handler) pauseLockedThrough(ctx context.Context, q dbQuerier, vehicleID int64) (time.Time, error) {
 	rows, err := q.Query(ctx,
-		`SELECT s.period_key FROM invoice_source s JOIN invoices i ON i.id = s.invoice_id
-		  WHERE NOT i.canceled AND s.period_key <> ''
-		    AND ((s.kind = 'vehicle' AND s.ref_id = $1)
-		      OR (s.kind = 'recurring' AND s.ref_id IN (SELECT id FROM recurring_charges WHERE vehicle_id = $1)))`, vehicleID)
+		`SELECT s.period_key, i.issued_on, COALESCE(rc.start_date, v.start_date),
+		        CASE WHEN rc.id IS NULL THEN `+billedEndSQL+` ELSE rc.end_date END
+		   FROM invoice_source s
+		   JOIN invoices i ON i.id = s.invoice_id
+		   JOIN vehicles v ON v.id = $1
+		   LEFT JOIN recurring_charges rc ON s.kind = 'recurring' AND rc.id = s.ref_id
+		  WHERE NOT i.canceled AND ((s.kind = 'vehicle' AND s.ref_id = v.id) OR rc.vehicle_id = v.id)`, vehicleID)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -68,10 +72,18 @@ func (h *Handler) pauseLockedThrough(ctx context.Context, q dbQuerier, vehicleID
 	var last time.Time
 	for rows.Next() {
 		var key string
-		if err := rows.Scan(&key); err != nil {
+		var issued, start time.Time
+		var stayEnd *time.Time
+		if err := rows.Scan(&key, &issued, &start, &stayEnd); err != nil {
 			return time.Time{}, err
 		}
-		if end := periodKeyEnd(key); !end.IsZero() {
+		end := periodKeyEnd(key)
+		if key == "" {
+			if from, until := invoicedDays(start, stayEnd, key, issued); from.Before(until) {
+				end = until
+			}
+		}
+		if !end.IsZero() {
 			if d := end.AddDate(0, 0, -1); d.After(last) {
 				last = d
 			}

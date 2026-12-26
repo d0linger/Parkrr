@@ -66,6 +66,10 @@ test('Rechnungsliste: Überfällige erinnern schickt in Paketen und nennt Fehler
   await expect(dlg.locator('.remind-out')).toContainText('11 von 12 versendet.');
   await expect(dlg.locator('.remind-out li')).toHaveText([/2026-101: Kein E-Mail-Kontakt/]);
   expect(posted).toEqual([10, 2]);
+  // „Fertig“ schließt nur: kein zweiter Versand, also keine nächste Mahnstufe.
+  await dlg.getByRole('button', { name: 'Fertig' }).click();
+  await expect(dlg).toBeHidden();
+  expect(posted).toEqual([10, 2]);
 });
 
 // Zwölf überfällige Rechnungen, geführt wie auf dem Server: Wer erinnert ist, steht danach mit der nächsten

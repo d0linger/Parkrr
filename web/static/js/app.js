@@ -6381,6 +6381,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     async function agreementForm(personId, vehicles, existing) {
         const rows = []; // { id|null, cat, label, plate, node }
         const boundInitially = (existing && existing.vehicle_ids) || [];
+        // Eine Pauschale über ALLE Gefährte bleibt das auch, wenn nur neue dazukommen.
+        const coversAll = !!existing && !boundInitially.length;
         let listBox, emptyNote, existSel;
 
         // Vehicles that can still be bound: active, not archived, not already a row
@@ -6391,7 +6393,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             && !rows.some((r) => r.id === v.id));
 
         const refreshControls = () => {
-            if (emptyNote) emptyNote.hidden = rows.length > 0;
+            if (emptyNote) emptyNote.hidden = coversAll ? rows.some((r) => r.id) : rows.length > 0;
             if (!existSel) return;
             const opts = bindable();
             existSel.innerHTML = '';
@@ -6437,7 +6439,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 body.append(el('label', {}, 'Gefährte dieser Pauschale'));
                 listBox = el('div', { class: 'new-vehicles' });
                 body.append(listBox);
-                emptyNote = el('div', { class: 'card-meta' }, 'Keine bestimmten Gefährte – die Pauschale deckt dann alle Gefährte der Person.');
+                emptyNote = el('div', { class: 'card-meta' }, coversAll
+                    ? 'Die Pauschale deckt alle Gefährte der Person, auch neu angelegte.'
+                    : 'Keine bestimmten Gefährte – die Pauschale deckt dann alle Gefährte der Person.');
                 body.append(emptyNote);
                 const controls = el('div', { class: 'controls-row' });
                 controls.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: () => addRow(null) }, '+ Neues Gefährt'));

@@ -227,6 +227,9 @@ type createdVehicle struct {
 	id    int64
 	label string
 	plate string
+	rate  float64
+	// costOverride marks a price of 0 as deliberate (markZeroRate).
+	costOverride *float64
 }
 
 // createVehiclesTx creates the inline "new devices" for an agreement as real
@@ -258,7 +261,7 @@ func createVehiclesTx(ctx context.Context, tx pgx.Tx, personID int64, period str
 			personID, nv.CategoryID, label, plate, period, rate, costOverride, start).Scan(&id); err != nil {
 			return nil, err
 		}
-		out = append(out, createdVehicle{id: id, label: label, plate: plate})
+		out = append(out, createdVehicle{id: id, label: label, plate: plate, rate: rate, costOverride: costOverride})
 	}
 	return out, nil
 }
@@ -630,9 +633,13 @@ func (h *Handler) persistAgreement(w http.ResponseWriter, r *http.Request, id, p
 		writeError(w, http.StatusBadRequest, msg)
 		return
 	}
-	if m, code := h.validateAgreement(r.Context(), pid, id, cand, len(req.NewVehicles) > 0); m != "" {
-		writeError(w, code, m)
-		return
+	// An update that names only new vehicles is left to saveAgreement: whether it covers
+	// just those or everything depends on the stored vehicles, read under the lock.
+	if create || len(cand.VehicleIDs) > 0 || len(req.NewVehicles) == 0 {
+		if m, code := h.validateAgreement(r.Context(), pid, id, cand, len(req.NewVehicles) > 0); m != "" {
+			writeError(w, code, m)
+			return
+		}
 	}
 	// Inline devices are created inside saveAgreement's transaction and covered,
 	// so a new-device-only Pauschale is scoped to them (not "all vehicles") and a
@@ -653,6 +660,27 @@ func (h *Handler) persistAgreement(w http.ResponseWriter, r *http.Request, id, p
 	// settled, rather than waiting for the periodic sweep.
 	h.archiveSettled(r.Context(), pid)
 	h.writeAgreements(w, r, pid)
+}
+
+// rateKeptOverTariffTx returns the price fields to store when a vehicle gets another
+// tariff in the Pauschale dialog, which shows no price. An old booking without a price
+// of its own takes it from the tariff; as in UpdateVehicle it keeps the amount it had,
+// or invoiced days would be worth something else. pgx.ErrNoRows: not this person's.
+func rateKeptOverTariffTx(ctx context.Context, tx pgx.Tx, vehicleID, personID, newCategory int64) (rate float64, override *float64, err error) {
+	var category int64
+	var period string
+	if err := tx.QueryRow(ctx,
+		`SELECT category_id, billing_period, rate, cost_override FROM vehicles WHERE id=$1 AND person_id=$2 FOR UPDATE`,
+		vehicleID, personID).Scan(&category, &period, &rate, &override); err != nil {
+		return 0, nil, err
+	}
+	if category == newCategory || rate != 0 || override != nil {
+		return rate, override, nil
+	}
+	if rate, err = categoryDefaultRate(ctx, tx, category, period); err != nil {
+		return 0, nil, fmt.Errorf("resolve vehicle price: %w", err)
+	}
+	return rate, markZeroRate(rate, nil), nil
 }
 
 // saveAgreement inserts (id==0) or updates an agreement and replaces its covered
@@ -676,10 +704,29 @@ func (h *Handler) saveAgreement(r *http.Request, id, personID int64, a models.Fl
 		`SELECT pg_advisory_xact_lock(hashtextextended('parkrr.agreement-person:' || ($1::bigint)::text, 0))`, personID); err != nil {
 		return err
 	}
-	if msg, status, err := validateAgreementTx(ctx, tx, personID, id, a, len(news) > 0); err != nil {
+	// A Pauschale without bound vehicles covers all of them, the new ones included.
+	// Binding only the new ones would drop every other vehicle out of it, so it stays
+	// person-wide — and is then checked for overlaps as such.
+	staysPersonWide := false
+	if !isCreate && len(a.VehicleIDs) == 0 && len(news) > 0 {
+		bound, err := currentAgreementVehicles(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		staysPersonWide = len(bound) == 0
+	}
+	if msg, status, err := validateAgreementTx(ctx, tx, personID, id, a, len(news) > 0 && !staysPersonWide); err != nil {
 		return err
 	} else if msg != "" {
 		return &agreementValidationError{message: msg, status: status}
+	}
+	// New vehicles have no invoices yet, so only existing coverage matters here.
+	if len(a.VehicleIDs) > 0 || len(news) == 0 || staysPersonWide {
+		if msg, err := agreementOverInvoicedRentTx(ctx, tx, personID, id, a); err != nil {
+			return err
+		} else if msg != "" {
+			return &agreementValidationError{message: msg, status: http.StatusConflict}
+		}
 	}
 
 	// Create inline devices in this same transaction and cover them, so a later
@@ -688,8 +735,10 @@ func (h *Handler) saveAgreement(r *http.Request, id, personID int64, a models.Fl
 	if err != nil {
 		return err
 	}
-	for _, c := range created {
-		a.VehicleIDs = append(a.VehicleIDs, c.id)
+	if !staysPersonWide {
+		for _, c := range created {
+			a.VehicleIDs = append(a.VehicleIDs, c.id)
+		}
 	}
 	edited := make([]int64, 0, len(edits))
 	for _, ev := range edits {
@@ -711,12 +760,22 @@ func (h *Handler) saveAgreement(r *http.Request, id, personID int64, a models.Fl
 		// person matches nothing, so RETURNING yields no row and nothing is logged.
 		var oCat int64
 		var oLabel, oPlate string
-		err := tx.QueryRow(ctx,
-			`WITH prev AS (SELECT category_id, label, license_plate FROM vehicles WHERE id=$4 AND person_id=$5)
-			 UPDATE vehicles SET category_id=$1, label=$2, license_plate=$3, updated_at=now()
+		var oRate float64
+		var oOverride *float64
+		rate, override, err := rateKeptOverTariffTx(ctx, tx, ev.ID, personID, ev.CategoryID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue // foreign id — silently ignored
+		}
+		if err != nil {
+			return err
+		}
+		err = tx.QueryRow(ctx,
+			`WITH prev AS (SELECT category_id, label, license_plate, rate, cost_override FROM vehicles WHERE id=$4 AND person_id=$5)
+			 UPDATE vehicles SET category_id=$1, label=$2, license_plate=$3, rate=$6, cost_override=$7, updated_at=now()
 			 WHERE id=$4 AND person_id=$5
-			 RETURNING (SELECT category_id FROM prev), (SELECT label FROM prev), (SELECT license_plate FROM prev)`,
-			ev.CategoryID, trim(ev.Label), trim(ev.LicensePlate), ev.ID, personID).Scan(&oCat, &oLabel, &oPlate)
+			 RETURNING (SELECT category_id FROM prev), (SELECT label FROM prev), (SELECT license_plate FROM prev), (SELECT rate FROM prev),
+			           (SELECT cost_override FROM prev)`,
+			ev.CategoryID, trim(ev.Label), trim(ev.LicensePlate), ev.ID, personID, rate, override).Scan(&oCat, &oLabel, &oPlate, &oRate, &oOverride)
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue // foreign id — silently ignored, as before
 		}
@@ -726,8 +785,8 @@ func (h *Handler) saveAgreement(r *http.Request, id, personID int64, a models.Fl
 		if err := h.auditChangeTx(ctx, tx, r, "update", "vehicle", ev.ID,
 			"Gefährt über Pauschale geändert "+vehicleLabel(trim(ev.Label), trim(ev.LicensePlate)),
 			diffFields(
-				map[string]any{"category_id": oCat, "label": oLabel, "license_plate": oPlate},
-				map[string]any{"category_id": ev.CategoryID, "label": trim(ev.Label), "license_plate": trim(ev.LicensePlate)},
+				map[string]any{"category_id": oCat, "label": oLabel, "license_plate": oPlate, "rate": oRate, "cost_override": oOverride},
+				map[string]any{"category_id": ev.CategoryID, "label": trim(ev.Label), "license_plate": trim(ev.LicensePlate), "rate": rate, "cost_override": override},
 			)); err != nil {
 			return err
 		}
@@ -859,7 +918,7 @@ func (h *Handler) saveAgreement(r *http.Request, id, personID int64, a models.Fl
 		}
 		if err := h.auditCreatedTx(ctx, tx, r, "vehicle", c.id,
 			"created vehicle via Pauschale "+vehicleLabel(c.label, c.plate),
-			map[string]any{"label": c.label, "license_plate": c.plate}); err != nil {
+			map[string]any{"label": c.label, "license_plate": c.plate, "rate": c.rate, "cost_override": c.costOverride}); err != nil {
 			return err
 		}
 	}
@@ -1362,13 +1421,14 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	now := h.now() // after the lock: the day on which the request is accepted
 	// The key must be one of the agreement's elapsed sub-periods — checked before
 	// EITHER mutation path. On mark, a bad key would store a payment row that
 	// PaidCentsInRange never counts (money recorded, balance unchanged); on
 	// unmark, a bad key on a master-paid agreement would still materialize the
 	// elapsed rows and clear the master flag — state changed by garbage input.
 	valid := false
-	for _, k := range a.ElapsedPeriodKeys(h.now()) {
+	for _, k := range a.ElapsedPeriodKeys(now) {
 		if k == key {
 			valid = true
 			break
@@ -1378,7 +1438,7 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 	// would otherwise become a real overpayment and inflate the Guthaben. A genuine
 	// prepayment is entered as a regular Zahlung (which correctly becomes credit).
 	if valid && req.Amount != nil {
-		if cost, ok := periodCostForKey(a, key, h.now()); ok && *req.Amount > cost+0.005 {
+		if cost, ok := periodCostForKey(a, key, now); ok && *req.Amount > cost+0.005 {
 			writeError(w, http.StatusBadRequest, "Teilbetrag übersteigt die Periodenkosten – für eine Vorauszahlung eine reguläre Zahlung erfassen")
 			return
 		}
@@ -1413,17 +1473,18 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		// amount NULL = whole period (prepaid); a value = fixed partial. Upsert so
-		// re-marking switches between the two.
+		// re-marking switches between the two. The time moves along: it ties the flag to
+		// the audit entry of its latest mark (markedPaidAt), whichever request began first.
 		if _, err := tx.Exec(r.Context(),
 			`INSERT INTO flat_rate_period_payments (period_id, period_key, amount) VALUES ($1,$2,$3)
-			 ON CONFLICT (period_id, period_key) DO UPDATE SET amount = EXCLUDED.amount`, id, key, req.Amount); err != nil {
+			 ON CONFLICT (period_id, period_key) DO UPDATE SET amount = EXCLUDED.amount, created_at = now()`, id, key, req.Amount); err != nil {
 			writeError(w, http.StatusInternalServerError, "could not update payment")
 			return
 		}
 		// Book the real Zahlungseingang mirroring this off-book settlement (Fix 1): a
 		// completed whole period or an explicit partial. A still-running whole period
 		// stays off-book (its cost isn't final); its payment is booked once complete.
-		if amt, ok := periodPaymentAmount(a, key, req.Amount, h.now()); ok {
+		if amt, ok := periodPaymentAmount(a, key, req.Amount, now); ok {
 			if err := recordPeriodPaymentTx(r.Context(), tx, a.PersonID, "agreement", id, key, amt, createdByFrom(r.Context())); err != nil {
 				if writeSettlementConflict(w, err) {
 					return
@@ -1443,7 +1504,7 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 			if _, err := tx.Exec(r.Context(),
 				`INSERT INTO flat_rate_period_payments (period_id, period_key)
 				 SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING`,
-				id, a.ElapsedPeriodKeys(h.now())); err != nil {
+				id, a.ElapsedPeriodKeys(now)); err != nil {
 				writeError(w, http.StatusInternalServerError, "could not update payment")
 				return
 			}
@@ -1476,6 +1537,7 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 		auditSnapshot(map[string]any{
 			"period":            key,
 			"paid":              req.Paid,
+			"marked_on":         now.Format(dateLayout),
 			"settlement_locked": settlementLocked || req.Paid,
 		})); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not update payment")
@@ -1726,7 +1788,8 @@ func archiveVehiclesTx(ctx context.Context, q interface {
 // flat-rate agreements bill their amount, standalone vehicles bill per-vehicle,
 // and a vehicle bound to any Pauschale bills nothing itself (ownership model —
 // the agreement's flat amount is the only charge, regardless of how long each
-// bound vehicle is stored).
+// bound vehicle is stored), except rent that was invoiced for days outside the
+// Pauschale: an issued invoice stays owed (see invoicedOwnRent).
 func personRent(agreements []models.FlatRatePeriod, vehicles []models.Vehicle, cats map[int64]models.Category, from, to time.Time) (accrued float64) {
 	for i := range agreements {
 		accrued += agreements[i].CostInRange(from, to)
@@ -1735,7 +1798,10 @@ func personRent(agreements []models.FlatRatePeriod, vehicles []models.Vehicle, c
 		v := &vehicles[i]
 		// A vehicle bound to a Pauschale has no individual cost — it is billed
 		// entirely through the agreement. Only standalone vehicles bill per-vehicle.
-		if len(coveringAgreements(agreements, v.ID, v.StartDate)) > 0 {
+		if covering := coveringAgreements(agreements, v.ID, v.StartDate); len(covering) > 0 {
+			for _, p := range invoicedOwnRent(v, cats[v.CategoryID], covering) {
+				accrued += p.CostInRange(from, to)
+			}
 			continue
 		}
 		accrued += v.CostInRange(cats[v.CategoryID], from, to)

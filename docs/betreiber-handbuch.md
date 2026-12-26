@@ -217,6 +217,12 @@ betroffenen Halle den Bauplan im Grundriss-Editor entfernen und „Übernehmen�
 Parkrr stoppen, das Backup von vor dem Update wiederherstellen und die ältere Version
 erst danach starten; dabei geht verloren, was seit dem Update eingetragen wurde.
 Baupläne, die schon in diesem Backup sind, sehen dort wieder alle, wie vor dem Update.
+Im Voraus bezahlte Perioden beim Rollback: Eine Version von vor dem 22. Dezember 2026
+bucht sie nicht nach. Wird mit ihr ein neueres Backup wiederhergestellt, bucht sie
+solche Perioden, wenn sie inzwischen vorbei sind, mit dem Tag der Wiederherstellung
+statt mit dem Tag der Markierung. Deshalb die aktuelle Version vor dem Backup noch laufen
+lassen, bis sie gebucht hat (beim Start, danach stündlich), oder die Zahlungen nachher
+prüfen. Eine spätere neue Version ändert das Datum einer gebuchten Zahlung nicht mehr.
 
 ## 4. Die Schalter, die Verhalten ändern (alle Default AUS)
 
@@ -261,6 +267,12 @@ neu erstellen. Daten werden dabei weder gelöscht noch zurückgesetzt.
 Bereits abgeschlossene Steuerjahre bleiben gesperrt und schützen weiterhin
 auch normale Zahlungskorrekturen. Zum Entsperren ist die bewusste Aktivierung
 der Steuer-Schreibfunktionen nötig; der Lesemodus umgeht diesen Schutz nicht.
+
+**Vor dem Sperren eines Jahres:** Eine im Voraus bezahlte Periode wird erst gebucht,
+wenn sie vorbei ist, dann aber mit dem Tag der Markierung. Ist dessen Jahr bis dahin
+gesperrt, fehlt die Zahlung in diesem Jahr; das betrifft vor allem Jahresbeträge, die im
+Folgejahr enden. Solche Zahlungen vor dem Sperren prüfen. Ist das Jahr schon gesperrt:
+entsperren, die nächste Buchung abwarten (stündlich), wieder sperren.
 
 Die Aktivierung ist keine steuerliche Abnahme. E1b bleibt eine Vorschau,
 KU-Voraussetzungen und maßgebliche Jahres-/Vorjahresumsätze müssen fachlich
