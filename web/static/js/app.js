@@ -860,6 +860,26 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         }
     }
 
+    // Hält einen Dialog offen, solange mayClose() ihn nicht zugehen lässt. Escape wird schon am Tastendruck
+    // abgefangen: Das cancel-Ereignis lässt sich nur begrenzt aufhalten (der Browser erlaubt es je Dialog nicht
+    // beliebig oft, und für die Zurück-Geste am Telefon gar nicht verlässlich). Schließt der Browser trotzdem,
+    // sagt broken() es dem close-Ereignis, einmal: Dann öffnet es den Dialog samt Inhalt wieder.
+    function holdDialog(dlg, mayClose) {
+        let broken = false;
+        const onKey = (e) => { if (e.key === 'Escape' && !e.defaultPrevented && !mayClose()) e.preventDefault(); };
+        const onCancel = (e) => {
+            if (mayClose()) return;
+            e.preventDefault();
+            if (!e.cancelable) broken = true;
+        };
+        dlg.addEventListener('cancel', onCancel);
+        dlg.addEventListener('keydown', onKey);
+        return {
+            broken: () => { const was = broken; broken = false; return was; },
+            release: () => { dlg.removeEventListener('cancel', onCancel); dlg.removeEventListener('keydown', onKey); },
+        };
+    }
+
     // save: optional async (data) => Promise. When given, formModal awaits it on
     // submit — showing a "Speichern…" busy button, keeping the modal open, and
     // surfacing a thrown error inline (with retry) instead of closing first.
@@ -1061,8 +1081,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 form.removeEventListener('invalid', onInvalid, true);
                 $('#modal-cancel').removeEventListener('click', onCancel);
                 $('#modal-close').removeEventListener('click', onClose);
-                dlg.removeEventListener('cancel', onEscape);
-                dlg.removeEventListener('keydown', onKey);
+                hold.release();
+                body.removeEventListener('keydown', onEnter);
                 body.removeEventListener('input', markDirty, true);
                 body.removeEventListener('change', markDirty, true);
                 body.removeEventListener('pointerdown', markDrawn);
@@ -1077,25 +1097,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             dlg.addEventListener('close', onDlgClose);
             const onCancel = () => { if (!pending) leave(); };
             const onClose = () => { if (mayClose()) onCancel(); };
-            // Escape wird schon am Tastendruck abgefangen: das cancel-Ereignis lässt sich
-            // nur begrenzt aufhalten (der Browser erlaubt es je Dialog nicht beliebig oft,
-            // und für die Zurück-Geste am Telefon gar nicht verlässlich). Schließt der
-            // Browser trotzdem, obwohl noch Eingaben offen sind, steht `reopen`: das
-            // close-Ereignis öffnet das Formular samt Inhalt wieder und fragt dann.
-            let reopen = false;
-            const onKey = (e) => { if (e.key === 'Escape' && !e.defaultPrevented && !mayClose()) e.preventDefault(); };
-            const onEscape = (e) => {
-                if (mayClose()) return;
-                e.preventDefault();
-                if (!e.cancelable) reopen = true;
-            };
+            // Ohne Felder und ohne save ist nichts abzusenden, der Knopf schließt nur. Enter in einem Feld, das onRender
+            // dazugestellt hat, täte dasselbe, und ein Link, der nur einmal zu sehen ist, wäre weg.
+            const onEnter = (e) => { if (e.key === 'Enter' && e.target.matches('input, select')) e.preventDefault(); };
+            if (!fields.length && !save) body.addEventListener('keydown', onEnter);
             function onDlgClose() {
-                if (reopen && !settled) {
-                    reopen = false;
+                if (hold.broken() && !settled) { // erst wieder auf, dann fragen, außer es wird gerade gespeichert
                     const ask = $('#confirm');
                     if (ask.open) ask.close(); // lag unter dem wieder geöffneten Formular
                     dlg.showModal();
-                    discardAndClose();
+                    mayClose();
                     return;
                 }
                 // Verspätetes Ereignis eines früheren Dialogs, während dieser noch offen ist.
@@ -1110,8 +1121,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 if (err) { err.textContent = e.target.validationMessage; err.hidden = false; }
                 e.target.setAttribute('aria-invalid', 'true');
             };
-            dlg.addEventListener('cancel', onEscape);
-            dlg.addEventListener('keydown', onKey);
+            const hold = holdDialog(dlg, mayClose);
             // Toggle the modal's busy state while an async save is in flight.
             const setPending = (on) => {
                 pending = on;
@@ -1246,7 +1256,6 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const shown = () => dlg.open && dlg._canClose === mayClose;
         const close = () => { if (shown()) dlg.close(); }; // nie seinen Nachfolger
         function onDismiss() { if (mayClose()) close(); }
-        function onCancel(e) { if (!mayClose()) e.preventDefault(); } // Escape
         function onClosed() {
             // The dialog's close event is async: it can be the one of an earlier dialog while this
             // one is open already (a form that closes and opens this one in the same turn). Then it
@@ -1254,16 +1263,17 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             // (setup2FA closes, then synchronously opens showBackupCodes), this one detaches its own
             // listeners, or its buttons would go on working there, and leaves the newer one's gate.
             if (shown()) return;
+            if (hold.broken() && dlg._canClose === mayClose && state.user && !mayClose()) { dlg.showModal(); return; }
             $('#modal-cancel').removeEventListener('click', onDismiss);
             $('#modal-close').removeEventListener('click', onDismiss);
-            dlg.removeEventListener('cancel', onCancel);
+            hold.release();
             dlg.removeEventListener('close', onClosed);
             if (onClose) onClose();
         }
         buildBody(body, close, shown);
         $('#modal-cancel').addEventListener('click', onDismiss);
         $('#modal-close').addEventListener('click', onDismiss);
-        dlg.addEventListener('cancel', onCancel);
+        const hold = holdDialog(dlg, mayClose);
         dlg.addEventListener('close', onClosed);
         dlg.showModal();
         return dlg;
@@ -1272,9 +1282,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Ein Dialog, der eine Auswahl abarbeitet. Das tut er EINMAL: Danach heißt sein Knopf „Fertig“ und
     // schließt nur noch. Auf welchem Weg er dann auch zugeht, die Seite lädt neu; sie zeigt sonst noch den
     // Stand davor und böte dieselbe Arbeit gleich wieder an. Solange er arbeitet, bleibt er offen wie ein
-    // Formular beim Speichern. Geht er doch zu (ein zweites Escape und die Zurück-Geste hält der Browser
-    // nicht auf), läuft die Arbeit zu Ende, ein Hinweis sagt, was sie ergab, und erst dann öffnet er
-    // sich wieder.
+    // Formular beim Speichern. Geht er doch zu, etwa mit der Sitzung, läuft die Arbeit zu Ende, ein Hinweis
+    // sagt, was sie ergab, und erst dann öffnet er sich wieder.
     // build füllt ihn und gibt die Arbeit zurück: work(say) sagt mit say, wie weit sie ist, und am Ende
     // { text, failed: [{ name, error }] }, oder null, wenn nichts getan ist.
     const jobsRunning = new Set(); // Titel
@@ -9795,6 +9804,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     async function setup2FA() {
         let info, codes = null, tried = false;
         // Eingeschaltet kann sie sein, ohne dass die Seite es weiß: in einem anderen Tab, oder die Antwort ging verloren.
+        // Welcher Fehler dann kam, sagt darüber nichts: ein Gateway, das aufgab, ein zweiter Versuch ohne Netz.
         const recheck = async () => {
             let me;
             try { me = await api.get('/auth/me'); } catch { return; } // die Seite bleibt, wie sie ist
@@ -9832,15 +9842,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 label.style.margin = 0;
             },
             save: async (data) => {
+                tried = true;
                 try {
                     const res = await api.post('/auth/2fa/enable', { code: data.code.replace(/\s/g, ''), password: data.password, setup_id: info.setup_id });
                     codes = res.backup_codes || [];
                 } catch (e) {
-                    unsure = !!e.network || e.status === 409;
                     if (e.message === 'reauth_required') {
                         password.disabled = password.closest('.form-field').hidden = false;
                         throw Object.assign(new Error(''), { field: 'password' });
-                tried = true;
                     }
                     throw Object.assign(e, { field: e.status === 400 ? 'code' : e.status === 403 && !password.disabled ? 'password' : null });
                 }

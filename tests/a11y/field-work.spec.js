@@ -519,6 +519,26 @@ test('Eine verspätete Löschvorschau beantwortet nicht die Rückfrage zum Formu
   await expect(dlg.locator('#f_phone')).toHaveValue(/0664/);
 });
 
+// In diesem Dialog ist nichts abzusenden, sein Knopf schließt nur.
+test('Self-Service: Enter schließt den Dialog nicht, und der Link, den es nur dieses eine Mal zu sehen gibt, bleibt stehen', async ({ page }) => {
+  let made = 0;
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, '/auth/capabilities': { mail: true }, '/persons/1/portal-links': [],
+    '/persons/1/portal-link': route => { made++; return json({ link: '/#/portal/synthetic', has_email: true, emailed: true })(route); } } });
+  await open(page, 'persons/1');
+  await page.getByRole('button', { name: 'Self-Service' }).click();
+  const dlg = page.locator('#modal'), link = dlg.locator('input[readonly]');
+  const holds = async field => { await field.press('Enter'); await page.waitForTimeout(100); await expect(dlg).toBeVisible(); };
+  await holds(dlg.getByRole('combobox'));
+  await holds(dlg.getByRole('checkbox'));
+  expect(made).toBe(0);
+  await dlg.getByRole('button', { name: '+ Link erzeugen' }).press('Enter');
+  await holds(link);
+  await expect(link).toHaveValue(origin + '/#/portal/synthetic');
+  await dlg.locator('#modal-submit').click();
+  await expect(dlg).toBeHidden();
+  expect(made).toBe(1);
+});
+
 test('Formular: ungespeicherte Eingaben überleben Escape und den Tipp daneben', async ({ page }) => {
   await mockUI(page, { role: 'editor', overrides });
   await open(page, 'persons/1');

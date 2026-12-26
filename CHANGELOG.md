@@ -24,10 +24,12 @@ der Implementierung („neue Spalte in export.go").
   den Platzhaltern. Kommt die Antwort doch noch, geht es von selbst weiter.
 - „2FA einrichten“ bleibt bei einem falschen Code oder Passwort offen und behält den
   QR-Code. Bisher schloss jeder falsche Code den Dialog, und die Einrichtung begann mit
-  einem neuen QR-Code von vorn.
-- Enter schließt die einmalig gezeigten Backup-Codes nicht mehr, bevor sie als gesichert
-  bestätigt sind. Auch „Überfällige erinnern“ und „Saisonwechsel“ gehen mit Enter in einem
-  Feld nicht mehr zu.
+  einem neuen QR-Code von vorn. Ging nur die Antwort verloren, fragt die Seite nach dem
+  Schließen beim Server nach, ob die 2FA an ist.
+- Die einmalig gezeigten Backup-Codes gehen nicht mehr zu, bevor sie als gesichert
+  bestätigt sind: nicht mit Enter, nicht mit einem zweiten Escape und nicht mit der
+  Zurück-Geste am Telefon. Enter in einem Feld schließt auch „Überfällige erinnern“,
+  „Saisonwechsel“ und den Dialog mit dem neuen Self-Service-Link nicht mehr.
 
 ### Halle: Zurücknehmen, „Kurz weg“ und offene Dialoge · 25. Dezember 2026
 

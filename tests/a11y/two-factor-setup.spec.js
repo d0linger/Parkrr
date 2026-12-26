@@ -11,9 +11,9 @@ const CODES = Array.from({ length: 10 }, (_, i) => 'DEMO-CODE-000' + i);
 const qr = n => 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><rect width="${n}" height="9"/></svg>`);
 
 // Wie der echte Server. asks: Die Anmeldung ist länger her, er will auch das Passwort. on: schon eingeschaltet.
-// loses: was statt der Antwort auf das Einschalten ankommt. busy: zu viele Versuche.
+// answer: was auf das Einschalten ankommt, sonst die Backup-Codes. busy: zu viele Versuche.
 async function settings(page, start = {}) {
-  const server = { asks: false, on: false, loses: null, busy: false, setups: 0, sent: [], ...start };
+  const server = { asks: false, on: false, answer: null, busy: false, setups: 0, sent: [], ...start };
   await mockUI(page, { overrides: {
     '/auth/me': route => json({ id: 1, username: 'Demo', role: 'editor', is_admin: false, totp_enabled: server.on })(route),
     '/auth/2fa/backup-codes': { remaining: 10, enabled: true },
@@ -32,7 +32,7 @@ async function settings(page, start = {}) {
       if (server.on) return json({ error: ALREADY }, 409)(route);
       if (code !== '123456') return json({ error: WRONG }, 400)(route);
       server.on = true;
-      return (server.loses || json({ status: 'enabled', backup_codes: CODES }))(route);
+      return (server.answer || json({ status: 'enabled', backup_codes: CODES }))(route);
     },
   } });
   await page.goto(origin + '/#/settings');
@@ -111,8 +111,12 @@ test('Kurz nach der Anmeldung genügt der Code, und nach einem falschen geht es 
 const closesNot = async (page, dlg) => {
   const saved = dlg.getByRole('checkbox', { name: 'Ich habe die Codes sicher gespeichert.' });
   await saved.focus();
-  for (const key of ['Enter', 'Escape']) await page.keyboard.press(key);
+  for (const key of ['Enter', 'Escape', 'Escape', 'Escape']) await page.keyboard.press(key); // Das zweite Escape hintereinander ließe der Browser durch.
   await page.waitForTimeout(100); // Zeit, doch zuzugehen
+  await expect(dlg).toBeVisible();
+  await expect(saved).toBeFocused(); // nicht zu und gleich wieder auf
+  // Die Zurück-Geste am Telefon ist nicht aufzuhalten. Dann geht der Dialog gleich wieder auf.
+  await dlg.evaluate(node => { node.dispatchEvent(new Event('cancel', { cancelable: false })); node.close(); });
   await expect(dlg).toBeVisible();
   await expect(dlg.locator('.backup-codes code')).toHaveCount(10);
   await expect(saved).not.toBeChecked();
@@ -144,10 +148,27 @@ test('Auch neu erstellte Backup-Codes schließen Enter und Escape nicht ungesich
   await expect(page.getByRole('button', { name: /^Wiederherstellungscodes/ })).toHaveAttribute('aria-expanded', 'false'); // neu geladen
 });
 
-// Beim zweiten Versuch ist die 2FA schon an. Die Seite darf danach nicht weiter „2FA einrichten“ anbieten.
-test('Ging die Antwort auf das Einschalten verloren, sagt es der nächste Versuch, und die Seite zeigt, dass die 2FA an ist', async ({ page }) => {
-  await page.setViewportSize({ width: 375, height: 480 });
-  const server = await settings(page, { loses: noAnswer }), { dlg, code, go } = await begin(page);
+// Der gedrückte Knopf ist gesperrt und der Fokus damit nicht mehr im Dialog: Hier schließt das dritte Escape ihn wirklich.
+test('Während der Code geprüft wird, bleibt der Dialog bei Escape stehen, ohne etwas zu fragen, und zeigt dann die Backup-Codes', async ({ page }) => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await settings(page, { answer: async route => { await held; await json({ status: 'enabled', backup_codes: CODES })(route); } });
+  const { dlg, code, go } = await begin(page);
+  await code.pressSequentially('123456'); // echte Tasten: nur die zählen als Eingabe
+  await go.click();
+  await expect(dlg.locator('#modal-submit')).toBeDisabled();
+  for (let i = 0; i < 4; i++) {
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(50); // Zeit, zu- und wieder aufzugehen
+    await expect(page.locator('#confirm')).toBeHidden();
+  }
+  await page.evaluate(() => { location.hash = '#/persons'; }); // Auch „Zurück“ im Browser nimmt ihn nicht mit.
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+  await expect(dlg.getByRole('heading', { name: '2FA einrichten' })).toBeVisible();
+  release();
+  await expect(dlg.locator('.backup-codes code')).toHaveText(CODES);
+});
+
 // Am Telefon käme mit dem Feld die Tastatur, und der QR-Code samt dem Schlüssel darunter wäre aus dem Bild.
 test('Am Telefon beginnt die Einrichtung beim Schlüssel, nicht im Feld für den Code', async ({ browser }) => {
   const context = await browser.newContext({ viewport: { width: 375, height: 740 }, isMobile: true, hasTouch: true, serviceWorkers: 'block', locale: 'de-DE' });
@@ -159,6 +180,10 @@ test('Am Telefon beginnt die Einrichtung beim Schlüssel, nicht im Feld für den
   await context.close();
 });
 
+// Beim zweiten Versuch ist die 2FA schon an. Die Seite darf danach nicht weiter „2FA einrichten“ anbieten.
+test('Ging die Antwort auf das Einschalten verloren, sagt es der nächste Versuch, und die Seite zeigt, dass die 2FA an ist', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 480 });
+  const server = await settings(page, { answer: noAnswer }), { dlg, code, go } = await begin(page);
   const said = dlg.locator('#modal-form-error');
   await code.fill('123456');
   await go.click();
@@ -171,22 +196,18 @@ test('Am Telefon beginnt die Einrichtung beim Schlüssel, nicht im Feld für den
   expect(server.sent.length).toBe(2);
 });
 
-test('Hat ein anderer Tab die 2FA schon eingeschaltet, zeigt es die Seite', async ({ page }) => {
-  const server = await settings(page);
-  await expect(status(page)).toHaveText('Inaktiv');
-  server.on = true;
 // Der Fehler, der zuletzt dasteht, sagt nicht, ob es geklappt hat. Nach dem Abbrechen gilt, was der Server sagt.
-for (const [how, { loses, next }] of Object.entries({
-  'die Verbindung brach ab': { loses: noAnswer },
-  'ein Gateway gab auf': { loses: json({ error: 'Bad Gateway' }, 502) },
-  'die Verbindung brach ab, und der nächste Versuch geht ohne Netz nicht hinaus': { loses: noAnswer, next: async (page, dlg, go) => {
+for (const [how, { answer, next }] of Object.entries({
+  'die Verbindung brach ab': { answer: noAnswer },
+  'ein Gateway gab auf': { answer: json({ error: 'Bad Gateway' }, 502) },
+  'die Verbindung brach ab, und der nächste Versuch geht ohne Netz nicht hinaus': { answer: noAnswer, next: async (page, dlg, go) => {
     await page.context().setOffline(true);
     await go.click();
     await expect(dlg.locator('#modal-form-error')).toHaveText('Keine Internetverbindung – bitte später erneut versuchen.');
     await page.context().setOffline(false);
   } },
 })) test('Ging die Antwort auf das Einschalten verloren, zeigt die Seite nach dem Abbrechen, dass die 2FA an ist, und nennt die Backup-Codes: ' + how, async ({ page }) => {
-  const server = await settings(page, { loses }), { dlg, code, go } = await begin(page);
+  const server = await settings(page, { answer }), { dlg, code, go } = await begin(page);
   await code.fill('123456');
   await go.click();
   await expect(dlg.locator('#modal-form-error')).toBeVisible();
@@ -212,6 +233,10 @@ test('Nach einem falschen Code und „Abbrechen“ bleibt die Seite, wie sie war
   await expect(page.locator('#toast')).toBeHidden();
 });
 
+test('Hat ein anderer Tab die 2FA schon eingeschaltet, zeigt es die Seite', async ({ page }) => {
+  const server = await settings(page);
+  await expect(status(page)).toHaveText('Inaktiv');
+  server.on = true;
   await page.getByRole('button', { name: '2FA einrichten', exact: true }).click();
   await expect(page.locator('#toast')).toHaveText('Zwei-Faktor ist bereits aktiviert');
   await expect(status(page)).toHaveText('✓ Aktiv');
