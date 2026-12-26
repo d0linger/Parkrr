@@ -1295,9 +1295,9 @@ export function mountHallView(page, ctx) {
     // within: asked for a press, which counts for its session only (takeBack), not to know about a request of the page's own.
     async function askBatch(op, within) {
         const limit = app.timeLimit(HANGS);
-        let err;
-        try { return heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', { user_id: app.userId, after_seq: sentAfter.get(op) || 0 }, undefined, within, limit)); }
-        catch (e) { err = e || {}; }
+        let err = {}; // stays so for an empty answer, which is none
+        try { const res = heard(await api.post('/halls/' + hallId + '/spots/batches/' + op + '/settle', { user_id: app.userId, after_seq: sentAfter.get(op) || 0 }, undefined, within, limit)); if (res) return res; }
+        catch (e) { err = e || err; }
         // That says an older version, but also a proxy or a maintenance page in its place. The
         // plan tells them apart: only the server has one, and an older one's has no batch_epoch.
         if ([404, 405].includes(err.status)) {

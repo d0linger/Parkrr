@@ -2743,7 +2743,7 @@ test('the strip above the plan names the time at which it was read last, not the
 
 // Auch auf das, was vor dem Zurücknehmen zu fragen ist, wird nicht ewig gewartet. Hier statt zehn Sekunden eine halbe.
 const shortLimit = (page) => page.addInitScript(() => { const limit = AbortSignal.timeout.bind(AbortSignal); AbortSignal.timeout = (ms) => limit(ms / 20); });
-for (const [what, fallback] of [['the question what became of it hangs', false], ['the plan, which tells an older version from a proxy, hangs', true], ['the sign-in page of a Wi-Fi answers the question what became of it', 'page']])
+for (const [what, fallback] of [['the question what became of it hangs', false], ['the plan, which tells an older version from a proxy, hangs', true], ['the sign-in page of a Wi-Fi answers the question what became of it', 'page'], ['the question what became of it gets an empty answer', 'empty']])
   test('two moved together without an answer, and ' + what + ': a step before says that nothing was changed, and the change is not forgotten', async ({ page }) => {
     const w = world(), sent = versioned(w), start = standing(w), plan = w.overrides['/halls/1/plan'], button = page.locator('.hv-unarrange');
     let hangs = true, asked = 0, next = false;
@@ -2754,6 +2754,7 @@ for (const [what, fallback] of [['the question what became of it hangs', false],
       asked++;
       if (!hangs) return w.json(route, 200, { done: true, versions: Object.fromEntries(w.spots.map((s) => [s.id, s.updated_at])), batch_epoch: ++w.epoch, batch_seq: 0 });
       if (fallback === 'page') return route.fulfill({ status: 200, contentType: 'text/html', body: '<h1>Willkommen</h1>' });
+      if (fallback === 'empty') return route.fulfill({ status: 204 });
       next = fallback;
       return fallback ? route.fulfill({ status: 404, contentType: 'text/html', body: '<h1>Not Found</h1>' }) : HANGS;
     });
