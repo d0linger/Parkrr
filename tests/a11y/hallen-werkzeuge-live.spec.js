@@ -576,7 +576,8 @@ test('back from "Kurz weg" on the place it had freed, then taken off by hand: St
     await page.evaluate(() => { window.dispatchEvent(new Event('online')); }); // der Plan, neu gelesen
     await page.locator('.hv-row', { hasText: 'W1 ' }).click();
     await page.locator('.hv-act-remove').click();
-    await expect.poll(spot).toBeUndefined();
+    await expect(page.locator('#toast')).toContainText('aus dem Plan genommen'); // vorher ist nichts zurückzunehmen
+    expect(await spot()).toBeUndefined();
     await page.keyboard.press('Control+z');
     await expect.poll(where).toEqual(start);
   });
