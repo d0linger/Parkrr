@@ -863,7 +863,7 @@ test('a request the same user cancelled in another window holds up the next step
     await cancel(1);
     await page.locator('.hv-arrange').click();
     await page.locator('#confirm-ok').click();
-    await expect(toast).toContainText('Der Plan war nicht mehr aktuell. Es wurde nichts geändert – Plan neu geladen');
+    await expect(toast).toContainText('Der Server hat die Änderung nicht mehr angenommen. Es wurde nichts geändert – Plan neu geladen');
     await expect(page.locator('.hv-unarrange')).toHaveCount(0);
     expect(await where()).toEqual(before);
     await page.locator('.hv-arrange').click();
@@ -873,7 +873,7 @@ test('a request the same user cancelled in another window holds up the next step
     expect(arranged).not.toEqual(before);
     await cancel(2);
     await page.locator('.hv-unarrange').click();
-    await expect(toast).toContainText('Der Plan war nicht mehr aktuell. Es wurde nichts geändert');
+    await expect(toast).toContainText('Der Server hat die Änderung nicht mehr angenommen. Es wurde nichts geändert');
     expect(await where()).toEqual(arranged);
     await page.locator('.hv-unarrange').click();
     await expect.poll(where).toEqual(before);

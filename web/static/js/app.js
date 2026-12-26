@@ -259,7 +259,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // authenticated" inline, ohne Weg zurück zur Anmeldung.
     let sessionLoggingOut = false;
     // Dass die Sitzung endete, meldet die Seite selbst, und zwar einmal. Fehler, die nur das besagen, tragen
-    // es dann (said), und wer sie bekommt, schweigt. Nach dem eigenen Abmelden hat sie nichts gemeldet.
+    // es dann (said). Die Hallenansicht, geschlossene Formulare und der Dialog der Icons schweigen dazu.
+    // Nach dem eigenen Abmelden hat die Seite nichts gemeldet.
     let saidOver = false;
     // Anfragen sind durchnummeriert: ein 401 zählt nur, wenn danach keine JÜNGERE
     // Anfrage erfolgreich war (okSeq) und die Anfrage nicht aus einer früheren
@@ -310,7 +311,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // hat, dass sie demselben Konto gehört (Passwort geändert, neu angemeldet).
     async function ownToken(path, write) {
         const now = getCookie('parkrr_csrf'), signOut = path === '/auth/logout';
-        const signedOut = () => { if (!state.user && !needsNoUser(path, write)) throw refusal((write ? 'Nicht ausgeführt: ' : '') + 'Hier ist niemand mehr angemeldet', 401, { signedOut: true }); };
+        const signedOut = () => { if (!state.user && !needsNoUser(path, write)) throw refusal((write ? 'Nicht ausgeführt: ' : '') + 'Hier ist niemand mehr angemeldet', 401, { signedOut: true, said: saidOver }); };
         signedOut();
         if (!session || (!state.user && !signOut)) return now; // vor und bei der Anmeldung
         if (now === session.token) return now;

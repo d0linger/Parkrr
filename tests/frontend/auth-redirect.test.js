@@ -185,12 +185,16 @@ for (const [what, refusal, notice] of [
     first.reply(); second.reply(); third.reply(409);
     assert.deepEqual([(await first.error).said, (await second.error).said, (await third.error).said], [true, true, false]);
     assert.deepEqual([page.seen.toasts, page.state.user], [[notice], null]);
+    // What is not even sent any more, with nobody signed in, goes by the same.
+    const unsent = async () => { const n = page.seen.sent.length, { signedOut, said } = await (await send()).error; return [signedOut, said, page.seen.sent.length - n]; };
+    assert.deepEqual(await unsent(), [true, true, 0]);
     // Signed in again: what is refused now belongs to a sign-out nobody was told of.
     page.signedIn(user(1, 'anna'), 'first');
     const later = await send();
     await page.logout();
     later.reply();
     assert.equal((await later.error).said, false);
+    assert.deepEqual(await unsent(), [true, false, 0]);
     assert.equal(page.seen.toasts.length, 1);
 });
 
