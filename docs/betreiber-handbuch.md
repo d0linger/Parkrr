@@ -233,9 +233,11 @@ nicht: Wird diese vor der Buchung zurückgenommen oder mit ihrer Position oder P
 gelöscht, wird die Zahlung nie gebucht. Vor dem Rückweg auf eine solche Version deshalb
 warten, bis die Steuerseite weder im laufenden noch in einem früheren Jahr eine nicht
 gebuchte Periode nennt; fehlt sie einem abgeschlossenen Jahr, dieses dafür entsperren und
-danach wieder abschließen. Lässt sich das Ende einer laufenden Periode nicht abwarten, in
-der älteren Version das Jahr offen lassen und Markierung, Position und Person nicht
-ändern, bis die Zahlung gebucht ist.
+danach wieder abschließen. Schon vor dieser Prüfung darf niemand mehr Zahlungen erfassen
+oder Perioden markieren, bis alle Instanzen der neueren Version beendet sind: Sonst käme
+danach unbemerkt noch eine hinzu. Lässt sich das Ende einer laufenden Periode nicht
+abwarten, in der älteren Version das Jahr offen lassen und Markierung, Position und Person
+nicht ändern, bis die Zahlung gebucht ist.
 
 ## 4. Die Schalter, die Verhalten ändern (alle Default AUS)
 

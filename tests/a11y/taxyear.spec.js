@@ -238,6 +238,18 @@ test('a tax year is closed only when everything paid in advance is booked', asyn
   expect(at.sent).toEqual([['POST', {}], ['POST', {}]]);
 });
 
+test('the figures stay when the server cannot tell what is missing', async ({ page }) => {
+  const at = await yearPage(page, null);
+  await expect(page.locator('.tax-eq-total')).toBeVisible();
+  await expect(page.locator('.tax-unchecked')).toHaveText('Ob in diesen Zahlen im Voraus bezahlte Perioden fehlen, ließ sich nicht prüfen. Bitte die Seite neu laden.');
+  // The page cannot tell, so it asks, and the server decides.
+  at.next = { status: 500, body: { error: 'Steuerjahr konnte nicht gesperrt werden' } };
+  await page.getByRole('button', { name: 'Jahr abschließen' }).click();
+  await at.dialog.getByRole('button', { name: 'Abschließen' }).click();
+  await expect.poll(at.said).toContain('Steuerjahr konnte nicht gesperrt werden');
+  await expect(page.getByRole('button', { name: 'Jahr abschließen' })).toBeVisible();
+});
+
 test('a year that was closed without a payment says so, also when it is opened', async ({ page }) => {
   const at = await yearPage(page, [prepaid(1, { running: false }), prepaid(3)], { locked: true }), { dialog, notice } = at;
   await expect(notice.locator('summary')).toHaveText('2 im Voraus bezahlte Perioden fehlen in diesem Jahr · 90,00 €');

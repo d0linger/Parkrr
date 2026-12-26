@@ -273,6 +273,38 @@ func TestTaxYearLooksAtTheClockAfterItsReads(t *testing.T) {
 	}
 }
 
+// If the open periods cannot be read, the page still gets the figures and learns that the
+// list is missing. The year cannot be closed then.
+func TestTaxYearShowsItsFiguresWithoutTheList(t *testing.T) {
+	h := testHandler(t)
+	h.TaxWritesEnabled = true
+	h.Now = prepaidTestDay(time.December, 10)
+	pid, december := createIntegrationPerson(t, h), strconv.Itoa(prepaidTestYear)+"-12"
+	if _, err := h.Pool.Exec(t.Context(), `INSERT INTO payments (person_id, amount, paid_on, method) VALUES ($1,30,$2,'bar')`, pid, h.now()); err != nil {
+		t.Fatal(err)
+	}
+	id := mkAgreement(t, h, pid, 45, "monthly", prepaidTestDay(time.December, 1)().Format(dateLayout))
+	setPeriodPaid(t, h, "agreement", id, december, true)
+	if _, err := h.Pool.Exec(t.Context(), `INSERT INTO audit_log (action, entity, entity_id, summary, changes)
+		VALUES ('update','flatrate',$1,'Pauschale', jsonb_build_object('period', jsonb_build_object('new',$2::text),
+		        'paid', jsonb_build_object('new',true), 'marked_on', jsonb_build_object('new','no day')))`, id, december); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	h.TaxYear(rec, taxYearRequest(prepaidTestYear))
+	var rep map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("%d %v %s", rec.Code, err, rec.Body.String())
+	}
+	if list, sent := rep["prepaid_open"]; !sent || list != nil || rep["total_by_date"] != 30.0 || rep["write_enabled"] != true {
+		t.Errorf("want the figures and null for the list: %s", rec.Body.String())
+	}
+	reopenAfterTest(t, h)
+	if code, out := changeTaxYear(h.LockTaxYear); code != http.StatusInternalServerError || taxYearClosed(t, h, prepaidTestYear) {
+		t.Errorf("closing without knowing: %d %s, want 500 and an open year", code, out)
+	}
+}
+
 // A closed year must not lack a payment that is known: while one is still to be booked,
 // whether its period runs or is over, the year stays open. Closing books nothing itself: the
 // accounting role may close a year but not post payments.

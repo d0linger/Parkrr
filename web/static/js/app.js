@@ -4430,6 +4430,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     }
     /** Im Voraus bezahlte Perioden, deren Zahlungen in den Zahlen des Jahres noch fehlen. */
     function taxPrepaidNotice(rep) {
+        if (rep.prepaid_open === null) return el('p', { class: 'card card-meta tax-unchecked' }, 'Ob in diesen Zahlen im Voraus bezahlte Perioden fehlen, ließ sich nicht prüfen. Bitte die Seite neu laden.');
         const open = rep.prepaid_open || [];
         if (!open.length) return null;
         const one = open.length === 1;
