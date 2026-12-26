@@ -284,6 +284,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Abgelehnt wie vom Server, nur ist gar nichts gesendet. Ohne Status hielten es die Aufrufer für
     // eine verlorene Antwort, nach der offen ist, ob etwas ausgeführt wurde.
     const refusal = (message, status, more) => Object.assign(new Error(message), { status }, more);
+    // Keine Antwort, wie nach einem Abbruch der Verbindung. Dass der Server weg ist, steht damit nicht fest (api.js).
+    const unreachable = () => Object.assign(new Error(t('offline.unreachable')), { network: true });
     // token: nur, wenn feststeht, dass er zu diesem Konto gehört. Sonst klärt es die erste Anfrage;
     // zwischen einer Anmeldung und dem Lesen des Cookies könnte er schon einem anderen gehören.
     function signedIn(user, token = null) {
@@ -341,14 +343,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Frist für alles, denn bis zur Antwort geht hier nichts hinaus.
     async function confirmSession(limit = timeLimit(8000)) {
         const token = getCookie('parkrr_csrf');
-        const unreachable = () => Object.assign(new Error(t('offline.unreachable')), { network: true });
         let status = 0, data = null, error = null, whose = null;
         try {
             const res = await api.send('/api/auth/me', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' }, signal: limit });
             status = res.status;
             whose = res.headers.get('X-Parkrr-Account');
             data = await res.json().catch(() => null);
-        } catch (e) { error = e.network ? e : unreachable(); } // Auch nach der Frist. Dass der Server weg ist, steht damit nicht fest (api.js).
+        } catch (e) { error = e.network ? e : unreachable(); } // Auch nach der Frist.
         if (token !== getCookie('parkrr_csrf')) return confirmSession(limit); // die Antwort galt der Sitzung davor
         if (status === 200 && data && data.id) {
             const same = data.id === session.id;
@@ -380,10 +381,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             throw refusal((write ? 'Nicht ausgeführt: ' : '') + 'Die Anmeldung in diesem Browser hat sich gerade geändert, bitte erneut versuchen', 412);
         };
         if (session && whose && whose !== String(session.id)) await drop();
+        const ct = res.headers.get('content-type') || '';
+        // Was gelang, beantwortet der Server mit JSON, oder mit 204 und ohne Inhalt. Eine Webseite statt dessen ist
+        // von jemandem dazwischen, etwa die Anmeldeseite eines WLANs: Ob er die Anfrage bekommen hat, ist offen.
+        if (res.ok && res.status !== 204 && !ct.includes('application/json')) throw unreachable();
         if (res.ok && seq > okSeq) okSeq = seq;
         if (res.status === 204) return null;
         let data = null;
-        const ct = res.headers.get('content-type') || '';
         const total = res.headers.get('X-Total-Count');
         if (path && total != null && total !== '') {
             const n = Number(total);
@@ -483,7 +487,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Toasts run through a small FIFO queue so several messages in quick succession are shown one
     // after another instead of the last one clobbering the rest. Rapid repeats of the same plain
     // message are deduped, and the backlog is capped so it can never flood (QW3).
-    let toastQ = [], toastBack = [], toastCur = null, toastDeadline = 0, toastRemaining = 0, toastNo = 0, toastLeft = 0;
+    let toastQ = [], toastBack = [], toastCur = null, toastDeadline = 0, toastRemaining = 0, toastNo = 0, toastTop = 0, toastLeft = 0;
     function hideToast() { $('#toast').hidden = true; toastCur = null; clearTimeout(toastTimer); setTimeout(pumpToast, 150); }
     // Abgelaufen, ohne dass die Aktion gewählt wurde: erst JETZT darf onExpire laufen
     // (deleteWithUndo löscht dort). So endet das Rückgängig-Fenster nie vor dem Hinweis,
@@ -522,6 +526,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     function pumpToast() { const it = toastCur ? null : nextToast(); if (it) showToast(it); }
     function showToast(it) {
         toastCur = it; toastRemaining = 0; it.shownAt = Date.now(); it.shownNo = toastNo; const box = $('#toast');
+        it.late = it.no < toastTop; if (it.undo) toastTop = Math.max(toastTop, it.no); // nach einem späteren mit „Rückgängig“
         box.innerHTML = ''; box.className = 'toast' + (it.kind ? ' ' + it.kind : ''); box.hidden = false;
         box.append(document.createTextNode(it.text + (it.action ? '  ' : '')));
         if (it.action) {
@@ -553,14 +558,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // löst deshalb einen älteren gleich ab, statt dessen Ende abzuwarten: Bis dahin ginge sonst
     // eine frühere Änderung zurück statt der eben gemachten. Der ältere kommt wieder, wenn nichts
     // Neues wartet und seine Zeit nicht um ist. Dann weicht er auch einem Fehler, der danach kommt, ebenso
-    // einer, der selbst einen nennt (useToast): Ging das Zurücknehmen davor nicht, steht das gleich da.
+    // einer, der erst nach dem späteren an die Reihe kam (late), und einer, der selbst einen Fehler nennt
+    // (useToast): Ging das Zurücknehmen davor nicht, steht das gleich da.
     // Stehen bleiben ein Angebot ohne „Rückgängig“ (etwa „Im Plan platzieren“), ein Hinweis, den
     // gerade jemand berührt (unter dem Finger wechselt kein Knopf), und einer, an dessen Ende
     // gelöscht wird (onExpire).
     function swapToast() {
         if (!toastCur || !toastCur.undo || toastCur.onExpire || toastRemaining) return;
-        const old = toastCur;
-        const i = toastQ.findIndex((q) => newerToast(q, old) && (q.undo || ((old.until || old.kind === 'error') && q.kind === 'error' && q.no > old.shownNo)));
+        const old = toastCur, yields = old.late || old.kind === 'error';
+        const i = toastQ.findIndex((q) => newerToast(q, old) && (q.undo || (yields && q.kind === 'error' && q.no > old.shownNo)));
         if (i < 0) return;
         old.until = toastDeadline;
         toastBack.push(old);
@@ -8620,6 +8626,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 try { const j = await res.json(); if (j && j.error) msg = j.error; } catch (e) { /* non-JSON */ }
                 throw new Error(msg);
             }
+            // Eine Webseite statt dessen ist keine Sicherung (von wem sie ist: handle).
+            if (!(res.headers.get('content-type') || '').includes('application/octet-stream')) throw unreachable();
             const blob = await res.blob();
             const cd = res.headers.get('Content-Disposition') || '';
             const m = cd.match(/filename="([^"]+)"/);
@@ -9122,23 +9130,22 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             await new Promise((resolve) => setTimeout(resolve, 1000));
         }
     }
+    // Ein Gateway an Stelle des Servers nennt keinen Grund.
+    const s3Failed = (e, otherwise) => { if (!e.said) toast(e.status && !e.data ? otherwise : failText(e), 'error'); };
     async function testS3Connection(btn) {
         const o = btn.textContent; btn.disabled = true; btn.textContent = 'Teste …';
         try {
-            const res = await fetch('/api/backup/s3/test', { method: 'POST', headers: { 'X-CSRF-Token': await sessionToken() }, credentials: 'same-origin' });
-            const j = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(j.error || 'S3-Verbindung fehlgeschlagen');
-            toast('S3-Verbindung ok — Bucket „' + (j.bucket || '') + '" erreichbar', 'success');
-        } catch (e) { toast(e.message, 'error'); }
+            const { bucket } = await api.post('/backup/s3/test');
+            toast('S3-Verbindung ok — Bucket „' + (bucket || '') + '" erreichbar', 'success');
+        } catch (e) { s3Failed(e, 'S3-Verbindung fehlgeschlagen'); }
         finally { btn.disabled = false; btn.textContent = o; }
     }
     async function uploadToS3(btn) {
         const o = btn.textContent; btn.disabled = true; btn.textContent = 'Lade hoch …';
         try {
-            const res = await fetch('/api/backup/s3', { method: 'POST', headers: { 'X-CSRF-Token': await sessionToken() }, credentials: 'same-origin' });
-            if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.error || 'S3-Upload fehlgeschlagen'); }
+            await api.post('/backup/s3');
             toast('In S3 gesichert', 'success'); render();
-        } catch (e) { toast(e.message, 'error'); btn.disabled = false; btn.textContent = o; }
+        } catch (e) { s3Failed(e, 'S3-Upload fehlgeschlagen'); btn.disabled = false; btn.textContent = o; }
     }
     async function restoreFromS3(name) {
         let key = '';
@@ -10151,7 +10158,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // erst an, nachdem eine neuere Route übernommen hat, wird sofort aufgeräumt statt
     // es an die neue Seite zu hängen.
     const hallApp = (seq) => ({
-        el, api, toast, toastAction, toastTurn, confirmDialog, askedNow, formModal: (form) => formModal({ ...form, ofPage: true }), navigate, canManage, canHall, catFoot, fmtDate, today,
+        el, api, toast, toastAction, toastTurn, confirmDialog, askedNow, sessionMark, formModal: (form) => formModal({ ...form, ofPage: true }), navigate, canManage, canHall, catFoot, fmtDate, today,
         userId: state.user ? state.user.id : null, failText, timeLimit, vehIcon: hallVehIcon, symbols: SYMBOLS, symbolOptions, withSymbol, handoverForm, mayPause, pauseSheet, iconsDialog: plannerIconsDialog,
         setCleanup: (fn) => { if (seq !== renderSeq) { fn(); return; } const prev = routeLayoutCleanup; routeLayoutCleanup = () => { if (prev) prev(); fn(); }; },
         onReload: (fn) => { if (seq === renderSeq) routeReload = { fn, at: location.hash }; },
@@ -10721,7 +10728,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         try {
             const { status, ended } = await Promise.race([api.post('/auth/logout', undefined, {}, unconfirmed, abort.signal), deadline]) || {};
             // no_session: Unterwegs war das Cookie weg, und der Server hatte nichts zu beenden. Alles andere
-            // ist nicht von ihm, etwa die Anmeldeseite eines WLANs.
+            // ist nicht von ihm.
             logoutFailed = status !== 'ok' && status !== 'no_session';
             // Dass es die Sitzung nicht mehr gibt, sagt nur ended: Eine ältere Version antwortet auch dann „ok“,
             // wenn keine ankam. Und bei der Ausnahme in ownToken kann es die eines anderen Kontos gewesen sein.

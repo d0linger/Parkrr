@@ -108,6 +108,41 @@ test('a step that was made first and answered last does not come before the late
     assert.equal(n.shown(), 'first');
 });
 
+test('the later step is taken back before the earlier one was ever shown: why that did not work is said at once, then the earlier one is back', async () => {
+    const n = notices(), s = steps(n), first = n.app.toastTurn();
+    s.make('second'); await n.run(500);
+    n.app.toastAction('first', 'Rückgängig', () => {}, 7000, null, null, first); await n.run(500);
+    await n.key(); await n.run(300);
+    assert.equal(n.shown(), 'first');
+    n.app.toast('second was changed by somebody else', 'error'); await n.run(1);
+    assert.equal(n.shown(), 'second was changed by somebody else');
+    await n.run(4000);
+    assert.equal(n.shown(), 'first');
+});
+
+test('a step is answered after a plain message came: it is the newest all the same, and an error waits until its time is up', async () => {
+    const n = notices(), turn = n.app.toastTurn();
+    n.app.toast('message'); await n.run(200);
+    n.app.toastAction('step', 'Rückgängig', () => {}, 4500, null, null, turn); await n.run(1700);
+    assert.equal(n.shown(), 'step');
+    n.app.toast('something else went wrong', 'error'); await n.run(4000);
+    assert.equal(n.shown(), 'step');
+    await n.run(1000);
+    assert.equal(n.shown(), 'something else went wrong');
+});
+
+test('a step that came to nothing stands there again with the reason: the next error is said at once, and then it is back', async () => {
+    const n = notices(), s = steps(n);
+    s.make('step'); await n.run(500);
+    await n.key(); await n.run(200);
+    await s.answer('step', 'step: no answer from the server, please try again'); await n.run(200);
+    assert.match(n.shown(), /^step: /);
+    n.app.toast('something else went wrong', 'error'); await n.run(1);
+    assert.equal(n.shown(), 'something else went wrong');
+    await n.run(4000);
+    assert.match(n.shown(), /^step: /);
+});
+
 test('a button that takes nothing back does its own work, also while a later step that came to nothing waits', async () => {
     const n = notices(), s = steps(n); let placed = 0;
     n.app.toastAction('before', 'Ansehen', () => {}, 1500);

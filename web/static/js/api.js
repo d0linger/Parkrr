@@ -94,7 +94,7 @@ export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, 
     api.post = (path, body, headers, within, signal) => api.request('POST', path, body, headers, false, signal, within);
     // Keep imported JSON intact so server validation can detect duplicate keys.
     api.postJSONText = (path, text) => api.request('POST', path, text, {}, true);
-    api.put = (path, body) => api.request('PUT', path, body);
+    api.put = (path, body, within) => api.request('PUT', path, body, {}, false, undefined, within);
     api.del = (path, body, within) => api.request('DELETE', path, body, {}, false, undefined, within);
     return api;
 }

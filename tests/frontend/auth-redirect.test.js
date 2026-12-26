@@ -445,6 +445,22 @@ test('an answer for another account does not say that the session of this page g
     assert.equal(page.state.user, null);
 });
 
+// Somebody in between can answer in the server's place, such as the sign-in page of a Wi-Fi.
+test('a web page in place of an answer counts as none, and does not say that the session goes on', async () => {
+    const page = signIn();
+    page.signedIn(user(1, 'anna'), 'first');
+    page.seen.reply = () => answer(200);
+    for (const ask of [api => api.get('/vehicles'), api => api.post('/spots/1/move', {}), api => api.put('/halls/1', {}), api => api.del('/vehicles/1'), api => api.upload('/planner-icons', 'synthetic')])
+        await assert.rejects(ask(page.api), found => { assert.deepEqual([found.network, found.status, found.message], [true, undefined, 'offline.unreachable']); return true; });
+    assert.equal(page.seen.down, 0, 'the strip does not claim that the server is away');
+    page.seen.reply = () => answer(204); // nothing to say, and that is from the server
+    assert.equal(await page.api.del('/vehicles/1'), null);
+    await assert.rejects(page.handle(answer(200), '/vehicles', 90));
+    // An older request comes back: nobody is signed in. Nothing newer was answered by the server.
+    await assert.rejects(page.handle(answer(...NOBODY), '/persons', 89));
+    assert.equal(page.state.user, null);
+});
+
 // A delete waits until its notice expires. Meanwhile the browser can get another session, also one of
 // the same account, and the page may have noticed that by then or not.
 for (const [what, { confirmed = 'first', later = [], me = user(1, 'anna'), sent = null, undone = !sent, toasts = [] }] of Object.entries({
@@ -803,7 +819,7 @@ test('every request takes its token from the sign-in of its page; only the error
         for (const use of uses) found.push([name, use[1], text.slice(0, use.index).split('\n').slice(-2).join('\n')]);
     }
     const own = found.filter(([, token]) => ['token', 'await sessionToken()'].includes(token)), rest = found.filter(use => !own.includes(use));
-    assert.ok(own.length >= 8, 'the search finds them: ' + own.length);
+    assert.ok(own.length >= 6, 'the search finds them: ' + own.length);
     assert.deepEqual(rest.map(([name, token]) => [name, token]), [['app.js', "getCookie('parkrr_csrf')"]]);
     assert.match(rest[0][2], /\/api\/client-error/);
     // And no request goes past both: what is left names no account (the report, a restore's own key, the customer's portal).

@@ -20,8 +20,9 @@ der Implementierung („neue Spalte in export.go").
   ging mitunter die frühere Änderung vor der späteren zurück. Es geht auch noch, wenn die
   Halle schon verlassen ist; eine Meldung sagt, ob es geklappt hat. Wer die Halle verlässt,
   während „Alle automatisch einstellen“ läuft, erfährt jetzt, wie viele Gefährte schon
-  stehen, und kann auch das zurücknehmen. Der Knopf über der Liste bietet eine Änderung
-  nicht mehr an, sobald der Plan zeigt, dass eines ihrer Gefährte seither geändert wurde.
+  stehen, und kann auch das zurücknehmen; ebenso, wenn der Server dabei zehn Sekunden
+  nicht antwortet. Der Knopf über der Liste bietet eine Änderung nicht mehr an, sobald der
+  Plan zeigt, dass eines ihrer Gefährte seither geändert wurde.
 - Ist der Server beim Zurücknehmen nicht zu erreichen, sagt die Meldung das und bietet
   „Rückgängig“ noch einmal an. Kommt nach einer Änderung der neue Plan nicht, steht das
   nach zehn Sekunden darüber, und der Hinweis mit „Rückgängig“ kommt trotzdem.
@@ -33,6 +34,10 @@ der Implementierung („neue Spalte in export.go").
 - „Maße“, „Abstand“ und die anderen Formulare der Halle schließen sich mit ihrer Seite und
   bleiben nicht mehr über der nächsten stehen. „Icons“ öffnet sofort und ist auch im hellen
   Design lesbar.
+- Antwortet statt des Servers eine Webseite, etwa die Anmeldeseite eines WLANs, gilt das in
+  der ganzen App nicht mehr als gespeichert: Das Formular bleibt offen und sagt, dass keine
+  Verbindung besteht. Auch „Sofort herunterladen“, „Jetzt in S3 sichern“ und „Verbindung
+  testen“ in der Datensicherung melden dann keinen Erfolg mehr.
 
 ### Geld richtig gebucht · 22. Dezember 2026
 

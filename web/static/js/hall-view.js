@@ -79,17 +79,21 @@ export function mountHallView(page, ctx) {
     // failed: why the plan could not be read the last time. gone: the page was built anew because
     // the hall is, and says so.
     let loadSeq = 0, latest = null, failed = null, gone = false, readAt = null;
-    // The batch_epoch of this user in the hall as last heard: a request of an older one is
+    // epoch: the batch_epoch of this user in the hall as last heard. A request of an older one is
     // refused, because one of theirs was cancelled since (settle, also in another window) or old
-    // results were cleared away. A plan asked for before the newest such answer may have an
+    // results were cleared away. A plan asked for before the newest answer with one (at) may have an
     // older one, so that does not lower it; one asked for after it is the truth.
-    // Without one the server is of an older version, which takes no named requests (older).
-    // batchSeq: the highest number of a result there, as heard with this epoch. The two belong
+    // seq: the highest number of a result there, as heard with this epoch. The two belong
     // together: after a restore the epoch is a higher one, but the numbers begin lower again.
-    let epoch = 0, answers = 0, older = false, batchSeq = 0;
-    const hear = (e = 0, n = 0) => { if (e >= epoch) { batchSeq = e > epoch ? n : Math.max(batchSeq, n); epoch = e; } };
+    // Kept with the hall: a view that was left may still ask, and the next one has to know what it heard.
+    const batch = mem.batch = mem.batch || { epoch: 0, seq: 0, at: 0 };
+    let older = false; // without an epoch the server is of an older version, which takes no named requests
+    const hear = (e = 0, n = 0) => {
+        if (e >= batch.epoch) { batch.seq = e > batch.epoch ? n : Math.max(batch.seq, n); batch.epoch = e; }
+        batch.at = performance.now();
+    };
     let unheard = null; // why askBatch had no answer the last time
-    const heard = (res) => { if (res && res.batch_epoch != null) { answers++; hear(res.batch_epoch, res.batch_seq); } return res; };
+    const heard = (res) => { if (res && res.batch_epoch != null) hear(res.batch_epoch, res.batch_seq); return res; };
     // line: what is being written, { hallId, of: whose, last: when it began or last got on }, and what was
     // pressed to be taken back (undo), from then on until it is done. idle: who waits for a change of that. See
     // takeBack. trail: see there. open: has the hall view that is open now read its plan again. written: when
@@ -239,11 +243,11 @@ export function mountHallView(page, ctx) {
     const dueDays = (d) => (d ? Math.round((new Date(d + 'T00:00:00') - new Date(app.today() + 'T00:00:00')) / DAY) : null);
     const isDue = (s) => { const d = dueDays(s.endDate); return d != null && d <= 14 && s.vehStatus !== 'collected'; };
 
-    // What the server says now. asked: the answers heard when this plan was asked for.
+    // What the server says now. asked: when it was asked for this plan.
     function take(data, free, asked) {
         m = parseHall(data, { catFoot: app.catFoot });
         older = data.batch_epoch == null;
-        if (asked === answers) epoch = -1;
+        if (asked > batch.at) batch.epoch = -1;
         hear(data.batch_epoch, data.batch_seq);
         unplaced = free || [];
         readAt = new Date();
@@ -282,10 +286,10 @@ export function mountHallView(page, ctx) {
     // gets the outcome of the newest instead.
     // What waits for it has to go on some time, the notice with the way back of a step above all. Without an
     // answer for so long (HANGS), the plan counts as not loaded. On a slow network it may still come, and is
-    // shown then.
+    // shown then. So long from the caller's own question: overtaken, it does not wait for the newest any longer.
     function refresh(opts) { const seq = ++loadSeq, p = load(seq, opts); latest = p; return p; }
     function load(seq, { quiet = false } = {}) {
-        const asked = answers;
+        const asked = performance.now();
         const use = ([data, free]) => {
             if (seq !== loadSeq) return latest;
             // Left by now there is nothing to draw, but an undo may still be pressed (mem.undo).
@@ -296,7 +300,7 @@ export function mountHallView(page, ctx) {
             return true;
         };
         const fail = (err) => {
-            if (seq !== loadSeq) return latest;
+            if (seq !== loadSeq) return err && err.late ? Promise.race([latest, null]).then((r) => { if (r !== null) return r; failed = err; return false; }) : latest;
             failed = err;
             if (!alive) return false;
             // Signed out, or another account is signed in by now: the app itself says so.
@@ -946,7 +950,7 @@ export function mountHallView(page, ctx) {
             // The place it goes back to must be valid in the layout of the move, the one `rev` names:
             // the plan may have been reloaded while the vehicle was being moved, with a wall where it
             // stood. Then there is no way back to offer.
-            const back = (at) => api.post('/spots/' + at.id + '/move', { geometry: before, ...(at.version ? { expect_version: at.version } : { expect: geom }), ...occupant(s), ...stillThere(s), hall_rev: rev });
+            const back = (at, within) => api.post('/spots/' + at.id + '/move', { geometry: before, ...(at.version ? { expect_version: at.version } : { expect: geom }), ...occupant(s), ...stillThere(s), hall_rev: rev }, undefined, within);
             if (res && checkPlacement(lay, before, s.id, layWalls).ok) offerStep(s.label + ' umgesetzt', step, back);
             else if (res) toast(s.label + ' umgesetzt', 'success');
         } else {
@@ -999,8 +1003,9 @@ export function mountHallView(page, ctx) {
                 // Left in the middle of the run: the request under way may finish, no further one starts.
                 if (!alive) { cut = true; break; }
                 goesOn(work);
-                // The version in the answer names this very write; Undo deletes on that condition only.
-                try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' }, hall_rev: rev, spots_seen, expect_size: sizeOf(v) }); if (r && r.id) made.push(ledTo({ what: 'Einstellen von ' + v.label, no, x: { vehicle_id: v.id }, was: { left: r.left_spot } }, { id: r.id, version: r.version })); }
+                // The version in the answer names this very write; Undo deletes on that condition only. Without
+                // an answer for so long (HANGS), it counts as none: what was placed before could not be taken back.
+                try { const r = await api.post('/halls/' + hallId + '/placements', { vehicle_id: v.id, geometry: { ...g, status: 'busy' }, hall_rev: rev, spots_seen, expect_size: sizeOf(v) }, undefined, undefined, app.timeLimit(HANGS)); if (r && r.id) made.push(ledTo({ what: 'Einstellen von ' + v.label, no, x: { vehicle_id: v.id }, was: { left: r.left_spot } }, { id: r.id, version: r.version })); }
                 catch (err) {
                     if (err && err.said) { cut = true; break; } // the app told that the session ended
                     // Any conflict means the plan is no longer the one this run was worked out for:
@@ -1051,7 +1056,7 @@ export function mountHallView(page, ctx) {
                 if (out || later) { failed.push({ p, id, off: led.left ? led : p.open ? off : {}, why: later && blocked(later) + '. ' }); continue; }
                 p.open = true;
                 goesOn(press);
-                try { await delSpot(id, version, p.x.vehicle_id, p.away); putBack(p, off); }
+                try { await delSpot(id, version, p.x.vehicle_id, p.away, false, press.within); putBack(p, off); }
                 catch (err) {
                     const lost = unclear(err);
                     p.open = open || lost;
@@ -1094,9 +1099,11 @@ export function mountHallView(page, ctx) {
     // The step goes to the newest view of this hall by then, open or left: that one shows what comes of it.
     // steps: what is taken back. run(view, name, press): with the functions of that view, what its messages call
     // it, and the press, whose vehicles they are (of) and which goes on with each request.
+    // It is for the session it was pressed in (within): after a new sign-in, also of the same account, its
+    // request is not sent. Offered again it is only where the notices stayed (useToast in app.js).
     async function takeBack(what, steps, run) {
         const of = steps.map((s) => who(s.x)), before = [...line].filter((w) => w.undo && touches(w, of));
-        const press = { hallId, of, undo: true, what, steps, before, last: Infinity }; // until its turn, as long as it takes
+        const press = { hallId, of, undo: true, what, steps, before, last: Infinity, within: app.sessionMark() }; // last: until its turn, as long as it takes
         const first = (w) => (w.undo ? before.includes(w) : touches(w, of));
         line.add(press);
         for (let ms; (ms = Math.max(0, ...[...line].filter(first).map((w) => w.last + HANGS - performance.now())));) {
@@ -1125,9 +1132,11 @@ export function mountHallView(page, ctx) {
         if (took) toast(what + ' zurückgenommen', 'success');
         app.render();
     };
-    // Nothing was sent now. An earlier press without an answer may have been carried out all the same. again: offered again.
+    // Nothing was sent now. An earlier press without an answer may have been carried out all the same, and since
+    // then the page may have heard of it. again: offered again.
     const maybeBack = (s) => !s.undone && (s.open || (s.rec && s.rec.undo));
-    const notSent = (name, why, press, again) => refused(name, why + '. ' + (press.steps.some(maybeBack) ? 'Es ist weiter offen, ob die Änderung schon zurückgenommen wurde.' : 'Es wurde nichts geändert.'), again ? press : null);
+    const notSent = (name, why, press, again) => (press.steps.every((s) => s.undone) ? toast(press.what + ' ist schon zurückgenommen', 'error')
+        : refused(name, why + '. ' + (press.steps.some(maybeBack) ? 'Es ist weiter offen, ob die Änderung schon zurückgenommen wurde.' : 'Es wurde nichts geändert.'), again ? press : null));
     // For the server could not be asked first. err: why.
     const unasked = (name, err, press) => { if (!err.said) notSent(name, reason(err), press, mayGo(press, err)); };
     const reason = (err) => conflictText(err) || unread(err);
@@ -1190,7 +1199,7 @@ export function mountHallView(page, ctx) {
             // Until an answer tells, it may have been carried out or not: then the steps before it wait. Refused
             // after a try without an answer, that may have been the one.
             step.open = true;
-            try { res = await back(nowAt(step.x, step.to)); } catch (err) { step.open = open || unclear(err); throw err; }
+            try { res = await back(nowAt(step.x, step.to), press.within); } catch (err) { step.open = open || unclear(err); throw err; }
             putBack(step, { id: res && res.id, version: res && res.version });
             return res;
         }, null, press);
@@ -1216,8 +1225,8 @@ export function mountHallView(page, ctx) {
     // server tells whether it may have removed the one of this request (askBatch).
     const sentAfter = mem.sentAfter = mem.sentAfter || new Map();
     const newOp = () => {
-        const op = epoch + '-' + Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
-        sentAfter.set(op, batchSeq);
+        const op = batch.epoch + '-' + Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+        sentAfter.set(op, batch.seq);
         return op;
     };
     const whose = (rec) => rec.steps.map((s) => who(s.x));
@@ -1346,7 +1355,7 @@ export function mountHallView(page, ctx) {
     // Returns { versions, placed }, { refused: code } or { lost: true }.
     async function writeBatch(what, body, moot = () => false, undo = null) {
         let err;
-        try { const res = await api.put('/halls/' + hallId + '/spots/geometry', { ...body, user_id: app.userId }); return { versions: (res && res.versions) || {}, placed: (res && res.placed) || [] }; }
+        try { const res = await api.put('/halls/' + hallId + '/spots/geometry', { ...body, user_id: app.userId }, undo ? undo.within : undefined); return { versions: (res && res.versions) || {}, placed: (res && res.placed) || [] }; }
         catch (e) { err = e || {}; }
         const lost = unclear(err), said = lost ? await askBatch(body.op) : null, unknown = !!said && said.unknown, was = unknown ? null : said;
         if (was && was.done) return { versions: was.versions || {}, placed: was.placed || [] };
@@ -1384,7 +1393,8 @@ export function mountHallView(page, ctx) {
     // vehicle archived by now, and a spot without a vehicle cannot be placed again. By id: the plan may have been loaded
     // again since the vehicles were chosen.
     const canUndo = (changed, removed) => removed.every((s) => s.vehId && !s.closed) && changed.every((s) => m.spots.every((o) => o.id === s.id || !window.PG.serverOverlap(s, o)));
-    const undoToast = (text, rec) => (rec.state === 'done' ? offer(text, rec.steps, () => undoArranged(rec), 7000) : toast(text, 'success'));
+    // Answered late, it may have been taken back by now, in the hall as it was opened again.
+    const undoToast = (text, rec) => { if (rec.undone) return; if (rec.state === 'done') offer(text, rec.steps, () => undoArranged(rec), 7000); else toast(text, 'success'); };
     async function confirmGroup() {
         const md = mode, d = shiftOf(md.cand);
         if (!d.dx && !d.dy) { leave(); return; }
@@ -1514,9 +1524,9 @@ export function mountHallView(page, ctx) {
     // closed: that it cannot be placed again.
     // As a batch of one, not as a DELETE with these in the address: a server of an older version
     // passes over a condition in an address it does not know, and refuses one in a body.
-    function delSpot(id, version, vehId, away, closed = false) {
+    function delSpot(id, version, vehId, away, closed = false, within = undefined) {
         const s = { vehId, away, closed };
-        return api.put('/halls/' + hallId + '/spots/geometry', { remove: [{ id, expect_version: version || undefined, ...occupant(s), ...(away == null ? {} : awayOf(s)), ...placeable(s) }] });
+        return api.put('/halls/' + hallId + '/spots/geometry', { remove: [{ id, expect_version: version || undefined, ...occupant(s), ...(away == null ? {} : awayOf(s)), ...placeable(s) }] }, within);
     }
     // Putting a vehicle back names the spot it left last (undo_of_spot) and the size it had. Placed
     // by somebody else or measured anew since, the server refuses.
@@ -1536,7 +1546,7 @@ export function mountHallView(page, ctx) {
         if (!ok) return;
         if (s.closed) toast(s.label + ' aus dem Plan genommen', 'success');
         else if (s.vehId) offerStep(s.label + ' aus dem Plan genommen', step,
-            (at) => api.post('/halls/' + hallId + '/placements', { vehicle_id: s.vehId, geometry: geom, hall_rev: rev, undo_of_spot: at.left, expect_size: sizeWas(s) }), 7000);
+            (at, within) => api.post('/halls/' + hallId + '/placements', { vehicle_id: s.vehId, geometry: geom, hall_rev: rev, undo_of_spot: at.left, expect_size: sizeWas(s) }, undefined, within), 7000);
         else toast('Stellplatz entfernt', 'success');
     }
     // The form loads first: it opens only while the same vehicle is still selected.
@@ -1638,7 +1648,7 @@ export function mountHallView(page, ctx) {
                     if (isGone(err)) { await refresh({ quiet: true }); throw new Error(HALL_GONE); }
                     // Trying again from this form cannot work: it keeps the revision it opened with.
                     if (err && err.status === 409) throw new Error(CONFLICT.layout_changed + (alive ? '. Bitte abbrechen und neu öffnen.' : ''));
-                    throw err;
+                    throw err && err.said ? err : new Error(failText(err));
                 }
             },
         });
@@ -1744,7 +1754,7 @@ export function mountHallView(page, ctx) {
     memo.set(memKey, mem);
 
     // ---------- start ----------
-    apply(ctx.data, ctx.unplaced);
+    apply(ctx.data, ctx.unplaced, ctx.asked);
     settle();
     if (mine.written >= ctx.asked) again(); // the plan may be from before that
     if (symbolsDue) loadSymbols();
