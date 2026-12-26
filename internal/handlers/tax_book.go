@@ -1549,7 +1549,7 @@ func (h *Handler) unnamedPrepaidPeriods(ctx context.Context, tx pgx.Tx, year int
 	if locked, err := taxYearLockStatus(ctx, tx, year); err != nil || locked {
 		return 0, err
 	}
-	open, err := openPrepaidPeriods(ctx, tx, year, h.now())
+	open, err := h.openPrepaidPeriods(ctx, tx, year)
 	missing := 0
 	for _, p := range open {
 		if !p.Running || !slices.Contains(named, p.Key) {

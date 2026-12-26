@@ -374,7 +374,8 @@ func TestOpeningATaxYearSaysWhatItLeavesOut(t *testing.T) {
 }
 
 // Whether something was left out goes by the end of the request: a period that still runs is
-// not, one that ended right after its turn is. If it cannot be told, the answer is yes.
+// not, one that ended right after its turn or while the list was read is. If it cannot be
+// told, the answer is yes.
 func TestOpeningATaxYearCountsWhatIsDueByThen(t *testing.T) {
 	h := testHandler(t)
 	h.TaxWritesEnabled = true
@@ -397,13 +398,27 @@ func TestOpeningATaxYearCountsWhatIsDueByThen(t *testing.T) {
 			t.Errorf("opening, period ends=%v: %d %+v", ends, code, out)
 		}
 	}
-	h.Now = prepaidTestDay(time.December, 31)
+	var day atomic.Int64 // of December
+	h.Now = func() time.Time { return prepaidTestDay(time.December, int(day.Load()))() }
+	day.Store(31)
 	gone, cancel := context.WithCancel(t.Context())
 	if h.prepaidDue(gone, prepaidTestYear) {
 		t.Error("nothing is due while the period runs")
 	}
 	if cancel(); !h.prepaidDue(gone, prepaidTestYear) {
 		t.Error("an unreadable list counts as complete")
+	}
+	due := waitForLock(t, h, func(tx pgx.Tx) error {
+		_, err := tx.Exec(t.Context(), `LOCK TABLE flat_rate_period_payments`)
+		return err
+	}, func() int {
+		if h.prepaidDue(t.Context(), prepaidTestYear) {
+			return 1
+		}
+		return 0
+	}, func(pgx.Tx) { day.Store(32) })
+	if due != 1 {
+		t.Error("a period that ended while the list was read counts as running")
 	}
 }
 

@@ -332,14 +332,13 @@ func splitTaxKinds(ctx context.Context, q dbQuerier, ps []taxYearPayment) error 
 // TaxYear returns the income report of ?year= (default: the previous year, the
 // one a tax return is usually prepared for).
 func (h *Handler) TaxYear(w http.ResponseWriter, r *http.Request) {
-	now := h.now()
 	var rep taxYearReport
 	// All from one moment: a payment booked meanwhile is in the figures or in the list.
 	err := pgx.BeginTxFunc(r.Context(), h.Pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) (err error) {
-		if rep, err = buildTaxYearReport(r.Context(), tx, parseYearParam(r, now.Year()-1)); err != nil {
+		if rep, err = buildTaxYearReport(r.Context(), tx, parseYearParam(r, h.now().Year()-1)); err != nil {
 			return err
 		}
-		rep.PrepaidOpen, err = openPrepaidPeriods(r.Context(), tx, rep.Year, now)
+		rep.PrepaidOpen, err = h.openPrepaidPeriods(r.Context(), tx, rep.Year)
 		return err
 	})
 	if err != nil {

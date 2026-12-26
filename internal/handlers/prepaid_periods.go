@@ -80,7 +80,7 @@ func (h *Handler) bookPrepaidYear(ctx context.Context, year int) int {
 // prepaidDue reports whether a payment of the given year is due and not booked, for whatever
 // reason, or whether that cannot be told.
 func (h *Handler) prepaidDue(ctx context.Context, year int) bool {
-	open, err := openPrepaidPeriods(ctx, h.Pool, year, h.now())
+	open, err := h.openPrepaidPeriods(ctx, h.Pool, year)
 	if err != nil {
 		slog.Warn("prepaid periods not checked", "tax_year", year, "err", err)
 	}
@@ -138,24 +138,27 @@ type openPrepaidPeriod struct {
 
 // openPrepaidPeriods lists the payments BookPrepaidPeriods has yet to book into the given
 // year. The day of the mark lies within its period, so the period's key names the year.
-// It locks nothing: LockTaxYear asks while it holds the lock of the year.
-func openPrepaidPeriods(ctx context.Context, q dbQuerier, year int, now time.Time) ([]openPrepaidPeriod, error) {
+// It locks nothing: LockTaxYear asks while it holds the lock of the year. Which periods are
+// over is decided at the end, by one look at the clock: one may end while the list is read.
+func (h *Handler) openPrepaidPeriods(ctx context.Context, q dbQuerier, year int) ([]openPrepaidPeriod, error) {
 	candidates, err := prepaidCandidates(ctx, q, year)
 	if err != nil {
 		return nil, err
 	}
-	open := []openPrepaidPeriod{}
+	open, terms := []openPrepaidPeriod{}, []models.FlatRatePeriod{}
 	for _, c := range candidates {
 		p, entry, err := waitingPrepaid(ctx, q, c)
 		if err != nil {
 			return nil, err
 		}
-		if entry == nil {
-			continue
+		if entry != nil {
+			open, terms = append(open, *entry), append(terms, p)
 		}
-		_, over := periodPaymentAmount(p, c.key, nil, now)
-		entry.Running = !over
-		open = append(open, *entry)
+	}
+	now := h.now()
+	for i, p := range terms {
+		_, over := periodPaymentAmount(p, open[i].Period, nil, now)
+		open[i].Running = !over
 	}
 	slices.SortFunc(open, func(a, b openPrepaidPeriod) int {
 		return cmp.Or(strings.Compare(a.Period, b.Period), strings.Compare(a.Person, b.Person), strings.Compare(a.Key, b.Key))
