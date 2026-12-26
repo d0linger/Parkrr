@@ -860,6 +860,121 @@ test('Steht keine Abmeldung aus, wartet die Seite länger auf die Antwort, was d
   await expect(page.getByRole('button', { name: 'Überfällige erinnern' })).toBeVisible();
 });
 
+// Bis zur ersten Antwort hat die Seite nichts zu zeigen. Bleibt der Server still, sagt sie es, statt leer zu bleiben, und
+// wartet weiter. Kommt die Antwort doch noch, geht es weiter wie sonst.
+const silence = page => page.locator('#start-waiting');
+const stillness = (path, until, answer) => ({ [path]: async route => { await until; return answer(route); } });
+for (const [what, { hangs, late, me = anna }] of Object.entries({
+  'was er kann': { hangs: '/auth/capabilities', late: json({ mail: true }) },
+  'wessen Sitzung es ist': { hangs: '/auth/me', late: json(anna) },
+  'wessen Sitzung es ist, und es ist niemand angemeldet': { hangs: '/auth/me', late: nobody, me: null },
+})) test('Schweigt der Server beim Start, steht es da, und mit der späten Antwort geht es weiter: ' + what, async ({ page }) => {
+  let say;
+  const said = new Promise(resolve => { say = resolve; });
+  // Die Uhr der Seite steht, bis der Test sie stellt: Ein langsamer Rechner verbraucht sonst schon beim Laden davon.
+  const start = Date.now();
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(start + 1);
+  const server = await serve(page, { '/invoices': [invoice], '/auth/capabilities': json({ mail: true }), ...(hangs === '/auth/me' ? {} : stillness(hangs, said, late)) }, me);
+  if (hangs === '/auth/me') server.check = async route => { await said; server.check = null; return late(route); };
+  await page.goto(origin + '/#/invoices');
+  await page.clock.fastForward(3999);
+  await expect(page.locator('#login-view')).toBeHidden(); // Eine langsame Verbindung ist noch keine Meldung wert.
+  await page.clock.fastForward(1);
+  await page.clock.resume();
+  await expect(silence(page)).toHaveText('Der Server antwortet noch nicht. Sobald er antwortet, geht es hier von selbst weiter.Neu laden');
+  await expect(silence(page).getByRole('button')).toBeFocused();
+  await expect(page.locator('#login-form')).toBeHidden(); // Womit man sich anmelden kann, steht nicht fest, und vielleicht ist man es.
+  await expect(page.locator('html')).not.toHaveClass(/preboot/);
+  const results = await new AxeBuilder({ page }).include('#login-view').withTags(['wcag2a', 'wcag2aa', 'wcag22aa']).analyze();
+  expect(results.violations.filter(v => ['serious', 'critical'].includes(v.impact))).toEqual([]);
+  await page.clock.fastForward(120000);
+  await expect(silence(page)).toBeVisible();
+  say();
+  if (me) {
+    await settled(page);
+    await expect(page.getByRole('button', { name: 'Überfällige erinnern' })).toBeVisible();
+    await expect(page.locator('#login-view')).toBeHidden();
+  } else {
+    await expect(page.locator('#login-username')).toBeFocused();
+  }
+  await expect(silence(page)).toHaveCount(0);
+});
+
+test('Schweigt der Server beim Start, lädt der Knopf die Seite neu', async ({ page }) => {
+  const never = new Promise(() => {}), extra = stillness('/auth/capabilities', never, json({}));
+  await page.clock.install();
+  await serve(page, { '/auth/capabilities': route => extra['/auth/capabilities'](route) });
+  await page.goto(origin + '/#/persons');
+  await mark(page);
+  await page.clock.fastForward(4100);
+  await expect(silence(page)).toBeVisible();
+  extra['/auth/capabilities'] = json({});
+  await silence(page).getByRole('button', { name: 'Neu laden' }).click();
+  await settled(page);
+  expect(await same(page)).toBe(false);
+  await page.clock.fastForward(10000);
+  await expect(page.locator('#app-view')).toBeVisible(); // Nach der Antwort kommt der Hinweis nicht mehr.
+  await expect(silence(page)).toHaveCount(0);
+});
+
+// Abgemeldet ist sie dann schon. Nur womit man sich wieder anmelden kann, steht nicht fest.
+test('Schweigt der Server nach einer nachgeholten Abmeldung, bleibt es nicht bei „Wird abgemeldet …“', async ({ page }) => {
+  let lost = true, can = json({}), say;
+  const said = new Promise(resolve => { say = resolve; });
+  await page.clock.install();
+  const server = await serve(page, { '/auth/capabilities': route => can(route),
+    '/auth/logout': async route => { if (lost) return route.abort('failed'); await server.signIn(null); return json({ status: 'ok', ended: true })(route); } });
+  await open(page, 'persons');
+  await signOut(page);
+  await expect(page.locator('#logout-pending')).toBeVisible();
+  lost = false; can = stillness('', said, json({}))[''];
+  await page.reload();
+  await expect.poll(() => page.evaluate(key => sessionStorage.getItem(key), PENDING)).toBe(null); // beendet
+  await expect(page.locator('#logout-running')).toBeVisible();
+  await page.clock.fastForward(4100);
+  await expect(silence(page)).toBeVisible();
+  await expect(page.locator('#logout-running')).toHaveCount(0);
+  await expect(page.locator('#login-form')).toBeHidden();
+  say();
+  await expect(page.locator('#login-username')).toBeFocused();
+  await expect(silence(page)).toHaveCount(0);
+  expect(server.user).toBe(null);
+});
+
+// Auch der Kunde sieht im Portal sonst nur Platzhalter.
+for (const [lang, text, again] of [['de', 'Der Server antwortet noch nicht. Sobald er antwortet, geht es hier von selbst weiter.', 'Erneut versuchen'],
+  ['en', 'The server is not answering yet. This page goes on by itself as soon as it does.', 'Try again']]) {
+  test('Schweigt der Server, sagt es auch das Kundenportal: ' + lang, async ({ page }) => {
+    const answers = [], summary = { operator_name: 'Halle Nord', person_name: 'Demo Berger 1', open_total: 0, vehicles: [], invoices: [] };
+    await page.clock.install();
+    await page.addInitScript(l => localStorage.setItem('parkrr_portal_lang', l), lang);
+    await mockUI(page, { overrides: { '/portal/summary': async route => json(await new Promise(resolve => answers.push(resolve)))(route) } });
+    await page.goto(origin + '/#/portal/synthetic');
+    const portal = page.locator('#portal-view'), notice = portal.locator('.load-notice');
+    await expect(portal).toHaveAttribute('aria-busy', 'true');
+    await page.clock.fastForward(4100);
+    await expect(notice).toHaveText(text + again);
+    await expect(portal).toHaveAttribute('aria-busy', 'false');
+    await notice.getByRole('button', { name: again }).click();
+    await expect.poll(() => answers.length).toBe(2);
+    await expect(notice).toHaveCount(0);
+    answers[0]({ ...summary, operator_name: 'Zu spät' }); // überholt vom neuen Versuch
+    await page.clock.fastForward(4100);
+    await expect(notice).toBeVisible();
+    answers[1](summary);
+    const overview = portal.getByRole('heading', { name: 'Halle Nord' });
+    await expect(overview).toBeVisible();
+    await portal.locator('.portal-lang').click(); // lädt noch einmal, und diesmal kommt die Antwort gleich
+    await expect.poll(() => answers.length).toBe(3);
+    answers[2](summary);
+    await expect(overview).toBeVisible();
+    await page.clock.fastForward(10000);
+    await expect(overview).toBeVisible();
+    await expect(notice).toHaveCount(0);
+  });
+}
+
 // Dieselbe Seite, nicht neu geladen: Hier steht noch „Abmeldung erneut versuchen“, während sich das Konto
 // in einem anderen Tab neu anmeldet.
 test('Noch einmal versucht, beendet eine Abmeldung nicht die Sitzung, die dasselbe Konto seither begonnen hat', async ({ page }) => {

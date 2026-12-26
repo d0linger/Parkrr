@@ -10647,8 +10647,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             box.append(cell);
         }
     }
-    // leaving: Die Abmeldung ist noch unterwegs. Anmelden geht erst, wenn ihre Antwort da ist.
-    function showLogin(logoutFailed = false, leaving = false) {
+    // instead: Der Hinweis, der statt der Anmeldung dasteht, solange auf eine Antwort gewartet wird.
+    function showLogin(logoutFailed = false, instead = null) {
         // Die Ansicht gibt es nicht mehr: was für sie noch unterwegs ist (eine Löschvorschau, ein
         // ladender Plan), öffnet und baut über der Anmeldung nichts mehr.
         renderSeq++; clearRouteLayout(); leaveQuestions();
@@ -10676,11 +10676,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             $('#login-form button[type="submit"]'),
         ].forEach((n) => { if (n) n.hidden = pkOnly; });
         if (or) or.hidden = !showPk || pkOnly;
-        document.querySelectorAll('#logout-pending, #logout-running').forEach((n) => n.remove());
+        document.querySelectorAll('#logout-pending, #logout-running, #start-waiting').forEach((n) => n.remove());
         // Verborgen samt dem Passkey darin. Den Fokus nimmt ein Feld erst an, wenn es zu sehen ist.
-        $('#login-form').hidden = logoutFailed || leaving;
-        if (!logoutFailed && !leaving) $(pkOnly ? '#passkey-login' : '#login-username').focus();
-        if (leaving) $('#login-form').before(el('div', { id: 'logout-running', class: 'load-notice', role: 'status' }, 'Wird abgemeldet …'));
+        $('#login-form').hidden = logoutFailed || !!instead;
+        if (!logoutFailed && !instead) $(pkOnly ? '#passkey-login' : '#login-username').focus();
+        if (instead) $('#login-form').before(instead);
         if (logoutFailed) {
             // Local privacy lock is not proof that the server session was revoked.
             const retry = el('button', { class: 'btn btn-primary', type: 'button', onclick: async () => {
@@ -10693,6 +10693,20 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             $('#login-form').before(notice);
             retry.focus();
         }
+    }
+    // Beim Start zeigt die Seite erst etwas, wenn der Server geantwortet hat. Bleibt er still, sagt es nach vier Sekunden
+    // ein Hinweis, sonst bliebe sie leer. Die Anfrage läuft weiter: Kommt die Antwort doch noch, geht es mit ihr weiter
+    // wie sonst. Gerufen, bevor gewartet wird; das Ergebnis nimmt den Hinweis zurück, wenn nichts mehr aussteht.
+    function sayWhenSilent() {
+        const timer = setTimeout(() => {
+            const again = el('button', { class: 'btn btn-primary', type: 'button', onclick: reloadPage }, 'Neu laden');
+            showLogin(false, el('div', { id: 'start-waiting', class: 'load-notice', role: 'alert' },
+                el('p', {}, 'Der Server antwortet noch nicht. Sobald er antwortet, geht es hier von selbst weiter.'), again));
+            again.focus();
+            document.documentElement.classList.remove('preboot');
+            syncThemeColor();
+        }, 4000);
+        return () => { clearTimeout(timer); $('#start-waiting')?.remove(); };
     }
     // Die Sitzung, der eine offene Abmeldung gilt: die, die der Browser beim ersten Versuch hatte. Hat er
     // seither eine andere (neu angemeldet, neues Passwort), kann er die gemeinte nicht mehr beenden, und
@@ -10754,7 +10768,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // Ein offener Dialog (z. B. ein Formular, dessen Speichern an der
         // abgelaufenen Sitzung scheiterte) läge sonst modal über der Anmeldung.
         document.querySelectorAll('dialog[open]').forEach((d) => d.close());
-        showLogin(false, true);
+        showLogin(false, el('div', { id: 'logout-running', class: 'load-notice', role: 'status' }, 'Wird abgemeldet …'));
         // Bis zur Antwort geht hier gar nichts. Darum eine Frist für alles, auch für die Nachfrage, die auf
         // eine Ablehnung noch folgt (handle). Erst aufgeben, dann abbrechen: Safari 15 nennt dabei keinen Grund.
         const abort = new AbortController();
@@ -10809,7 +10823,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         authFloor = reqSeq;
         totalCounts.clear();
         // Womit man sich hier wieder anmelden kann, steht erst mit dieser Antwort fest.
-        if (!logoutFailed) await offered;
+        if (!logoutFailed) { const answered = sayWhenSilent(); await offered; answered(); }
         showLogin(logoutFailed);
     }
 
@@ -11398,6 +11412,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             contract_popup: 'Bitte Pop-ups erlauben und den Vertrag erneut öffnen.',
             invoices: 'Rechnungen', no_invoices: 'Keine Rechnungen.', invoice: 'Rechnung ', open_part: 'offen ',
             pdf_err: 'Die Rechnung konnte nicht geladen werden.', skip: 'Zum Inhalt springen', title: 'Übersicht',
+            silent: 'Der Server antwortet noch nicht. Sobald er antwortet, geht es hier von selbst weiter.', again: 'Erneut versuchen',
             scan_pay: 'Scan zum Bezahlen (SEPA)', qr_alt: 'SEPA-Zahlungs-QR', foot: 'Ihre Übersicht · bereitgestellt mit Parkrr',
             requests: 'Anliegen', req_contact: 'Kontaktdaten ändern', req_pickup: 'Abholung anmelden',
             req_email: 'Neue E-Mail', req_phone: 'Neue Telefonnummer', req_address: 'Neue Adresse',
@@ -11421,6 +11436,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             contract_popup: 'Please allow pop-ups and open the contract again.',
             invoices: 'Invoices', no_invoices: 'No invoices.', invoice: 'Invoice ', open_part: 'open ',
             pdf_err: 'The invoice could not be loaded.', skip: 'Skip to content', title: 'Overview',
+            silent: 'The server is not answering yet. This page goes on by itself as soon as it does.', again: 'Try again',
             scan_pay: 'Scan to pay (SEPA)', qr_alt: 'SEPA payment QR', foot: 'Your overview · powered by Parkrr',
             requests: 'Requests', req_contact: 'Update contact details', req_pickup: 'Request pickup',
             req_email: 'New e-mail', req_phone: 'New phone number', req_address: 'New address',
@@ -11491,9 +11507,17 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // '18/09/2026 · 1.234,56 €' in einer Zeile — zwei Konventionen nebeneinander.
         // Uebersetzt werden die WORTE, nicht die Zahlenschreibweise.
         const locale = 'de-DE';
+        // Bleibt der Server still, sagt es die Seite auch hier (sayWhenSilent). Kommt die Antwort doch noch, geht es mit ihr weiter.
+        const silent = setTimeout(() => {
+            if (seq !== portalRenderSeq) return;
+            pv.setAttribute('aria-busy', 'false'); // sonst läse ein Screenreader den Hinweis nicht vor
+            pv.replaceChildren(el('div', { class: 'portal-wrap' }, el('div', { class: 'load-notice', role: 'alert' }, el('p', {}, P9.silent),
+                el('button', { class: 'btn btn-primary', type: 'button', onclick: () => renderPortal(token) }, P9.again))));
+        }, 4000);
         let sum;
         try { sum = await portalFetch(token, '/summary', 'json'); }
         catch (e) {
+            clearTimeout(silent);
             if (seq !== portalRenderSeq) return;
             pv.innerHTML = '';
             pv.setAttribute('aria-busy', 'false');
@@ -11501,9 +11525,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             pv.append(el('div', { class: 'portal-wrap' }, el('div', { class: 'portal-card' },
                 el('h1', {}, 'Parkrr'),
                 el('p', { class: 'muted', role: 'alert' }, expired ? P9.invalid : (lang === 'de' ? 'Der Zugang konnte gerade nicht geladen werden.' : 'Unable to load your portal right now.')),
-                !expired ? el('button', { class: 'btn btn-primary', type: 'button', onclick: () => renderPortal(token) }, lang === 'de' ? 'Erneut versuchen' : 'Try again') : null)));
+                !expired ? el('button', { class: 'btn btn-primary', type: 'button', onclick: () => renderPortal(token) }, P9.again) : null)));
             return;
         }
+        clearTimeout(silent);
         if (seq !== portalRenderSeq) return;
         sum.vehicles = sum.vehicles || []; sum.invoices = sum.invoices || [];
         pv.setAttribute('aria-busy', 'false');
@@ -11759,12 +11784,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             // war, kann inzwischen ein anderes Konto angemeldet sein: Dann beendet erst ein Klick die Sitzung, die da ist (showLogin).
             if (session) await logout(); else showLogin(true);
         } else {
+            const answered = sayWhenSilent();
             await offered;
             // Der Schlüssel VOR der Frage: Wechselt die Sitzung dazwischen, passt er nicht mehr, und
             // die nächste Anfrage klärt es.
             const token = getCookie('parkrr_csrf');
             try { signedIn(await api.get('/auth/me'), token); }
             catch { showLogin(); }
+            answered();
         }
         // View steht (synchron in showApp/showLogin gesetzt) — Blaupause freigeben.
         // Vorher blieb sie waehrend der Auth-Roundtrips als Post-Login-Grund sichtbar.

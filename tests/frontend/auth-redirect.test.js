@@ -14,6 +14,9 @@ function section(start, end) {
     return source.slice(from, to);
 }
 const signOutSection = section('    let unconfirmed = null;', '    // ---------- passkeys (WebAuthn) ----------');
+// What logout() puts in place of the sign-in form while it waits. How that looks, and what stands there when the
+// server stays silent, is for the browser tests (page-account.spec.js).
+const waiting = { el: (tag, { id }) => id, sayWhenSilent: () => () => {} };
 function forbidden(error) {
     return { status: 403, ok: false, headers: new Map([['content-type', 'application/json']]),
         json: async () => ({ error }) };
@@ -64,7 +67,7 @@ function signIn({ cookie = 'first', me = [], limits = true, stored = new Map() }
         chargeSel: new Set(), chargeBulkMode: false, dashYear: null, calMonth: null,
         document: { querySelectorAll: () => [] },
         // locked: the page while a sign-out is under way, with who is signed in on it and how much has been sent by then.
-        showLogin: (failed, leaving) => (leaving ? seen.locked.push([state.user, seen.sent.length]) : seen.login.push(failed)) };
+        ...waiting, showLogin: (failed, instead) => (instead ? seen.locked.push([state.user, seen.sent.length]) : seen.login.push(failed)) };
     page = vm.runInNewContext(
         section('    let twoFARedirected =', '    // ---------- state ----------') +
         section('    const sayUndone', '\n') + '\n' + section('    let confirmTail = null;', '    function confirmNow(') +
@@ -842,7 +845,8 @@ test('unconfirmed logout stays locally locked until a successful retry', async (
         totalCounts: new Map(), listState: new Map(), registerQuery,
         bulkSel: new Set([3]), bulkMode: true, chargeSel: new Set([7]), chargeBulkMode: true,
         twoFARedirected: false, mfaLogoutPending: null, dashYear: null, calMonth: null,
-        document: { querySelectorAll: () => [] }, AbortSignal, AbortController, setTimeout, clearTimeout, showLogin: (failed, leaving) => (leaving ? steps.push('locked') : views.push(failed)) };
+        document: { querySelectorAll: () => [] }, AbortSignal, AbortController, setTimeout, clearTimeout,
+        ...waiting, showLogin: (failed, instead) => (instead ? steps.push('locked') : views.push(failed)) };
     const logout = vm.runInNewContext(
         section('    let twoFARedirected =', '    // ---------- state ----------') +
         signOutSection + '\nlogout;', sandbox);
@@ -884,7 +888,7 @@ test('concurrent MFA failures log out and warn once, then reset for the next ses
             bulkMode: false, chargeSel: new Set(), chargeBulkMode: false, dashYear: null, calMonth: null, leaveToasts: () => {},
             // logout() closes open <dialog>s; the sandbox has none to close.
             document: { querySelectorAll: () => [] }, getCookie: () => 'first', window: { addEventListener() {} }, AbortSignal, AbortController, setTimeout, clearTimeout,
-            showLogin: (failed, leaving) => { if (!leaving) loginViews++; },
+            ...waiting, showLogin: (failed, instead) => { if (!instead) loginViews++; },
             toast: (message) => warnings.push(message), navigate: (page) => redirects.push(page) },
     );
     for (let session = 1; session <= 2; session++) {
