@@ -140,6 +140,18 @@ test('Überfällige erinnern: Ohne Auswahl wird nichts gesendet, und der Dialog 
   expect([server.posted, server.lists]).toEqual([[], before]);
 });
 
+test('Überfällige erinnern: Enter auf einem Haken schließt den Dialog nicht und sendet nichts', async ({ page }) => {
+  const { server, dlg, remind } = await overdue(page, { fails: [] });
+  await remind.click();
+  const box = dlg.locator('.remind-row input').first();
+  await box.uncheck();
+  await box.press('Enter');
+  await page.waitForTimeout(100); // Zeit, doch zuzugehen
+  await expect(dlg).toBeVisible();
+  await expect(box).not.toBeChecked();
+  expect(server.posted).toEqual([]);
+});
+
 // Während gesendet wird, ist der Dialog wie ein Formular beim Speichern. Ganz aufhalten lässt sich das Schließen
 // nicht, etwa mit der Zurück-Geste am Telefon; hier schließt ihn das Skript.
 test('Überfällige erinnern: Geht der Dialog mitten im Senden zu, sagt ein Hinweis, was herauskam, und erst dann öffnet er sich wieder', async ({ page }) => {

@@ -16,7 +16,7 @@ import (
 func (h *AuthHandler) TOTPSetup(w http.ResponseWriter, r *http.Request) {
 	u, _ := auth.UserFrom(r.Context())
 	if u.TOTPEnabled {
-		writeError(w, http.StatusConflict, "two-factor is already enabled")
+		writeError(w, http.StatusConflict, "Zwei-Faktor ist bereits aktiviert")
 		return
 	}
 	// Gate on existing authentication lockouts (IP or account-level) from failed
@@ -59,7 +59,7 @@ func (h *AuthHandler) TOTPSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ct.RowsAffected() != 1 {
-		writeError(w, http.StatusConflict, "two-factor is already enabled")
+		writeError(w, http.StatusConflict, "Zwei-Faktor ist bereits aktiviert")
 		return
 	}
 	// A pending TOTP secret is security-relevant state, so the attempt is recorded —
@@ -102,11 +102,11 @@ func (h *AuthHandler) TOTPEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !validTOTPCodeLength(trim(req.Code)) {
-		writeError(w, http.StatusBadRequest, "invalid code")
+		writeError(w, http.StatusBadRequest, "Der Code stimmt nicht oder ist abgelaufen. Bitte den aktuellen aus der App eingeben.")
 		return
 	}
 	if len(req.SetupID) != 32 {
-		writeError(w, http.StatusBadRequest, "start setup first")
+		writeError(w, http.StatusBadRequest, "Bitte zuerst die Zwei-Faktor-Einrichtung beginnen")
 		return
 	}
 	// Step-up: enabling a second factor requires a recent primary-factor login,
@@ -143,16 +143,23 @@ func (h *AuthHandler) TOTPEnable(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not enable two-factor")
 		return
 	}
-	if enabled || encSecret == "" || expiresAt == nil || time.Now().After(*expiresAt) ||
+	if enabled {
+		// Often the second try after the answer to the first was lost. Its codes are
+		// stored as hashes only and cannot be shown any more.
+		h.refundReauth(key, ip)
+		writeError(w, http.StatusConflict, "Zwei-Faktor ist bereits aktiviert. Fehlen die Backup-Codes, bitte in den Einstellungen neue erstellen.")
+		return
+	}
+	if encSecret == "" || expiresAt == nil || time.Now().After(*expiresAt) ||
 		subtle.ConstantTimeCompare([]byte(setupID), []byte(req.SetupID)) != 1 {
 		h.refundReauth(key, ip)
-		writeError(w, http.StatusConflict, "two-factor setup expired or was replaced")
+		writeError(w, http.StatusConflict, "Diese Einrichtung ist abgelaufen oder wurde neu begonnen. Bitte abbrechen und „2FA einrichten“ noch einmal öffnen.")
 		return
 	}
 	step, valid := h.Auth.ValidateEncryptedTOTPStep(encSecret, trim(req.Code), time.Now())
 	if !valid {
 		h.recordReauthFailure(key, ip)
-		writeError(w, http.StatusBadRequest, "invalid code")
+		writeError(w, http.StatusBadRequest, "Der Code stimmt nicht oder ist abgelaufen. Bitte den aktuellen aus der App eingeben.")
 		return
 	}
 	codes, err := h.Auth.GenerateBackupCodesTx(r.Context(), tx, u.ID)

@@ -11,6 +11,24 @@ der Implementierung („neue Spalte in export.go").
 
 ## [Unreleased]
 
+### Steuerjahr abschließen, Start und 2FA · 26. Dezember 2026
+
+- Die Steuerseite nennt im Voraus bezahlte Perioden, deren Zahlung noch nicht gebucht ist
+  und die deshalb in den Zahlen des Jahres fehlen. „Jahr abschließen“ bucht vorher, was
+  fällig ist, und warnt, wenn eine solche Periode noch läuft. Bisher fehlte die Zahlung
+  danach ohne Hinweis. „Jahr entsperren“ bucht sofort nach, was schon fällig ist.
+- In einem abgeschlossenen Steuerjahr lässt sich eine laufende Periode nicht mehr als ganz
+  bezahlt markieren. Bisher ging das, und auch diese Zahlung fehlte dann ohne Hinweis.
+- Ist die Seite geladen, und der Server antwortet nicht auf ihre ersten Anfragen, steht das
+  nach vier Sekunden da, auch im Kundenportal. Bisher blieb die Seite leer, im Portal bei
+  den Platzhaltern. Kommt die Antwort doch noch, geht es von selbst weiter.
+- „2FA einrichten“ bleibt bei einem falschen Code oder Passwort offen und behält den
+  QR-Code. Bisher schloss jeder falsche Code den Dialog, und die Einrichtung begann mit
+  einem neuen QR-Code von vorn.
+- Enter schließt die einmalig gezeigten Backup-Codes nicht mehr, bevor sie als gesichert
+  bestätigt sind. Auch „Überfällige erinnern“ und „Saisonwechsel“ gehen mit Enter in einem
+  Feld nicht mehr zu.
+
 ### Halle: Zurücknehmen, „Kurz weg“ und offene Dialoge · 25. Dezember 2026
 
 - „Rückgängig“ und Strg+Z nehmen in der Halle Schritt für Schritt zurück, auch wenn

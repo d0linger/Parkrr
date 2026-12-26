@@ -40,6 +40,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
     const el = (tag, attrs = {}, ...children) => {
         const node = document.createElement(tag);
+        // Ohne type sendet ein Knopf das Formular ab, in dem er steht. Jeder Dialog ist eines, und Absenden schließt ihn.
+        if (tag === 'button') node.type = 'button';
         for (const [k, v] of Object.entries(attrs)) {
             if (k === 'class') node.className = v;
             else if (k === 'html') node.innerHTML = v;
@@ -1179,9 +1181,19 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 } catch (err) {
                     // Mit der Seite geschlossen: Was nicht gespeichert ist, sagt ein Hinweis.
                     if (settled) { if (!err.said) toast(title + ': ' + failText(err, 'Speichern fehlgeschlagen'), 'error'); return; }
+                    setPending(false);
+                    // field: An diesem Feld geht es weiter. Dort steht dann auch, was nicht stimmt.
+                    const node = err.field && $('#f_' + err.field, body);
+                    if (node) {
+                        const at = $('#err_' + err.field, body);
+                        at.textContent = err.message; at.hidden = !err.message;
+                        if (err.message) node.setAttribute('aria-invalid', 'true');
+                        revealFormField(node); node.focus(); node.select?.();
+                        return;
+                    }
                     formErr.textContent = err.message || 'Speichern fehlgeschlagen';
                     formErr.hidden = false;
-                    setPending(false);
+                    formErr.scrollIntoView({ block: 'nearest' }); // er steht oben, der Knopf unten
                 }
             };
             form.addEventListener('submit', onSubmit);
@@ -1198,8 +1210,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             body.addEventListener('pointerdown', markDrawn);
             body.addEventListener('click', markPressed, true);
             for (const type of ['click', 'keydown']) dlg.addEventListener(type, onGesture, true);
-            // Accessibility: move focus into the dialog's first field.
-            const firstField = Array.from(body.querySelectorAll('input, select, textarea, button'))
+            // Accessibility: move focus into the dialog's first field, or the one onRender marked with autofocus.
+            const firstField = body.querySelector('[autofocus]') || Array.from(body.querySelectorAll('input, select, textarea, button'))
                 .find((node) => !node.disabled && node.getClientRects().length && !node.closest('details:not([open])'));
             if (firstField) firstField.focus();
         });
@@ -1217,6 +1229,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         dlg.classList.remove('modal-wide');
         $('#modal-title').textContent = title;
         $('#modal-submit').style.display = 'none';
+        // Enter in einem Feld drückt den Absendeknopf, auch einen unsichtbaren, und der schlösse den Dialog samt canClose.
+        $('#modal-submit').disabled = true;
         $('#modal-cancel').textContent = closeLabel;
         $('#modal-cancel').style.display = hideCancel ? 'none' : '';
         $('#modal-cancel').disabled = false; $('#modal-close').disabled = false; // ein gespeichertes Formular lässt sie gesperrt zurück
@@ -9779,33 +9793,63 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         });
     }
     async function setup2FA() {
-        let info;
-        try { info = await api.post('/auth/2fa/setup'); } catch (e) { toast(e.message, 'error'); return; }
-        contentModal('2FA einrichten', (body, close) => {
-            body.append(el('div', { class: 'setup-step' }, el('span', { class: 'step-n' }, '1'),
-                el('div', {}, el('div', {}, 'In der Authenticator-App scannen'),
-                    el('div', { class: 'field-hint' }, 'oder das Secret manuell eintragen'))));
-            body.append(el('div', { class: 'qr-box' }, el('img', { src: info.qr, alt: 'QR-Code für die Authenticator-App' })));
-            body.append(el('div', { class: 'secret secret-copy' }, el('span', {}, info.secret),
-                el('button', { type: 'button', class: 'linkbtn', onclick: () => copyToClipboard(info.secret, 'Secret kopiert') }, 'Kopieren')));
-            body.append(el('div', { class: 'setup-step', style: 'margin-top:.9rem' }, el('span', { class: 'step-n' }, '2'),
-                el('label', { for: 'totp-enable', style: 'margin:0' }, '6-stelligen Code aus der App eingeben')));
-            const inp = el('input', { id: 'totp-enable', type: 'text', inputmode: 'numeric', maxlength: 6, placeholder: '123456' });
-            body.append(inp);
-            const btn = el('button', { class: 'btn btn-primary btn-block', style: 'margin-top:.8rem' }, 'Aktivieren');
-            btn.addEventListener('click', async () => {
+        let info, codes = null, tried = false;
+        // Eingeschaltet kann sie sein, ohne dass die Seite es weiß: in einem anderen Tab, oder die Antwort ging verloren.
+        const recheck = async () => {
+            let me;
+            try { me = await api.get('/auth/me'); } catch { return; } // die Seite bleibt, wie sie ist
+            if (!me.totp_enabled || !state.user || state.user.totp_enabled) return;
+            state.user.totp_enabled = true; render();
+            if (tried) toast('Zwei-Faktor ist aktiviert. Fehlen die Backup-Codes, bitte neue erstellen.', 'warn');
+        };
+        try { info = await api.post('/auth/2fa/setup'); }
+        catch (e) { toast(e.message, 'error'); if (e.status === 409) recheck(); return; }
+        // Mit save bleibt der Dialog bei einem falschen Code oder Passwort stehen, samt dem QR-Code: Den kennt die App
+        // schon, ein neuer wäre dort ein zweiter Eintrag. Das Passwort verlangt der Server nur, wenn die Anmeldung
+        // länger her ist, und erst dann ist das Feld da.
+        let password;
+        await formModal({
+            title: '2FA einrichten', submitLabel: 'Aktivieren',
+            fields: [{ name: 'code', label: '6-stelligen Code aus der App eingeben', placeholder: '123456', required: true, minLength: 6 },
+                { name: 'password', label: 'Kontopasswort', type: 'password', required: true, help: 'Zur Sicherheit, weil die Anmeldung schon etwas her ist.' }],
+            onRender: (body) => {
+                const code = $('#f_code', body), label = $('label[for="f_code"]', body);
+                code.inputMode = 'numeric'; code.autocomplete = 'one-time-code'; code.maxLength = 7; // „123 456“
+                code.autofocus = matchMedia('(pointer: fine)').matches; // am Telefon schöbe die Tastatur den QR-Code aus dem Bild
+                password = $('#f_password', body);
+                password.autocomplete = 'current-password';
+                password.disabled = password.closest('.form-field').hidden = true;
+                $('.form-grid', body).before(
+                    el('div', { class: 'setup-step' }, el('span', { class: 'step-n' }, '1'),
+                        el('div', {}, el('div', {}, 'In der Authenticator-App scannen'),
+                            el('div', { class: 'field-hint' }, 'oder das Secret manuell eintragen'))),
+                    el('div', { class: 'qr-box' }, el('img', { src: info.qr, alt: 'QR-Code für die Authenticator-App' })),
+                    el('div', { class: 'secret secret-copy', style: 'margin-bottom:.9rem' }, el('span', {}, info.secret),
+                        el('button', { class: 'linkbtn', onclick: () => copyToClipboard(info.secret, 'Secret kopiert') }, 'Kopieren')));
+                const step = el('div', { class: 'setup-step', style: 'margin:0' }, el('span', { class: 'step-n' }, '2'));
+                label.before(step);
+                step.append(label);
+                label.style.margin = 0;
+            },
+            save: async (data) => {
                 try {
-                    const res = await withStepUp((pw) => api.post('/auth/2fa/enable', {
-                        code: inp.value, password: pw, setup_id: info.setup_id,
-                    }));
-                    toast('2FA aktiviert', 'success');
-                    close();
-                    state.user.totp_enabled = true;
-                    showBackupCodes(res.backup_codes || []);
-                } catch (e) { if (e && e.cancelled) return; toast(e.message, 'error'); }
-            });
-            body.append(btn);
+                    const res = await api.post('/auth/2fa/enable', { code: data.code.replace(/\s/g, ''), password: data.password, setup_id: info.setup_id });
+                    codes = res.backup_codes || [];
+                } catch (e) {
+                    unsure = !!e.network || e.status === 409;
+                    if (e.message === 'reauth_required') {
+                        password.disabled = password.closest('.form-field').hidden = false;
+                        throw Object.assign(new Error(''), { field: 'password' });
+                tried = true;
+                    }
+                    throw Object.assign(e, { field: e.status === 400 ? 'code' : e.status === 403 && !password.disabled ? 'password' : null });
+                }
+            },
         });
+        if (!codes) { if (tried && state.user) await recheck(); return; }
+        toast('2FA aktiviert', 'success');
+        state.user.totp_enabled = true;
+        showBackupCodes(codes);
     }
     // Show one-time backup/recovery codes once, with copy & download. "Erledigt"
     // is gated behind an explicit acknowledgement so the codes — shown only now —
@@ -9823,12 +9867,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             row.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: () => copyToClipboard(text, 'Kopiert') }, 'Kopieren'));
             row.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: () => downloadText('parkrr-backup-codes.txt', text) }, 'Herunterladen'));
             body.append(row);
-            const done = el('button', { type: 'button', class: 'btn btn-primary btn-block', style: 'margin-top:.9rem', disabled: true, onclick: () => { close(); render(); } }, 'Erledigt');
+            const done = el('button', { type: 'button', class: 'btn btn-primary btn-block', style: 'margin-top:.9rem', disabled: true, onclick: close }, 'Erledigt');
             chk = el('input', { type: 'checkbox', id: 'bc-saved' });
             chk.addEventListener('change', () => { done.disabled = !chk.checked; });
             body.append(el('label', { class: 'ack-check', for: 'bc-saved' }, chk, el('span', {}, 'Ich habe die Codes sicher gespeichert.')));
             body.append(done);
-        }, { canClose: () => !!(chk && chk.checked), hideCancel: true });
+        }, { canClose: () => !!(chk && chk.checked), hideCancel: true, onClose: () => { if (state.user) render(); } });
     }
     function downloadText(filename, text) {
         const a = el('a', { href: 'data:text/plain;charset=utf-8,' + encodeURIComponent(text), download: filename });
@@ -9862,24 +9906,6 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 toast('2FA deaktiviert', 'success'); state.user.totp_enabled = false; render();
             },
         });
-    }
-    async function regenerateRecoveryCodes() {
-        // Ein falsches Passwort ist hier der WAHRSCHEINLICHSTE Ausgang. Mit save bleibt
-        // der Dialog stehen und meldet es im Formular, statt ihn zu schliessen und den
-        // Nutzer von vorne anfangen zu lassen (Hundert UX-51).
-        let codes = null;
-        await formModal({
-            title: 'Recovery-Codes neu generieren', submitLabel: 'Generieren',
-            danger: 'Alle bisherigen Recovery-Codes werden sofort ungültig.',
-            fields: [{ name: 'password', label: 'Passwort zur Bestätigung', type: 'password', required: true }],
-            save: async (data) => {
-                const res = await api.post('/auth/2fa/backup-codes/regenerate', { password: data.password });
-                codes = res.backup_codes || [];
-            },
-        });
-        if (!codes) return;
-        toast('Neue Recovery-Codes erstellt', 'success');
-        showBackupCodes(codes);
     }
     async function revokeSession(handle) {
         try { await api.del('/auth/sessions/' + handle); toast('Sitzung abgemeldet', 'success'); render(); }
