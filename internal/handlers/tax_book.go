@@ -1502,7 +1502,7 @@ func (h *Handler) LockTaxYear(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Before the lock of the year: a booking locks its person first. What it leaves out is found below.
-	booked, _ := h.bookPrepaidYear(r.Context(), year)
+	booked := h.bookPrepaidYear(r.Context(), year)
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
 		serverError(w, r, "Steuerjahr konnte nicht gesperrt werden", err)
@@ -1600,8 +1600,9 @@ func (h *Handler) UnlockTaxYear(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "Steuerjahr konnte nicht entsperrt werden", err)
 		return
 	}
-	booked, incomplete := h.bookPrepaidYear(r.Context(), year)
-	writeJSON(w, http.StatusOK, map[string]any{"year": year, "locked": false, "booked": booked, "incomplete": incomplete})
+	booked := h.bookPrepaidYear(r.Context(), year)
+	// Incomplete goes by what is missing now: a booking failed, or a period ended after its turn.
+	writeJSON(w, http.StatusOK, map[string]any{"year": year, "locked": false, "booked": booked, "incomplete": h.prepaidDue(r.Context(), year)})
 }
 
 // addTaxBook enriches an income report with expenses, depreciation, and E1b totals.

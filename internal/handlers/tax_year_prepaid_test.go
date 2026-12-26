@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -232,7 +233,7 @@ func TestTaxYearReadsFiguresAndOpenPeriodsTogether(t *testing.T) {
 		h.TaxYear(rec, taxYearRequest(prepaidTestYear))
 		return rec.Code
 	}, func(tx pgx.Tx) {
-		if ok, err := bookPrepaidPeriodTx(t.Context(), tx, prepaidPeriod{personID: pid, refID: id, kind: "agreement", key: november}, h.now()); err != nil || !ok {
+		if ok, err := h.bookPrepaidPeriodTx(t.Context(), tx, prepaidPeriod{personID: pid, refID: id, kind: "agreement", key: november}); err != nil || !ok {
 			t.Fatalf("booking: %v %v", ok, err)
 		}
 	})
@@ -372,12 +373,48 @@ func TestOpeningATaxYearSaysWhatItLeavesOut(t *testing.T) {
 	}
 }
 
-// The year is open before what it lacked is booked. Whoever gets the person first in between
-// cannot clear the mark either.
-func TestOpeningATaxYearKeepsTheMarkUntilItIsBooked(t *testing.T) {
+// Whether something was left out goes by the end of the request: a period that still runs is
+// not, one that ended right after its turn is. If it cannot be told, the answer is yes.
+func TestOpeningATaxYearCountsWhatIsDueByThen(t *testing.T) {
 	h := testHandler(t)
 	h.TaxWritesEnabled = true
 	h.Now = prepaidTestDay(time.December, 10)
+	id := mkAgreement(t, h, createIntegrationPerson(t, h), 30, "monthly", prepaidTestDay(time.December, 1)().Format(dateLayout))
+	setPeriodPaid(t, h, "agreement", id, strconv.Itoa(prepaidTestYear)+"-12", true)
+	reopenAfterTest(t, h)
+	for _, ends := range []bool{false, true} {
+		if _, err := h.Pool.Exec(t.Context(), `INSERT INTO tax_year_locks(year) VALUES($1)`, prepaidTestYear); err != nil {
+			t.Fatal(err)
+		}
+		looks := 0
+		h.Now = func() time.Time {
+			if looks++; ends && looks > 1 {
+				return prepaidTestDay(time.December, 32)()
+			}
+			return prepaidTestDay(time.December, 31)()
+		}
+		if code, out := changeTaxYear(t, h.UnlockTaxYear, prepaidTestYear, nil); code != http.StatusOK || out.Booked != 0 || out.Incomplete != ends {
+			t.Errorf("opening, period ends=%v: %d %+v", ends, code, out)
+		}
+	}
+	h.Now = prepaidTestDay(time.December, 31)
+	gone, cancel := context.WithCancel(t.Context())
+	if h.prepaidDue(gone, prepaidTestYear) {
+		t.Error("nothing is due while the period runs")
+	}
+	if cancel(); !h.prepaidDue(gone, prepaidTestYear) {
+		t.Error("an unreadable list counts as complete")
+	}
+}
+
+// The year is open before what it lacked is booked. Whoever gets the person first in between
+// cannot clear the mark, and a period that ends during that wait is booked as well.
+func TestOpeningATaxYearKeepsTheMarkUntilItIsBooked(t *testing.T) {
+	h := testHandler(t)
+	h.TaxWritesEnabled = true
+	var day atomic.Int64 // of December; the request reads it while the test moves it on
+	h.Now = func() time.Time { return prepaidTestDay(time.December, int(day.Load()))() }
+	day.Store(10)
 	pid := createIntegrationPerson(t, h)
 	december := strconv.Itoa(prepaidTestYear) + "-12"
 	id := mkAgreement(t, h, pid, 30, "monthly", prepaidTestDay(time.December, 1)().Format(dateLayout))
@@ -386,7 +423,7 @@ func TestOpeningATaxYearKeepsTheMarkUntilItIsBooked(t *testing.T) {
 	if _, err := h.Pool.Exec(t.Context(), `INSERT INTO tax_year_locks(year) VALUES($1)`, prepaidTestYear); err != nil {
 		t.Fatal(err)
 	}
-	h.Now = prepaidTestDay(time.December, 32)
+	day.Store(31)
 	booked := waitForPersonLock(t, h, pid, func() int {
 		_, out := changeTaxYear(t, h.UnlockTaxYear, prepaidTestYear, nil)
 		return out.Booked
@@ -394,6 +431,7 @@ func TestOpeningATaxYearKeepsTheMarkUntilItIsBooked(t *testing.T) {
 		if taxYearClosed(t, h, prepaidTestYear) {
 			t.Error("the year should be open while the booking waits")
 		}
+		day.Store(32)
 		var conflict *settlementConflictError
 		if err := deletePeriodPaymentTx(t.Context(), tx, h.now(), "agreement", id, december); !errors.As(err, &conflict) {
 			t.Errorf("clearing the mark before the booking: %v, want a refusal", err)
@@ -504,8 +542,8 @@ func TestMarkOfAClosedTaxYearStays(t *testing.T) {
 				if day > 31 {
 					booked, clearing, deleting = 1, http.StatusConflict, http.StatusConflict
 				}
-				if code, out := changeTaxYear(t, h.UnlockTaxYear, prepaidTestYear, nil); code != http.StatusOK || out.Booked != booked {
-					t.Fatalf("opening: %d %+v, want %d booked", code, out, booked)
+				if code, out := changeTaxYear(t, h.UnlockTaxYear, prepaidTestYear, nil); code != http.StatusOK || out.Booked != booked || out.Incomplete {
+					t.Fatalf("opening: %d %+v, want %d booked and nothing left out", code, out, booked)
 				}
 				if rec := periodHistoryRequest(t, one, id, map[string]any{"period_key": december, "paid": false}); rec.Code != clearing {
 					t.Errorf("clearing in the open year: %d %s, want %d", rec.Code, rec.Body.String(), clearing)

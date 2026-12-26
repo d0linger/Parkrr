@@ -44,12 +44,11 @@ func (h *Handler) bookPrepaidPeriods(ctx context.Context, year int) (booked, ski
 	if err != nil {
 		return 0, 0, err
 	}
-	now := h.now()
 	var failed []error
 	for _, c := range candidates {
 		var ok bool
 		err := pgx.BeginFunc(ctx, h.Pool, func(tx pgx.Tx) (err error) {
-			ok, err = bookPrepaidPeriodTx(ctx, tx, c, now)
+			ok, err = h.bookPrepaidPeriodTx(ctx, tx, c)
 			return err
 		})
 		var conflict *settlementConflictError
@@ -68,15 +67,24 @@ func (h *Handler) bookPrepaidPeriods(ctx context.Context, year int) (booked, ski
 	return booked, skipped, errors.Join(failed...)
 }
 
-// bookPrepaidYear books at once what the hourly run would book into the given year. It
-// returns how many payments that were, and whether any was left out: what fails is logged
-// and left to the hourly run.
-func (h *Handler) bookPrepaidYear(ctx context.Context, year int) (booked int, incomplete bool) {
-	booked, skipped, err := h.bookPrepaidPeriods(ctx, year)
+// bookPrepaidYear books at once what the hourly run would book into the given year, and
+// returns how many payments that were. What fails is logged and left to the hourly run.
+func (h *Handler) bookPrepaidYear(ctx context.Context, year int) int {
+	booked, _, err := h.bookPrepaidPeriods(ctx, year)
 	if err != nil {
 		slog.Warn("prepaid period booking failed", "tax_year", year, "err", err)
 	}
-	return booked, err != nil || skipped > 0
+	return booked
+}
+
+// prepaidDue reports whether a payment of the given year is due and not booked, for whatever
+// reason, or whether that cannot be told.
+func (h *Handler) prepaidDue(ctx context.Context, year int) bool {
+	open, err := openPrepaidPeriods(ctx, h.Pool, year, h.now())
+	if err != nil {
+		slog.Warn("prepaid periods not checked", "tax_year", year, "err", err)
+	}
+	return err != nil || slices.ContainsFunc(open, func(p openPrepaidPeriod) bool { return !p.Running })
 }
 
 // fullMarks are the periods marked paid in full, with or without a payment.
@@ -216,8 +224,9 @@ func protectPrepaidMarksTx(ctx context.Context, tx pgx.Tx, now time.Time, kind s
 }
 
 // bookPrepaidPeriodTx decides and books one candidate under the person lock that
-// invoices and paid toggles take; everything is read again after acquiring it.
-func bookPrepaidPeriodTx(ctx context.Context, tx pgx.Tx, c prepaidPeriod, now time.Time) (bool, error) {
+// invoices and paid toggles take; everything is read again after acquiring it, the
+// clock included: the period may have ended during the wait.
+func (h *Handler) bookPrepaidPeriodTx(ctx context.Context, tx pgx.Tx, c prepaidPeriod) (bool, error) {
 	if err := lockInvoicePersonTx(ctx, tx, c.personID); err != nil {
 		return false, err
 	}
@@ -225,7 +234,7 @@ func bookPrepaidPeriodTx(ctx context.Context, tx pgx.Tx, c prepaidPeriod, now ti
 	if err != nil || !stillPaid || partial != nil {
 		return false, err
 	}
-	amount, complete := periodPaymentAmount(p, c.key, nil, now)
+	amount, complete := periodPaymentAmount(p, c.key, nil, h.now())
 	if !complete || amount < 0.005 {
 		return false, nil
 	}
