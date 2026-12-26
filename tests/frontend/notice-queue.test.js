@@ -9,7 +9,7 @@ const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../../web/static/js/app.js'), 'utf8');
 const from = source.indexOf('    let toastTimer = null;'), to = source.indexOf('    // ---------- confirm ----------', from);
 assert.ok(from >= 0 && to > from, 'SPA test section exists');
-const shipped = new vm.Script(source.slice(from, to) + '\n({ toast, toastAction, cur: () => toastCur, queue: () => toastQ, back: () => toastBack });');
+const shipped = new vm.Script(source.slice(from, to) + '\n({ toast, toastAction, toastTurn, cur: () => toastCur, queue: () => toastQ, back: () => toastBack });');
 
 function notices() {
     const on = {}, timers = new Map();
@@ -73,6 +73,41 @@ test('the mouse rests on a notice: the one that comes in its place stays as long
     assert.equal(n.shown(), null);
 });
 
+test('the later step is taken back with its button: the one before is offered at once, for its time runs, and a message from before that waits', async () => {
+    const n = notices(), s = steps(n);
+    n.app.toast('message 1'); n.app.toast('message 2'); s.make('first'); await n.run(1700);
+    assert.equal(n.shown(), 'first');
+    s.make('second'); await n.run(1000);
+    await n.click(); await n.run(200);
+    assert.equal(n.shown(), 'first');
+    await n.run(3500);
+    assert.equal(n.shown(), 'message 2');
+});
+
+test('a deletion is called off with Ctrl+Z: that is confirmed first, then the step before is offered, then the message from before', async () => {
+    const n = notices();
+    n.app.toast('message 1'); n.app.toast('message 2');
+    n.app.toastAction('step', 'Rückgängig', () => {}, 9000); await n.run(1700);
+    assert.equal(n.shown(), 'step');
+    n.app.toastAction('deletion', 'Rückgängig', () => n.app.toast('Abgebrochen'), 4500, null, () => assert.fail('deleted')); await n.run(500);
+    assert.equal(n.shown(), 'deletion');
+    await n.key(); await n.run(200);
+    assert.equal(n.shown(), 'Abgebrochen');
+    await n.run(3200);
+    assert.equal(n.shown(), 'step');
+    await n.key(); await n.run(200);
+    assert.equal(n.shown(), 'message 2');
+});
+
+test('a step that was made first and answered last does not come before the later one', async () => {
+    const n = notices(), s = steps(n), first = n.app.toastTurn();
+    s.make('second'); await n.run(500);
+    n.app.toastAction('first', 'Rückgängig', () => {}, 4500, null, null, first); await n.run(500);
+    assert.equal(n.shown(), 'second');
+    await n.key();
+    assert.equal(n.shown(), 'first');
+});
+
 test('a button that takes nothing back does its own work, also while a later step that came to nothing waits', async () => {
     const n = notices(), s = steps(n); let placed = 0;
     n.app.toastAction('before', 'Ansehen', () => {}, 1500);
@@ -94,6 +129,7 @@ test('no undo overtakes a later one that came to nothing, deletions keep their o
         const next = random(seed), pick = max => Math.floor(next() * max), n = notices(), open = [], asked = [], deleted = [], off = [];
         const waiting = () => [...n.app.queue(), ...n.app.back().filter(q => q.until > n.now())].filter(q => q.undo && !q.onExpire);
         let count = 0, over = false;
+        const turns = [];
         const undo = name => () => {
             const no = n.app.cur().no;
             assert.ok(!waiting().some(q => q.kind === 'error' && q.no > no), `${seed}: ${name} before a later one`);
@@ -101,6 +137,7 @@ test('no undo overtakes a later one that came to nothing, deletions keep their o
         };
         const does = [
             () => { const name = 'step ' + ++count; n.app.toastAction(name, 'Rückgängig', undo(name), 4500 + pick(4500)); },
+            () => { if (turns.length < 3) turns.push(n.app.toastTurn()); else { const name = 'late step ' + ++count; n.app.toastAction(name, 'Rückgängig', undo(name), 4500, null, null, turns.splice(pick(3), 1)[0]); } },
             () => { const name = 'deletion ' + ++count; asked.push(name); n.app.toastAction(name, 'Rückgängig', () => { off.push(name); n.app.toast('Abgebrochen'); }, 4500, null, () => { deleted.push(name); }); },
             () => n.app.toastAction('offer ' + ++count, 'Im Plan platzieren', () => {}, 8000),
             () => n.app.toast('message ' + ++count, pick(2) ? 'error' : ''),
@@ -109,10 +146,12 @@ test('no undo overtakes a later one that came to nothing, deletions keep their o
             async () => { const it = n.app.cur(); await (pick(2) ? n.key() : n.click()); if (it && it.onExpire) assert.ok(off.includes(it.text), `${seed}: ${it.text} was not called off`); },
         ];
         for (let i = 0; i < 40; i++) {
-            await does[[0, 0, 0, 1, 2, 3, 4, 4, 4, 5, 6, 6, 6][pick(13)]]();
+            await does[[0, 0, 0, 1, 1, 2, 3, 4, 5, 5, 5, 6, 7, 7, 7][pick(15)]]();
             await n.run(pick(4) ? pick(900) : pick(9000));
             const cur = n.app.cur();
             assert.ok(!cur || !cur.until || cur.until > cur.shownAt, `${seed}: the time of ${cur && cur.text} was over`);
+            const back = cur && n.app.back().find(q => q.until > n.now() && q.no > cur.no);
+            assert.ok(!back, `${seed}: ${cur && cur.text} before ${back && back.text}, whose time runs`);
             if (over && cur) { await n.run(20000); assert.equal(n.app.cur(), cur, `${seed}: ${cur.text} went under the mouse`); }
             if (!over && cur && cur.undo && !cur.onExpire) {
                 await n.run(500);

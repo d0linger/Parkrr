@@ -509,13 +509,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Lesezeit statt fester Dauer: ~60 ms pro Zeichen, nie unter der vom Aufrufer
     // verlangten Mindestdauer.
     const toastMs = (it) => Math.max(it.ms, 1200 + 60 * String(it.text || '').length);
-    // Welcher als Nächstes kommt. Ein abgelöster (swapToast), dessen Zeit nicht um ist, erst, wenn nichts
-    // Neueres mehr wartet: Von denen mit „Rückgängig“ steht immer der neueste da. undo: nur ein solcher.
+    // Ob ein wartender neuer ist als old und jetzt schon kommen darf. Löschungen laufen der Reihe nach, denn eine
+    // kann die vorige voraussetzen (erst das letzte Gefährt, dann sein Tarif): von ihnen nur die erste.
+    const newerToast = (q, old) => q.no > old.no && (!q.onExpire || q === toastQ.find((d) => d.onExpire));
+    // Welcher als Nächstes kommt. Ist die Zeit eines abgelösten (swapToast) nicht um, zuerst, was neuer ist als
+    // er, dann er, und erst danach das Ältere, dessen Zeit noch nicht läuft. undo: nur einer mit „Rückgängig“.
     function nextToast(undo) {
-        const i = undo ? toastQ.findIndex((q) => q.undo) : 0, it = toastQ[i];
         toastBack = toastBack.filter((old) => old.until > Date.now());
-        const old = toastBack[toastBack.length - 1];
-        return old && (!it || (it.undo && old.no > it.no)) ? toastBack.pop() : it && toastQ.splice(i, 1)[0];
+        const old = toastBack[toastBack.length - 1], i = toastQ.findIndex((q) => (!undo || q.undo) && (!old || newerToast(q, old)));
+        return i < 0 ? toastBack.pop() : toastQ.splice(i, 1)[0];
     }
     function pumpToast() { const it = toastCur ? null : nextToast(); if (it) showToast(it); }
     function showToast(it) {
@@ -554,13 +556,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // einer, der selbst einen nennt (useToast): Ging das Zurücknehmen davor nicht, steht das gleich da.
     // Stehen bleiben ein Angebot ohne „Rückgängig“ (etwa „Im Plan platzieren“), ein Hinweis, den
     // gerade jemand berührt (unter dem Finger wechselt kein Knopf), und einer, an dessen Ende
-    // gelöscht wird (onExpire). Löschungen laufen der Reihe nach, denn eine kann die vorige
-    // voraussetzen (erst das letzte Gefährt, dann sein Tarif): Von den wartenden kommt deshalb
-    // auch nur die erste vorzeitig dran.
+    // gelöscht wird (onExpire).
     function swapToast() {
         if (!toastCur || !toastCur.undo || toastCur.onExpire || toastRemaining) return;
-        const old = toastCur, due = toastQ.find((q) => q.onExpire);
-        const i = toastQ.findIndex((q) => q.no > old.no && (q.onExpire ? q === due : q.undo || ((old.until || old.kind === 'error') && q.kind === 'error' && q.no > old.shownNo)));
+        const old = toastCur;
+        const i = toastQ.findIndex((q) => newerToast(q, old) && (q.undo || ((old.until || old.kind === 'error') && q.kind === 'error' && q.no > old.shownNo)));
         if (i < 0) return;
         old.until = toastDeadline;
         toastBack.push(old);
@@ -605,13 +605,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (next) showToast(next);
     });
     function enqueueToast(it) {
-        it.no = it.no || ++toastNo; // einer, der wieder da ist (useToast), behält seine
+        it.no = it.no || toastTurn(); // einer, der wieder da ist (useToast), behält seine
         const last = toastQ.length ? toastQ[toastQ.length - 1] : toastCur;
         if (!it.action && last && last.text === it.text && !last.action) return; // skip an immediate repeat
         // Action (undo) toasts jump ahead of plain toasts so the undo window isn't buried behind a
         // queue; plain toasts append. The 4-item cap trims only the OLDEST PLAIN toasts — never an
         // action toast (they sit at the front, so a plain splice-from-front must skip them).
-        // Mehrere anstehende Löschungen behalten ihre Reihenfolge (warum: swapToast). Sonst steht vorn, was später kam.
+        // Mehrere anstehende Löschungen behalten ihre Reihenfolge (warum: newerToast). Sonst steht vorn, was später kam.
         if (it.action) {
             const at = it.onExpire ? toastQ.map((q) => !!q.onExpire).lastIndexOf(true) + 1 : toastQ.findIndex((q) => !q.action || q.no < it.no);
             toastQ.splice(at < 0 ? toastQ.length : at, 0, it);
@@ -629,9 +629,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         swapToast(); pumpToast();
     }
     function toast(msg, kind = '') { enqueueToast({ text: t(msg), kind, ms: 3000 }); }
-    function toastAction(msg, actionLabel, onAction, ms = 4500, onShow = null, onExpire = null) {
-        offerToast({ text: t(msg), action: onAction, actionLabel: t(actionLabel), ms, onShow, onExpire, undo: actionLabel === 'Rückgängig' });
+    // no: sein Platz unter den anderen (toastTurn), wenn der schon vorher feststand.
+    function toastAction(msg, actionLabel, onAction, ms = 4500, onShow = null, onExpire = null, no = 0) {
+        offerToast({ text: t(msg), action: onAction, actionLabel: t(actionLabel), ms, onShow, onExpire, undo: actionLabel === 'Rückgängig', no });
     }
+    function toastTurn() { return ++toastNo; }
     // Kommt die Antwort erst nach dem Abmelden, ist niemand da, der es zurücknehmen könnte.
     function offerToast(it) { if (it.undo && !state.user) toast(it.text, it.kind); else enqueueToast(it); }
 
@@ -10149,7 +10151,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // erst an, nachdem eine neuere Route übernommen hat, wird sofort aufgeräumt statt
     // es an die neue Seite zu hängen.
     const hallApp = (seq) => ({
-        el, api, toast, toastAction, confirmDialog, askedNow, formModal: (form) => formModal({ ...form, ofPage: true }), navigate, canManage, canHall, catFoot, fmtDate, today,
+        el, api, toast, toastAction, toastTurn, confirmDialog, askedNow, formModal: (form) => formModal({ ...form, ofPage: true }), navigate, canManage, canHall, catFoot, fmtDate, today,
         userId: state.user ? state.user.id : null, failText, timeLimit, vehIcon: hallVehIcon, symbols: SYMBOLS, symbolOptions, withSymbol, handoverForm, mayPause, pauseSheet, iconsDialog: plannerIconsDialog,
         setCleanup: (fn) => { if (seq !== renderSeq) { fn(); return; } const prev = routeLayoutCleanup; routeLayoutCleanup = () => { if (prev) prev(); fn(); }; },
         onReload: (fn) => { if (seq === renderSeq) routeReload = { fn, at: location.hash }; },

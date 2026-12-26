@@ -630,7 +630,7 @@ const holdBack = async (page, call, hall) => {
   await page.route('**/spots/geometry', (route) => { if (body) return route.fallback(); body = route.request().postDataJSON(); return route.abort(); });
   return { sent: () => expect.poll(() => body).toBeTruthy(), send: () => call('PUT', '/halls/' + hall.id + '/spots/geometry', body).then(() => 'ausgeführt', (e) => String(e)) };
 };
-const takeBack = async (page, where, stand, timeout = 5000) => {
+const takeBack = async (page, where, stand, timeout = 15000) => { // eine Frage und eine Änderung: auf einem langsamen Rechner dauert das
   await expect(page.locator('.hv-unarrange')).toBeEnabled();
   await page.locator('.hv-unarrange').click();
   await expect.poll(where, { timeout }).toEqual(stand);

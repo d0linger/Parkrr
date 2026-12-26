@@ -840,17 +840,17 @@ test('another account signed in meanwhile: an open question about the last chang
   const before = settled;
   await signIn(2, 'berta');
   await back.click();
-  await expect(toast).toHaveText(TAKEN + '. Es wurde nichts geändert.');
+  await expect(toast).toHaveText(TAKEN + STILL_OPEN);
   expect(settled, 'nicht unter dem anderen Konto gefragt').toBe(before);
   await expect(back).toBeEnabled();
   await signIn(1, 'Demo');
   await back.click();
-  await expect(toast).toHaveText('Verschieben zurücknehmen: ' + UNASKED);
+  await expect(toast).toHaveText('Verschieben zurücknehmen: Keine Antwort vom Server' + STILL_OPEN);
   expect(settled).toBeGreaterThan(before);
   // Meldet sich das eigene Konto währenddessen neu an, lehnt der Server ab. Geantwortet hat er.
   await page.route('**/spots/batches/**', async (route) => { await signIn(1, 'Demo'); return w.json(route, 403, { error: 'invalid CSRF token' }); });
   await back.click();
-  await expect(toast).toHaveText('Verschieben zurücknehmen: Nicht ausgeführt: ' + CHANGED + '. Es wurde nichts geändert.');
+  await expect(toast).toHaveText('Verschieben zurücknehmen: Nicht ausgeführt: ' + CHANGED + STILL_OPEN);
 });
 
 test('the own account signed in anew while the plan is loaded again: that is what the plan says, not that the server is away', async ({ page }) => {
@@ -1373,9 +1373,11 @@ async function listen(page) {
 }
 // So endet ein Hinweis, der den Schritt anbietet, auch einer mit dem Grund, warum es diesmal zu nichts kam.
 const AGAIN = '  Rückgängig';
-const LOST = 'Keine Verbindung zum Server – bitte erneut versuchen.', UNASKED = 'Keine Antwort vom Server. Es wurde nichts geändert.';
+const LOST = 'Keine Verbindung zum Server – bitte erneut versuchen.', UNCHANGED = '. Es wurde nichts geändert.', UNASKED = 'Keine Antwort vom Server' + UNCHANGED;
+// So heißt es stattdessen, wenn es ein früherer Druck getan haben kann.
+const STILL_OPEN = '. Es ist weiter offen, ob die Änderung schon zurückgenommen wurde.';
 // Was danach gedrückt war, wird dann nicht gesendet: So geht es der Reihe nach zurück.
-const BEHIND = (name) => 'Es wurde nichts geändert, weil sich „' + name + '“ davor nicht zurücknehmen ließ.' + AGAIN;
+const BEHIND = (name, then = UNCHANGED) => '„' + name + '“ ließ sich davor nicht zurücknehmen' + then + AGAIN;
 // Ein Schritt ist fertig, wenn sein Hinweis mit „Rückgängig“ dasteht; der davor ist gemerkt.
 async function step(page, fn) {
   await page.evaluate(() => document.querySelectorAll('#toast .toast-undo').forEach((b) => b.setAttribute('data-before', '')));
@@ -1505,14 +1507,15 @@ test('a step pressed while several are being moved waits until that is saved', a
 });
 
 const CHANGED_SINCE = 'Der Stellplatz wurde inzwischen geändert';
-// Die dritte Anfrage geht nicht durch, sobald das Ergebnis gerufen wird: Bis dahin ist beides gedrückt.
+// Die dritte (nte) Anfrage geht nicht durch, sobald das Ergebnis gerufen wird: Bis dahin ist beides gedrückt.
 // Danach stünde der Grund da, und ein zweites Strg+Z fände keinen Hinweis mit „Rückgängig“.
 const OCCUPIED = (w, route) => w.json(route, 409, { error: 'overlaps', code: 'occupied' });
-function refuseThird(w, answer = OCCUPIED) {
+function refuseThird(w, answer = OCCUPIED, nte = 3) {
   let go; const held = new Promise((r) => { go = r; });
-  w.gate = async (n, route) => { if (n !== 3) return null; await held; await answer(w, route); return true; };
+  w.gate = async (n, route) => { if (n !== nte) return null; await held; await answer(w, route); return true; };
   return go;
 }
+const OUTDATED = (w, route) => w.json(route, 409, { error: 'the spot was changed in the meantime', code: 'changed' });
 test('two together, twice: when the newer change cannot be taken back, the older one says that it comes first', async ({ page }) => {
   const w = world(), sent = versioned(w), start = standing(w), back = page.locator('.hv-unarrange');
   await open(page, w);
@@ -1532,10 +1535,10 @@ test('two together, twice: when the newer change cannot be taken back, the older
   expect(standing(w)).toEqual(start);
 });
 
-const NOT_BACK = 'Umsetzen von Demo Hobby lässt sich nicht zurücknehmen, weil ';
+const NOT_BACK = 'Das geht nicht, solange ', STANDS = (name) => NOT_BACK + 'eine spätere Änderung noch steht („' + name + '“)';
 const OPEN_LATER = 'bei einer späteren Änderung offen ist, ob sie zurückgenommen wurde';
 for (const [how, answer, says] of [
-  ['is refused', OCCUPIED, NOT_BACK + 'eine spätere Änderung noch steht („Umsetzen von Demo Hobby“)'],
+  ['is refused', OCCUPIED, STANDS('Umsetzen von Demo Hobby')],
   ['stays without an answer', (w, route) => route.abort(), 'Umsetzen von Demo Hobby zurücknehmen: ' + BEHIND('Umsetzen von Demo Hobby')],
 ]) test('a vehicle moved twice: when taking back the newer move ' + how + ', the older one says that, and nothing is sent for it', async ({ page }) => {
   const w = world(), sent = versioned(w);
@@ -1584,6 +1587,33 @@ test('two vehicles moved one after the other, both taken back at once: the later
   await expect.poll(() => standing(w)).toEqual(start);
   expect(sent.map((b) => b.path)).toEqual([11, 13, 13, 13, 11].map((id) => '/spots/' + id + '/move'));
 });
+// Antwort und Plan können beide auf sich warten lassen. Was zuletzt geändert wurde, geht trotzdem zuerst zurück.
+for (const [what, act, says] of [['a vehicle moved', DO.move, 'Demo Hobby umgesetzt'], ['two moved together', DO.group, '2 Gefährte verschoben'], ['all placed', DO.all, '2 Gefährte eingestellt']])
+  for (const slow of ['the answer', 'the plan']) test(what + ', then quickly another one moved, while ' + slow + ' takes its time: the later step is offered first, and then the other', async ({ page }) => {
+    const w = world(), toast = page.locator('#toast'), late = latePlan(w), [held, go] = hold();
+    MORE(w); w.unplaced.push(extra(4, 'Demo Golf'));
+    const sent = versioned(w), start = standing(w);
+    await page.clock.setFixedTime(Date.now()); // die Angebote laufen auf einem langsamen Rechner nicht vorher ab
+    await open(page, w);
+    const asked = late.asked;
+    if (slow === 'the plan') late.next = () => held; else w.gate = (n) => (n === 1 ? held : null);
+    await act(page);
+    await expect.poll(() => (slow === 'the plan' ? late.asked - asked : sent.length)).toBe(1);
+    await page.getByRole('tab', { name: /^Im Plan/ }).click();
+    await pickTwo(page, 'Demo MG');
+    await DO.move(page);
+    await expect(toast).toHaveText('Demo MG umgesetzt' + AGAIN);
+    const plans = late.asked;
+    go();
+    if (slow === 'the answer') await expect.poll(() => late.asked).toBe(plans + 1);
+    await pause(page, 400);
+    await expect(toast).toHaveText('Demo MG umgesetzt' + AGAIN);
+    await page.keyboard.press('Control+z');
+    await expect(toast).toHaveText(says + AGAIN);
+    expect(sent.at(-1).path).toBe('/spots/13/move');
+    await page.keyboard.press('Control+z');
+    await expect.poll(() => standing(w)).toEqual(start);
+  });
 // Von den Hinweisen, die noch warten, kommt immer der neueste zuerst, auch wenn ihn ein neuer Schritt abgelöst hat.
 test('two vehicles moved one after the other, taking them back comes to nothing, then a third is moved: pressed three times, the later one always goes first', async ({ page }) => {
   const w = world(), start = (MORE(w), standing(w)), sent = versioned(w), toast = page.locator('#toast');
@@ -1703,6 +1733,43 @@ for (const then of ['', ' and then comes to nothing', ' and then goes through'])
   await expect.poll(() => standing(w)).toEqual(start);
   expect(sent.length).toBe(lost ? 6 : 5);
 });
+test('a vehicle moved, then with another one: taking the newer change back hangs, and the notice that offers the older one again names that', async ({ page }) => {
+  const w = world(), sent = versioned(w), start = standing(w), toast = page.locator('#toast'), [held, go] = hold();
+  await page.clock.install();
+  await open(page, w);
+  await questions(page, w);
+  await STEPS.move(page); await STEPS.group(page);
+  w.gate = (n, route) => (n === 3 ? held.then(() => route.abort()).then(() => true) : null);
+  await page.keyboard.press('Control+z'); await page.keyboard.press('Control+z');
+  await expect.poll(() => sent.length).toBe(3);
+  await page.clock.runFor(10000);
+  await expect(toast).toHaveText('Umsetzen von Demo Hobby zurücknehmen: Zuerst die spätere Änderung zurücknehmen („Verschieben rückgängig“ in der Hallenansicht)' + AGAIN);
+  // Kommt es damit zu nichts, steht die spätere gleich wieder da, und beide gehen der Reihe nach zurück.
+  go();
+  await expect(toast).toHaveText('Verschieben zurücknehmen: Keine Antwort vom Server. Es wurde nichts geändert – Plan neu geladen' + AGAIN);
+  await page.keyboard.press('Control+z');
+  await expect.poll(() => sent.length).toBe(4);
+  await expect(toast).toHaveText(/^Umsetzen von Demo Hobby zurücknehmen/);
+  await page.keyboard.press('Control+z');
+  await expect.poll(() => standing(w)).toEqual(start);
+  expect(sent.length).toBe(5);
+});
+// Was der Server selbst sagt, ist Englisch, und ein Proxy an seiner Stelle sagt nichts.
+for (const [who, answer, says] of [['a gateway answers', (w, route) => route.fulfill({ status: 502, contentType: 'text/html', body: '<h1>Bad Gateway</h1>' }), 'Keine Antwort vom Server'],
+  ['the server has a failure of its own', (w, route) => w.json(route, 500, { error: 'could not move spot' }), 'Der Server meldet einen Fehler']])
+  test('a vehicle moved, and moved back: when ' + who + ', the notice says so in German', async ({ page }) => {
+    const w = world(), sent = versioned(w), start = standing(w), toast = page.locator('#toast');
+    w.gate = (n, route) => ([1, 3].includes(n) ? answer(w, route).then(() => true) : null);
+    await open(page, w);
+    await DO.move(page);
+    await expect(toast).toHaveText(says);
+    await STEPS.move(page);
+    await page.keyboard.press('Control+z');
+    await expect(toast).toHaveText('Umsetzen von Demo Hobby zurücknehmen: ' + says + AGAIN);
+    await page.keyboard.press('Control+z');
+    await expect.poll(() => standing(w)).toEqual(start);
+    expect(sent.length).toBe(4);
+  });
 // Dieselbe Änderung, vom Knopf und vom Hinweis: Der zweite Druck versucht es noch einmal.
 test('two together: taken back by the button and by the notice, the first stays without an answer: the second goes through', async ({ page }) => {
   const w = world(), start = standing(w), sent = versioned(w), [held, go] = hold();
@@ -1727,8 +1794,9 @@ test('a vehicle moved twice: taking the newer move back was carried out without 
   w.late = (n, route) => (n === 3 ? route.abort().then(() => true) : null);
   await page.keyboard.press('Control+z');
   await expect(toast).toHaveText('Umsetzen von Demo Hobby zurücknehmen: ' + LOST + AGAIN);
-  const said = await listen(page);
+  const said = await listen(page), refuse = refuseThird(w, OUTDATED, 4);
   await page.keyboard.press('Control+z'); await page.keyboard.press('Control+z');
+  refuse();
   await expect(toast).toHaveText(CHANGED_SINCE + ' – Plan neu geladen');
   await page.clock.runFor(30000);
   expect((await said()).slice(1).filter((x) => !x.startsWith('Demo Hobby umgesetzt'))).toEqual([CHANGED_SINCE + ' – Plan neu geladen', NOT_BACK + OPEN_LATER + ' („Umsetzen von Demo Hobby“)']);
@@ -1750,6 +1818,19 @@ test('a vehicle moved, then with another one: when nobody can say what became of
   expect(sent.length).toBe(3);
 });
 
+for (const [how, begin, verb] of [
+  ['placed', async (page) => { await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click(); await page.locator('.hv-row', { hasText: 'Demo Käfer' }).click(); }, 'Einstellen'],
+  ['moved with another one', (page) => page.locator('.hv-group-move').click(), 'Verschieben'],
+]) test('two together: pressed while a vehicle is being ' + how + ', the notice says what has to be finished first', async ({ page }) => {
+  const w = world(), sent = versioned(w);
+  await open(page, w);
+  await STEPS.group(page);
+  await begin(page);
+  await expect(page.locator('.hv-mode-cancel')).toBeVisible();
+  await page.keyboard.press('Control+z');
+  await expect(page.locator('#toast')).toHaveText('Verschieben zurücknehmen: Erst das ' + verb + ' abschließen oder abbrechen.' + AGAIN);
+  expect(sent.length).toBe(1);
+});
 for (const waited of [false, true]) test('two together: ' + (waited ? 'when its turn comes' : 'pressed') + ' while a vehicle is being moved, the reason is said at once, also with an older offer waiting, and it can be taken back afterwards', async ({ page }) => {
   const w = world(), [held, go] = hold();
   MORE(w); const sent = versioned(w), start = standing(w), toast = page.locator('#toast');
@@ -2066,6 +2147,61 @@ test('three steps taken back at once from another page without a connection: all
   expect((await said()).filter((text) => text.includes(' zurücknehmen: '))).toEqual(back.map((name, i) => name + ' zurücknehmen: ' + (i ? BEHIND(back[0]) : UNASKED + AGAIN)));
   expect((await said()).join()).not.toContain('lässt sich nicht');
 });
+// Der erste Druck kann es getan haben, auch wenn keine Antwort kam.
+for (const [what, name] of [['move', 'Umsetzen von Demo Hobby'], ['group', 'Verschieben'], ['all', 'Einstellen von 2 Gefährten']])
+  test('taking back stays without an answer, and pressed again on another page there is no connection: the notice says that it is open: ' + name, async ({ page }) => {
+    const w = world(), sent = versioned(w), toast = page.locator('#toast');
+    w.unplaced.push(extra(4, 'Demo MG'));
+    await open(page, w);
+    await STEPS[what](page);
+    const n = sent.length;
+    w.gate = (k, route) => (k > n ? route.abort().then(() => true) : null); // ob der Server es bekam, weiß hier niemand
+    await page.route('**/spots/batches/**', (route) => route.abort());
+    await page.keyboard.press('Control+z');
+    await expect(toast).toContainText(name + ' zurücknehmen: Ke'); // „Keine Antwort“ oder „Keine Verbindung“
+    await expect(toast).toContainText(AGAIN);
+    const now = sent.length;
+    await leaveTo(page, '#/persons');
+    w.failPlan = true;
+    for (let i = 0; i < 2; i++) {
+      await page.keyboard.press('Control+z');
+      await expect(toast).toHaveText(name + ' zurücknehmen: Keine Antwort vom Server' + STILL_OPEN + AGAIN);
+    }
+    expect(sent.length).toBe(now);
+  });
+test('place all: one of two is taken back, for the other one nobody can say who is signed in, and then there is no connection: nothing was changed by that', async ({ page }) => {
+  const w = world(), sent = versioned(w), toast = page.locator('#toast');
+  w.unplaced.push(extra(4, 'Demo MG'));
+  await open(page, w);
+  await STEPS.all(page);
+  w.gate = (n, route) => (n === 4 ? w.json(route, 412, { error: 'not confirmed' }).then(() => true) : null);
+  await page.keyboard.press('Control+z');
+  await expect(toast).toHaveText(/^Einstellen von 2 Gefährten zurücknehmen: .*1 Gefährt konnte nicht zurückgenommen werden/);
+  await leaveTo(page, '#/persons');
+  w.failPlan = true;
+  await page.keyboard.press('Control+z');
+  await expect(toast).toHaveText('Einstellen von 2 Gefährten zurücknehmen: ' + UNASKED + AGAIN);
+  expect(sent.length).toBe(4);
+});
+test('taking a step back stays without an answer, and so does that of the next vehicle: the notice of the first one says that it is still open', async ({ page }) => {
+  const w = world(), toast = page.locator('#toast'), [held, go] = hold();
+  MORE(w); const sent = versioned(w);
+  await page.clock.setFixedTime(Date.now());
+  await open(page, w);
+  await STEPS.move(page);
+  w.gate = (n, route) => (n === 2 ? route.abort().then(() => true) : n === 4 ? held.then(() => route.abort()).then(() => true) : null);
+  await page.keyboard.press('Control+z');
+  await expect(toast).toHaveText('Umsetzen von Demo Hobby zurücknehmen: ' + LOST + AGAIN);
+  await pickTwo(page, 'Demo MG');
+  await STEPS.move(page);
+  await page.keyboard.press('Control+z'); await page.keyboard.press('Control+z');
+  await expect.poll(() => sent.length).toBe(4);
+  go();
+  await expect(toast).toHaveText('Umsetzen von Demo MG zurücknehmen: ' + LOST + AGAIN);
+  await pause(page);
+  await page.keyboard.press('Control+z');
+  await expect(toast).toHaveText('Umsetzen von Demo Hobby zurücknehmen: ' + BEHIND('Umsetzen von Demo MG', STILL_OPEN));
+});
 // Hier ist dann niemand, der es noch einmal versuchen könnte, und auch einer neuen Anmeldung gehört der Hinweis nicht.
 // (Ein anderes Konto beginnt ohnehin mit einer frischen Seite, siehe page-account.spec.js.)
 for (const back of [false, true]) test('signed out ' + (back ? 'and in again ' : '') + 'while taking back hangs, and it stays without an answer: that is said, without a way to try again', async ({ page }) => {
@@ -2267,7 +2403,7 @@ test('taking back waits for a change still being saved, also when the hall was l
   await pause(page);
   expect(sent.length).toBe(2);
   go();
-  await expect.poll(said, { timeout: 15000 }).toContain(NOT_BACK + 'eine spätere Änderung noch steht („Umsetzen von Demo Hobby“)'); // nach dem Hinweis auf dieses Umsetzen
+  await expect.poll(said, { timeout: 15000 }).toContain('Umsetzen von Demo Hobby zurücknehmen: ' + STANDS('Umsetzen von Demo Hobby')); // nach dem Hinweis auf dieses Umsetzen
   expect(sent.length).toBe(2);
 });
 
@@ -2365,11 +2501,11 @@ for (const [what, older, newer, says] of [
   await expect.poll(() => hobby(sent.at(-1))).toBe(true);
   const n = sent.length;
   await page.clock.runFor(10000);
-  await expect.poll(said).toContain(says[0] + ' lässt sich nicht zurücknehmen, weil ' + OPEN_LATER + ' („' + says[1] + '“)' + AGAIN);
+  await expect.poll(said).toContain(says[0] + ' zurücknehmen: ' + NOT_BACK + OPEN_LATER + ' („' + says[1] + '“)' + AGAIN);
   expect(sent.length).toBe(n);
 });
 test('placing all takes longer than ten seconds: a step pressed meanwhile waits for all of them', async ({ page }) => {
-  const w = world(), sent = versioned(w), why = 'Entfernen von Demo Hobby lässt sich nicht zurücknehmen, weil eine spätere Änderung noch steht („Einstellen von Demo Hobby“)';
+  const w = world(), sent = versioned(w), why = STANDS('Einstellen von Demo Hobby');
   await page.clock.install();
   await open(page, w);
   await STEPS.off(page);
@@ -2476,18 +2612,22 @@ test('"Erneut laden" without an answer for ten seconds: that is said once, and t
   await pause(page, 400);
   expect(await toast.isVisible()).toBe(false); // toBeHidden() wartete, bis er wieder weg ist
 });
-test('a vehicle moved, and the hall left before the answer: the way back is offered at once, no plan is read for that', async ({ page }) => {
-  const w = world(), late = latePlan(w), sent = versioned(w), [held, go] = hold();
-  await open(page, w);
-  w.gate = (n) => (n === 1 ? held : null);
-  await DO.move(page);
-  await expect.poll(() => sent.length).toBe(1);
-  await leaveTo(page, '#/persons');
-  const asked = late.asked;
-  go();
-  await expect(page.locator('#toast')).toHaveText('Demo Hobby umgesetzt' + AGAIN);
-  expect(late.asked).toBe(asked);
-});
+for (const [what, act, says] of [['a vehicle moved', DO.move, 'Demo Hobby umgesetzt'], ['two moved together', DO.group, '2 Gefährte verschoben'], ['two taken off together', DO.groupOff, '2 Gefährte aus dem Plan genommen']])
+  test(what + ', and the hall left before the answer: the way back is offered at once, no plan is read for that', async ({ page }) => {
+    const w = world(), late = latePlan(w), sent = versioned(w), start = standing(w), [held, go] = hold();
+    await open(page, w);
+    w.gate = (n) => (n === 1 ? held : null);
+    await act(page);
+    await expect.poll(() => sent.length).toBe(1);
+    await leaveTo(page, '#/persons');
+    const asked = late.asked;
+    go();
+    await expect(page.locator('#toast')).toHaveText(says + AGAIN);
+    expect(late.asked).toBe(asked);
+    await page.keyboard.press('Control+z');
+    await expect(page.locator('#toast')).toContainText(' zurückgenommen');
+    expect(standing(w)).toEqual(start);
+  });
 test('the strip above the plan names the time at which it was read last, not the one at which that failed', async ({ page }) => {
   const w = world(), note = page.locator('.hv-offline'), at = (t) => page.clock.setFixedTime(new Date('2026-12-10T' + t + ':00Z'));
   const says = async (t) => 'Der Plan zeigt den Stand von ' + await page.evaluate((iso) => new Date(iso).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }), '2026-12-10T' + t + ':00Z') + ' Uhr.';
@@ -2643,17 +2783,17 @@ test('two together, twice: taking the second back is overtaken by a change whose
 });
 
 // Was der Proxy an Stelle des Servers sagt, ist keine Antwort. Auch das sagt jeder Druck auf den Knopf.
-test('two together: while only a gateway answers, every press says that nothing was changed', async ({ page }) => {
+test('two together: while only a gateway answers, every press says that it is open whether the first one took them back', async ({ page }) => {
   const w = world(), button = page.locator('.hv-unarrange'), toast = page.locator('#toast'); versioned(w);
   await page.clock.install();
   await open(page, w);
   await STEPS.group(page);
   await page.route(/\/api\//, (route) => route.fulfill({ status: 404, contentType: 'text/plain; charset=utf-8', body: '404 page not found' }));
-  for (const says of ['Keine Antwort vom Server. Ob die Änderung gespeichert ist, zeigt der Plan', 'Keine Antwort vom Server. Es wurde nichts geändert.', 'Keine Antwort vom Server. Es wurde nichts geändert.']) {
+  for (const says of ['. Ob die Änderung gespeichert ist, zeigt der Plan', STILL_OPEN, STILL_OPEN]) {
     await page.clock.runFor(20000);
     await expect(toast).toBeHidden();
     await button.click();
-    await expect(toast).toContainText(says);
+    await expect(toast).toContainText('Keine Antwort vom Server' + says);
     await expect(button).toBeEnabled();
   }
 });
@@ -2696,7 +2836,7 @@ test('two halls: taken off in one while all are being placed in the other, takin
   expect(sent.length).toBe(3);
   await page.keyboard.press('Control+z');
   await expect.poll(() => standing(w)).toEqual({ 'Demo Knaus': start['Demo Knaus'] });
-  await expect.poll(said, { timeout: 15000 }).toContain('Entfernen von Demo Hobby lässt sich nicht zurücknehmen, weil eine spätere Änderung noch steht („Einstellen von Demo Hobby“)');
+  await expect.poll(said, { timeout: 15000 }).toContain('Entfernen von Demo Hobby zurücknehmen: ' + STANDS('Einstellen von Demo Hobby'));
   expect(sent.length).toBe(5);
 });
 test('two halls: taken off together in one, and taking that back is overtaken by placing them in the other, whose answer is late: all of it still goes back', async ({ page }) => {
@@ -3674,12 +3814,12 @@ test('Maße: a failed save keeps the form open, and a retry sends the footprint 
   const w = world();
   let fail = true;
   const dlg = await openDims(page, w, {
-    dims: (route) => (fail ? w.json(route, 503, { error: 'Server nicht erreichbar' }) : w.json(route, 200, { status: 'ok', spot_version: V1 })),
+    dims: (route) => (fail ? w.json(route, 503, { error: 'database unavailable' }) : w.json(route, 200, { status: 'ok', spot_version: V1 })),
     spotPut: (route) => w.json(route, 200, {}),
   });
   await dlg.getByLabel('Länge (m)').fill('7');
   await dlg.getByRole('button', { name: 'Speichern' }).click();
-  await expect(dlg.locator('.form-error')).toHaveText('Server nicht erreichbar');
+  await expect(dlg.locator('.form-error')).toHaveText('Der Server meldet einen Fehler');
   await expect(dlg).toBeVisible();
   fail = false;
   await dlg.getByRole('button', { name: 'Speichern' }).click();
@@ -4579,6 +4719,22 @@ test('place all: one is refused and the other one stays without an answer: each 
   await page.keyboard.press('Control+z');
   await expect.poll(async () => (await said()).slice(-2), { timeout: 15000 }).toEqual([CHANGED1, 'Einstellen von 2 Gefährten zurücknehmen: ' + NONE + OPEN1 + AGAIN]);
 });
+for (const [what, both, says] of [['one of them moved', false, STANDS('Umsetzen von Demo MG') + '. ' + KEPT1],
+  ['both moved together', true, 'Zuerst die spätere Änderung zurücknehmen („Verschieben rückgängig“ in der Hallenansicht). 2 Gefährte konnten nicht zurückgenommen werden']])
+  test('place all, then ' + what + ', which cannot be taken back: the run says once that a later change stands', async ({ page }) => {
+    const w = world(), sent = versioned(w);
+    w.unplaced.push(extra(4, 'Demo MG'));
+    await open(page, w);
+    await STEPS.all(page);
+    await pickTwo(page, 'Demo MG', both && 'Demo Käfer');
+    if (both) await STEPS.group(page);
+    else await step(page, async () => { await page.locator('.hv-act-move').click(); await page.locator('.hv-sugg-btn').first().click(); await page.locator('.hv-mode-ok').click(); });
+    const said = await listen(page), go = refuseThird(w, OCCUPIED, 4);
+    await page.keyboard.press('Control+z'); await page.keyboard.press('Control+z');
+    go();
+    await expect.poll(async () => (await said()).at(-1), { timeout: 15000 }).toBe(says);
+    expect(sent.length).toBe(both ? 4 : 5);
+  });
 test('place all, then one of them moved: taking the move back hangs, so the run is offered again for that one', async ({ page }) => {
   const w = world(), sent = versioned(w), start = standing(w), toast = page.locator('#toast'), [held, go] = hold();
   await page.clock.install();
@@ -4592,7 +4748,7 @@ test('place all, then one of them moved: taking the move back hangs, so the run 
   await expect.poll(() => sent.length).toBe(4);
   await page.clock.runFor(10000);
   await expect.poll(() => sent.length).toBe(5); // das andere, das nicht umgesetzt wurde
-  await expect(toast).toHaveText('Einstellen von 2 Gefährten zurücknehmen: ' + KEPT1 + AGAIN);
+  await expect(toast).toHaveText('Einstellen von 2 Gefährten zurücknehmen: ' + NOT_BACK + OPEN_LATER + ' („Umsetzen von Demo MG“). ' + KEPT1 + AGAIN);
   go();
   await pause(page);
   await page.keyboard.press('Control+z');
