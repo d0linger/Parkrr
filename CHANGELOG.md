@@ -17,9 +17,10 @@ der Implementierung („neue Spalte in export.go").
   einzeln und gemeinsam bewegte Gefährte aufeinander folgen oder dazwischen „Alle
   automatisch einstellen“ kam. Bisher blieb ein rasches zweites Strg+Z nach einer
   gemeinsamen Verschiebung ohne Wirkung und ohne Meldung. Es geht auch noch, wenn die
-  Halle schon verlassen ist; eine Meldung sagt, ob es geklappt hat. Der Knopf über der
-  Liste bietet eine Änderung nicht mehr an, sobald der Plan zeigt, dass eines ihrer
-  Gefährte seither geändert wurde.
+  Halle schon verlassen ist; eine Meldung sagt, ob es geklappt hat. Wer die Halle verlässt,
+  während „Alle automatisch einstellen“ läuft, erfährt jetzt, wie viele Gefährte schon
+  stehen, und kann auch das zurücknehmen. Der Knopf über der Liste bietet eine Änderung
+  nicht mehr an, sobald der Plan zeigt, dass eines ihrer Gefährte seither geändert wurde.
 - Hat ein Gefährt andere Maße bekommen, während es „Kurz weg“ und sein Platz freigegeben
   war, kommt es nicht mehr mit den alten Maßen in den Plan zurück: Der Hinweis führt zum
   Einstellen. Der Knopf „Kurz weg“ steht nur noch dort, wo es auch geht.

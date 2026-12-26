@@ -573,9 +573,9 @@ abgeholt“.
 - Eine offene Ruhezeit ruht weiter, bis jemand „Ist zurück“ tippt; nichts springt
   von selbst auf volle Miete zurück. Die Heute-Liste meldet fällige Rückkehren.
 - Der Platz wird standardmäßig gehalten; freigeben geht erst am Abfahrtstag. Bei „Ist
-  zurück“ steht das Gefährt wieder auf seinem freigegebenen Platz. Haben sich die Maße
-  inzwischen geändert, bleibt es ohne Platz: Der Hinweis führt in die Halle, wo es mit
-  den neuen Maßen einzustellen ist.
+  zurück“ steht das Gefährt wieder auf seinem freigegebenen Platz. Ist der inzwischen
+  belegt oder haben sich die Maße geändert, bleibt es ohne Platz: Der Hinweis führt in
+  die Halle, wo es neu einzustellen ist.
 - Abgerechnete Monate sind gesperrt. Vorab Bezahltes verschiebt „bezahlt bis“
   um die Ruhetage.
 
@@ -684,7 +684,8 @@ Jede Halle öffnet in der Hallenansicht:
   füllt zuerst freie nummerierte Plätze, ordnet den Rest so an, dass jedes eingestellte
   Gefährt einen Weg hinaus behält. Wer keinen Platz findet, bleibt unter „Nicht
   platziert“; bereits platzierte bleiben stehen. Danach gibt es einige Sekunden
-  „Rückgängig“.
+  „Rückgängig“. Wer die Halle verlässt, bevor alle stehen, bricht das Einstellen ab: Der
+  Hinweis sagt dann, wie viele stehen, und bietet das „Rückgängig“ für diese an.
 - **Zahlen:** unten rechts im Plan (nicht am Telefon) freie, belegte und ausgenommene
   Fläche, Hallenmaße und Torhöhe.
 - **Einfärbung:** „Strom“ zeigt, wer Strom braucht und außerhalb des Strombereichs
