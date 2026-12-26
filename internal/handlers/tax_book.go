@@ -1561,7 +1561,8 @@ func (h *Handler) unnamedPrepaidPeriods(ctx context.Context, tx pgx.Tx, year int
 
 // UnlockTaxYear permits ledger changes for a previously locked tax year, and books the
 // payments that waited for it. The year is open even if one of them could not be booked:
-// the answer says so (incomplete), and the hourly run tries again.
+// the answer says so (incomplete), and the hourly run tries again. Until a payment is booked,
+// its mark stays (protectPrepaidMarksTx).
 func (h *Handler) UnlockTaxYear(w http.ResponseWriter, r *http.Request) {
 	if !h.requireTaxWrite(w) {
 		return

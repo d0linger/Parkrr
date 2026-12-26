@@ -596,7 +596,7 @@ func (h *Handler) DeleteRecurringCharge(w http.ResponseWriter, r *http.Request) 
 		} else if invoiced {
 			return &settlementConflictError{msg: "Nebenkosten sind fakturiert – nicht löschbar (Storno über die Rechnung)"}
 		}
-		if err := clearRecurringSettlementTx(r.Context(), tx, id); err != nil {
+		if err := clearRecurringSettlementTx(r.Context(), tx, h.now(), id); err != nil {
 			return err
 		}
 		if err := tx.QueryRow(r.Context(),
@@ -668,7 +668,6 @@ func (h *Handler) SetRecurringChargePaid(w http.ResponseWriter, r *http.Request)
 	if req.Paid {
 		verb = "recurring marked paid"
 	}
-	now := h.now()
 	txErr := pgx.BeginFunc(ctx, h.Pool, func(tx pgx.Tx) error {
 		// Same per-person lock CreateInvoice holds, taken BEFORE reading the invoice
 		// locks: an invoice and this settlement can no longer both claim a period
@@ -685,6 +684,7 @@ func (h *Handler) SetRecurringChargePaid(w http.ResponseWriter, r *http.Request)
 			return err
 		}
 		isLocked := func(key string) bool { return locked[lockKey("recurring", id, key)] }
+		now := h.now() // after the lock: which periods are over is decided once
 		p := rc.AsPeriod()
 		fixed := map[string]float64{}
 		for k, v := range rc.PaidFixed {
@@ -709,7 +709,7 @@ func (h *Handler) SetRecurringChargePaid(w http.ResponseWriter, r *http.Request)
 				}
 				periods = append(periods, per.Key)
 				delete(fixed, per.Key)
-				if err := recordPeriodPaymentTx(ctx, tx, rc.PersonID, "recurring", id, per.Key, per.Cost, createdBy); err != nil {
+				if err := recordPeriodPaymentTx(ctx, tx, now, rc.PersonID, "recurring", id, per.Key, per.Cost, createdBy); err != nil {
 					return err
 				}
 			}
@@ -732,7 +732,7 @@ func (h *Handler) SetRecurringChargePaid(w http.ResponseWriter, r *http.Request)
 					delete(fixed, k)
 				}
 			}
-			if err := preservePeriodPaymentHistoryTx(ctx, tx, "recurring", id); err != nil {
+			if err := preservePeriodPaymentHistoryTx(ctx, tx, now, "recurring", id); err != nil {
 				return err
 			}
 		}
@@ -763,10 +763,10 @@ func (h *Handler) SetRecurringChargePaid(w http.ResponseWriter, r *http.Request)
 }
 
 // clearRecurringSettlementTx refuses source deletion when a period has receipts,
-// including reversed history, or a mark that a closed tax year waits for. No
-// accounting evidence is removed by this helper.
-func clearRecurringSettlementTx(ctx context.Context, tx pgx.Tx, id int64) error {
-	return preservePeriodPaymentHistoryTx(ctx, tx, "recurring", id)
+// including reversed history, or a mark whose payment is due or missing in a closed
+// tax year. No accounting evidence is removed by this helper.
+func clearRecurringSettlementTx(ctx context.Context, tx pgx.Tx, now time.Time, id int64) error {
+	return preservePeriodPaymentHistoryTx(ctx, tx, now, "recurring", id)
 }
 
 // badPeriodError is a request for a period that the stored terms do not allow.
@@ -872,16 +872,16 @@ func (h *Handler) SetRecurringChargePeriodPaid(w http.ResponseWriter, r *http.Re
 		// toggle-off now preserves it by rejecting the reset. The off-book credit
 		// skips periods with such a payment,
 		// so the balance never double-counts. Before the flags change: a mark that is
-		// cleared or replaced may have to stay for a closed tax year.
+		// cleared or replaced may have to stay.
 		if req.Paid {
 			if amt, ok := periodPaymentAmount(rc.AsPeriod(), req.PeriodKey, req.Amount, now); ok {
-				if err := recordPeriodPaymentTx(r.Context(), tx, rc.PersonID, "recurring", id, req.PeriodKey, amt, createdByFrom(r.Context())); err != nil {
+				if err := recordPeriodPaymentTx(r.Context(), tx, now, rc.PersonID, "recurring", id, req.PeriodKey, amt, createdByFrom(r.Context())); err != nil {
 					return err
 				}
 			} else if err := acceptPrepaidMarkTx(r.Context(), tx, "recurring", id, req.PeriodKey, now); err != nil {
 				return err
 			}
-		} else if err := deletePeriodPaymentTx(r.Context(), tx, "recurring", id, req.PeriodKey); err != nil {
+		} else if err := deletePeriodPaymentTx(r.Context(), tx, now, "recurring", id, req.PeriodKey); err != nil {
 			return err
 		}
 		fixedJSON, _ := json.Marshal(fixed)

@@ -73,7 +73,7 @@ func TestReviewRepeatedPeriodPaymentPreservesIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := pgx.BeginFunc(t.Context(), h.Pool, func(tx pgx.Tx) error {
-		return recordPeriodPaymentTx(t.Context(), tx, pid, "agreement", aid, key, 30, nil)
+		return recordPeriodPaymentTx(t.Context(), tx, h.now(), pid, "agreement", aid, key, 30, nil)
 	}); err != nil {
 		t.Fatal(err)
 	}

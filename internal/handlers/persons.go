@@ -355,8 +355,8 @@ func (h *Handler) deletePersonTx(r *http.Request, tx pgx.Tx, id int64, expect *[
 	if accepted {
 		return openLoans, errPersonAcceptedContract
 	}
-	// The cascade would also take a mark whose payment a closed tax year lacks.
-	if e := protectPrepaidMarksTx(ctx, tx, "person", id); e != nil {
+	// The cascade would also take a mark whose payment is due or missing in a closed tax year.
+	if e := protectPrepaidMarksTx(ctx, tx, h.now(), "person", id); e != nil {
 		return openLoans, e
 	}
 	if e := anonymizeUnlinkedTraces(ctx, tx, id); e != nil {

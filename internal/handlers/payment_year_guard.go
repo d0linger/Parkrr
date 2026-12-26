@@ -123,7 +123,7 @@ func protectReceiptTx(ctx context.Context, tx pgx.Tx, kind, period string, day t
 // so today's tax year has to be open now. Sharing the lock of that year also makes sure
 // that LockTaxYear sees the mark, or the mark the closed year.
 func acceptPrepaidMarkTx(ctx context.Context, tx pgx.Tx, kind string, refID int64, period string, today time.Time) error {
-	if err := deletePeriodPaymentTx(ctx, tx, kind, refID, period); err != nil {
+	if err := deletePeriodPaymentTx(ctx, tx, today, kind, refID, period); err != nil {
 		return err
 	}
 	return protectReceiptTx(ctx, tx, kind, period, businessDay(today))

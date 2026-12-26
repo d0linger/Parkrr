@@ -277,11 +277,12 @@ vorher, was fällig ist. Läuft noch eine Periode, warnt der Dialog; wer trotzde
 dem fehlt diese Zahlung im Jahr. Nach „Jahr entsperren“ bucht Parkrr fehlende Zahlungen
 sofort, sofern ihre Periode vorbei ist. Gelingt das nicht bei allen, sagt es die Meldung,
 und Parkrr versucht es stündlich weiter. In einem abgeschlossenen Jahr lässt sich eine
-laufende Periode nicht als ganz bezahlt markieren. Fehlt ihm die Zahlung einer Markierung,
-lässt sich diese dort weder zurücknehmen noch ersetzen, und ihre Position und ihre Person
-lassen sich nicht löschen. Nach „Jahr entsperren“ lässt sie sich nur ändern, solange ihre
-Periode noch läuft. Ist die Periode vorbei, wird die Zahlung dabei gebucht und ist dann
-geschützt wie jede andere (siehe „Schutz bestehender Preise und Periodenzahlungen“).
+laufende Periode nicht als ganz bezahlt markieren. Eine Markierung, deren Zahlung noch
+nicht gebucht ist, lässt sich nur zurücknehmen oder ersetzen, solange ihre Periode läuft
+und das Jahr offen ist; sonst lassen sich auch ihre Position und ihre Person nicht löschen.
+Ist die Periode vorbei, bleibt die Markierung stehen, bis die Zahlung gebucht ist, auch wenn
+das erst bei einem späteren Versuch gelingt. Die gebuchte Zahlung ist geschützt wie jede
+andere (siehe „Schutz bestehender Preise und Periodenzahlungen“).
 
 Die Aktivierung ist keine steuerliche Abnahme. E1b bleibt eine Vorschau,
 KU-Voraussetzungen und maßgebliche Jahres-/Vorjahresumsätze müssen fachlich
@@ -360,7 +361,8 @@ alten vereinbarten Preis, einschließlich Sonder- und Nullpreisen.
 Vorläufiger Historien-Schutz: Betrag ersetzen, Bezahlt zurücksetzen oder die
 Pauschale/Nebenkostenquelle löschen wird mit 409 abgewiesen, sobald dadurch
 vorhandene Periodenzahlungen verloren gingen. Das gilt auch für stornierte
-Historie. Betrag, Zahlungsdatum, Zuordnungen und Quelle bleiben unverändert.
+Historie und für eine im Voraus bezahlte Periode, die vorbei, aber noch nicht
+gebucht ist. Betrag, Zahlungsdatum, Zuordnungen und Quelle bleiben unverändert.
 Neue einzelne Perioden können weiter bezahlt werden; eine identische aktive
 Periodenmarkierung erzeugt keinen zweiten Eingang.
 

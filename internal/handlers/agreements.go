@@ -930,8 +930,8 @@ func (h *Handler) saveAgreement(r *http.Request, id, personID int64, a models.Fl
 
 // clearAgreementSettlementTx permits source deletion only without payment
 // history. Real receipts and their allocated extras must remain reconstructable.
-func clearAgreementSettlementTx(ctx context.Context, tx pgx.Tx, id int64) error {
-	return preservePeriodPaymentHistoryTx(ctx, tx, "agreement", id)
+func clearAgreementSettlementTx(ctx context.Context, tx pgx.Tx, now time.Time, id int64) error {
+	return preservePeriodPaymentHistoryTx(ctx, tx, now, "agreement", id)
 }
 
 // DeleteAgreement removes only an agreement without financial history.
@@ -977,7 +977,7 @@ func (h *Handler) DeleteAgreement(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "Pauschale ist fakturiert – nicht löschbar (Storno über die Rechnung)")
 		return
 	}
-	if err := clearAgreementSettlementTx(ctx, tx, id); err != nil {
+	if err := clearAgreementSettlementTx(ctx, tx, h.now(), id); err != nil {
 		if writeSettlementConflict(w, err) {
 			return
 		}
@@ -1159,14 +1159,15 @@ func (h *Handler) SetAgreementPaid(w http.ResponseWriter, r *http.Request) {
 	}
 	ag.ID = id
 	pid := ag.PersonID
-	if err := preservePeriodPaymentHistoryTx(ctx, tx, "agreement", id); err != nil {
+	now := h.now() // after the lock: which periods are over is decided once
+	if err := preservePeriodPaymentHistoryTx(ctx, tx, now, "agreement", id); err != nil {
 		if !writeSettlementConflict(w, err) {
 			serverError(w, r, "could not check payment history", err)
 		}
 		return
 	}
 	if req.Paid {
-		periods := ag.ElapsedPeriodsDetailed(h.now())
+		periods := ag.ElapsedPeriodsDetailed(now)
 		if len(periods) == 0 {
 			writeError(w, http.StatusConflict, "Pauschale hat noch keine abgeschlossene Periode")
 			return
@@ -1196,11 +1197,11 @@ func (h *Handler) SetAgreementPaid(w http.ResponseWriter, r *http.Request) {
 	if req.Paid {
 		// (a) Rent: one real Zahlungseingang per COMPLETED elapsed period. A still-
 		// running period keeps the off-book credit (its cost is not final yet).
-		for _, per := range ag.ElapsedPeriodsDetailed(h.now()) {
+		for _, per := range ag.ElapsedPeriodsDetailed(now) {
 			if !per.Complete {
 				continue
 			}
-			if err := recordPeriodPaymentTx(ctx, tx, pid, "agreement", id, per.Key, per.Cost, createdBy); err != nil {
+			if err := recordPeriodPaymentTx(ctx, tx, now, pid, "agreement", id, per.Key, per.Cost, createdBy); err != nil {
 				if writeSettlementConflict(w, err) {
 					return
 				}
@@ -1477,7 +1478,7 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 		// stays off-book (its cost isn't final); its payment is booked once complete.
 		// Before the flag changes: a mark that it replaces may have to stay.
 		if amt, ok := periodPaymentAmount(a, key, req.Amount, now); ok {
-			if err := recordPeriodPaymentTx(r.Context(), tx, a.PersonID, "agreement", id, key, amt, createdByFrom(r.Context())); err != nil {
+			if err := recordPeriodPaymentTx(r.Context(), tx, now, a.PersonID, "agreement", id, key, amt, createdByFrom(r.Context())); err != nil {
 				if writeSettlementConflict(w, err) {
 					return
 				}
@@ -1502,9 +1503,9 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 		}
 	} else {
 		// A real Zahlungseingang that this period's settlement had booked (Fix 1) stays, and
-		// so does a mark that a closed tax year waits for. Periods materialized from a cleared
-		// master flag are off-book: they have neither.
-		if err := deletePeriodPaymentTx(r.Context(), tx, "agreement", id, key); err != nil {
+		// so does a mark whose payment is due or missing in a closed tax year. Periods
+		// materialized from a cleared master flag are off-book: they have neither.
+		if err := deletePeriodPaymentTx(r.Context(), tx, now, "agreement", id, key); err != nil {
 			if writeSettlementConflict(w, err) {
 				return
 			}

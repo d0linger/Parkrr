@@ -178,12 +178,15 @@ func waitingPrepaid(ctx context.Context, q rowQuerier, c prepaidPeriod) (p model
 }
 
 // protectPrepaidMarksTx refuses to clear or replace a mark whose payment has yet to be booked
-// if its tax year is closed. Closing the year has named what it lacks, and a mark that is gone
-// cannot be set again there. Sharing the lock of the year, as a booking does, also keeps
-// LockTaxYear from counting on a mark that is about to go. Without periods it looks at every
-// mark of the position; the kind "person" stands for all positions of that person. The caller
-// holds the person lock and knows that no payment exists.
-func protectPrepaidMarksTx(ctx context.Context, tx pgx.Tx, kind string, refID int64, periods ...string) error {
+// if its period is over or its tax year is closed. Once the period is over, the mark stands
+// for money that came in, and a booked payment cannot be taken back either. Until it is booked,
+// by the hourly run or when a closed year is opened, nothing but the mark says so. A closed
+// year has named what it lacks, and a mark that is gone cannot be set again there. Sharing the
+// lock of the year, as a booking does, also keeps LockTaxYear from counting on a mark that is
+// about to go. Without periods it looks at every mark of the position; the kind "person" stands
+// for all positions of that person. The caller holds the person lock and knows that no payment
+// exists.
+func protectPrepaidMarksTx(ctx context.Context, tx pgx.Tx, now time.Time, kind string, refID int64, periods ...string) error {
 	rows, err := tx.Query(ctx, `SELECT c.person_id, c.ref_id, c.kind, c.key, '' FROM `+fullMarks+`
 		WHERE (c.kind=$1 AND c.ref_id=$2 OR $1='person' AND c.person_id=$2)
 		  AND ($3::text[] IS NULL OR c.key=ANY($3)) ORDER BY c.key`, kind, refID, periods)
@@ -195,12 +198,15 @@ func protectPrepaidMarksTx(ctx context.Context, tx pgx.Tx, kind string, refID in
 		return err
 	}
 	for _, c := range marks {
-		_, waits, err := waitingPrepaid(ctx, tx, c)
+		p, waits, err := waitingPrepaid(ctx, tx, c)
 		if err != nil {
 			return err
 		}
 		if waits == nil {
 			continue
+		}
+		if _, over := periodPaymentAmount(p, c.key, nil, now); over {
+			return &settlementConflictError{"Die Periode " + c.key + " ist vorbei. Ihre im Voraus erfasste Zahlung lässt sich nicht mehr zurücknehmen oder ersetzen; bei offenem Steuerjahr wird sie automatisch gebucht."}
 		}
 		if err := protectReceiptTx(ctx, tx, c.kind, c.key, waits.MarkedOn); err != nil {
 			return err

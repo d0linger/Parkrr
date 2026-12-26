@@ -5,6 +5,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -361,9 +362,45 @@ func TestOpeningATaxYearSaysWhatItLeavesOut(t *testing.T) {
 	if code, out := changeTaxYear(t, h.LockTaxYear, prepaidTestYear, nil); code != http.StatusConflict || taxYearClosed(t, h, prepaidTestYear) {
 		t.Errorf("closing with a payment due: %d %+v, want 409", code, out)
 	}
+	// Until the next try, only the mark tells of the payment that was left out.
+	if rec := periodHistoryRequest(t, h.SetAgreementPeriodPaid, ids[0], map[string]any{"period_key": december, "paid": false}); rec.Code != http.StatusConflict {
+		t.Errorf("clearing the mark of the payment left out: %d %s, want 409", rec.Code, rec.Body.String())
+	}
 	accept()
 	if code, out := changeTaxYear(t, h.LockTaxYear, prepaidTestYear, nil); code != http.StatusOK || out.Booked != 1 {
 		t.Errorf("closing: %d %+v, want the payment booked", code, out)
+	}
+}
+
+// The year is open before what it lacked is booked. Whoever gets the person first in between
+// cannot clear the mark either.
+func TestOpeningATaxYearKeepsTheMarkUntilItIsBooked(t *testing.T) {
+	h := testHandler(t)
+	h.TaxWritesEnabled = true
+	h.Now = prepaidTestDay(time.December, 10)
+	pid := createIntegrationPerson(t, h)
+	december := strconv.Itoa(prepaidTestYear) + "-12"
+	id := mkAgreement(t, h, pid, 30, "monthly", prepaidTestDay(time.December, 1)().Format(dateLayout))
+	setPeriodPaid(t, h, "agreement", id, december, true)
+	reopenAfterTest(t, h)
+	if _, err := h.Pool.Exec(t.Context(), `INSERT INTO tax_year_locks(year) VALUES($1)`, prepaidTestYear); err != nil {
+		t.Fatal(err)
+	}
+	h.Now = prepaidTestDay(time.December, 32)
+	booked := waitForPersonLock(t, h, pid, func() int {
+		_, out := changeTaxYear(t, h.UnlockTaxYear, prepaidTestYear, nil)
+		return out.Booked
+	}, func(tx pgx.Tx) {
+		if taxYearClosed(t, h, prepaidTestYear) {
+			t.Error("the year should be open while the booking waits")
+		}
+		var conflict *settlementConflictError
+		if err := deletePeriodPaymentTx(t.Context(), tx, h.now(), "agreement", id, december); !errors.As(err, &conflict) {
+			t.Errorf("clearing the mark before the booking: %v, want a refusal", err)
+		}
+	})
+	if r := prepaidPayments(t, h, "agreement", id); booked != 1 || r.n != 1 || r.paidOn != prepaidTestDay(time.December, 10)().Format(dateLayout) {
+		t.Errorf("booked %d: %+v, want one payment on the day of the mark", booked, r)
 	}
 }
 
@@ -408,8 +445,9 @@ func TestRunningPeriodIsNotMarkedInAClosedTaxYear(t *testing.T) {
 }
 
 // What a closed year lacks stays as the closing has named it, whether its period still runs
-// or is over: such a mark cannot be set again there. Opening the year books it if the period
-// is over, and a booked period is protected anyway. While it still runs, the mark can go.
+// or is over: such a mark cannot be set again there. Once the period is over, the mark stays
+// in an open year as well until it is booked, and a booked period is protected anyway. Only
+// while the period runs and the year is open can the mark go.
 func TestMarkOfAClosedTaxYearStays(t *testing.T) {
 	december := strconv.Itoa(prepaidTestYear) + "-12"
 	for _, kind := range []string{"agreement", "recurring"} {
@@ -422,35 +460,41 @@ func TestMarkOfAClosedTaxYearStays(t *testing.T) {
 				id := mkPeriodic(t, h, kind, pid, 30, prepaidTestDay(time.December, 1)().Format(dateLayout))
 				setPeriodPaid(t, h, kind, id, december, true)
 				reopenAfterTest(t, h)
-				if _, err := h.Pool.Exec(t.Context(), `INSERT INTO tax_year_locks(year) VALUES($1)`, prepaidTestYear); err != nil {
-					t.Fatal(err)
-				}
 				h.Now = prepaidTestDay(time.December, day)
 				one, all, remove := h.SetAgreementPeriodPaid, h.SetAgreementPaid, h.DeleteAgreement
 				if kind == "recurring" {
 					one, all, remove = h.SetRecurringChargePeriodPaid, h.SetRecurringChargePaid, h.DeleteRecurringCharge
 				}
 				before := periodHistorySnapshot(t, h, kind, id, pid)
-				for _, tc := range []struct {
-					what    string
-					handler http.HandlerFunc
-					id      int64
-					body    map[string]any
-				}{
-					{"cleared", one, id, map[string]any{"period_key": december, "paid": false}},
-					{"marked again", one, id, map[string]any{"period_key": december, "paid": true}},
-					{"replaced by a part", one, id, map[string]any{"period_key": december, "paid": true, "amount": 10}},
-					{"cleared with all others", all, id, map[string]any{"paid": false}},
-					{"deleted with its position", remove, id, nil},
-					{"deleted with its person", h.DeletePerson, pid, nil},
-				} {
-					if rec := periodHistoryRequest(t, tc.handler, tc.id, tc.body); rec.Code != http.StatusConflict {
-						t.Errorf("%s: %d %s, want 409", tc.what, rec.Code, rec.Body.String())
-					}
-					if after := periodHistorySnapshot(t, h, kind, id, pid); after != before {
-						t.Fatalf("%s: a refused request changed something:\n%s\n%s", tc.what, before, after)
+				stays := func(year string) {
+					for _, tc := range []struct {
+						what    string
+						handler http.HandlerFunc
+						id      int64
+						body    map[string]any
+					}{
+						{"cleared", one, id, map[string]any{"period_key": december, "paid": false}},
+						{"marked again", one, id, map[string]any{"period_key": december, "paid": true}},
+						{"replaced by a part", one, id, map[string]any{"period_key": december, "paid": true, "amount": 10}},
+						{"cleared with all others", all, id, map[string]any{"paid": false}},
+						{"deleted with its position", remove, id, nil},
+						{"deleted with its person", h.DeletePerson, pid, nil},
+					} {
+						if rec := periodHistoryRequest(t, tc.handler, tc.id, tc.body); rec.Code != http.StatusConflict {
+							t.Errorf("%s in the %s year: %d %s, want 409", tc.what, year, rec.Code, rec.Body.String())
+						}
+						if after := periodHistorySnapshot(t, h, kind, id, pid); after != before {
+							t.Fatalf("%s in the %s year: a refused request changed something:\n%s\n%s", tc.what, year, before, after)
+						}
 					}
 				}
+				if day > 31 {
+					stays("open")
+				}
+				if _, err := h.Pool.Exec(t.Context(), `INSERT INTO tax_year_locks(year) VALUES($1)`, prepaidTestYear); err != nil {
+					t.Fatal(err)
+				}
+				stays("closed")
 				if day > 31 { // the other periods of the position are free: January belongs to the open year
 					january := strconv.Itoa(prepaidTestYear+1) + "-01"
 					setPeriodPaid(t, h, kind, id, january, true)
@@ -502,6 +546,10 @@ func TestDeletingAPersonWaitsForAMark(t *testing.T) {
 	if want := "Steuerjahr " + strconv.Itoa(prepaidTestYear); check.Deletable || !strings.Contains(check.Reason, want) {
 		t.Errorf("preview: %+v, want a reason with %q", check, want)
 	}
+	h.Now = prepaidTestDay(time.December, 32)
+	if check := runDeleteCheck(t, h.PersonDeleteCheck, pid); check.Deletable || !strings.Contains(check.Reason, "ist vorbei") || !strings.Contains(check.Reason, "Steuerjahr") {
+		t.Errorf("preview after the period: %+v, want a reason that says so and names the tax year", check)
+	}
 }
 
 // markAgreementTx leaves what SetAgreementPeriodPaid leaves for a period that still runs.
@@ -538,7 +586,7 @@ func TestClosingATaxYearWaitsForAMark(t *testing.T) {
 		t.Errorf("closing: %d, closed=%v; want 409 because of the new mark", got, taxYearClosed(t, h, prepaidTestYear))
 	}
 	got = waitForLock(t, h, func(tx pgx.Tx) error {
-		return deletePeriodPaymentTx(t.Context(), tx, "agreement", id, december)
+		return deletePeriodPaymentTx(t.Context(), tx, h.now(), "agreement", id, december)
 	}, func() int {
 		code, _ := changeTaxYear(t, h.LockTaxYear, prepaidTestYear, nil)
 		return code
