@@ -367,15 +367,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         return { status, data, token, error };
     }
 
-    // write: ob die Anfrage etwas ändern sollte. token: der Schlüssel, mit dem sie hinausging.
-    async function handle(res, path, seq = 0, { write = false, token } = {}) {
+    // write: ob die Anfrage etwas ändern sollte. token: der Schlüssel, mit dem sie hinausging. until: wie
+    // lange die Nachfrage, wer angemeldet ist, dauern darf (sonst nur ihre eigene Frist).
+    async function handle(res, path, seq = 0, { write = false, token, until = (lookup) => lookup } = {}) {
         // Nach dem Blick auf den Schlüssel kann sich in einem anderen Tab jemand anmelden. Dann ist die
         // Antwort für ein anderes Konto (das sagt der Server dazu, eine ältere Version nicht), oder abgelehnt
         // hat eine Sitzung, die der Browser nicht mehr hat. Beides sagt nichts über die Sitzung von jetzt.
         // Ausgeführt ist davon nichts: Dazu hätte der Schlüssel zur Sitzung passen müssen.
         const whose = res.headers.get('X-Parkrr-Account');
         const drop = async () => {
-            await ownToken(path, write);
+            await until(ownToken(path, write));
             throw refusal((write ? 'Nicht ausgeführt: ' : '') + 'Die Anmeldung in diesem Browser hat sich gerade geändert, bitte erneut versuchen', 412);
         };
         if (session && whose && whose !== String(session.id)) await drop();
@@ -520,17 +521,26 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         box.append(document.createTextNode(it.text + (it.action ? '  ' : '')));
         if (it.action) {
             const btn = el('button', { class: 'toast-undo', type: 'button', title: it.undo ? it.actionLabel + ' (Strg+Z)' : null }, it.actionLabel);
-            btn.addEventListener('click', () => { it.action(); hideToast(); });
+            btn.addEventListener('click', () => useToast(it));
             box.append(btn);
         }
         armToast(it.until ? Math.max(it.until - Date.now(), 1500) : toastMs(it)); // abgelöst und wieder da: der Rest
         if (it.onShow) { const f = it.onShow; it.onShow = null; f(); } // fire once, when the toast is actually visible
     }
+    // Der Knopf im Hinweis, oder Strg+Z. Kam es diesmal zu nichts, weil der Server nicht zu erreichen war
+    // ({ again: der Satz dazu }), ist der Hinweis damit wieder da, und zwar an seinem Platz unter den anderen
+    // (no): Was später kam, geht weiterhin zuerst zurück.
+    async function useToast(it) {
+        const done = it.action();
+        hideToast();
+        const { again } = (await done) || {};
+        if (again) offerToast({ ...it, text: t(again), kind: 'error', until: 0 });
+    }
     // Knopf und Strg+Z nehmen zurück, was der sichtbare Hinweis nennt. Ein neuer mit „Rückgängig“
     // löst deshalb einen älteren gleich ab, statt dessen Ende abzuwarten: Bis dahin ginge sonst
     // eine frühere Änderung zurück statt der eben gemachten. Der ältere kommt wieder, wenn nichts
-    // Neues wartet und seine Zeit nicht um ist, und weicht dann auch einem Fehler, der danach kommt:
-    // Ging das Zurücknehmen davor nicht, steht das gleich da.
+    // Neues wartet und seine Zeit nicht um ist. Dann weicht er auch einem Fehler, der danach kommt, ebenso
+    // einer, der selbst einen nennt (useToast): Ging das Zurücknehmen davor nicht, steht das gleich da.
     // Stehen bleiben ein Angebot ohne „Rückgängig“ (etwa „Im Plan platzieren“), ein Hinweis, den
     // gerade jemand berührt (unter dem Finger wechselt kein Knopf), und einer, an dessen Ende
     // gelöscht wird (onExpire). Löschungen laufen der Reihe nach, denn eine kann die vorige
@@ -539,7 +549,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     function swapToast() {
         if (!toastCur || !toastCur.undo || toastCur.onExpire || toastRemaining) return;
         const old = toastCur, due = toastQ.find((q) => q.onExpire);
-        const i = toastQ.findIndex((q) => q.no > old.no && (q.onExpire ? q === due : q.undo || (old.until && q.kind === 'error' && q.no > old.shownNo)));
+        const i = toastQ.findIndex((q) => q.no > old.no && (q.onExpire ? q === due : q.undo || ((old.until || old.kind === 'error') && q.kind === 'error' && q.no > old.shownNo)));
         if (i < 0) return;
         old.until = toastDeadline;
         toastBack.push(old);
@@ -575,7 +585,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         e.preventDefault();
         if (e.repeat) return; // gehalten: Ein Druck nimmt einen Schritt zurück
         const before = toastNo;
-        it.action(); hideToast();
+        useToast(it);
         // Der Schritt davor steht gleich da, ohne die Pause und vor einfachen Hinweisen: Ein zweites
         // Strg+Z kurz danach träfe sonst keinen Hinweis mit „Rückgängig“ und bliebe ohne Wirkung.
         // Nur was dieser Schritt selbst gleich gesagt hat („Abgebrochen“), kommt noch davor.
@@ -584,15 +594,17 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (next) showToast(next);
     });
     function enqueueToast(it) {
-        it.no = ++toastNo;
+        it.no = it.no || ++toastNo; // einer, der wieder da ist (useToast), behält seine
         const last = toastQ.length ? toastQ[toastQ.length - 1] : toastCur;
         if (!it.action && last && last.text === it.text && !last.action) return; // skip an immediate repeat
         // Action (undo) toasts jump ahead of plain toasts so the undo window isn't buried behind a
         // queue; plain toasts append. The 4-item cap trims only the OLDEST PLAIN toasts — never an
         // action toast (they sit at the front, so a plain splice-from-front must skip them).
-        // Mehrere anstehende Löschungen behalten ihre Reihenfolge (warum: swapToast).
-        if (it.action) { toastQ.splice(it.onExpire ? toastQ.map((q) => !!q.onExpire).lastIndexOf(true) + 1 : 0, 0, it); }
-        else {
+        // Mehrere anstehende Löschungen behalten ihre Reihenfolge (warum: swapToast). Sonst steht vorn, was später kam.
+        if (it.action) {
+            const at = it.onExpire ? toastQ.map((q) => !!q.onExpire).lastIndexOf(true) + 1 : toastQ.findIndex((q) => !q.action || q.no < it.no);
+            toastQ.splice(at < 0 ? toastQ.length : at, 0, it);
+        } else {
             toastQ.push(it);
             let plain = toastQ.filter((t) => !t.action).length;
             for (let i = 0; i < toastQ.length && plain > 4;) { if (!toastQ[i].action) { toastQ.splice(i, 1); plain--; } else i++; }
@@ -607,11 +619,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     }
     function toast(msg, kind = '') { enqueueToast({ text: t(msg), kind, ms: 3000 }); }
     function toastAction(msg, actionLabel, onAction, ms = 4500, onShow = null, onExpire = null) {
-        const undo = actionLabel === 'Rückgängig';
-        // Kommt die Antwort erst nach dem Abmelden, ist niemand da, der es zurücknehmen könnte.
-        if (undo && !state.user) { toast(msg); return; }
-        enqueueToast({ text: t(msg), action: onAction, actionLabel: t(actionLabel), ms, onShow, onExpire, undo });
+        offerToast({ text: t(msg), action: onAction, actionLabel: t(actionLabel), ms, onShow, onExpire, undo: actionLabel === 'Rückgängig' });
     }
+    // Kommt die Antwort erst nach dem Abmelden, ist niemand da, der es zurücknehmen könnte.
+    function offerToast(it) { if (it.undo && !state.user) toast(it.text, it.kind); else enqueueToast(it); }
 
     // ---------- confirm ----------
     // Rot heisst "geht verloren oder ist nicht umkehrbar". Bisher war JEDE Rueckfrage
@@ -10144,7 +10155,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // wer während des Ladens weitergeht, bekäme sonst eine Ansicht in eine Seite, die
     // nicht mehr im Dokument hängt, samt ihrer Dialoge (Entwurf übernehmen) und Lauscher.
     async function hallViewRoute(page, id, query) {
-        const seq = renderSeq;
+        const seq = renderSeq, asked = performance.now(); // seit wann der Plan unterwegs ist
         const [{ mountHallView }, data] = await Promise.all([loadRouteModule(loadHallView), api.get('/halls/' + id + '/plan')]);
         if (seq !== renderSeq) return;
         try { localStorage.setItem('parkrr-last-hall', String(id)); } catch (e) { /* storage blocked */ }
@@ -10153,7 +10164,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (seq !== renderSeq) return;
         const start = { vehicle: query && query.get('fz') ? Number(query.get('fz')) : null, spot: pendingSpotFocus, arm: pendingArmVehicle, place: query ? query.get('platz') : null };
         pendingSpotFocus = null; pendingArmVehicle = null;
-        mountHallView(page, { hallId: id, data, unplaced, halls, start, app: hallApp(seq) });
+        mountHallView(page, { hallId: id, data, asked, unplaced, halls, start, app: hallApp(seq) });
     }
     async function hallEditorRoute(page, id) {
         const seq = renderSeq;

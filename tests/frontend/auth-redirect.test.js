@@ -420,6 +420,20 @@ test('a refused sign-in says why, also when the browser has got a session meanwh
     assert.equal(page.seen.asked, 0);
 });
 
+test('a caller that gives up does not wait until the page knows whose the answer was; the others wait on', async () => {
+    let found;
+    const page = signIn({ me: [() => new Promise(resolve => { found = resolve; })] });
+    page.signedIn(user(1, 'anna'), 'first');
+    page.seen.reply = () => { page.jar.cookie = 'second'; return answer(200, [], '2'); };
+    const limit = new AbortController(), given = page.api.get('/vehicles', limit.signal), waiting = page.api.get('/persons');
+    while (!found) await new Promise(resolve => { setImmediate(resolve); });
+    limit.abort(new Error('synthetic deadline'));
+    await assert.rejects(given, /synthetic deadline/);
+    found(user(1, 'anna'));
+    await assert.rejects(waiting, { status: 412, message: CHANGED });
+    assert.equal(page.seen.asked, 1, 'one question for both');
+});
+
 test('an answer for another account does not say that the session of this page goes on', async () => {
     const page = signIn();
     // Before anybody has signed in on the page there is nothing to compare: that answer says who it is.

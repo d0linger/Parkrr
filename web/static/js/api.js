@@ -44,8 +44,9 @@ export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, 
         }
         return response;
     };
-    // A caller that gives up stops waiting at once, also while the sign-in is still being looked up.
-    // Others may wait for the same answer, so the lookup itself goes on.
+    // A caller that gives up stops waiting at once, also while the sign-in is being looked up: before the
+    // request goes out, and after an answer that is not for this page's account (handle, until). Others
+    // may wait for the same lookup, so that goes on.
     const orAborted = (promise, signal) => (!signal ? promise : new Promise((resolve, reject) => {
         const stop = () => reject(signal.reason);
         if (signal.aborted) stop(); else signal.addEventListener('abort', stop, { once: true });
@@ -70,7 +71,8 @@ export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, 
             if (method !== 'GET') options.headers['X-CSRF-Token'] = token;
             if (signal) options.signal = signal;
             const sequence = nextSequence();
-            return handle(await send('/api' + path, options), path, sequence, { write: method !== 'GET', token });
+            return handle(await send('/api' + path, options), path, sequence,
+                { write: method !== 'GET', token, until: (lookup) => orAborted(lookup, signal) });
         },
         async upload(path, formData, method = 'POST') {
             // No veto on navigator.onLine here: the flag can be wrong while a route to the
