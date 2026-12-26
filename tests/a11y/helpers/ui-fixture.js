@@ -61,4 +61,14 @@ async function mockUI(page, { delay = 0, role = 'editor', loggedIn = true, overr
   });
   return requests;
 }
-module.exports = { mockUI, origin, persons, vehicles };
+// What the notice (#toast) says from now on, one entry each time one appears, also with the same words as before:
+// a notice is built anew whenever it is shown.
+async function listen(page) {
+  await page.evaluate(() => {
+    const box = document.querySelector('#toast'), note = () => { const text = box.hidden ? '' : box.textContent.trim(); if (text) window.said.push(text); };
+    window.said = []; window.listening?.disconnect();
+    (window.listening = new MutationObserver(note)).observe(box, { childList: true }); note();
+  });
+  return () => page.evaluate(() => window.said);
+}
+module.exports = { mockUI, origin, persons, vehicles, listen };

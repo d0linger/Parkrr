@@ -1,6 +1,6 @@
 const { test: base, expect } = require('@playwright/test');
 const AxeBuilder = require('@axe-core/playwright').default;
-const { mockUI, origin } = require('./helpers/ui-fixture');
+const { mockUI, origin, listen } = require('./helpers/ui-fixture');
 const { overrides, invoice } = require('./helpers/overhaul-fixture');
 
 // Eine geladene Seite gehört einem Konto, die Anmeldung dagegen dem ganzen Browser. Meldet sich
@@ -921,16 +921,13 @@ for (const [button, path] of [['Verbindung testen', '/backup/s3/test'], ['Jetzt 
   test('Datensicherung, „' + button + '“: Dass die Sitzung endete, steht nur einmal da', async ({ page }) => {
     await serve(page, { ...withS3, [path]: nobody }, account(1, 'anna', 'admin'));
     await open(page, 'backup');
-    await page.evaluate(() => {
-      const box = document.querySelector('#toast'); window.said = [];
-      new MutationObserver(() => { if (!box.hidden && box.textContent !== window.said.at(-1)) window.said.push(box.textContent); }).observe(box, { childList: true, attributes: true });
-    });
+    const said = await listen(page), toast = page.locator('#toast');
     await page.getByRole('button', { name: button }).click();
-    const toast = page.locator('#toast');
     await expect(toast).toHaveText('Sitzung abgelaufen – bitte erneut anmelden.');
     await expect(toast).toBeHidden({ timeout: 15000 });
     await page.waitForTimeout(500); // zwischen zwei Hinweisen liegen 150 ms
-    expect(await page.evaluate(() => window.said)).toEqual(['Sitzung abgelaufen – bitte erneut anmelden.']);
+    expect(await said()).toEqual(['Sitzung abgelaufen – bitte erneut anmelden.']);
+    expect(await toast.isVisible()).toBe(false);
   });
 
 test.describe('auf dem Telefon', () => {

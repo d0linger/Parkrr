@@ -2,7 +2,7 @@
 // kein Backend. Geprüft wird, was der Benutzer sieht und was an den Server geht.
 const { test, expect } = require('@playwright/test');
 const AxeBuilder = require('@axe-core/playwright').default;
-const { mockUI, origin } = require('./helpers/ui-fixture');
+const { mockUI, origin, listen } = require('./helpers/ui-fixture');
 
 test.use({ serviceWorkers: 'block' });
 test.beforeEach(async ({ page }) => {
@@ -1364,15 +1364,6 @@ function versioned(w) {
   return sent;
 }
 const standing = (w) => Object.fromEntries(w.spots.filter((s) => s.vehicle_id).map((s) => [s.vehicle_label, [s.geometry.x, s.geometry.y]]));
-// Was der Hinweis der Reihe nach gesagt hat.
-async function listen(page) {
-  await page.evaluate(() => {
-    const box = document.querySelector('#toast'); window.said = [];
-    const note = () => { const text = box.hidden ? '' : box.textContent.trim(); if (text && text !== window.said.at(-1)) window.said.push(text); };
-    new MutationObserver(note).observe(box, { childList: true, attributes: true }); note();
-  });
-  return () => page.evaluate(() => window.said);
-}
 // So endet ein Hinweis, der den Schritt anbietet, auch einer mit dem Grund, warum es diesmal zu nichts kam.
 const AGAIN = '  Rückgängig';
 const LOST = 'Keine Verbindung zum Server – bitte erneut versuchen.', UNCHANGED = '. Es wurde nichts geändert.', UNASKED = 'Keine Antwort vom Server' + UNCHANGED;
