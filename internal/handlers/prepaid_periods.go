@@ -99,14 +99,14 @@ func scanPrepaidPeriods(rows pgx.Rows) ([]prepaidPeriod, error) {
 
 // openPrepaidPeriod is a period paid in advance whose payment is not in the books yet.
 type openPrepaidPeriod struct {
-	PersonID int64     `json:"person_id"`
 	Person   string    `json:"person"`
 	Kind     string    `json:"kind"`
 	RefID    int64     `json:"ref_id"`
 	Period   string    `json:"period"`
 	MarkedOn time.Time `json:"marked_on"`
-	Amount   float64   `json:"amount"`  // what the period costs when it is over, as things stand now
-	Running  bool      `json:"running"` // else over: the next run books it, unless the year is closed
+	markedBy *int64
+	Amount   float64 `json:"amount"`  // what the period costs when it is over, as things stand now
+	Running  bool    `json:"running"` // else over: the next run books it, unless the year is closed
 }
 
 // openPrepaidPeriods lists the payments BookPrepaidPeriods has yet to book into the given
@@ -140,8 +140,10 @@ func (h *Handler) openPrepaidPeriods(ctx context.Context, q dbQuerier, year int)
 }
 
 // waitingPrepaid returns the entry of a period whose payment has yet to be booked, or nil if
-// there is none to book, and the terms p that say whether it still runs. That there is no
-// payment yet is for the caller to know.
+// there is none to book, and the terms p that say whether it still runs. The booking asks here
+// like the list, so what keeps a tax year open is what the hourly run will book. A payment
+// belongs into the books for a period marked paid in full while it was running and not billed
+// by an invoice instead. That there is none yet is for the caller to know.
 func waitingPrepaid(ctx context.Context, q rowQuerier, c prepaidPeriod) (p models.FlatRatePeriod, entry *openPrepaidPeriod, err error) {
 	p, partial, paid, err := periodMark(ctx, q, c)
 	if err != nil || !paid || partial != nil {
@@ -151,12 +153,19 @@ func waitingPrepaid(ctx context.Context, q rowQuerier, c prepaidPeriod) (p model
 	if amount < 0.005 {
 		return p, nil, nil
 	}
-	markedOn, _, waits, err := prepaidUnbooked(ctx, q, c, p)
-	if err != nil || !waits {
+	if invoiced, err := periodInvoicedTx(ctx, q, c.kind, c.refID, c.key); err != nil || invoiced {
 		return p, nil, err
 	}
+	on, by, prepaid, err := markedWhileRunning(ctx, q, c, p)
+	if err != nil || !prepaid {
+		return p, nil, err
+	}
+	if !slices.Contains(p.ElapsedPeriodKeys(on), c.key) {
+		// Marked before the period began, under terms changed since: no evidence of money.
+		return p, nil, nil
+	}
 	return p, &openPrepaidPeriod{
-		PersonID: c.personID, Person: c.person, Kind: c.kind, RefID: c.refID, Period: c.key, MarkedOn: markedOn, Amount: amount,
+		Person: c.person, Kind: c.kind, RefID: c.refID, Period: c.key, MarkedOn: on, markedBy: by, Amount: amount,
 	}, nil
 }
 
@@ -222,12 +231,14 @@ func (h *Handler) bookPrepaidPeriodTx(ctx context.Context, tx pgx.Tx, c prepaidP
 	if err := lockInvoicePersonTx(ctx, tx, c.personID); err != nil {
 		return false, err
 	}
-	p, partial, stillPaid, err := periodMarkTx(ctx, tx, c)
-	if err != nil || !stillPaid || partial != nil {
+	if err := lockPeriodSourceTx(ctx, tx, c); err != nil {
 		return false, err
 	}
-	amount, complete := periodPaymentAmount(p, c.key, nil, h.now())
-	if !complete || amount < 0.005 {
+	p, waits, err := waitingPrepaid(ctx, tx, c)
+	if err != nil || waits == nil {
+		return false, err
+	}
+	if _, over := periodPaymentAmount(p, c.key, nil, h.now()); !over {
 		return false, nil
 	}
 	var hasPayment bool
@@ -235,52 +246,31 @@ func (h *Handler) bookPrepaidPeriodTx(ctx context.Context, tx pgx.Tx, c prepaidP
 		c.kind, c.refID, c.key).Scan(&hasPayment); err != nil || hasPayment {
 		return false, err
 	}
-	markedOn, markedBy, waits, err := prepaidUnbooked(ctx, tx, c, p)
-	if err != nil || !waits {
-		return false, err
-	}
-	if err := protectReceiptTx(ctx, tx, c.kind, c.key, markedOn); err != nil {
+	if err := protectReceiptTx(ctx, tx, c.kind, c.key, waits.MarkedOn); err != nil {
 		return false, err
 	}
 	var id int64
 	if err := tx.QueryRow(ctx,
 		`INSERT INTO payments (person_id, amount, paid_on, method, note, auto, settles_kind, settles_ref, settles_period, created_by)
 		 VALUES ($1,$2,$3,'bar',$4,true,$5,$6,$7,(SELECT id FROM users WHERE id=$8)) RETURNING id`,
-		c.personID, amount, markedOn, periodPaymentNote(c.kind, c.key), c.kind, c.refID, c.key, markedBy).Scan(&id); err != nil {
+		c.personID, waits.Amount, waits.MarkedOn, periodPaymentNote(c.kind, c.key), c.kind, c.refID, c.key, waits.markedBy).Scan(&id); err != nil {
 		return false, err
 	}
 	return true, auditExec(ctx, tx, 0, "system", "create", "payment", id,
 		"Vorauszahlung nach Periodenende gebucht: "+periodPaymentNote(c.kind, c.key),
-		auditSnapshot(map[string]any{"person_id": c.personID, "amount": amount, "paid_on": markedOn.Format(dateLayout),
+		auditSnapshot(map[string]any{"person_id": c.personID, "amount": waits.Amount, "paid_on": waits.MarkedOn.Format(dateLayout),
 			"settles_kind": c.kind, "settles_ref": c.refID, "settles_period": c.key}))
 }
 
-// prepaidUnbooked reports whether the period, marked paid in full under the terms p, is
-// money from its marked day that belongs into the books: marked while it was running and
-// not billed by an invoice instead. That there is no payment yet is for the caller to know.
-func prepaidUnbooked(ctx context.Context, q rowQuerier, c prepaidPeriod, p models.FlatRatePeriod) (on time.Time, by *int64, yes bool, err error) {
-	if invoiced, err := periodInvoicedTx(ctx, q, c.kind, c.refID, c.key); err != nil || invoiced {
-		return on, nil, false, err
-	}
-	on, by, prepaid, err := markedWhileRunning(ctx, q, c, p)
-	if err != nil || !prepaid {
-		return on, nil, false, err
-	}
-	// Marked before the period began, under terms changed since: no evidence of money.
-	return on, by, slices.Contains(p.ElapsedPeriodKeys(on), c.key), nil
-}
-
-// periodMarkTx is periodMark for a decision that is about to be written: it keeps the
-// source row until the transaction ends. The caller holds the person lock.
-func periodMarkTx(ctx context.Context, tx pgx.Tx, c prepaidPeriod) (p models.FlatRatePeriod, partial *float64, paid bool, err error) {
+// lockPeriodSourceTx keeps the period's source row as it is until the transaction ends, for a
+// decision that is about to be written. The caller holds the person lock.
+func lockPeriodSourceTx(ctx context.Context, tx pgx.Tx, c prepaidPeriod) error {
 	lock := `SELECT 1 FROM flat_rate_periods WHERE id=$1 FOR UPDATE`
 	if c.kind == "recurring" {
 		lock = `SELECT 1 FROM recurring_charges WHERE id=$1 FOR UPDATE`
 	}
-	if _, err := tx.Exec(ctx, lock, c.refID); err != nil {
-		return p, nil, false, err
-	}
-	return periodMark(ctx, tx, c)
+	_, err := tx.Exec(ctx, lock, c.refID)
+	return err
 }
 
 // periodMark loads the billing view of the period's source row and its paid mark as they

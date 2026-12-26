@@ -170,8 +170,8 @@ for (const enabled of [false, true]) {
 
 // Money paid in advance is booked only when its period is over. Until then the figures lack it, and the year
 // cannot be closed.
-const prepaid = (person, over = {}) => ({ person_id: person, person: 'Demo Berger ' + person, kind: 'agreement', ref_id: person,
-  period: '2025-12', marked_on: '2025-12-03T00:00:00Z', amount: 45, running: true, ...over });
+const prepaid = (person, over = {}) => ({ person: 'Demo Berger ' + person, kind: 'agreement', ref_id: person, period: '2025-12',
+  marked_on: '2025-12-03T00:00:00Z', amount: 45, running: true, ...over });
 const answer = (route, status, body) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 
 /** The tax year page over figures that a test can change, with what it sends to close or open the year. */

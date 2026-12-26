@@ -1526,9 +1526,8 @@ func (h *Handler) LockTaxYear(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"year": year, "locked": true, "locked_at": lockedAt})
 }
 
-// UnlockTaxYear permits ledger changes for a previously locked tax year. A payment that an
-// older version closed the year without is booked by the hourly run, not here; until then its
-// mark stays (protectPrepaidMarksTx).
+// UnlockTaxYear permits ledger changes for a previously locked tax year. It books nothing
+// either: a payment that an older version closed the year without is left to the hourly run.
 func (h *Handler) UnlockTaxYear(w http.ResponseWriter, r *http.Request) {
 	if !h.requireTaxWrite(w) {
 		return

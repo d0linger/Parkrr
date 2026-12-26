@@ -77,6 +77,29 @@ func changeTaxYear(handler http.HandlerFunc) (int, string) {
 	return rec.Code, rec.Body.String()
 }
 
+// prepaidMarkChange is a request that takes a mark away or replaces it.
+type prepaidMarkChange struct {
+	what    string
+	handler http.HandlerFunc
+	id      int64
+	body    map[string]any
+}
+
+// prepaidMarkChanges returns every request that can end the mark of the given period.
+func prepaidMarkChanges(h *Handler, kind string, id, pid int64, period string) []prepaidMarkChange {
+	one, all, remove := h.SetAgreementPeriodPaid, h.SetAgreementPaid, h.DeleteAgreement
+	if kind == "recurring" {
+		one, all, remove = h.SetRecurringChargePeriodPaid, h.SetRecurringChargePaid, h.DeleteRecurringCharge
+	}
+	return []prepaidMarkChange{
+		{"cleared", one, id, map[string]any{"period_key": period, "paid": false}},
+		{"replaced by a part", one, id, map[string]any{"period_key": period, "paid": true, "amount": 10}},
+		{"cleared with all others", all, id, map[string]any{"paid": false}},
+		{"deleted with its position", remove, id, nil},
+		{"deleted with its person", h.DeletePerson, pid, nil},
+	}
+}
+
 func reopenAfterTest(t *testing.T, h *Handler) {
 	t.Helper()
 	t.Cleanup(func() {
@@ -169,7 +192,7 @@ func TestTaxYearListsWhatThePrepaidRunWillBook(t *testing.T) {
 		if over {
 			wantDay = prepaidTestDay(time.November, 20)().Format(dateLayout)
 		}
-		if !listed || p.Running == over || p.MarkedOn.Format(dateLayout) != wantDay || p.Person != "Pay Integration" || p.PersonID == 0 {
+		if !listed || p.Running == over || p.MarkedOn.Format(dateLayout) != wantDay || p.Person != "Pay Integration" {
 			t.Errorf("%s: %+v (listed=%v)", key, p, listed)
 		}
 	}
@@ -367,25 +390,12 @@ func TestMarkOfAClosedTaxYearStays(t *testing.T) {
 				setPeriodPaid(t, h, kind, id, december, true)
 				reopenAfterTest(t, h)
 				h.Now = prepaidTestDay(time.December, day)
-				one, all, remove := h.SetAgreementPeriodPaid, h.SetAgreementPaid, h.DeleteAgreement
-				if kind == "recurring" {
-					one, all, remove = h.SetRecurringChargePeriodPaid, h.SetRecurringChargePaid, h.DeleteRecurringCharge
-				}
-				stays := func(year string) {
+				changes := prepaidMarkChanges(h, kind, id, pid, december)
+				clearing := changes[0]
+				again := prepaidMarkChange{"marked again", clearing.handler, id, map[string]any{"period_key": december, "paid": true}}
+				stays := func(year string, changes ...prepaidMarkChange) {
 					before := periodHistorySnapshot(t, h, kind, id, pid)
-					for _, tc := range []struct {
-						what    string
-						handler http.HandlerFunc
-						id      int64
-						body    map[string]any
-					}{
-						{"cleared", one, id, map[string]any{"period_key": december, "paid": false}},
-						{"marked again", one, id, map[string]any{"period_key": december, "paid": true}},
-						{"replaced by a part", one, id, map[string]any{"period_key": december, "paid": true, "amount": 10}},
-						{"cleared with all others", all, id, map[string]any{"paid": false}},
-						{"deleted with its position", remove, id, nil},
-						{"deleted with its person", h.DeletePerson, pid, nil},
-					} {
+					for _, tc := range changes {
 						if rec := periodHistoryRequest(t, tc.handler, tc.id, tc.body); rec.Code != http.StatusConflict {
 							t.Errorf("%s in the %s year: %d %s, want 409", tc.what, year, rec.Code, rec.Body.String())
 						}
@@ -395,12 +405,12 @@ func TestMarkOfAClosedTaxYearStays(t *testing.T) {
 					}
 				}
 				if day > 31 {
-					stays("open")
+					stays("open", append(changes, again)...)
 				}
 				if _, err := h.Pool.Exec(t.Context(), `INSERT INTO tax_year_locks(year) VALUES($1)`, prepaidTestYear); err != nil {
 					t.Fatal(err)
 				}
-				stays("closed")
+				stays("closed", append(changes, again)...)
 				if day > 31 { // the other periods of the position are free: January belongs to the open year
 					january := strconv.Itoa(prepaidTestYear+1) + "-01"
 					setPeriodPaid(t, h, kind, id, january, true)
@@ -416,25 +426,55 @@ func TestMarkOfAClosedTaxYearStays(t *testing.T) {
 				if r := prepaidPayments(t, h, kind, id); r.n != 0 {
 					t.Errorf("booked without the hourly run: %+v", r)
 				}
-				clearing, deleting := http.StatusOK, http.StatusOK
 				if day > 31 {
-					stays("opened")
+					stays("opened", append(changes, again)...)
 					bookPrepaid(t, h)
 					if r := prepaidPayments(t, h, kind, id); r.n != 1 {
 						t.Errorf("payments after the hourly run: %+v, want one", r)
 					}
-					clearing, deleting = http.StatusConflict, http.StatusConflict
-				}
-				if rec := periodHistoryRequest(t, one, id, map[string]any{"period_key": december, "paid": false}); rec.Code != clearing {
-					t.Errorf("clearing in the open year: %d %s, want %d", rec.Code, rec.Body.String(), clearing)
+					stays("booked", changes...)
+				} else if rec := periodHistoryRequest(t, clearing.handler, id, clearing.body); rec.Code != http.StatusOK {
+					t.Errorf("clearing in the open year: %d %s, want 200", rec.Code, rec.Body.String())
 				}
 				if open := prepaidOpenOnPage(t, h, prepaidTestYear); len(open) != 0 {
 					t.Errorf("still open: %v", open)
 				}
-				if rec := periodHistoryRequest(t, h.DeletePerson, pid, nil); rec.Code != deleting {
-					t.Errorf("deleting the person in the open year: %d %s, want %d", rec.Code, rec.Body.String(), deleting)
-				}
 			})
+		}
+	}
+}
+
+// While the period runs and the year is open, the mark can go in every way. Only a Pauschale
+// is never deleted once a period of it was marked. If the period ends while the request waits
+// for the person, it is over: the clock counts then, not on arrival.
+func TestMarkOfARunningPeriodCanGo(t *testing.T) {
+	h := testHandler(t)
+	var day atomic.Int64 // of December; the request reads it while the test moves it on
+	h.Now = func() time.Time { return prepaidTestDay(time.December, int(day.Load()))() }
+	december := strconv.Itoa(prepaidTestYear) + "-12"
+	for _, kind := range []string{"agreement", "recurring"} {
+		for i := range prepaidMarkChanges(h, kind, 0, 0, december) {
+			for _, ends := range []bool{false, true} {
+				day.Store(10)
+				pid := createIntegrationPerson(t, h)
+				id := mkPeriodic(t, h, kind, pid, 30, prepaidTestDay(time.December, 1)().Format(dateLayout))
+				setPeriodPaid(t, h, kind, id, december, true)
+				day.Store(31)
+				change := prepaidMarkChanges(h, kind, id, pid, december)[i]
+				want := http.StatusOK
+				if ends || kind == "agreement" && change.what == "deleted with its position" {
+					want = http.StatusConflict
+				}
+				got := waitForPersonLock(t, h, pid, func() int { return periodHistoryRequest(t, change.handler, change.id, change.body).Code }, func(pgx.Tx) {
+					if ends {
+						day.Store(32)
+					}
+				})
+				_, listed := prepaidOpenOnPage(t, h, prepaidTestYear)[lockKey(kind, id, december)]
+				if got != want || listed != (want != http.StatusOK) {
+					t.Errorf("%s %s, period ends=%v: %d, listed=%v; want %d", kind, change.what, ends, got, listed, want)
+				}
+			}
 		}
 	}
 }
