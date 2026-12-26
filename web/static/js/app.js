@@ -1102,7 +1102,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             const onEnter = (e) => { if (e.key === 'Enter' && e.target.matches('input, select')) e.preventDefault(); };
             if (!fields.length && !save) body.addEventListener('keydown', onEnter);
             function onDlgClose() {
-                if (hold.broken() && !settled) { // erst wieder auf, dann fragen, außer es wird gerade gespeichert
+                if (hold.broken() && !settled && state.user) { // erst wieder auf, dann fragen, außer es wird gerade gespeichert
                     const ask = $('#confirm');
                     if (ask.open) ask.close(); // lag unter dem wieder geöffneten Formular
                     dlg.showModal();

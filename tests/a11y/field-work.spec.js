@@ -608,6 +608,33 @@ test('Formular: ungespeicherte Eingaben überleben Escape und den Tipp daneben',
   await expect(confirm).toBeHidden();
 });
 
+// Dass ein Dialog zu ist, meldet der Browser einen Takt später. Kommt dazwischen heraus, dass die Sitzung zu Ende ist,
+// hat das Abmelden diesen Dialog schon nicht mehr offen gesehen.
+test('Schließt der Browser ein Formular beim Speichern und endet dabei die Sitzung, geht es nicht über der Anmeldung wieder auf', async ({ page }) => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...again,
+    '/charges': async route => { if (route.request().method() === 'GET') return json([])(route); await held; return json({ error: 'not authenticated' }, 401)(route); } } });
+  await open(page, 'persons/1');
+  await page.getByRole('button', { name: '+ Position' }).click();
+  const dlg = page.locator('#modal');
+  await dlg.locator('#f_description').fill('Strom');
+  await dlg.locator('#f_amount').fill('45');
+  await dlg.locator('#modal-submit').click();
+  await expect(dlg.locator('#modal-submit')).toBeDisabled();
+  await dlg.evaluate(d => {
+    d.addEventListener('close', e => e.stopImmediatePropagation(), { capture: true, once: true });
+    d.dispatchEvent(new Event('cancel', { cancelable: false })); d.close();
+  });
+  release();
+  await expect(page.locator('#login-view')).toBeVisible();
+  await dlg.evaluate(d => d.dispatchEvent(new Event('close')));
+  await page.waitForTimeout(100); // Zeit, doch aufzugehen
+  await expect(dlg).toBeHidden();
+  await signIn(page);
+  await expect(dlg).toBeHidden();
+});
+
 test('Server nicht erreichbar: Hinweis erscheint, die Eingabe bleibt, und er verschwindet von selbst', async ({ page }) => {
   let reachable = true, probes = 0;
   await mockUI(page, { role: 'editor', overrides: { ...overrides,

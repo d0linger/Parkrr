@@ -334,7 +334,7 @@ A question belongs to the page it was asked on, and so does a form that works wi
 
 A dialog that works through a selection (the reminders to everybody overdue, the change of season) does it once: its button then says "Fertig" and only closes. However it is closed, the page behind it is loaded again, so the same work is not offered a second time. While it works it stays open, like a form that is saving. If it is closed all the same, for example with the session, the work is finished, a toast says what came of it, and only then can it be opened again.
 
-A dialog that must not go yet stays (`holdDialog`): a form with entries asks first; a form that is saving, a selection being worked through and backup codes not confirmed as saved do not close at all. That holds for Escape, however often, and for a tap beside the dialog. The back gesture on a phone cannot be stopped; the dialog then opens again at once with its content.
+A dialog that must not go yet stays (`holdDialog`): a form with entries asks first; a form that is saving, a selection being worked through and backup codes not confirmed as saved do not close at all. That holds for Escape, however often, and for a tap beside the dialog. The back gesture on a phone cannot be stopped; the dialog then opens again at once with its content. Only the end of the session closes them all.
 
 At the start the app has nothing to show until the server has said who is signed in. If that takes longer than four seconds, a notice says so and offers to load the page again; when the answer does come, the app goes on by itself. The customer portal does the same while it waits for its summary.
 
