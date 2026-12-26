@@ -223,6 +223,16 @@ solche Perioden, wenn sie inzwischen vorbei sind, mit dem Tag der Wiederherstell
 statt mit dem Tag der Markierung. Deshalb die aktuelle Version vor dem Backup noch laufen
 lassen, bis sie gebucht hat (beim Start, danach stündlich), oder die Zahlungen nachher
 prüfen. Eine spätere neue Version ändert das Datum einer gebuchten Zahlung nicht mehr.
+Eine Version, deren Steuerseite solche Perioden noch nicht nennt, schützt auch ihre
+Markierung „bezahlt“ nicht. Dort lässt sie sich selbst nach Ende der Periode und in einem
+abgeschlossenen Steuerjahr noch zurücknehmen oder mit ihrer Position oder Person löschen;
+die Zahlung wird dann nie gebucht. Fehlt laut Steuerseite einem abgeschlossenen Jahr eine
+solche Periode, das Jahr deshalb vor dem Rückweg entsperren. Ist die Periode vorbei, bucht
+Parkrr die Zahlung sofort, und das Jahr lässt sich wieder abschließen. Läuft sie noch, das
+Jahr offen lassen und in der älteren Version Markierung, Position und Person unverändert
+lassen, bis die Zahlung gebucht ist. Das gilt ebenso für noch nicht gebuchte Perioden in
+offenen Jahren und, bei mehreren App-Replikaten, während eines Updates, solange eines noch
+die ältere Version ausführt.
 
 ## 4. Die Schalter, die Verhalten ändern (alle Default AUS)
 
