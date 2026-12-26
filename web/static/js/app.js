@@ -83,7 +83,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     };
     const euroFormat = new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' });
     const eur = (n) => euroFormat.format(Number(n) || 0);
-    const fmtDate = (s) => (s ? new Date(s).toLocaleDateString('de-DE') : '–');
+    // Ein Kalendertag kommt als „2025-12-03“ oder als dessen Mitternacht in UTC. Er ist überall derselbe, wird also
+    // nicht in die Zeitzone des Browsers umgerechnet: Westlich von UTC stünde sonst der Tag davor da.
+    const CALENDAR_DAY = /^\d{4}-\d\d-\d\d(T00:00:00Z)?$/;
+    const fmtDate = (s, locale = 'de-DE') => (s ? new Date(s).toLocaleDateString(locale, CALENDAR_DAY.test(s) ? { timeZone: 'UTC' } : {}) : '–');
     const fmtDateTime = (s) => (s ? new Date(s).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' }) : '–');
     // Local calendar date (not UTC): toISOString() would yield yesterday between
     // local midnight and the UTC offset, wrong-dating a payment/charge default.
@@ -2392,7 +2395,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         };
         open.forEach((rq) => {
             const pl = asObj(rq.payload);
-            const dd = (v) => v ? new Date(v).toLocaleDateString('de-DE') : '?';
+            const dd = (v) => v ? fmtDate(v) : '?';
             const detail = rq.kind === 'pickup'
                 ? ('Wunschtermin ' + dd(pl.date) + (pl.time ? ' um ' + pl.time : '') + (pl.note ? ' — ' + pl.note : ''))
                 : rq.kind === 'extend'
@@ -2424,7 +2427,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Prüfungen am Server), dann den Wunsch schließen.
     async function applyExtension(rq, node, resolve) {
         const pl = asObj(rq.payload);
-        if (!await confirmDialog('Verlängerung übernehmen?', (pl.vehicle || 'Gefährt') + ' wird bis ' + new Date(pl.until).toLocaleDateString('de-DE') + ' verlängert.', 'Übernehmen', { tone: 'neutral' })) return;
+        if (!await confirmDialog('Verlängerung übernehmen?', (pl.vehicle || 'Gefährt') + ' wird bis ' + fmtDate(pl.until) + ' verlängert.', 'Übernehmen', { tone: 'neutral' })) return;
         try {
             const v = await api.get('/vehicles/' + pl.vehicle_id);
             await api.put('/vehicles/' + v.id, {
@@ -2442,8 +2445,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // dann den Wunsch schließen.
     async function applyPauseRequest(rq, node, resolve) {
         const pl = asObj(rq.payload);
-        const ret = pl.until ? ', zurück am ' + new Date(addDaysYmd(pl.until, 1)).toLocaleDateString('de-DE') : ', Rückkehr offen';
-        if (!await confirmDialog('Kurz weg eintragen?', (pl.vehicle || 'Gefährt') + ' ab ' + new Date(pl.from).toLocaleDateString('de-DE') + ret + '. Der Platz bleibt reserviert.', 'Eintragen', { tone: 'neutral' })) return;
+        const ret = pl.until ? ', zurück am ' + fmtDate(addDaysYmd(pl.until, 1)) : ', Rückkehr offen';
+        if (!await confirmDialog('Kurz weg eintragen?', (pl.vehicle || 'Gefährt') + ' ab ' + fmtDate(pl.from) + ret + '. Der Platz bleibt reserviert.', 'Eintragen', { tone: 'neutral' })) return;
         try {
             await api.post('/vehicles/' + pl.vehicle_id + '/pause', { from: pl.from, until: pl.until || null, hold_spot: true, note: 'Kundenwunsch' + (pl.note ? ': ' + pl.note : '') });
             await resolve(rq, 'done', node);
@@ -3657,7 +3660,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 const rows = events.map((ev) => el('div', { class: 'tl-row' },
                     el('span', { class: 'tl-ic' }, icon(KIND_ICON[ev.kind] || 'log', 14)),
                     el('span', { class: 'tl-text' }, esc(ev.text)),
-                    el('span', { class: 'tl-date' }, new Date(ev.at).toLocaleDateString('de-DE'))));
+                    el('span', { class: 'tl-date' }, fmtDate(ev.at))));
                 // collapsibleRows erwartet Items+Renderer — hier sind die Zeilen schon gebaut.
                 const first = rows.slice(0, 8), rest = rows.slice(8);
                 first.forEach((r) => tlCard.append(r));
@@ -3841,7 +3844,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         return det;
     }
     function paymentRow(p) {
-        const meta = new Date(p.paid_on).toLocaleDateString('de-DE') + (p.note ? ' · ' + p.note : '')
+        const meta = fmtDate(p.paid_on) + (p.note ? ' · ' + p.note : '')
             + (p.reversed ? ' · storniert' : '');
         const head = el('div', { class: 'pay-head' },
             el('div', { class: 'pay-main' },
@@ -3867,7 +3870,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     function delPayment(p, node) {
         // BAO: the payment is not deleted but reversed (Storno) — the record is kept.
         deleteWithUndo('Zahlung stornieren?',
-            eur(p.amount) + ' vom ' + new Date(p.paid_on).toLocaleDateString('de-DE') + ' wird als Erfassungsfehler korrigiert. Der Datensatz bleibt erhalten und zählt nicht mehr als Einnahme. Dies erfasst keine tatsächliche Rückzahlung.',
+            eur(p.amount) + ' vom ' + fmtDate(p.paid_on) + ' wird als Erfassungsfehler korrigiert. Der Datensatz bleibt erhalten und zählt nicht mehr als Einnahme. Dies erfasst keine tatsächliche Rückzahlung.',
             '/payments/' + p.id, () => render(), node, { confirm: 'Stornieren' });
     }
     async function paymentForm(personId, stats) {
@@ -3975,7 +3978,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const main = el('div', { class: 'pay-main' },
             el('div', { class: 'pay-method' }, 'Rechnung ' + esc(iv.number), ' ', invStatusBadge(iv)),
             el('div', { class: 'pay-date' }, (person && iv.person_name ? esc(iv.person_name) + ' · ' : '')
-                + new Date(iv.issued_on).toLocaleDateString('de-DE')
+                + fmtDate(iv.issued_on)
                 + (iv.kleinunternehmer ? '' : ' · inkl. USt')
                 + (iv.status === 'teilbezahlt' ? ' · offen ' + eur(iv.open_amount) : '')
                 // Mahn-Gedächtnis (Hundert 15): sichtbar, wie oft und wann zuletzt —
@@ -4068,8 +4071,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     const metaRow = (l, v) => el('div', { class: 'inv-metarow' }, el('span', { class: 'inv-muted' }, l), el('span', {}, v));
     const totRow = (l, v, strong) => el('div', { class: 'inv-totrow' + (strong ? ' strong' : '') }, el('span', {}, l), el('span', { class: 'num' }, v));
     function leistungLabel(from, to) {
-        const f = new Date(from).toLocaleDateString('de-DE');
-        const t = to ? new Date(to).toLocaleDateString('de-DE') : f;
+        const f = fmtDate(from);
+        const t = to ? fmtDate(to) : f;
         return f === t ? f : (f + ' – ' + t);
     }
     // Titel und Zahlbarkeit eines Belegs — identisch zu invoice_pdf.go, damit
@@ -4101,8 +4104,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 el('div', { class: 'inv-strong' }, esc(b.name || '')),
                 b.address ? el('div', { class: 'inv-muted pre' }, esc(b.address)) : null),
             el('div', { class: 'inv-meta' },
-                metaRow('Rechnungsdatum', new Date(iv.issued_on).toLocaleDateString('de-DE')),
-                iv.due_on ? metaRow('Fällig am', new Date(iv.due_on).toLocaleDateString('de-DE')) : null,
+                metaRow('Rechnungsdatum', fmtDate(iv.issued_on)),
+                iv.due_on ? metaRow('Fällig am', fmtDate(iv.due_on)) : null,
                 // § 11 Abs 1 Z 4: Leistungszeitraum (a period, or a single date if from==to).
                 iv.leistung_from ? metaRow('Leistungszeitraum', leistungLabel(iv.leistung_from, iv.leistung_to)) : null,
                 (iv.cancels_id && iv.cancels_number) ? metaRow('Storniert Rechnung', esc(iv.cancels_number)) : null,
@@ -4129,7 +4132,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         }
         doc.append(tot);
         if (iv.kleinunternehmer) doc.append(el('div', { class: 'inv-note' }, 'Kleinunternehmer gemäß § 6 Abs 1 Z 27 UStG — kein Ausweis von Umsatzsteuer.'));
-        if (s.iban && !invDocDead(iv)) doc.append(el('div', { class: 'inv-pay' }, 'Zahlbar auf IBAN ' + esc(s.iban) + (s.bic ? ' · BIC ' + esc(s.bic) : '') + (iv.due_on ? ' · bis ' + new Date(iv.due_on).toLocaleDateString('de-DE') : '') + ' · Zahlungsreferenz ' + esc(iv.number)));
+        if (s.iban && !invDocDead(iv)) doc.append(el('div', { class: 'inv-pay' }, 'Zahlbar auf IBAN ' + esc(s.iban) + (s.bic ? ' · BIC ' + esc(s.bic) : '') + (iv.due_on ? ' · bis ' + fmtDate(iv.due_on) : '') + ' · Zahlungsreferenz ' + esc(iv.number)));
         if (iv.note) doc.append(el('div', { class: 'inv-note' }, esc(iv.note)));
         if (s.footer) doc.append(el('div', { class: 'inv-footer' }, esc(s.footer)));
         return doc;
@@ -4420,7 +4423,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const list = el('ul', { class: 'tax-shift' });
         const item = (p, sign, to) => list.append(el('li', {},
             el('span', { class: 'v' }, sign + ' ' + eur(p.amount)),
-            el('span', {}, new Date(p.paid_on).toLocaleDateString('de-AT') + ' · ' + p.person + ' · Periode ' + p.period + ' → ' + to)));
+            el('span', {}, fmtDate(p.paid_on) + ' · ' + p.person + ' · Periode ' + p.period + ' → ' + to)));
         rep.shifted_in.forEach((p) => item(p, '+', 'zählt zu ' + rep.year));
         rep.shifted_out.forEach((p) => item(p, '−', 'zählt zu ' + p.rule_year));
         return list;
@@ -4827,7 +4830,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                     catch (err) { toast(err.message, 'error'); }
                 });
                 list.append(el('div', { class: 'tax-ledger-row' }, el('div', {}, el('b', {}, payment.person),
-                    el('small', {}, eur(payment.amount) + ' · Buchung ' + new Date(payment.booked_on).toLocaleDateString('de-AT'))), date,
+                    el('small', {}, eur(payment.amount) + ' · Buchung ' + fmtDate(payment.booked_on))), date,
                     rep.properties.length > 1 ? prop : null, save));
             });
             review.append(list); page.append(review);
@@ -11664,7 +11667,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 el('button', { class: 'portal-row link', type: 'button',
                     onclick: () => portalOpenPdf(token, iv.id) },
                     el('span', {}, P9.invoice + esc(iv.number),
-                        el('span', { class: 'muted', style: 'display:block;font-size:var(--text-sm)' }, new Date(iv.issued_on).toLocaleDateString(locale) + (iv.status ? ' · ' + (P9.inv_status[iv.status] || esc(iv.status)) : '')),
+                        el('span', { class: 'muted', style: 'display:block;font-size:var(--text-sm)' }, fmtDate(iv.issued_on, locale) + (iv.status ? ' · ' + (P9.inv_status[iv.status] || esc(iv.status)) : '')),
                         // Sichtbarer Hinweis, dass die Zeile das PDF öffnet — bisher stand
                         // "PDF" nur im aria-label.
                         el('span', { class: 'portal-pdf' }, icon('receipt', 13), 'PDF')),
@@ -11757,7 +11760,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             const active = (sum.vehicles || []).filter((v) => v.id && (v.status === 'stored' || v.status === 'reserved'));
             let extendBox = null;
             if (active.length) {
-                const xVeh = el('select', { 'aria-label': P9.req_vehicle }, ...active.map((v) => el('option', { value: v.id }, v.label + (v.end_date ? ' (' + new Date(v.end_date).toLocaleDateString(lang === 'de' ? 'de-AT' : 'en-GB') + ')' : ''))));
+                const xVeh = el('select', { 'aria-label': P9.req_vehicle }, ...active.map((v) => el('option', { value: v.id }, v.label + (v.end_date ? ' (' + fmtDate(v.end_date, lang === 'de' ? 'de-AT' : 'en-GB') + ')' : ''))));
                 const xUntil = el('input', { type: 'date', required: true, 'aria-label': P9.req_until });
                 const xNote = el('input', { type: 'text', placeholder: P9.req_note, 'aria-label': P9.req_note });
                 const xMsg = el('p', { class: 'muted', role: 'status' });

@@ -871,3 +871,52 @@ for (const other of [false, true]) {
     await expect(page.locator('#confirm')).toBeHidden();
   });
 }
+
+// Ein Kalendertag kommt als Mitternacht UTC oder ohne Uhrzeit. Er ist überall derselbe Tag, ein Zeitpunkt nicht.
+test.describe('Browser westlich von UTC', () => {
+  test.use({ timezoneId: 'America/New_York' });
+
+  test('Kalendertage stehen an Person, Rechnung, Wunsch und Portal so da, wie sie sind', async ({ page }) => {
+    const plain = overrides['/invoices/1'];
+    const invoice = { ...plain, issued_on: '2026-09-01T00:00:00Z', due_on: '2026-09-15T00:00:00Z',
+      leistung_from: '2026-01-01T00:00:00Z', leistung_to: '2026-08-31T00:00:00Z', seller: { ...plain.seller, iban: 'AT00 0000 0000 0000 0000' } };
+    const wish = (id, kind, payload) => ({ id, kind, payload, person_id: 1, person_name: 'Demo Berger 1', status: 'offen', created_at: '2026-12-10T02:30:00.5Z' });
+    await mockUI(page, { role: 'admin', overrides: { ...overrides,
+      '/persons/1/payments': [{ id: 1, person_id: 1, amount: 85, paid_on: '2026-12-01T00:00:00Z', method: 'bar', note: '' }],
+      '/persons/1/invoices': [invoice], '/invoices/1': invoice,
+      '/persons/1/timeline': [{ kind: 'handover', text: 'Übergabe', at: '2026-12-10T02:30:00.5Z' }, { kind: 'payment', text: 'Zahlung 85,00 €', at: '2026-12-01T00:00:00Z' }],
+      '/portal-requests': [wish(1, 'extend', { vehicle: 'Hymer', vehicle_id: 1, until: '2027-01-31' }), wish(2, 'pause', { vehicle: 'Hymer', vehicle_id: 1, from: '2026-12-20', until: '2026-12-27' })],
+      '/portal/summary': { ...overrides['/portal/summary'], invoices: [{ id: 1, number: '2026-0012', issued_on: '2026-09-01T00:00:00Z', total: 680, status: 'offen' }],
+        vehicles: [{ id: 1, label: 'Demo Wohnmobil 1', status: 'stored', end_date: '2026-11-30' }] } } });
+    const question = page.locator('#confirm-body'), cancel = page.locator('#confirm-cancel');
+    await open(page, 'person/1');
+    await expect(page.locator('.pay-card .pay-date', { hasText: '1.12.2026' })).toHaveCount(1);
+    await expect(page.locator('.pay-date', { hasText: /^1\.9\.2026/ })).toHaveCount(1);
+    await expect(page.locator('.tl-date')).toHaveText(['9.12.2026', '1.12.2026']); // die Übergabe ist ein Zeitpunkt
+    await page.getByRole('button', { name: 'Zahlung stornieren' }).click();
+    await expect(question).toContainText('vom 1.12.2026 wird');
+    await cancel.click();
+    await open(page, 'invoices/1');
+    await expect(page.locator('.inv-meta')).toContainText('Rechnungsdatum1.9.2026');
+    await expect(page.locator('.inv-meta')).toContainText('Fällig am15.9.2026');
+    await expect(page.locator('.inv-meta')).toContainText('1.1.2026 – 31.8.2026');
+    await expect(page.locator('.inv-pay')).toContainText('bis 15.9.2026');
+    await open(page, 'dashboard');
+    const wishes = page.locator('.pr-row');
+    await expect(wishes.first()).toContainText('Hymer bis 31.1.2027 · 9.12.2026');
+    await expect(wishes.last()).toContainText('Hymer ab 20.12.2026, zurück 28.12.2026');
+    await wishes.first().getByRole('button', { name: 'Übernehmen' }).click();
+    await expect(question).toContainText('wird bis 31.1.2027 verlängert');
+    await cancel.click();
+    await wishes.last().getByRole('button', { name: 'Übernehmen' }).click();
+    await expect(question).toContainText('ab 20.12.2026, zurück am 28.12.2026');
+    await cancel.click();
+    await page.goto('about:blank');
+    await page.goto(origin + '/#/portal/' + 'a'.repeat(43));
+    await expect(page.locator('#portal-view')).toContainText('1.9.2026');
+    const stay = page.locator('#portal-view option').filter({ hasText: 'Demo Wohnmobil 1 (' });
+    await expect(stay).toHaveText('Demo Wohnmobil 1 (30.11.2026)');
+    await page.locator('.portal-lang').click();
+    await expect(stay).toHaveText('Demo Wohnmobil 1 (30/11/2026)');
+  });
+});

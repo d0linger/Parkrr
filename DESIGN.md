@@ -274,6 +274,8 @@ The standalone dossiers add emphasis #1E2B28, rules #293A36 / #3A504A and muted 
 
 **The Tabular Rule.** Money, counts and dates that line up use tabular numerals.
 
+**The Day Rule.** A calendar day, such as a payment day or a due date, is the same day everywhere and is never converted to the browser's time zone. Show it with `fmtDate`.
+
 ## Layout
 
 Mobile-first. Below 1024px a glass tab bar (64px) carries the five main destinations at the bottom and secondary places live in the menu sheet; from 1024px the same tab bar becomes a 224px left rail. The header is 56px. Page content is a single column up to 900px with 16px minimum side gutters; the planner takes the full width.

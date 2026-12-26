@@ -248,6 +248,18 @@ test('opening a tax year says when a payment could not be booked', async ({ page
   await expect(page.locator('.tax-details summary').filter({ hasText: 'im Voraus bezahlte' })).toHaveText('Eine im Voraus bezahlte Periode noch nicht gebucht · 45,00 €');
 });
 
+test.describe('west of UTC', () => {
+  test.use({ timezoneId: 'America/New_York' });
+
+  test('the tax year shows every day as it is', async ({ page }) => {
+    await mockUI(page, { role: 'admin', overrides: { ...overrides, '/reports/tax-year': { ...report, prepaid_open: [prepaid(1)] } } });
+    await page.goto(origin + '/#/taxyear');
+    await expect(page.locator('.tax-shift li').filter({ hasText: 'Demo Berger 1 · Pauschale 2025-12' })).toContainText('bezahlt am 3.12.2025');
+    await expect(page.locator('.tax-shift li').filter({ hasText: 'Periode 2025-12' })).toContainText('8.1.2026');
+    await expect(page.locator('.tax-ledger-row').filter({ hasText: 'Demo Müller 3' })).toContainText('Buchung 4.11.2025');
+  });
+});
+
 test('without write access a closed year states what it lacks and offers nothing', async ({ page }) => {
   await mockUI(page, { role: 'admin', overrides: { ...overrides, '/reports/tax-year': { ...report, locked: true, prepaid_open: [prepaid(1, { running: false })] } } });
   await page.emulateMedia({ reducedMotion: 'reduce' });

@@ -34,6 +34,9 @@ der Implementierung („neue Spalte in export.go").
   bestätigt sind: nicht mit Enter, nicht mit einem zweiten Escape und nicht mit der
   Zurück-Geste am Telefon. Enter in einem Feld schließt auch „Überfällige erinnern“,
   „Saisonwechsel“ und den Dialog mit dem neuen Self-Service-Link nicht mehr.
+- Zahlungstage, Rechnungs- und Fälligkeitsdaten und andere Kalendertage stehen in jeder
+  Zeitzone richtig da. Westlich von Greenwich zeigte der Browser bisher vielerorts den Tag
+  davor.
 
 ### Halle: Zurücknehmen, „Kurz weg“ und offene Dialoge · 25. Dezember 2026
 

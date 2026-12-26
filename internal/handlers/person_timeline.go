@@ -39,6 +39,8 @@ func (h *Handler) PersonTimeline(w http.ResponseWriter, r *http.Request) {
 	// Betrieb gebunden. Dieselbe Zahlung kaeme dann hier auf 09.09. 22:00 UTC und
 	// ueber /payments (pgx dekodiert DATE als UTC-Mitternacht) auf 10.09. 00:00 UTC;
 	// im Browser waere sie je nach dessen Zeitzone zwei verschiedene Kalendertage.
+	// Unten geht `at` deshalb auch in UTC hinaus: Nur als „…T00:00:00Z“ erkennt die App den
+	// Kalendertag (fmtDate). pgx liefert TIMESTAMPTZ sonst in der Geschaeftszeitzone.
 	rows, err := h.Pool.Query(r.Context(), `
 		SELECT at, kind, text, ref FROM (
 			SELECT p.paid_on::timestamp AT TIME ZONE 'UTC' AS at, 'payment' AS kind,
@@ -104,6 +106,7 @@ func (h *Handler) PersonTimeline(w http.ResponseWriter, r *http.Request) {
 			serverError(w, r, "scan failed", err)
 			return
 		}
+		e.At = e.At.UTC()
 		out = append(out, e)
 	}
 	if err := rows.Err(); err != nil {

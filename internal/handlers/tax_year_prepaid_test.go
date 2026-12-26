@@ -59,6 +59,10 @@ func readTaxYear(t *testing.T, rec *httptest.ResponseRecorder) (received float64
 	}
 	open = map[string]openPrepaidPeriod{}
 	for _, p := range rep.Open {
+		// Only in this form does the page know a calendar day (fmtDate).
+		if day := `"marked_on":"` + p.MarkedOn.Format(dateLayout) + `T00:00:00Z"`; !strings.Contains(rec.Body.String(), day) {
+			t.Errorf("no %s in %s", day, rec.Body.String())
+		}
 		open[strings.Join(strings.Split(p.Key, ":")[:3], ":")] = p
 	}
 	return rep.Total, open
