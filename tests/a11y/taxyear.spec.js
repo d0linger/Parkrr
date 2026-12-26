@@ -172,9 +172,10 @@ for (const enabled of [false, true]) {
 // closed before that keeps lacking it.
 const prepaid = (person, over = {}) => ({ key: 'agreement:' + person + ':2025-12', person_id: person, person: 'Demo Berger ' + person,
   kind: 'agreement', period: '2025-12', marked_on: '2025-12-03T00:00:00Z', amount: 45, running: true, ...over });
+const answer = (route, status, body) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 
 test('closing a tax year names the payments it would lack', async ({ page }) => {
-  const sent = [], answer = (route, status, body) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+  const sent = [];
   let now = { ...report, write_enabled: true, prepaid_open: [prepaid(1)] };
   let next = null; // what the server answers to closing or opening, and the figures from then on
   await mockUI(page, { role: 'admin', overrides: { ...overrides,
@@ -228,6 +229,23 @@ test('closing a tax year names the payments it would lack', async ({ page }) => 
   expect(sent).toEqual([['POST', { prepaid_open: ['agreement:1:2025-12'] }],
     // What is over is to be booked first. It is not named, so the year stays open if that fails.
     ['POST', { prepaid_open: ['agreement:1:2025-12', 'agreement:3:2025-12'] }], ['DELETE', null]]);
+});
+
+// The year is open all the same, and the hourly run tries again.
+test('opening a tax year says when a payment could not be booked', async ({ page }) => {
+  let now = { ...report, write_enabled: true, locked: true, prepaid_open: [prepaid(1, { running: false }), prepaid(2, { running: false })] };
+  await mockUI(page, { role: 'admin', overrides: { ...overrides,
+    '/reports/tax-year': route => answer(route, 200, now),
+    '/tax/years/2025/lock': route => {
+      now = { ...now, locked: false, prepaid_open: now.prepaid_open.slice(1) };
+      return answer(route, 200, { year: 2025, locked: false, booked: 1, incomplete: true });
+    } } });
+  await page.goto(origin + '/#/taxyear');
+  await page.getByRole('button', { name: 'Jahr entsperren' }).click();
+  await page.locator('#confirm').getByRole('button', { name: 'Entsperren' }).click();
+  await expect(page.locator('#toast')).toHaveText('Steuerjahr entsperrt · eine Zahlung nachgebucht. Nicht alles ließ sich nachbuchen, Parkrr versucht es stündlich weiter.');
+  await expect(page.locator('#toast')).toHaveClass(/\bwarn\b/);
+  await expect(page.locator('.tax-details summary').filter({ hasText: 'im Voraus bezahlte' })).toHaveText('Eine im Voraus bezahlte Periode noch nicht gebucht · 45,00 €');
 });
 
 test('without write access a closed year states what it lacks and offers nothing', async ({ page }) => {

@@ -275,7 +275,8 @@ Jahres fehlt sie so lange. Jede Periode endet spätestens mit dem Kalenderjahr. 
 Neujahrstag lässt sich ein Jahr also ohne Lücke abschließen: „Jahr abschließen“ bucht
 vorher, was fällig ist. Läuft noch eine Periode, warnt der Dialog; wer trotzdem abschließt,
 dem fehlt diese Zahlung im Jahr. Nach „Jahr entsperren“ bucht Parkrr fehlende Zahlungen
-sofort, sofern ihre Periode vorbei ist. In einem abgeschlossenen Jahr lässt sich eine
+sofort, sofern ihre Periode vorbei ist. Gelingt das nicht bei allen, sagt es die Meldung,
+und Parkrr versucht es stündlich weiter. In einem abgeschlossenen Jahr lässt sich eine
 laufende Periode nicht als ganz bezahlt markieren.
 
 Die Aktivierung ist keine steuerliche Abnahme. E1b bleibt eine Vorschau,

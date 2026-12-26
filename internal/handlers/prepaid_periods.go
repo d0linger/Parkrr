@@ -68,14 +68,15 @@ func (h *Handler) bookPrepaidPeriods(ctx context.Context, year int) (booked, ski
 	return booked, skipped, errors.Join(failed...)
 }
 
-// bookPrepaidYear books at once what the hourly run would book into the given year, and
-// returns how many payments that were. What fails is logged and left to the hourly run.
-func (h *Handler) bookPrepaidYear(ctx context.Context, year int) int {
-	booked, _, err := h.bookPrepaidPeriods(ctx, year)
+// bookPrepaidYear books at once what the hourly run would book into the given year. It
+// returns how many payments that were, and whether any was left out: what fails is logged
+// and left to the hourly run.
+func (h *Handler) bookPrepaidYear(ctx context.Context, year int) (booked int, incomplete bool) {
+	booked, skipped, err := h.bookPrepaidPeriods(ctx, year)
 	if err != nil {
 		slog.Warn("prepaid period booking failed", "tax_year", year, "err", err)
 	}
-	return booked
+	return booked, err != nil || skipped > 0
 }
 
 // prepaidCandidates returns the periods marked paid in full that have no payment, not
@@ -110,7 +111,7 @@ func prepaidCandidates(ctx context.Context, q dbQuerier, year int) ([]prepaidPer
 
 // openPrepaidPeriod is a period paid in advance whose payment is not in the books yet.
 type openPrepaidPeriod struct {
-	Key      string    `json:"key"` // names the entry when the year is closed (LockTaxYear)
+	Key      string    `json:"key"` // names the entry when the year is closed (LockTaxYear), with the day and the amount shown
 	PersonID int64     `json:"person_id"`
 	Person   string    `json:"person"`
 	Kind     string    `json:"kind"`
@@ -149,7 +150,8 @@ func openPrepaidPeriods(ctx context.Context, q dbQuerier, year int, now time.Tim
 			continue
 		}
 		_, over := periodPaymentAmount(p, c.key, nil, now)
-		open = append(open, openPrepaidPeriod{Key: lockKey(c.kind, c.refID, c.key), PersonID: c.personID, Person: c.person,
+		key := fmt.Sprintf("%s:%s:%.2f", lockKey(c.kind, c.refID, c.key), markedOn.Format(dateLayout), amount)
+		open = append(open, openPrepaidPeriod{Key: key, PersonID: c.personID, Person: c.person,
 			Kind: c.kind, Period: c.key, MarkedOn: markedOn, Amount: amount, Running: !over})
 	}
 	slices.SortFunc(open, func(a, b openPrepaidPeriod) int {

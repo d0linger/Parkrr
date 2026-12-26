@@ -1484,7 +1484,7 @@ func taxYearPath(r *http.Request) (int, bool) {
 // is booked only when it is over. What is due is booked first; if that fails, the year stays
 // open. The payment of a period that still runs will be missing from the closed year, so it
 // must be named in the request (prepaid_open): the page shows it and asks. Otherwise the
-// answer is a conflict.
+// answer is a conflict, also if its day or amount has changed since.
 func (h *Handler) LockTaxYear(w http.ResponseWriter, r *http.Request) {
 	if !h.requireTaxWrite(w) {
 		return
@@ -1501,7 +1501,8 @@ func (h *Handler) LockTaxYear(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	booked := h.bookPrepaidYear(r.Context(), year) // before the lock of the year: a booking locks its person first
+	// Before the lock of the year: a booking locks its person first. What it leaves out is found below.
+	booked, _ := h.bookPrepaidYear(r.Context(), year)
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
 		serverError(w, r, "Steuerjahr konnte nicht gesperrt werden", err)
@@ -1559,7 +1560,8 @@ func (h *Handler) unnamedPrepaidPeriods(ctx context.Context, tx pgx.Tx, year int
 }
 
 // UnlockTaxYear permits ledger changes for a previously locked tax year, and books the
-// payments that waited for it.
+// payments that waited for it. The year is open even if one of them could not be booked:
+// the answer says so (incomplete), and the hourly run tries again.
 func (h *Handler) UnlockTaxYear(w http.ResponseWriter, r *http.Request) {
 	if !h.requireTaxWrite(w) {
 		return
@@ -1597,7 +1599,8 @@ func (h *Handler) UnlockTaxYear(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "Steuerjahr konnte nicht entsperrt werden", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"year": year, "locked": false, "booked": h.bookPrepaidYear(r.Context(), year)})
+	booked, incomplete := h.bookPrepaidYear(r.Context(), year)
+	writeJSON(w, http.StatusOK, map[string]any{"year": year, "locked": false, "booked": booked, "incomplete": incomplete})
 }
 
 // addTaxBook enriches an income report with expenses, depreciation, and E1b totals.

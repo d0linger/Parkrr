@@ -4765,9 +4765,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 // eine Zahlung nicht buchen, die fällig ist, soll er es sagen.
                 const done = rep.locked ? await api.del('/tax/years/' + rep.year + '/lock')
                     : await api.post('/tax/years/' + rep.year + '/lock', { prepaid_open: prepaid.filter((p) => p.running).map((p) => p.key) });
-                const booked = done?.booked || 0;
+                // incomplete gibt es nur beim Entsperren: Abgeschlossen wird nicht, solange etwas zu buchen ist.
+                const booked = done?.booked || 0, leftOut = !!done?.incomplete;
                 toast((rep.locked ? 'Steuerjahr entsperrt' : 'Steuerjahr abgeschlossen')
-                    + (booked ? ' · ' + (booked === 1 ? 'eine Zahlung' : booked + ' Zahlungen') + (rep.locked ? ' nachgebucht' : ' vorher gebucht') : ''), 'success'); render();
+                    + (booked ? ' · ' + (booked === 1 ? 'eine Zahlung' : booked + ' Zahlungen') + (rep.locked ? ' nachgebucht' : ' vorher gebucht') : '')
+                    + (leftOut ? '. Nicht alles ließ sich nachbuchen, Parkrr versucht es stündlich weiter.' : ''), leftOut ? 'warn' : 'success'); render();
             } catch (err) { toast(err.message, 'error'); if (err.status === 409) render(); }
         });
         page.append(el('div', { class: 'tax-toolbar' },

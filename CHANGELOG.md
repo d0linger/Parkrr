@@ -16,7 +16,8 @@ der Implementierung („neue Spalte in export.go").
 - Die Steuerseite nennt im Voraus bezahlte Perioden, deren Zahlung noch nicht gebucht ist
   und die deshalb in den Zahlen des Jahres fehlen. „Jahr abschließen“ bucht vorher, was
   fällig ist, und warnt, wenn eine solche Periode noch läuft. Bisher fehlte die Zahlung
-  danach ohne Hinweis. „Jahr entsperren“ bucht sofort nach, was schon fällig ist.
+  danach ohne Hinweis. „Jahr entsperren“ bucht sofort nach, was schon fällig ist, und
+  sagt es, wenn das nicht bei allem gelingt.
 - In einem abgeschlossenen Steuerjahr lässt sich eine laufende Periode nicht mehr als ganz
   bezahlt markieren. Bisher ging das, und auch diese Zahlung fehlte dann ohne Hinweis.
 - Ist die Seite geladen, und der Server antwortet nicht auf ihre ersten Anfragen, steht das
