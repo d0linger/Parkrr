@@ -165,15 +165,11 @@
         const routeOn = !o.allowBlocking && o.gates && o.gates.length;
         const routeObs = o.routeObstacles || obstacles || [], routeTol = (o.route && o.route.tol > 0) ? o.route.tol : 0.15, routeCell = o.route && o.route.cell;
         const placedBlocks = [], pre = o.preplaced || []; // pre = vehicles already on the floor (other phases) that must keep exits + act as route obstacles
-        const canAllExit = (cand) => {
-            if (!routeOn) return true;
-            // Check the CANDIDATE first — it fails most often, and rejecting it early skips the O(n)
-            // re-check of everything already parked.
-            const all = [cand].concat(pre, placedBlocks);
-            const exitTol = gap + 0.5; // a car within (gap + 0.5 m) of a driveway exits directly — comb stays valid
-            for (const v of all) if (!hasExitPath(v, routeObs.concat(all.filter((x) => x !== v)), o.gates, bounds, { cell: routeCell, clearance: Math.min(v.w, v.h) / 2 + routeTol, exitTol })) return false;
-            return true;
-        };
+        // A car within (gap + 0.5 m) of a driveway exits directly — comb stays valid.
+        const watch = routeOn ? _exitWatch(routeObs.map(_aabb), o.gates.map(_aabb), bounds,
+            (v) => ({ cell: routeCell, clearance: Math.min(v.w, v.h) / 2 + routeTol, exitTol: gap + 0.5 })) : null;
+        if (watch) watch.start(pre);
+        const canAllExit = (cand) => !watch || watch.ok(cand);
         // Free set = shrunk bounds minus every obstacle's AABB (conservative: never offers occupied space).
         const B = { x: bounds.minX + m, y: bounds.minY + m, w: (bounds.maxX - m) - (bounds.minX + m), h: (bounds.maxY - m) - (bounds.minY + m) };
         let free = (B.w > _EPS && B.h > _EPS) ? [B] : [];
@@ -296,7 +292,7 @@
             }
             if (bayHit) {
                 placements.push({ id: it.id, x: bayHit.x, y: bayHit.y, rot: bayHit.rot, ok: true });
-                placedBlocks.push({ id: it.id, x: bayHit.x, y: bayHit.y, w: it.w, h: it.h, rot: bayHit.rot, q: _quad(bayHit) });
+                placedBlocks.push({ id: it.id, x: bayHit.x, y: bayHit.y, w: it.w, h: it.h, rot: bayHit.rot, q: _quad(bayHit) }); if (watch) watch.add(bayHit);
                 const fpb = _aabb(bayHit); free = _carve(free, { x: fpb.x - gap, y: fpb.y - gap, w: fpb.w + 2 * gap, h: fpb.h + 2 * gap });
                 placed++; continue;
             }
@@ -323,7 +319,7 @@
             cands.sort((a, b) => b.s - a.s);
             let best = null;
             for (const c of cands) if (canAllExit(c.cand)) { best = c.cand; break; } // best-scoring that keeps every exit path
-            if (best) { placements.push({ id: it.id, x: best.x, y: best.y, rot: best.rot, ok: true }); placedBlocks.push({ id: it.id, x: best.x, y: best.y, w: it.w, h: it.h, rot: best.rot, q: _quad(best) });
+            if (best) { placements.push({ id: it.id, x: best.x, y: best.y, rot: best.rot, ok: true }); placedBlocks.push({ id: it.id, x: best.x, y: best.y, w: it.w, h: it.h, rot: best.rot, q: _quad(best) }); if (watch) watch.add(best);
                 const fp = _aabb(best); free = _carve(free, { x: fp.x - gap, y: fp.y - gap, w: fp.w + 2 * gap, h: fp.h + 2 * gap }); placed++; }
             else { placements.push({ id: it.id, ok: false }); failed++; }
         }
@@ -346,16 +342,28 @@
     // is unbounded, so callers passing route.cell own that cost.
     function hasExitPath(foot, obstacles, targets, bounds, opts) {
         if (!targets || !targets.length) return true;
-        const o = opts || {};
-        const fa = _aabb(foot);
+        return !!_wayOut(_aabb(foot), (obstacles || []).map(_aabb), targets.map(_aabb), bounds, opts || {});
+    }
+    const _hit = (a, c) => a.x < c.x + c.w - _EPS && a.x + a.w > c.x + _EPS && a.y < c.y + c.h - _EPS && a.y + a.h > c.y + _EPS;
+    // hasExitPath on upright boxes. Returns the way it found: `boxes`, the strips that must stay
+    // clear, and `pts`, the cell centres that must stay `clr` away from everything. null: no way.
+    function _wayOut(fa, obsA, targets, bounds, o) {
+        const boxes = _straightOut(fa, obsA, targets, o);
+        if (boxes) return { boxes, pts: [], clr: 0 };
         // BFS fallback clearance defaults to the vehicle's half short side, so the fallback models the
         // real body (a point-robot BFS would let a 2 m car through a 1.5 m gap).
         const clr = o.clearance != null ? o.clearance : Math.min(fa.w, fa.h) / 2;
-        const obsA = (obstacles || []).map(_aabb);
-        const hits = (c) => obsA.some((a) => a.x < c.x + c.w - _EPS && a.x + a.w > c.x + _EPS && a.y < c.y + c.h - _EPS && a.y + a.h > c.y + _EPS);
+        const pts = _gridOut(fa, obsA, targets, bounds, o.cell, clr);
+        return pts && { boxes: [], pts, clr };
+    }
+    // Does a way out stay open when a vehicle comes to stand on box `a`?
+    const _staysOpen = (way, a) => !way.boxes.some((c) => _hit(a, c)) &&
+        !way.pts.some(([x, y]) => x >= a.x - way.clr && x <= a.x + a.w + way.clr && y >= a.y - way.clr && y <= a.y + a.h + way.clr);
+    function _straightOut(fa, obsA, targets, o) {
+        const hits = (c) => obsA.some((a) => _hit(a, c));
         // Stage 1 — DIRECT contact with a driveway/gate.
         const exitTol = o.exitTol != null ? o.exitTol : 0.4;
-        for (const t of targets) { const a = _aabb(t);
+        for (const a of targets) {
             const dx = Math.max(a.x - (fa.x + fa.w), fa.x - (a.x + a.w), 0), dy = Math.max(a.y - (fa.y + fa.h), fa.y - (a.y + a.h), 0);
             if (Math.hypot(dx, dy) > exitTol) continue;
             // Touching or standing on the target: out. Across a gap, only if the whole vehicle can cross
@@ -363,30 +371,36 @@
             // between the two is free. A narrow clear fragment (an opening in a wall smaller than the
             // vehicle) is no exit, and a corner-to-corner gap is never a straight crossing: those cases
             // go to the stages below, which model the whole body.
-            if (dx <= _EPS && dy <= _EPS) return true;
+            if (dx <= _EPS && dy <= _EPS) return [];
             if (dx > _EPS && dy > _EPS) continue;
+            let gap;
             if (dy > _EPS) {
                 if (a.x > fa.x + _EPS || a.x + a.w < fa.x + fa.w - _EPS) continue;
                 const gy0 = Math.min(fa.y + fa.h, a.y + a.h), gy1 = Math.max(fa.y, a.y);
-                if (!hits({ x: fa.x, y: gy0, w: fa.w, h: gy1 - gy0 })) return true;
+                gap = { x: fa.x, y: gy0, w: fa.w, h: gy1 - gy0 };
             } else {
                 if (a.y > fa.y + _EPS || a.y + a.h < fa.y + fa.h - _EPS) continue;
                 const gx0 = Math.min(fa.x + fa.w, a.x + a.w), gx1 = Math.max(fa.x, a.x);
-                if (!hits({ x: gx0, y: fa.y, w: gx1 - gx0, h: fa.h })) return true;
+                gap = { x: gx0, y: fa.y, w: gx1 - gx0, h: fa.h };
             }
+            if (!hits(gap)) return [gap];
         }
+        // The strip from a box at (x, y) to the target `a` beyond it, sideways or up and down.
+        const across = (a, y) => a.x >= fa.x + fa.w ? { x: fa.x + fa.w, y, w: a.x - (fa.x + fa.w), h: fa.h }
+            : a.x + a.w <= fa.x ? { x: a.x + a.w, y, w: fa.x - (a.x + a.w), h: fa.h } : null;
+        const along = (a, x) => a.y >= fa.y + fa.h ? { x, y: fa.y + fa.h, w: fa.w, h: a.y - (fa.y + fa.h) }
+            : a.y + a.h <= fa.y ? { x, y: a.y + a.h, w: fa.w, h: fa.y - (a.y + a.h) } : null;
         // Stage 2 — straight manoeuvring CORRIDOR to a target, across free (unoccupied) parking area.
-        for (const t of targets) {
-            const a = _aabb(t);
+        for (const a of targets) {
             // Moving right/left: the corridor keeps the vehicle's y-span, so the target must cover it.
             if (a.y <= fa.y + _EPS && a.y + a.h >= fa.y + fa.h - _EPS) {
-                if (a.x >= fa.x + fa.w && !hits({ x: fa.x + fa.w, y: fa.y, w: a.x - (fa.x + fa.w), h: fa.h })) return true;
-                if (a.x + a.w <= fa.x && !hits({ x: a.x + a.w, y: fa.y, w: fa.x - (a.x + a.w), h: fa.h })) return true;
+                const c = across(a, fa.y);
+                if (c && !hits(c)) return [c];
             }
             // Moving down/up: the corridor keeps the vehicle's x-span, so the target must cover it.
             if (a.x <= fa.x + _EPS && a.x + a.w >= fa.x + fa.w - _EPS) {
-                if (a.y >= fa.y + fa.h && !hits({ x: fa.x, y: fa.y + fa.h, w: fa.w, h: a.y - (fa.y + fa.h) })) return true;
-                if (a.y + a.h <= fa.y && !hits({ x: fa.x, y: a.y + a.h, w: fa.w, h: fa.y - (a.y + a.h) })) return true;
+                const c = along(a, fa.x);
+                if (c && !hits(c)) return [c];
             }
         }
         // Stage 2b — L-SHAPED corridor: drive along one axis to an elbow, then turn 90° onto the target.
@@ -395,63 +409,140 @@
         // must be clear of placed objects; free parking area stays drivable.
         const sample = (lo, hi, n) => { const out = []; if (hi < lo) return out; const step = (hi - lo) / Math.max(1, n - 1);
             for (let i = 0; i < n; i++) out.push(lo + step * i); return out; };
-        for (const t of targets) {
-            const a = _aabb(t);
+        for (const a of targets) {
             // Final approach VERTICAL: slide horizontally to x', then drive up/down onto the target.
             if (a.w + _EPS >= fa.w) {
                 for (const x2 of sample(a.x, a.x + a.w - fa.w, 24)) {
-                    const legH = { x: Math.min(fa.x, x2), y: fa.y, w: Math.abs(x2 - fa.x) + fa.w, h: fa.h };
-                    if (hits(legH)) continue;
-                    if (a.y >= fa.y + fa.h && !hits({ x: x2, y: fa.y + fa.h, w: fa.w, h: a.y - (fa.y + fa.h) })) return true;
-                    if (a.y + a.h <= fa.y && !hits({ x: x2, y: a.y + a.h, w: fa.w, h: fa.y - (a.y + a.h) })) return true;
+                    const legH = { x: Math.min(fa.x, x2), y: fa.y, w: Math.abs(x2 - fa.x) + fa.w, h: fa.h }, c = along(a, x2);
+                    if (c && !hits(legH) && !hits(c)) return [legH, c];
                 }
             }
             // Final approach HORIZONTAL: slide vertically to y', then drive left/right onto the target.
             if (a.h + _EPS >= fa.h) {
                 for (const y2 of sample(a.y, a.y + a.h - fa.h, 24)) {
-                    const legV = { x: fa.x, y: Math.min(fa.y, y2), w: fa.w, h: Math.abs(y2 - fa.y) + fa.h };
-                    if (hits(legV)) continue;
-                    if (a.x >= fa.x + fa.w && !hits({ x: fa.x + fa.w, y: y2, w: a.x - (fa.x + fa.w), h: fa.h })) return true;
-                    if (a.x + a.w <= fa.x && !hits({ x: a.x + a.w, y: y2, w: fa.x - (a.x + a.w), h: fa.h })) return true;
+                    const legV = { x: fa.x, y: Math.min(fa.y, y2), w: fa.w, h: Math.abs(y2 - fa.y) + fa.h }, c = across(a, y2);
+                    if (c && !hits(legV) && !hits(c)) return [legV, c];
                 }
             }
         }
-        // Stage 3 — BFS fallback (paths that need more than one turn).
-        // Degenerate or non-finite bounds (zero/negative extent, NaN from a corrupt floor, Infinity)
-        // mean the grid cannot be built, so reachability is UNPROVEN. Stages 1–2b have already failed
-        // by this point, so the honest answer is "no exit path": failing open here would silently drop
-        // the guarantee that `guaranteeExitPath` exists to provide and let a vehicle be parked in.
+        return null;
+    }
+    // Stage 3 — the grid for ways that need more than one turn. Every cell that is not a wall,
+    // restricted zone or placed vehicle is drivable.
+    // Degenerate or non-finite bounds (zero/negative extent, NaN from a corrupt floor, Infinity)
+    // mean the grid cannot be built, so reachability is UNPROVEN: null, and the honest answer is
+    // "no exit path". Failing open here would silently drop the guarantee that `guaranteeExitPath`
+    // exists to provide and let a vehicle be parked in.
+    function _grid(obsA, targets, bounds, cellOpt, clr) {
         const W = bounds.maxX - bounds.minX, H = bounds.maxY - bounds.minY;
-        if (!(isFinite(W) && isFinite(H) && W > 0 && H > 0)) return false;
-        const cell = o.cell > 0 ? o.cell : Math.max(0.2, Math.sqrt((W * H) / 10000));
+        if (!(isFinite(W) && isFinite(H) && W > 0 && H > 0)) return null;
+        const cell = cellOpt > 0 ? cellOpt : Math.max(0.2, Math.sqrt((W * H) / 10000));
         const nx = Math.max(1, Math.ceil(W / cell)), ny = Math.max(1, Math.ceil(H / cell));
-        const obs = (obstacles || []).map((b) => { const a = _aabb(b); return [a.x - clr, a.y - clr, a.x + a.w + clr, a.y + a.h + clr]; });
-        const tgt = targets.map((b) => { const a = _aabb(b); return [a.x, a.y, a.x + a.w, a.y + a.h]; });
-        const inR = (px, py, r) => px >= r[0] && px <= r[2] && py >= r[1] && py <= r[3];
-        const blocked = new Uint8Array(nx * ny), isT = new Uint8Array(nx * ny), seen = new Uint8Array(nx * ny), q = [];
-        // Every cell that is not a wall, restricted zone or placed vehicle is drivable (cost 1). The
-        // vehicle's OWN footprint is always a valid start — it legitimately occupies that space — so the
-        // neighbours' dilation must not erase its seed cells (that produced "no path" for dense rows).
-        for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
-            const px = bounds.minX + (i + 0.5) * cell, py = bounds.minY + (j + 0.5) * cell, k = j * nx + i;
-            const own = px >= fa.x && px <= fa.x + fa.w && py >= fa.y && py <= fa.y + fa.h;
-            if (!own && obs.some((r) => inR(px, py, r))) blocked[k] = 1;
-            if (tgt.some((r) => inR(px, py, r))) isT[k] = 1;
-            if (own) { seen[k] = 1; q.push(k); }
+        const xAt = (i) => bounds.minX + (i + 0.5) * cell, yAt = (j) => bounds.minY + (j + 0.5) * cell;
+        // First and last cell whose centre lies between lo and hi. The division only finds the
+        // neighbourhood; the comparison decides, so a centre exactly on an edge counts as inside.
+        const span = (at, min, n, lo, hi) => {
+            let a = Math.min(n, Math.max(0, Math.floor((lo - min) / cell) - 1)), b = Math.max(-1, Math.min(n - 1, Math.ceil((hi - min) / cell) + 1));
+            while (a < n && at(a) < lo) a++;
+            while (b >= 0 && at(b) > hi) b--;
+            return [a, b];
+        };
+        const cells = (x0, y0, x1, y1) => {
+            const [i0, i1] = span(xAt, bounds.minX, nx, x0, x1), [j0, j1] = span(yAt, bounds.minY, ny, y0, y1), out = [];
+            for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) out.push(j * nx + i);
+            return out;
+        };
+        const mark = (map, x0, y0, x1, y1) => {
+            const [i0, i1] = span(xAt, bounds.minX, nx, x0, x1), [j0, j1] = span(yAt, bounds.minY, ny, y0, y1);
+            if (i0 <= i1) for (let j = j0; j <= j1; j++) map.fill(1, j * nx + i0, j * nx + i1 + 1);
+        };
+        const blocked = new Uint8Array(nx * ny), isT = new Uint8Array(nx * ny);
+        for (const a of obsA) mark(blocked, a.x - clr, a.y - clr, a.x + a.w + clr, a.y + a.h + clr);
+        for (const a of targets) mark(isT, a.x, a.y, a.x + a.w, a.y + a.h);
+        return { nx, ny, cell, xAt, yAt, cells, blocked, isT };
+    }
+    // Spreads from the cells `starts` over the free ones. from[k]: the cell before k plus 1, or -1
+    // for a start. Stops at a cell marked in `done` and returns it, else -1.
+    function _spread(g, starts, from, done) {
+        const { nx, ny, blocked } = g, q = new Int32Array(nx * ny);
+        let n = 0;
+        for (const k of starts) { from[k] = -1; q[n++] = k; }
+        for (let h = 0; h < n; h++) {
+            const k = q[h], i = k % nx;
+            if (done && done[k]) return k;
+            if (i > 0 && !from[k - 1] && !blocked[k - 1]) { from[k - 1] = k + 1; q[n++] = k - 1; }
+            if (i < nx - 1 && !from[k + 1] && !blocked[k + 1]) { from[k + 1] = k + 1; q[n++] = k + 1; }
+            if (k >= nx && !from[k - nx] && !blocked[k - nx]) { from[k - nx] = k + 1; q[n++] = k - nx; }
+            if (k + nx < nx * ny && !from[k + nx] && !blocked[k + nx]) { from[k + nx] = k + 1; q[n++] = k + nx; }
         }
+        return -1;
+    }
+    function _gridOut(fa, obsA, targets, bounds, cell, clr) {
+        const g = _grid(obsA, targets, bounds, cell, clr);
+        if (!g) return null;
+        // The vehicle's OWN footprint is always a valid start — it legitimately occupies that space — so
+        // the neighbours' dilation must not erase its seed cells (that produced "no path" for dense rows).
+        const own = g.cells(fa.x, fa.y, fa.x + fa.w, fa.y + fa.h);
+        for (const k of own) g.blocked[k] = 0;
+        const q = own.slice();
         if (!q.length) { // degenerate footprint (smaller than a cell) → seed its centre cell
-            const ci = Math.min(nx - 1, Math.max(0, Math.floor((fa.x + fa.w / 2 - bounds.minX) / cell)));
-            const cj = Math.min(ny - 1, Math.max(0, Math.floor((fa.y + fa.h / 2 - bounds.minY) / cell)));
-            const k = cj * nx + ci; if (blocked[k]) return false; seen[k] = 1; q.push(k); // sitting inside an obstacle ⇒ no exit
+            const ci = Math.min(g.nx - 1, Math.max(0, Math.floor((fa.x + fa.w / 2 - bounds.minX) / g.cell)));
+            const cj = Math.min(g.ny - 1, Math.max(0, Math.floor((fa.y + fa.h / 2 - bounds.minY) / g.cell)));
+            if (g.blocked[cj * g.nx + ci]) return null; // sitting inside an obstacle ⇒ no exit
+            q.push(cj * g.nx + ci);
         }
-        for (let hh = 0; hh < q.length; hh++) {
-            const k = q[hh]; if (isT[k]) return true; const i = k % nx, j = (k - i) / nx;
-            if (i > 0 && !seen[k - 1] && !blocked[k - 1]) { seen[k - 1] = 1; q.push(k - 1); }
-            if (i < nx - 1 && !seen[k + 1] && !blocked[k + 1]) { seen[k + 1] = 1; q.push(k + 1); }
-            if (j > 0 && !seen[k - nx] && !blocked[k - nx]) { seen[k - nx] = 1; q.push(k - nx); }
-            if (j < ny - 1 && !seen[k + nx] && !blocked[k + nx]) { seen[k + nx] = 1; q.push(k + nx); }
-        }
-        return false;
+        const from = new Int32Array(g.nx * g.ny), end = _spread(g, q, from, g.isT);
+        if (end < 0) return null;
+        const pts = [], mine = new Set(own); // the own cells need no clearance
+        for (let k = end; k >= 0; k = from[k] - 1) if (!mine.has(k)) pts.push([g.xAt(k % g.nx), g.yAt(Math.floor(k / g.nx))]);
+        return pts;
+    }
+
+    // "Can everyone still drive out?" for the thousands of candidates of one packing run. Asking
+    // hasExitPath for every vehicle each time took many seconds in a full hall. Instead:
+    //   - each vehicle's way out is kept, and searched again only when a candidate stands in it;
+    //   - for the candidate itself the grid is flooded once from the exits, and is good for every
+    //     candidate of the same width until another vehicle is placed.
+    // The answers are the same: vehicles are only ever added, which never opens a way.
+    function _exitWatch(routeA, gateA, bounds, optsOf) {
+        const cars = []; let stuck = false, floods = new Map(), blocker = null;
+        const others = (v) => routeA.concat(cars.filter((x) => x !== v).map((x) => x.a));
+        const search = (v, extra) => _wayOut(v.a, others(v).concat(extra), gateA, bounds, v.o);
+        const flood = (o) => {
+            if (!floods.has(o.clearance)) {
+                const g = _grid(others(null), gateA, bounds, o.cell, o.clearance);
+                if (g) { g.from = new Int32Array(g.nx * g.ny); _spread(g, g.isT.reduce((q, t, k) => { if (t && !g.blocked[k]) q.push(k); return q; }, []), g.from); }
+                floods.set(o.clearance, g);
+            }
+            return floods.get(o.clearance);
+        };
+        const candidateOut = (a, o) => {
+            const g = flood(o), own = g ? g.cells(a.x, a.y, a.x + a.w, a.y + a.h) : [];
+            if (!own.length) return !!_wayOut(a, others(null), gateA, bounds, o);
+            const near = (k) => { const i = k % g.nx; return g.isT[k] || g.from[k] || (i > 0 && g.from[k - 1]) || (i < g.nx - 1 && g.from[k + 1]) || (k >= g.nx && g.from[k - g.nx]) || (k + g.nx < g.from.length && g.from[k + g.nx]); };
+            return own.some(near) || !!_straightOut(a, others(null), gateA, o);
+        };
+        const keepsOut = (v, a) => _staysOpen(v.way, a) || !!search(v, [a]);
+        return {
+            ok(cand) {
+                if (stuck) return false;
+                const a = _aabb(cand);
+                if (!candidateOut(a, optsOf(cand))) return false;
+                // The vehicle that was shut in last is the likeliest to be shut in again.
+                if (blocker && !keepsOut(blocker, a)) return false;
+                blocker = cars.find((v) => v !== blocker && !keepsOut(v, a)) || null;
+                return !blocker;
+            },
+            // The vehicles that stand there from the start, all at once: they are in each other's way.
+            start(list) { for (const c of list) cars.push({ a: _aabb(c), o: optsOf(c) }); for (const v of cars) { v.way = search(v, []); if (!v.way) stuck = true; } },
+            add(cand) {
+                const v = { a: _aabb(cand), o: optsOf(cand) };
+                floods = new Map(); blocker = null;
+                for (const x of cars) if (!_staysOpen(x.way, v.a)) x.way = search(x, [v.a]);
+                cars.push(v);
+                v.way = search(v, []);
+            },
+        };
     }
 
     // Liegt der Punkt (px, py) im Block {x,y,w,h,rot}? x/y ist die linke obere Ecke des
