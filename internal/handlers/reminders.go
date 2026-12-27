@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -258,6 +259,10 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	if err := h.Mail.Send(mail.ForPerson(ctx, iv.PersonID), []string{email}, subject, body); err != nil {
 		slog.Error("remind invoice email failed", "invoice_id", iv.ID, "err", err)
+		if errors.Is(err, mail.ErrUncertain) {
+			writeError(w, http.StatusBadGateway, "Zustellung unklar: Der Mailserver hat nach dem Absenden nicht geantwortet. Bitte prüfen, bevor Sie erneut senden.")
+			return
+		}
 		writeError(w, http.StatusBadGateway, "E-Mail konnte nicht gesendet werden")
 		return
 	}

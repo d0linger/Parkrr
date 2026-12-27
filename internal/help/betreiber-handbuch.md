@@ -215,6 +215,12 @@ und könnte so eine andere beenden als die gemeinte.
 Nennt nach dem Abmelden der Streifen am unteren Rand ein Konto, dessen Abmeldung nicht
 bestätigt ist, in den Einstellungen dieses Kontos unter „Aktive Sitzungen“ nachsehen, ob
 die Sitzung noch besteht: Eine ältere Version sagt der Seite nicht, ob sie sie beendet hat.
+Backup-Ordner beim Rollback: Liegt dort ein Archiv `….unverified.dump.enc.part` (fertig
+geschrieben, aber nicht bestätigt), kopieren Sie es vorher an einen anderen Ort, wenn Sie
+es behalten wollen. Ältere Versionen löschen es beim nächsten Backup, je nach Version noch
+bevor das neue geschrieben ist. Prüfen Sie nach dem Rollback, ob genug Platz frei ist und
+das nächste Backup gelingt.
+
 Baupläne beim Rollback: Ältere Versionen liefern den Bauplan einer Halle an jedes
 angemeldete Konto aus, auch an Hallendienst und Buchhaltung, nicht nur an
 Administrator und Bearbeiter. Soll ihn sonst niemand sehen, vor dem Rückweg in jeder

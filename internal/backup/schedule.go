@@ -319,6 +319,7 @@ func RunVolume(ctx context.Context, pool *pgxpool.Pool, dbURL, key, dir string, 
 	}
 	defer releaseRun()
 	_ = os.MkdirAll(dir, 0o700) // the create below surfaces the actionable error
+	halfWritten, unverified := leftovers(dir)
 	ctx, releaseLease, err := tryAcquireLease(ctx, pool, volumeLeaseName(dir))
 	if err != nil {
 		return 0, false, err
@@ -329,7 +330,6 @@ func RunVolume(ctx context.Context, pool *pgxpool.Pool, dbURL, key, dir string, 
 	// Platz käme sonst nie wieder frei. Ein fertiges, nur nicht geprüftes Archiv bleibt
 	// dagegen, bis sein Nachfolger fertig ist: scheitert dieser Lauf, kann es der jüngste
 	// brauchbare Stand sein. Nur wenn der Platz ausgeht, weicht es dem nächsten Versuch.
-	halfWritten, unverified := leftovers(dir)
 	removeLeftovers(halfWritten)
 	fail := func(err error) (int64, bool, error) {
 		if outOfSpace(err) {
@@ -753,10 +753,10 @@ const unverifiedMark = ".unverified"
 // Nacht scheitert (etwa weil pg_restore im Image fehlt), jede Nacht ein vollständiger Dump
 // an, bis das Volume voll ist.
 //
-// Mehrere Repliken auf einem Verzeichnis (BAK-05): RunVolume fragt einmal, gleich nachdem
-// es die Sperre volumeLeaseName(dir) hat, und räumt später nur weg, was damals schon da
-// war. Eine Datei, die danach entsteht, bleibt liegen: sie gehört dem eigenen Lauf oder,
-// wenn die Sperre unbemerkt verloren ging, dem einer anderen Replik.
+// Mehrere Repliken auf einem Verzeichnis (BAK-05): RunVolume fragt einmal, BEVOR es
+// die Sperre volumeLeaseName(dir) nimmt, und räumt später nur weg, was damals schon da
+// war. Was danach entsteht, bleibt liegen: es gehört dem eigenen Lauf oder, wenn die
+// Sperre unbemerkt verloren ging, dem einer anderen Replik.
 func leftovers(dir string) (halfWritten, unverified []string) {
 	parts, _ := filepath.Glob(filepath.Join(dir, "parkrr-*.dump.enc.part"))
 	for _, f := range parts {

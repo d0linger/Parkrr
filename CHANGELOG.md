@@ -75,6 +75,9 @@ der Implementierung („neue Spalte in export.go").
 - Konten, die Ausgaben oder Belege erfasst haben, lassen sich löschen; die Einträge bleiben
   unverändert. Ein gleichzeitig gesperrtes Konto wird durch Speichern im Formular nicht
   mehr entsperrt.
+- Bricht die Verbindung zum Mailserver ab, nachdem eine Mail vollständig übertragen ist,
+  wiederholt Parkrr sie nicht mehr von selbst. Sie steht als „Zustellung unklar“ in der
+  Warteschlange, damit nichts doppelt ankommt.
 - Das Anonymisieren leert auch Betreff und Adressen in der Mail-Warteschlange, für früher
   anonymisierte Personen einmalig beim Update.
 - Das Änderungsprotokoll zeigt die alten Werte einer Person, das Ein- und Ausschalten der

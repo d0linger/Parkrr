@@ -78,15 +78,16 @@ func (h *Handler) KickOutbox() {
 	}
 }
 
+const outboxUnclear = "Versand wurde unterbrochen, Zustellung unklar. Bitte prüfen und bei Bedarf erneut senden."
+
 // ProcessOutbox verschickt fällige Mails und meldet, wie viele es angefasst hat.
 // Mehrere Prozesse dürfen gleichzeitig laufen: FOR UPDATE SKIP LOCKED verteilt die Zeilen.
 func (h *Handler) ProcessOutbox(ctx context.Context) int {
 	ctx = auth.ContextWithSystemActor(ctx)
 	if _, err := h.Pool.Exec(ctx,
-		`UPDATE mail_outbox SET status='failed', attachment=NULL,
-		        last_error='Versand wurde unterbrochen, Zustellung unklar. Bitte prüfen und bei Bedarf erneut senden.'
+		`UPDATE mail_outbox SET status='failed', attachment=NULL, last_error=$2
 		  WHERE status='sending' AND claimed_at < now() - make_interval(secs => $1)`,
-		outboxStuckAfter.Seconds()); err != nil {
+		outboxStuckAfter.Seconds(), outboxUnclear); err != nil {
 		slog.Warn("outbox: unterbrochene Sendungen nicht markierbar", "err", err)
 	}
 	if h.Mail == nil || !h.Mail.Enabled() {
@@ -367,11 +368,16 @@ func (h *Handler) updateOutbox(ctx context.Context, query string, args ...any) e
 
 func (h *Handler) retryOrFail(ctx context.Context, row outboxRow, attempts int, sendErr error) {
 	msg := mail.RedactAddrs(sendErr.Error(), []string{row.Recipient})
-	if attempts > len(outboxBackoff) {
+	unclear := errors.Is(sendErr, mail.ErrUncertain)
+	if unclear || attempts > len(outboxBackoff) {
+		why := "Endgültig fehlgeschlagen nach " + strconv.Itoa(attempts) + " Versuchen: " + msg
+		if unclear { // it may have arrived: never a second time without a person deciding it
+			why = outboxUnclear
+		}
 		// Like the retry and success paths: record the address actually tried.
 		if err := h.updateOutbox(ctx,
 			`UPDATE mail_outbox SET status='failed', attachment=NULL, last_error=$2, recipient=$3 WHERE id=$1 AND status='sending'`,
-			row.ID, "Endgültig fehlgeschlagen nach "+strconv.Itoa(attempts)+" Versuchen: "+msg, row.Recipient); err != nil {
+			row.ID, why, row.Recipient); err != nil {
 			slog.Warn("outbox: Abschluss nicht schreibbar", "id", row.ID, "err", err)
 		}
 		return

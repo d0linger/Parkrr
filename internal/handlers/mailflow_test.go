@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -123,6 +124,29 @@ func TestSendInvoiceMailThroughOutbox(t *testing.T) {
 
 // Ein Fehlschlag wird mit wachsendem Abstand wiederholt, nach dem letzten Versuch
 // endgültig "failed"; eine hängengebliebene Sendung wird nicht wiederholt.
+// A mail that may have arrived is not sent a second time by itself.
+func TestOutboxDoesNotRepeatAnUnclearDelivery(t *testing.T) {
+	h := testHandler(t)
+	_, iv := mailInvoiceFixture(t, h, "unklar@example.com")
+	fake := &attachSender{err: fmt.Errorf("%w: connection reset", mail.ErrUncertain)}
+	h.Mail = fake
+	_, id, err := h.queueInvoiceMail(t.Context(), iv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.ProcessOutbox(t.Context())
+	if st, attempts, _, lastErr := outboxStatus(t, h, id); st != "failed" || attempts != 1 || !strings.Contains(lastErr, "Zustellung unklar") {
+		t.Fatalf("status=%s attempts=%d err=%q", st, attempts, lastErr)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	req.SetPathValue("id", strconv.FormatInt(iv.ID, 10))
+	h.RemindInvoice(rec, req)
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "Zustellung unklar") {
+		t.Fatalf("reminder by hand: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestOutboxRetryAndStuckRows(t *testing.T) {
 	h := testHandler(t)
 	_, iv := mailInvoiceFixture(t, h, "retry@example.com")
