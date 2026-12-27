@@ -73,7 +73,7 @@ func parseImportMoney(s string) (*float64, error) {
 }
 
 // parseImportNumber accepts "85", "85,50" and "85.50"; empty is "not given". A dot is
-// always a decimal point here ("1.200" metres); amounts go through parseImportMoney.
+// always a decimal point here ("1.200" meters); amounts go through parseImportMoney.
 func parseImportNumber(s string) (*float64, error) {
 	s = strings.ReplaceAll(trim(s), " ", "")
 	if s == "" {

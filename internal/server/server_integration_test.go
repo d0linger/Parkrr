@@ -80,6 +80,9 @@ func TestServerWiring(t *testing.T) {
 			t.Errorf("%s: %d", path, rec.Code)
 		}
 	}
+	if cc := doReq(t, h, http.MethodGet, "/sw.js", nil).Header().Get("Cache-Control"); cc != "no-cache" {
+		t.Errorf("/sw.js Cache-Control: %q, erwartet no-cache", cc)
+	}
 	// Ohne eigenen Typ erschnüffelt der FileServer das Manifest als text/plain.
 	if ct := doReq(t, h, http.MethodGet, "/manifest.webmanifest", nil).Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/manifest+json") {
 		t.Errorf("/manifest.webmanifest Content-Type: %q", ct)

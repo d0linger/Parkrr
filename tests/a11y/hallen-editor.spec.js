@@ -659,6 +659,25 @@ test('fitting the floor to the walls keeps the outside outline when walls branch
   expect(floor.map((p) => p.join()).sort()).toEqual(['0,0', '0,14', '24,0', '24,14']);
 });
 
+test('a wall point dragged past a floor corner leaves that corner where it is', async ({ page }) => {
+  const w = world();
+  await open(page, w);
+  await ready(page);
+  await rectHall(page);
+  await page.keyboard.press('w');
+  await click(page, 12, 4); await click(page, 20, 4);
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('v');
+  await click(page, 20, 4);
+  const p = await at(page, 20, 4), corner = await at(page, 24, 0), end = await at(page, 20, 7);
+  await page.mouse.move(...p); await page.mouse.down();
+  await page.mouse.move(...corner, { steps: 6 }); await page.mouse.move(...end, { steps: 6 });
+  await page.mouse.up();
+  const last = () => (w.drafts[w.drafts.length - 1] || {}).geometry;
+  await expect.poll(() => { const g = last(); return g && g.walls && g.walls.edges.length === 5 ? g.walls.nodes.map((n) => n.x + ',' + n.y) : []; }).toContain('20,7');
+  expect(last().floor).toEqual([[0, 0], [24, 0], [24, 14], [0, 14]]);
+});
+
 test('fitting the floor to the walls is refused when walls cross', async ({ page }) => {
   const w = world();
   await open(page, w);

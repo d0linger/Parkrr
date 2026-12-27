@@ -53,7 +53,7 @@ func TestCamtBatchLeavesDebitsOut(t *testing.T) {
 		t.Fatalf("credits %+v, skipped %d, err %v", got, skipped, err)
 	}
 	// The position in the batch stays part of the reference, so that a statement imported
-	// earlier is recognised again.
+	// earlier is recognized again.
 	if !strings.HasSuffix(got[0].Ref, ":B1/1") || !strings.HasSuffix(got[1].Ref, ":B1/3") {
 		t.Fatalf("refs %q %q", got[0].Ref, got[1].Ref)
 	}
@@ -88,7 +88,7 @@ func TestImportNumbers(t *testing.T) {
 			t.Errorf("parseImportMoney(%q) = %v, want an error", in, *got)
 		}
 	}
-	// A length has no thousands: 1.200 is one metre twenty.
+	// A length has no thousands: 1.200 is one meter twenty.
 	for in, want := range map[string]float64{"1.200": 1.2, "6,1": 6.1, "6.1": 6.1} {
 		if got, err := parseImportNumber(in); err != nil || got == nil || *got != want {
 			t.Errorf("parseImportNumber(%q) = %v, %v, want %v", in, got, err, want)

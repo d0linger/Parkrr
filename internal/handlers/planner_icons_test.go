@@ -93,6 +93,28 @@ func TestPlannerIconLifecycle(t *testing.T) {
 		t.Errorf("get: %d, nosniff=%q", grec.Code, grec.Header().Get("X-Content-Type-Options"))
 	}
 
+	// Ein Icon wird unter derselben Adresse ersetzt: Der Browser fragt jedes Mal nach und
+	// bekommt nur dann neue Bytes, wenn sich das Bild geändert hat.
+	tag := grec.Header().Get("ETag")
+	if tag == "" || !strings.Contains(grec.Header().Get("Cache-Control"), "no-cache") {
+		t.Fatalf("ETag=%q, Cache-Control=%q", tag, grec.Header().Get("Cache-Control"))
+	}
+	again := func() int {
+		greq.Header.Set("If-None-Match", tag)
+		rec := httptest.NewRecorder()
+		h.GetPlannerIcon(rec, greq)
+		return rec.Code
+	}
+	if code := again(); code != http.StatusNotModified {
+		t.Errorf("unverändertes Bild: %d, erwartet 304", code)
+	}
+	if _, err := h.Pool.Exec(context.Background(), `UPDATE planner_icons SET data = data || '\x00'::bytea WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if code := again(); code != http.StatusOK {
+		t.Errorf("ersetztes Bild: %d, erwartet 200", code)
+	}
+
 	// Ein Update ganz ohne Änderung ist ein 400, kein stiller Erfolg.
 	nreq := iconReq(t, http.MethodPut, "/api/planner-icons/"+strconv.FormatInt(id, 10), "", nil)
 	nreq.SetPathValue("id", strconv.FormatInt(id, 10))

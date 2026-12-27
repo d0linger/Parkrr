@@ -90,6 +90,7 @@ jobs:
       - name: Coverage per package (diagnostic)
         if: always()
         run: |
+          [ -f coverage.out ] || { echo "Kein coverage.out: die Tests sind vorher abgebrochen."; exit 0; }
           echo "Abdeckung je Paket (aufsteigend):"
           awk 'NR>1 { colon=index($0,":"); file=substr($0,1,colon-1);
                       n=split(file,parts,"/"); pkg=""; for(i=1;i<n;i++) pkg=pkg parts[i] "/";
@@ -99,12 +100,8 @@ jobs:
 
       - name: Coverage gate
         run: |
-          # Bei rotem Boden SOFORT zeigen, welches Paket eingebrochen ist — dieselbe
-          # Tabelle wie der Diagnoseschritt, aber HIER, direkt ueber dem Fehler, damit
-          # sie im geposteten Log nicht uebersehen wird. internal/server schwankt je
-          # nach DB-Verfuegbarkeit zwischen 97 % und 3 %; ein Paket weit unter seinem
-          # lokalen Wert ist das, dessen DB-Tests hier nicht laufen.
-          go tool cover -func=coverage.out | awk 'NR>1 { c=index($0,":"); f=substr($0,1,c-1); n=split(f,a,"/"); pkg=""; for(i=1;i<n;i++) pkg=pkg a[i] "/"; split(substr($0,c+1),x," "); tot[pkg]+=x[2]; if(x[3]>0) cov[pkg]+=x[2] } END { print "Abdeckung je Paket:"; for (k in tot) if (tot[k]>0) printf "  %6.1f%%  %s\n", 100*cov[k]/tot[k], k }' | sort -t% -k1 -n
+          # Welches Paket eingebrochen ist, zeigt der Diagnoseschritt direkt darueber.
+          # internal/server schwankt je nach DB-Verfuegbarkeit zwischen 97 % und 3 %.
           total=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/,"",$3); print $3}')
           echo "Total statement coverage: ${total}% (minimum ${COVERAGE_MIN}%)"
           awk -v t="$total" -v m="$COVERAGE_MIN" 'BEGIN { exit (t+0 < m+0) ? 1 : 0 }' \
@@ -144,9 +141,16 @@ jobs:
           curl -sSfL -o trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
           echo "${TRIVY_SHA256}  trivy.tgz" | sha256sum -c -
           tar -xzf trivy.tgz trivy
-          # Gate auf HIGH/CRITICAL mit Fix; unfixierte Findings werden gemeldet,
-          # brechen aber nicht — dagegen kann ein Rebuild nichts tun.
-          ./trivy image --exit-code 1 --ignore-unfixed --severity HIGH,CRITICAL parkrr:ci
+          # Gate auf HIGH/CRITICAL mit Fix; gegen unfixierte Findings kann ein Rebuild
+          # nichts tun. Dieselbe Regel und dieselben Ausnahmen wie bei der
+          # Veroeffentlichung (docker-publish.yml), sonst bricht CI an etwas, das dort
+          # angenommen ist.
+          ./trivy image --scanners secret --exit-code 1 --severity HIGH,CRITICAL parkrr:ci
+          ./trivy image --scanners vuln --format json --output trivy.json parkrr:ci
+          jq --arg arch amd64 --slurpfile exceptions .github/scan-exceptions.json \
+            -f scripts/scan-gate.jq trivy.json > findings.json
+          jq -r '.[] | if .accepted then "accepted by .github/scan-exceptions.json until \(.until): " else "::error::" end + "\(.id) \(.package) \(.installed), fixed in \(.fixed)"' findings.json
+          jq -e 'all(.accepted)' findings.json >/dev/null
 
   actions-pinned:
     name: Actions pinned to SHA

@@ -455,8 +455,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
 
     // ---------- theme ----------
     function initTheme() {
-        const saved = localStorage.getItem('parkrr-theme');
-        if (saved) document.documentElement.dataset.theme = saved;
+        try { const saved = localStorage.getItem('parkrr-theme'); if (saved) document.documentElement.dataset.theme = saved; } catch (e) { /* storage blocked */ }
         syncThemeColor();
         // Ohne explizite Wahl folgt die App dem System, also muss die Titelleiste
         // mitwandern, wenn das System umschaltet.
@@ -468,7 +467,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (cur) next = cur === 'dark' ? 'light' : 'dark';
         else next = matchMedia('(prefers-color-scheme: dark)').matches ? 'light' : 'dark';
         document.documentElement.dataset.theme = next;
-        localStorage.setItem('parkrr-theme', next);
+        try { localStorage.setItem('parkrr-theme', next); } catch (e) { /* storage blocked */ }
         syncThemeColor();
     }
     // theme-color steuert die Titelleiste der installierten App. Der Meta-Tag war ein
@@ -5751,7 +5750,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                     if (editId) {
                         if (!nm && !fileIn.files[0]) { toast('Name oder Datei ändern', 'error'); return; }
                         const fd = new FormData(); if (nm) fd.append('name', nm); if (fileIn.files[0]) fd.append('file', fileIn.files[0]);
-                        try { await api.upload('/planner-icons/' + editId, fd, 'PUT'); toast('Icon aktualisiert', 'success'); editId = null; await render(); }
+                        try { await api.upload('/planner-icons/' + editId, fd, 'PUT'); toast('Icon aktualisiert', 'success'); if (fileIn.files[0]) { iconReplaced.set(String(editId), Date.now()); if (reloadsInPlace()) routeReload.fn(); } editId = null; await render(); }
                         catch (err) { failed(err, 'Speichern fehlgeschlagen'); }
                     } else {
                         if (!nm || !fileIn.files[0]) { toast('Name und Datei nötig', 'error'); return; }
@@ -5780,7 +5779,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             // Gelöscht wird erst mit dem Ende des Hinweises, oft nach dem Schließen: Ein offener Plan
             // liest sich dann neu und bietet das Symbol nicht mehr an.
             icons.forEach((ic) => grid.append(el('div', { class: 'iconcell' + (editId === ic.id ? ' editing' : '') },
-                el('img', { src: '/api/planner-icons/' + ic.id + '?t=' + (ic.byte_size || 0), alt: ic.name }),
+                el('img', { src: ownIconURL(ic.id), alt: ic.name }),
                 el('span', { title: ic.name }, ic.name),
                 el('button', { class: 'btn btn-ghost btn-sm iconedit', title: 'Umbenennen / Bild ersetzen', 'aria-label': ic.name + ' umbenennen oder Bild ersetzen', onclick: () => { editId = ic.id; editName = ic.name; render(); } }, icon('edit', 14)),
                 el('button', { class: 'btn btn-ghost btn-sm icondel', title: 'Löschen', onclick: (e) => deleteWithUndo('Icon löschen?', `„${ic.name}" wird entfernt. Fahrzeuge, die es nutzen, fallen aufs Kategorie-Symbol zurück.`, '/planner-icons/' + ic.id, () => { if (editId === ic.id) editId = null; render(); if (reloadsInPlace()) routeReload.fn(); }, e.currentTarget.closest('.iconcell')) }, icon('close', 14)))));
@@ -10213,9 +10212,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
 
     // ---- Halle: Hallenansicht und Grundriss-Editor (eigene Module) ----
     // Draufsicht-Symbol eines Gefährts: eigenes Icon, gewähltes Symbol oder der Typ.
+    const iconReplaced = new Map(); // Nummer des eigenen Icons -> wann hier ersetzt
+    const ownIconURL = (id) => '/api/planner-icons/' + id + (iconReplaced.has(String(id)) ? '?t=' + iconReplaced.get(String(id)) : '');
     const hallVehIcon = (s) => {
         const sym = s.symbol || s.planner_symbol || '';
-        if (sym.indexOf('custom:') === 0) return '/api/planner-icons/' + sym.slice(7);
+        if (sym.indexOf('custom:') === 0) return ownIconURL(sym.slice(7));
         const slug = CATICON[CATICON[sym] ? sym : catKey(s.type)];
         return slug ? CATICON_BASE + slug + '.png' : null;
     };

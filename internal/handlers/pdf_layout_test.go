@@ -15,7 +15,7 @@ import (
 )
 
 type pdfText struct {
-	y    float64 // millimetres from the top
+	y    float64 // millimeters from the top
 	text string
 }
 

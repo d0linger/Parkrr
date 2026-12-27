@@ -530,6 +530,7 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 		if path == "sw.js" {
 			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 			w.Header().Set("Service-Worker-Allowed", "/")
+			w.Header().Set("Cache-Control", "no-cache") // or a proxy could hold back an update
 			_, _ = w.Write(swJS)
 			return
 		}
