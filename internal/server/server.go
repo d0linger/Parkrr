@@ -211,6 +211,7 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	route("GET /api/invoices/{id}/mailings", money(hf(h.InvoiceMailings)))
 	route("GET /api/mail-outbox", editor(hf(h.ListOutbox)))
 	route("POST /api/mail-outbox/{id}/retry", editor(hf(h.RetryOutbox)))
+	route("POST /api/mail-outbox/{id}/delivered", editor(hf(h.ConfirmOutbox)))
 	route("GET /api/mail-automation", admin(hf(h.GetMailAutomation)))
 	route("PUT /api/mail-automation", admin(hf(h.SaveMailAutomation)))
 	route("PUT /api/persons/{id}/dunning", editor(hf(h.SetPersonDunning)))

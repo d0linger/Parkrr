@@ -262,7 +262,7 @@ func anonymizeUnlinkedTraces(
 	}
 	_, err := q.Exec(ctx,
 		`UPDATE mail_outbox
-		    SET recipient = 'anonymisiert', subject = 'anonymisiert', body = '', attachment = NULL,
+		    SET recipient = 'anonymisiert', subject = 'anonymisiert', body = '', attachment = NULL, needs_review = false,
 		        last_error = CASE WHEN status IN ('queued', 'sending') THEN 'Person anonymisiert, nicht gesendet' ELSE last_error END,
 		        status = CASE WHEN status IN ('queued', 'sending') THEN 'failed' ELSE status END
 		  WHERE person_id = $1`, personID)

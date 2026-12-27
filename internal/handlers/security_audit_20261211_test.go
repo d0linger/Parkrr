@@ -426,7 +426,7 @@ func TestRestoredQueuedMailIsHeld(t *testing.T) {
 	if err := h.Pool.QueryRow(ctx, `SELECT status, last_error FROM mail_outbox WHERE id=$1`, id).Scan(&status, &lastErr); err != nil {
 		t.Fatal(err)
 	}
-	if status != "failed" || !strings.Contains(lastErr, "Sicherung") {
+	if status != "failed" || !strings.Contains(lastErr, "Sicherung") || !scalar[bool](t, h, `SELECT needs_review FROM mail_outbox WHERE id=$1`, id) {
 		t.Fatalf("restored queued mail not held: %s %q", status, lastErr)
 	}
 }

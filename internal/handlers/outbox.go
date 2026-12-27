@@ -85,7 +85,7 @@ const outboxUnclear = "Versand wurde unterbrochen, Zustellung unklar. Bitte prü
 func (h *Handler) ProcessOutbox(ctx context.Context) int {
 	ctx = auth.ContextWithSystemActor(ctx)
 	if _, err := h.Pool.Exec(ctx,
-		`UPDATE mail_outbox SET status='failed', attachment=NULL, last_error=$2
+		`UPDATE mail_outbox SET status='failed', attachment=NULL, last_error=$2, needs_review=true
 		  WHERE status='sending' AND claimed_at < now() - make_interval(secs => $1)`,
 		outboxStuckAfter.Seconds(), outboxUnclear); err != nil {
 		slog.Warn("outbox: unterbrochene Sendungen nicht markierbar", "err", err)
@@ -376,8 +376,8 @@ func (h *Handler) retryOrFail(ctx context.Context, row outboxRow, attempts int, 
 		}
 		// Like the retry and success paths: record the address actually tried.
 		if err := h.updateOutbox(ctx,
-			`UPDATE mail_outbox SET status='failed', attachment=NULL, last_error=$2, recipient=$3 WHERE id=$1 AND status='sending'`,
-			row.ID, why, row.Recipient); err != nil {
+			`UPDATE mail_outbox SET status='failed', attachment=NULL, last_error=$2, recipient=$3, needs_review=$4 WHERE id=$1 AND status='sending'`,
+			row.ID, why, row.Recipient, unclear); err != nil {
 			slog.Warn("outbox: Abschluss nicht schreibbar", "id", row.ID, "err", err)
 		}
 		return
@@ -440,7 +440,8 @@ func (h *Handler) finishOutbox(ctx context.Context, id int64, status, msg string
 	if err := h.updateOutbox(ctx,
 		`UPDATE mail_outbox SET status=$2, last_error=$3,
 		        attachment=CASE WHEN $2 IN ('failed', 'sent') THEN NULL ELSE attachment END,
-		        sent_at=CASE WHEN $2='sent' THEN COALESCE(sent_at, now()) ELSE sent_at END
+		        sent_at=CASE WHEN $2='sent' THEN COALESCE(sent_at, now()) ELSE sent_at END,
+		        needs_review=($2='sent' AND kind='reminder')
 		  WHERE id=$1 AND status='sending'`, id, status, msg); err != nil {
 		slog.Warn("outbox: Abschluss nicht schreibbar", "id", id, "err", err)
 	}

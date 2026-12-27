@@ -159,19 +159,6 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "Für diese Rechnung läuft bereits eine Mahnung")
 		return
 	}
-	// Eine automatische Mahnung aus der Warteschlange (Ausbau 20) ist schon vorgemerkt:
-	// ihre Stufe stünde sonst zweimal draußen.
-	var pending bool
-	if err := conn.QueryRow(r.Context(),
-		`SELECT EXISTS (SELECT 1 FROM mail_outbox WHERE kind='reminder' AND ref_id=$1 AND status IN ('queued','sending'))`,
-		iv.ID).Scan(&pending); err != nil {
-		serverError(w, r, "query failed", err)
-		return
-	}
-	if pending {
-		writeError(w, http.StatusConflict, "Für diese Rechnung ist bereits eine automatische Mahnung unterwegs")
-		return
-	}
 	defer func() {
 		// Eigene Frist: context.WithoutCancel allein hat GAR keine, und eine hängende
 		// Verbindung hielte sonst Bearbeiter und Poolplatz fest, bis TCP aufgibt.
@@ -186,6 +173,26 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 			"invoice_id", iv.ID, "unlocked", unlocked, "err", err)
 		discardLockedConn(conn)
 	}()
+
+	// Eine automatische Mahnung aus der Warteschlange (Ausbau 20) ist schon vorgemerkt:
+	// ihre Stufe stünde sonst zweimal draußen.
+	// Bei einer mit unklarer Zustellung muss erst jemand sagen, ob sie angekommen ist.
+	var pending, unclear bool
+	if err := conn.QueryRow(r.Context(),
+		`SELECT COALESCE(bool_or(status IN ('queued','sending')), false), COALESCE(bool_or(needs_review), false)
+		   FROM mail_outbox WHERE kind='reminder' AND ref_id=$1`,
+		iv.ID).Scan(&pending, &unclear); err != nil {
+		serverError(w, r, "query failed", err)
+		return
+	}
+	if pending {
+		writeError(w, http.StatusConflict, "Für diese Rechnung ist bereits eine automatische Mahnung unterwegs")
+		return
+	}
+	if unclear {
+		writeError(w, http.StatusConflict, "Bei der letzten Mahnung ist unklar, ob sie angekommen ist. Bitte zuerst an der Rechnung unter „Versand“ entscheiden.")
+		return
+	}
 
 	// Mahn-Gedächtnis (Hundert 15): die Stufe entsteht aus der Zahl der bisherigen
 	// Versendungen. 1 = Zahlungserinnerung, 2 = 1. Mahnung, 3 = 2./letzte Mahnung;
@@ -260,7 +267,17 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 	if err := h.Mail.Send(mail.ForPerson(ctx, iv.PersonID), []string{email}, subject, body); err != nil {
 		slog.Error("remind invoice email failed", "invoice_id", iv.ID, "err", err)
 		if errors.Is(err, mail.ErrUncertain) {
-			writeError(w, http.StatusBadGateway, "Zustellung unklar: Der Mailserver hat nach dem Absenden nicht geantwortet. Bitte prüfen, bevor Sie erneut senden.")
+			// Kept in the mail queue, so no run sends the same level again before someone
+			// has said whether it arrived.
+			if _, err := tx.Exec(recCtx,
+				`INSERT INTO mail_outbox (kind, ref_id, person_id, level, recipient, subject, body, status, attempts, claimed_at, last_error, needs_review)
+				 VALUES ('reminder',$1,$2,$3,$4,$5,$6,'failed',1,now(),$7,true)`,
+				iv.ID, iv.PersonID, level, email, subject, body, outboxUnclear); err != nil {
+				slog.Error("remind invoice: could not record the unclear delivery", "invoice_id", iv.ID, "err", err)
+			} else if err := tx.Commit(recCtx); err != nil {
+				slog.Error("remind invoice: could not record the unclear delivery", "invoice_id", iv.ID, "err", err)
+			}
+			writeError(w, http.StatusBadGateway, "Zustellung unklar: Der Mailserver hat nach dem Absenden nicht geantwortet. Bitte prüfen, ob die Mail angekommen ist, und an der Rechnung unter „Versand“ entscheiden.")
 			return
 		}
 		writeError(w, http.StatusBadGateway, "E-Mail konnte nicht gesendet werden")

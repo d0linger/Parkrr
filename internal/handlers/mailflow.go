@@ -149,6 +149,8 @@ type outboxEntry struct {
 	CreatedAt time.Time  `json:"created_at"`
 	SentAt    *time.Time `json:"sent_at,omitempty"`
 	NextAt    time.Time  `json:"next_attempt_at"`
+	// NeedsReview: a person has to say whether it arrived (ConfirmOutbox) or resend it.
+	NeedsReview bool `json:"needs_review,omitempty"`
 }
 
 func scanOutbox(rows pgx.Rows) ([]outboxEntry, error) {
@@ -157,7 +159,7 @@ func scanOutbox(rows pgx.Rows) ([]outboxEntry, error) {
 	for rows.Next() {
 		var e outboxEntry
 		if err := rows.Scan(&e.ID, &e.Kind, &e.RefID, &e.Level, &e.Recipient, &e.Subject, &e.Status,
-			&e.Attempts, &e.LastError, &e.CreatedAt, &e.SentAt, &e.NextAt); err != nil {
+			&e.Attempts, &e.LastError, &e.CreatedAt, &e.SentAt, &e.NextAt, &e.NeedsReview); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -165,7 +167,7 @@ func scanOutbox(rows pgx.Rows) ([]outboxEntry, error) {
 	return out, rows.Err()
 }
 
-const outboxCols = `id, kind, ref_id, level, recipient, subject, status, attempts, last_error, created_at, sent_at, next_attempt_at`
+const outboxCols = `id, kind, ref_id, level, recipient, subject, status, attempts, last_error, created_at, sent_at, next_attempt_at, needs_review`
 
 // InvoiceMailings: GET /api/invoices/{id}/mailings — Versand und Mahnungen dieser
 // Rechnung aus der Warteschlange.
@@ -260,7 +262,7 @@ func (h *Handler) RetryOutbox(w http.ResponseWriter, r *http.Request) {
 		attArg = att
 	}
 	ct, err := h.Pool.Exec(r.Context(),
-		`UPDATE mail_outbox SET status='queued', attempts=0, next_attempt_at=now(), last_error='',
+		`UPDATE mail_outbox SET status='queued', attempts=0, next_attempt_at=now(), last_error='', needs_review=false,
 		        attachment=COALESCE($2, attachment) WHERE id=$1 AND status='failed'
 		        AND recipient <> 'anonymisiert'`, id, attArg)
 	if err != nil {
@@ -278,6 +280,67 @@ func (h *Handler) RetryOutbox(w http.ResponseWriter, r *http.Request) {
 	h.audit(r, "retry", "mail_outbox", id, "Fehlgeschlagene Mail erneut eingereiht")
 	h.KickOutbox()
 	writeJSON(w, http.StatusOK, map[string]any{"queued": true})
+}
+
+// ConfirmOutbox: POST /api/mail-outbox/{id}/delivered — eine Mail mit unklarer Zustellung
+// ist angekommen. Eine Mahnung zählt damit als verschickt, und die nächste Stufe läuft
+// weiter; ohne diese Antwort ginge es nur mit einem zweiten Versand weiter.
+func (h *Handler) ConfirmOutbox(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	tx, err := h.Pool.Begin(r.Context())
+	if err != nil {
+		serverError(w, r, "could not confirm", err)
+		return
+	}
+	defer func() { _ = tx.Rollback(r.Context()) }()
+	var kind, status, recipient string
+	var ref *int64
+	var level int
+	var sentAt time.Time
+	var open bool
+	err = tx.QueryRow(r.Context(), `SELECT kind, status, ref_id, level, recipient, COALESCE(sent_at, claimed_at, created_at), needs_review
+		  FROM mail_outbox WHERE id=$1 FOR UPDATE`, id).Scan(&kind, &status, &ref, &level, &recipient, &sentAt, &open)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	if err != nil {
+		serverError(w, r, "could not confirm", err)
+		return
+	}
+	if !open {
+		writeError(w, http.StatusConflict, "Die Mail wurde inzwischen verändert")
+		return
+	}
+	if _, err := tx.Exec(r.Context(),
+		`UPDATE mail_outbox SET status='sent', sent_at=$2, last_error='', needs_review=false WHERE id=$1`, id, sentAt); err != nil {
+		serverError(w, r, "could not confirm", err)
+		return
+	}
+	action, entity, entityID, summary := "update", "mail_outbox", id, "Mail von Hand als zugestellt bestätigt"
+	if kind == "reminder" && ref != nil {
+		if _, err := tx.Exec(r.Context(),
+			`INSERT INTO invoice_reminders (invoice_id, level, sent_to, sent_at) VALUES ($1,$2,$3,$4)`, *ref, level, recipient, sentAt); err != nil {
+			serverError(w, r, "could not confirm", err)
+			return
+		}
+		action, entity, entityID, summary = "remind", "invoice", *ref, reminderLevelName(level)+" von Hand als zugestellt bestätigt"
+	}
+	err = h.auditChangeTx(r.Context(), tx, r, action, entity, entityID, summary,
+		diffFields(map[string]any{"status": status, "needs_review": true, "sent_at": nil},
+			map[string]any{"status": "sent", "needs_review": false, "sent_at": sentAt}))
+	if err == nil {
+		err = tx.Commit(r.Context())
+	}
+	if err != nil {
+		serverError(w, r, "could not confirm", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"confirmed": true})
 }
 
 // ---------- Mail-Automatik ----------
@@ -385,7 +448,8 @@ func (h *Handler) SetPersonDunning(w http.ResponseWriter, r *http.Request) {
 // QueueDueReminders reiht fällige Mahnungen ein, wenn die Automatik an ist: je offener
 // Rechnung die nächste Stufe (höchstens Stufe 3), sobald seit Fälligkeit bzw. letzter
 // Mahnung die eingestellte Zahl Tage vergangen ist. Ausgenommen: Personen mit „nicht
-// mahnen“ oder ohne Adresse, und Rechnungen, für die schon eine Mahnung unterwegs ist.
+// mahnen“ oder ohne Adresse, und Rechnungen, für die schon eine Mahnung unterwegs ist
+// oder noch jemand sagen muss, ob die letzte angekommen ist.
 // Die Stufe wird erst bei der Zustellung gebucht (deliverReminder).
 func (h *Handler) QueueDueReminders(ctx context.Context) (int, error) {
 	m, err := h.loadMailAutomation(ctx)
@@ -403,7 +467,7 @@ func (h *Handler) QueueDueReminders(ctx context.Context) (int, error) {
 		    AND i.total - i.paid_amount > 0.005
 		    AND NOT p.anonymized AND NOT p.no_dunning AND btrim(p.email) <> ''
 		    AND NOT EXISTS (SELECT 1 FROM mail_outbox o WHERE o.kind = 'reminder' AND o.ref_id = i.id
-		                     AND o.status IN ('queued', 'sending'))
+		                     AND (o.status IN ('queued', 'sending') OR o.needs_review))
 		  ORDER BY i.id`)
 	if err != nil {
 		return 0, err

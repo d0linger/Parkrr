@@ -34,7 +34,7 @@ func TestBackupLeaseReportsBusyInsteadOfWaiting(t *testing.T) {
 	ctx, pool := leaseTestPool(t)
 
 	dir := t.TempDir()
-	_, release, err := tryAcquireLease(ctx, pool, volumeLeaseName(dir))
+	_, release, err := tryAcquireLease(ctx, pool, volumeLeaseName(dir), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestBackupLeaseReportsBusyInsteadOfWaiting(t *testing.T) {
 		}
 	}()
 	started := time.Now()
-	if _, _, err := tryAcquireLease(ctx, pool, volumeLeaseName(dir)); !errors.Is(err, ErrBackupBusy) {
+	if _, _, err := tryAcquireLease(ctx, pool, volumeLeaseName(dir), nil); !errors.Is(err, ErrBackupBusy) {
 		t.Fatalf("second lease: err = %v, want ErrBackupBusy", err)
 	}
 	size, verified, err := RunVolume(ctx, pool, "postgres://unused/none", "key", dir, Retention{})
@@ -64,14 +64,14 @@ func TestBackupLeaseReportsBusyInsteadOfWaiting(t *testing.T) {
 		}
 	}
 	// Another target (bucket) is independent.
-	_, releaseS3, err := tryAcquireLease(ctx, pool, s3LeaseName("bucket-a"))
+	_, releaseS3, err := tryAcquireLease(ctx, pool, s3LeaseName("bucket-a"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	releaseS3()
 	release()
 	release = nil
-	_, again, err := tryAcquireLease(ctx, pool, volumeLeaseName(dir))
+	_, again, err := tryAcquireLease(ctx, pool, volumeLeaseName(dir), nil)
 	if err != nil {
 		t.Fatalf("lease not reusable after release: %v", err)
 	}
@@ -102,7 +102,7 @@ func TestLostLeaseCancelsTheRun(t *testing.T) {
 	leaseCheckInterval = 50 * time.Millisecond
 	t.Cleanup(func() { leaseCheckInterval = old })
 
-	runCtx, release, err := tryAcquireLease(ctx, pool, s3LeaseName("lease-loss-test"))
+	runCtx, release, err := tryAcquireLease(ctx, pool, s3LeaseName("lease-loss-test"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

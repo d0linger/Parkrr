@@ -77,7 +77,8 @@ der Implementierung („neue Spalte in export.go").
   mehr entsperrt.
 - Bricht die Verbindung zum Mailserver ab, nachdem eine Mail vollständig übertragen ist,
   wiederholt Parkrr sie nicht mehr von selbst. Sie steht als „Zustellung unklar“ in der
-  Warteschlange, damit nichts doppelt ankommt.
+  Warteschlange, damit nichts doppelt ankommt. Bei einer Mahnung geht für diese Rechnung
+  erst dann eine weitere hinaus, wenn Sie „Ist angekommen“ oder „Erneut senden“ wählen.
 - Das Anonymisieren leert auch Betreff und Adressen in der Mail-Warteschlange, für früher
   anonymisierte Personen einmalig beim Update.
 - Das Änderungsprotokoll zeigt die alten Werte einer Person, das Ein- und Ausschalten der

@@ -47,6 +47,24 @@ test('Rechnung: per Mail senden und Versandstand mit „Erneut senden“', async
   await expect.poll(() => calls).toContain('POST send');
 });
 
+test('Rechnung: eine Mahnung mit unklarer Zustellung lässt sich als angekommen vermerken', async ({ page }) => {
+  let confirmed = 0;
+  const reminder = { id: 8, kind: 'reminder', level: 1, recipient: 'demo0@example.invalid', status: 'failed', attempts: 1, needs_review: true,
+    last_error: 'Versand wurde unterbrochen, Zustellung unklar.', created_at: '2026-10-10T09:00:00Z', next_attempt_at: '2026-10-10T09:00:00Z' };
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...mailOn,
+    '/invoices/1/mailings': route => json([confirmed ? { ...reminder, status: 'sent', needs_review: false, last_error: '', sent_at: '2026-10-10T09:00:10Z' } : reminder])(route),
+    '/mail-outbox/8/delivered': route => { confirmed++; return json({ confirmed: true })(route); } } });
+  await open(page, 'invoices/1');
+  const versand = page.locator('.invoice-mailings');
+  await expect(versand.locator('.badge')).toHaveText('Zustellung unklar');
+  await expect(versand.getByRole('button', { name: 'Erneut senden' })).toBeVisible();
+  expect((await new AxeBuilder({ page }).include('.invoice-mailings').analyze()).violations.map(v => v.id)).toEqual([]);
+  await versand.getByRole('button', { name: 'Ist angekommen' }).click();
+  await expect(versand.locator('.badge')).toHaveText('zugestellt');
+  await expect(versand.getByRole('button')).toHaveCount(0);
+  expect(confirmed).toBe(1);
+});
+
 test('Rechnungsliste: Überfällige erinnern schickt in Paketen und nennt Fehler', async ({ page }) => {
   const overdue = Array.from({ length: 12 }, (_, i) => ({ ...invoice, id: 100 + i, number: '2026-' + (100 + i), person_name: 'Demo Gruber ' + i, reminder_count: i % 3 }));
   const posted = [];

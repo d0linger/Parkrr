@@ -122,7 +122,10 @@ var ErrBackupBusy = errors.New("another Parkrr instance is running this backup r
 // liefe ein Lauf nach einem Verbindungsabbruch ungeschützt weiter, während eine
 // andere Replik die Sperre bekommt — und deren sweepStaleParts räumte die noch
 // wachsende .part weg. Die Freigabe beendet erst die Überwachung, dann die Sperre.
-func tryAcquireLease(ctx context.Context, pool *pgxpool.Pool, name string) (context.Context, func(), error) {
+//
+// look läuft gleich nach dem Erwerb, und danach muss die Sitzung noch leben: was look sieht,
+// hat also sicher keine spätere Replik geschrieben.
+func tryAcquireLease(ctx context.Context, pool *pgxpool.Pool, name string, look func()) (context.Context, func(), error) {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -136,6 +139,13 @@ func tryAcquireLease(ctx context.Context, pool *pgxpool.Pool, name string) (cont
 	if !acquired {
 		conn.Release()
 		return nil, nil, ErrBackupBusy
+	}
+	if look != nil {
+		look()
+		if err := conn.Ping(ctx); err != nil {
+			_ = conn.Hijack().Close(context.WithoutCancel(ctx))
+			return nil, nil, fmt.Errorf("%w: %v", errLeaseLost, err)
+		}
 	}
 	leaseCtx, cancelLease := context.WithCancelCause(ctx)
 	stopWatch := make(chan struct{})
@@ -319,8 +329,8 @@ func RunVolume(ctx context.Context, pool *pgxpool.Pool, dbURL, key, dir string, 
 	}
 	defer releaseRun()
 	_ = os.MkdirAll(dir, 0o700) // the create below surfaces the actionable error
-	halfWritten, unverified := leftovers(dir)
-	ctx, releaseLease, err := tryAcquireLease(ctx, pool, volumeLeaseName(dir))
+	var halfWritten, unverified []string
+	ctx, releaseLease, err := tryAcquireLease(ctx, pool, volumeLeaseName(dir), func() { halfWritten, unverified = leftovers(dir) })
 	if err != nil {
 		return 0, false, err
 	}
@@ -437,7 +447,7 @@ func RunS3(ctx context.Context, pool *pgxpool.Pool, dbURL, key string, s3 S3Conf
 		return "", err
 	}
 	defer releaseRun()
-	ctx, releaseLease, err := tryAcquireLease(ctx, pool, s3LeaseName(s3.Bucket))
+	ctx, releaseLease, err := tryAcquireLease(ctx, pool, s3LeaseName(s3.Bucket), nil)
 	if err != nil {
 		return "", err
 	}
@@ -753,10 +763,10 @@ const unverifiedMark = ".unverified"
 // Nacht scheitert (etwa weil pg_restore im Image fehlt), jede Nacht ein vollständiger Dump
 // an, bis das Volume voll ist.
 //
-// Mehrere Repliken auf einem Verzeichnis (BAK-05): RunVolume fragt einmal, BEVOR es
-// die Sperre volumeLeaseName(dir) nimmt, und räumt später nur weg, was damals schon da
-// war. Was danach entsteht, bleibt liegen: es gehört dem eigenen Lauf oder, wenn die
-// Sperre unbemerkt verloren ging, dem einer anderen Replik.
+// Mehrere Repliken auf einem Verzeichnis (BAK-05): RunVolume fragt einmal, solange es
+// die Sperre volumeLeaseName(dir) nachweislich hält, und räumt später nur weg, was damals
+// schon da war. Was danach entsteht, bleibt liegen: es gehört dem eigenen Lauf oder, wenn
+// die Sperre unbemerkt verloren ging, dem einer anderen Replik.
 func leftovers(dir string) (halfWritten, unverified []string) {
 	parts, _ := filepath.Glob(filepath.Join(dir, "parkrr-*.dump.enc.part"))
 	for _, f := range parts {

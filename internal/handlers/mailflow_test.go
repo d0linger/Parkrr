@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/preining/parkrr/internal/mail"
 )
 
@@ -268,6 +270,94 @@ func TestAutomaticDunning(t *testing.T) {
 	_, _ = h.QueueDueReminders(ctx)
 	if countFor() != 1 {
 		t.Fatal("next level queued before the waiting period")
+	}
+}
+
+// Nobody knows whether the last reminder arrived: no other one goes out for that invoice,
+// neither by itself nor by hand, until someone has decided.
+func TestUnclearReminderHoldsTheNextOne(t *testing.T) {
+	h := testHandler(t)
+	ctx := t.Context()
+	pid, iv := mailInvoiceFixture(t, h, "halt@example.com")
+	fake := &attachSender{err: mail.ErrUncertain}
+	h.Mail = fake
+	h.Now = func() time.Time { return time.Now().AddDate(0, 0, 40) }
+	t.Cleanup(func() {
+		_, _ = h.Pool.Exec(context.Background(), `UPDATE mail_automation SET auto_dunning=false WHERE id=1`)
+	})
+	if _, err := h.Pool.Exec(ctx, `UPDATE mail_automation SET auto_dunning=true, dunning_days=14 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	call := func(handler http.HandlerFunc, id int64) int {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		req.SetPathValue("id", strconv.FormatInt(id, 10))
+		handler(rec, req)
+		return rec.Code
+	}
+	mails := func() string { // of this invoice: how many, how many undecided, how many counted
+		return scalar[string](t, h, `SELECT count(*) || ' ' || count(*) FILTER (WHERE needs_review) || ' ' ||
+			(SELECT count(*) FROM invoice_reminders WHERE invoice_id=$1) FROM mail_outbox WHERE kind='reminder' AND ref_id=$1`, iv.ID)
+	}
+	held := func(when, want string) int64 {
+		t.Helper()
+		if _, err := h.QueueDueReminders(ctx); err != nil {
+			t.Fatal(err)
+		}
+		before := fake.calls
+		if code := call(h.RemindInvoice, iv.ID); code != http.StatusConflict || fake.calls != before {
+			t.Fatalf("%s: reminder by hand: %d", when, code)
+		}
+		if got := mails(); got != want {
+			t.Fatalf("%s: %s, want %s", when, got, want)
+		}
+		return scalar[int64](t, h, `SELECT max(id) FROM mail_outbox WHERE kind='reminder' AND ref_id=$1`, iv.ID)
+	}
+
+	if code := call(h.RemindInvoice, iv.ID); code != http.StatusBadGateway {
+		t.Fatalf("no answer after a reminder by hand: %d", code)
+	}
+	id := held("sent by hand", "1 1 0")
+	if code := call(h.RetryOutbox, id); code != http.StatusOK {
+		t.Fatalf("resend: %d", code)
+	}
+	h.ProcessOutbox(ctx)
+	held("sent by the queue", "1 1 0")
+
+	// Interrupted in the middle, and delivered without being counted.
+	if _, err := h.Pool.Exec(ctx, `UPDATE mail_outbox SET status='sending', needs_review=false, claimed_at=now()-interval '20 minutes' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	h.ProcessOutbox(ctx)
+	held("interrupted", "1 1 0")
+	if _, err := h.Pool.Exec(ctx, `UPDATE mail_outbox SET status='sending', needs_review=false WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	h.markSent(ctx, outboxRow{ID: id, Kind: "reminder", RefID: &iv.ID, PersonID: &pid, Level: 1, Recipient: "halt@example.com"},
+		func(context.Context, pgx.Tx) error { return errors.New("not counted") })
+	held("not counted", "1 1 0")
+
+	// It arrived: counted once, on the day it was sent, and the next level is due again.
+	if code := call(h.ConfirmOutbox, id); code != http.StatusOK || mails() != "1 0 1" {
+		t.Fatalf("confirm: %d, %s", code, mails())
+	}
+	if code := call(h.ConfirmOutbox, id); code != http.StatusConflict || mails() != "1 0 1" {
+		t.Fatalf("confirm twice: %d, %s", code, mails())
+	}
+	if _, err := h.QueueDueReminders(ctx); err != nil || mails() != "2 0 1" {
+		t.Fatalf("next level: %s (%v)", mails(), err)
+	}
+	if level := scalar[int](t, h, `SELECT level FROM mail_outbox WHERE kind='reminder' AND ref_id=$1 AND status='queued'`, iv.ID); level != 2 {
+		t.Fatalf("next level %d, want 2", level)
+	}
+	// A refused reminder by hand must not keep the invoice locked for the queue.
+	if code := call(h.RemindInvoice, iv.ID); code != http.StatusConflict {
+		t.Fatalf("reminder by hand while one is queued: %d", code)
+	}
+	key := advisoryKey("parkrr.remind.invoice." + strconv.FormatInt(iv.ID, 10))
+	if n := scalar[int](t, h, `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND (classid::bigint << 32 | objid::bigint) = $1`, key); n != 0 {
+		t.Fatal("the refused reminder keeps the invoice locked")
 	}
 }
 

@@ -199,6 +199,9 @@ var auditIgnoredPerFunc = map[string]map[string]bool{
 	// Vorher/Nachher-Werte im Änderungsprotokoll würden diese Frist unterlaufen. Der
 	// Eintrag vermerkt deshalb nur „Kontaktdaten geändert“, die Sachfelder stehen im Diff.
 	"UpdateWaitlist": {"name": true, "email": true, "phone": true, "note": true},
+	// ConfirmOutbox clears the error text of the mail queue. It can quote the address, which
+	// an anonymization could not remove from the audit log again.
+	"ConfirmOutbox": {"last_error": true},
 	// DeletePayment reverses a payment and clears `paid` on the vehicles/charges that
 	// payment had stamped. That is the mechanical cascade of un-booking it, not an edit
 	// of those records — the payment's own entry is the trail. Everywhere else `paid` is
