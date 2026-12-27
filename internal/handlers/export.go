@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/preining/parkrr/internal/auth"
 )
 
 // CSV export for accounting/backups. Written with a semicolon delimiter and a
@@ -333,12 +335,17 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !writeCSVDownload(w, r, name, header, rows, h.now()) {
-		return
+	h.sendCSV(w, r, name, header, rows)
+}
+
+// auditDownload records a download after its data was written. One that broke off is
+// recorded too, and named as such: a part of the data can have reached the client.
+func (h *Handler) auditDownload(r *http.Request, entity, summary string, werr error) {
+	if werr != nil {
+		auth.SetRequestError(r.Context(), werr)
+		summary += ", Übertragung unvollständig"
 	}
-	// Bulk exports of personal and payment data belong in the trail (who took
-	// which list when), like the Art. 15 export and backup creation.
-	h.auditExport(r, "csv", "CSV-Export "+name+" ("+strconv.Itoa(len(rows))+" Zeilen)")
+	h.auditExport(r, entity, summary)
 }
 
 // auditExport records that data left the server. The client may already have
@@ -350,11 +357,13 @@ func (h *Handler) auditExport(r *http.Request, entity, summary string) {
 	h.audit(r.WithContext(ctx), "export", entity, 0, summary)
 }
 
-// writeCSVDownload sends header and rows as a ;-separated, BOM-prefixed CSV
+// sendCSV sends header and rows as a ;-separated, BOM-prefixed CSV
 // attachment named parkrr-<name>-<date>.csv. Every data cell is guarded against
 // formula injection; the file is built in memory so a writer error becomes a
-// clean 500 instead of a truncated 200 (finding OPS-05). Reports whether the file was sent.
-func writeCSVDownload(w http.ResponseWriter, r *http.Request, name string, header []string, rows [][]string, now time.Time) bool {
+// clean 500 instead of a truncated 200 (finding OPS-05). Bulk exports of personal and
+// payment data belong in the trail (who took which list when), like the Art. 15 export
+// and backup creation.
+func (h *Handler) sendCSV(w http.ResponseWriter, r *http.Request, name string, header []string, rows [][]string) {
 	for i := range rows {
 		for j := range rows[i] {
 			rows[i][j] = csvSafe(rows[i][j])
@@ -366,24 +375,24 @@ func writeCSVDownload(w http.ResponseWriter, r *http.Request, name string, heade
 	cw.Comma = ';'
 	if err := cw.Write(header); err != nil {
 		serverError(w, r, "Export fehlgeschlagen", err)
-		return false
+		return
 	}
 	if err := cw.WriteAll(rows); err != nil {
 		serverError(w, r, "Export fehlgeschlagen", err)
-		return false
+		return
 	}
 	cw.Flush()
 	if err := cw.Error(); err != nil {
 		serverError(w, r, "Export fehlgeschlagen", err)
-		return false
+		return
 	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Disposition",
-		`attachment; filename="parkrr-`+name+`-`+now.Format("2006-01-02")+`.csv"`)
-	_, _ = w.Write(buf.Bytes())
-	return true
+		`attachment; filename="parkrr-`+name+`-`+h.now().Format("2006-01-02")+`.csv"`)
+	_, err := w.Write(buf.Bytes())
+	h.auditDownload(r, "csv", "CSV-Export "+name+" ("+strconv.Itoa(len(rows))+" Zeilen)", err)
 }
 
 func boolJaNein(b bool) string {

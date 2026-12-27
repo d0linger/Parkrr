@@ -56,7 +56,7 @@ func pdfPages(t *testing.T, doc []byte) [][]pdfText {
 
 // The footer note stands on every page, below everything else, however long the invoice is.
 func TestInvoiceFooterStandsBelowTheText(t *testing.T) {
-	for _, footer := range []string{"Fußzeile", strings.TrimSpace(strings.Repeat("Fußzeile mit viel Text. ", 40)), "Fußzeile\nFußzeile 🚗"} {
+	for _, footer := range []string{"Fußzeile", strings.TrimSpace(strings.Repeat("Fußzeile mit viel Text. ", 40)), "Fußzeile\nFußzeile 🚗", strings.TrimSpace(strings.Repeat("Fußzeile\n", 45))} {
 		for items := 18; items <= 40; items++ { // around the end of the first page
 			iv := invoice{Number: "FOOT", Total: 100, OpenAmount: 100, Note: "Hinweis",
 				Seller: map[string]any{"name": "Demo", "iban": "AT611904300234573201", "uid": "ATU1", "footer": footer}}

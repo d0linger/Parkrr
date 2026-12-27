@@ -1051,8 +1051,8 @@ func (h *Handler) GetTaxReceipt(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Disposition", attachmentAs(filename))
 	w.Header().Set("Cache-Control", "private, no-store")
-	_, _ = w.Write(data)
-	h.auditExport(r, "tax_export", "Beleg "+strconv.FormatInt(id, 10)+" heruntergeladen")
+	_, err := w.Write(data)
+	h.auditDownload(r, "tax_export", "Beleg "+strconv.FormatInt(id, 10)+" heruntergeladen", err)
 }
 
 // attachmentAs is the Content-Disposition of a download with this name. Umlauts are in the

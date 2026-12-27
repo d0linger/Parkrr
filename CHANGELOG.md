@@ -86,6 +86,10 @@ der Implementierung („neue Spalte in export.go").
   Sekunden brauchen.
 - `parkrr restore` bricht bei unbekannten Zusätzen ab, bevor es etwas ändert. Bisher wurde
   ein vertippter Schalter übergangen.
+- Ein fertiges Backup, das nur nicht geprüft werden konnte, bleibt liegen, bis das nächste
+  fertig ist. Geht der Platz aus, wird es für den nächsten Versuch frei gegeben.
+- Bricht der Download einer CSV-Liste, eines Belegs oder der Steuerunterlagen ab, steht er
+  als unvollständig im Änderungsprotokoll.
 - Speichern wird auch versucht, wenn der Browser sich für offline hält. Sperrt der Browser
   den lokalen Speicher, bleibt die Seite nicht mehr leer.
 - Serverfehler stehen mit ihrer Ursache im Container-Log.

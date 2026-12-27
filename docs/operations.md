@@ -727,3 +727,5 @@ Notes:
 - Portainer's single-file editor can't apply the `-f` hardening overlay; to
   harden a Portainer stack, paste the `app`/`db` keys from
   `docker-compose.hardened.yml` into the corresponding services in the editor.
+  `app` already has an `environment:` block: add the `GOMEMLIMIT` line to it. A
+  second `environment:` key in the same service is not valid.

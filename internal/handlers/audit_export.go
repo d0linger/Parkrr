@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -198,29 +199,50 @@ func (h *Handler) ExportAudit(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 
+	// cancel runs before the deferred rows.Close, which would otherwise read the rest of
+	// the result for a client that is gone.
+	defer cancel()
+	sent, complete = h.sendAuditExport(w, r, rows)
+}
+
+// startedWriter remembers whether anything was written.
+type startedWriter struct {
+	io.Writer
+	started bool
+}
+
+func (s *startedWriter) Write(p []byte) (int, error) {
+	s.started = true
+	return s.Writer.Write(p)
+}
+
+// sendAuditExport writes the export file and reports how many entries went into it, -1 if
+// nothing was sent, and whether it is complete.
+func (h *Handler) sendAuditExport(w http.ResponseWriter, r *http.Request, rows auditRowSource) (sent int64, complete bool) {
 	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Disposition",
 		`attachment; filename="parkrr-audit-export-`+h.now().Format("2006-01-02")+`.jsonl"`)
-	bw := bufio.NewWriterSize(w, auditExportBufSize)
+	out := &startedWriter{Writer: w}
+	bw := bufio.NewWriterSize(out, auditExportBufSize)
 
 	count, chain, err := writeAuditExportRows(rows, bw)
-	sent = count
 	if err != nil {
-		// Header sind raus; ein sauberer Abbruch mitten im Strom ist nicht mehr
-		// möglich. Die Datei endet dann OHNE Manifest — genau daran erkennt ein
-		// Prüfer den unvollständigen Export. cancel() (per defer) bricht die
-		// Abfrage ab, statt sie für einen verschwundenen Abrufer zu Ende zu lesen.
 		if errors.Is(err, errAuditExportWrite) {
 			slog.Warn("audit export aborted: client write failed", "rows", count, "err", err)
-			// Before the deferred rows.Close runs: it would otherwise read the rest
-			// of the result for a client that is gone.
-			cancel()
-			return
+			return count, false
 		}
+		if !out.started {
+			w.Header().Del("Content-Disposition")
+			serverError(w, r, "audit export failed", err)
+			return -1, false
+		}
+		// Header sind raus; ein sauberer Abbruch mitten im Strom ist nicht mehr
+		// möglich. Die Datei endet dann OHNE Manifest — genau daran erkennt ein
+		// Prüfer den unvollständigen Export.
 		slog.Error("audit export aborted", "rows", count, "err", err)
 		auth.SetRequestError(r.Context(), err)
-		return
+		return count, false
 	}
 	manifest, _ := json.Marshal(auditExportManifest{
 		Type: "manifest", Rows: count, FinalChain: chain, ExportedAt: h.now(),
@@ -229,7 +251,7 @@ func (h *Handler) ExportAudit(w http.ResponseWriter, r *http.Request) {
 	_ = bw.WriteByte('\n')
 	if ferr := bw.Flush(); ferr != nil {
 		slog.Warn("audit export aborted: final flush failed", "rows", count, "err", ferr)
-		return
+		return count, false
 	}
-	complete = true
+	return count, true
 }

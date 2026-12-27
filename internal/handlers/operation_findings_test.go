@@ -41,6 +41,7 @@ func TestDeletingTheAuthorKeepsTheTaxLedger(t *testing.T) {
 	for _, q := range []string{
 		`UPDATE tax_expenses SET amount=21 WHERE id=$1`,
 		`UPDATE tax_expenses SET amount=21, created_by=NULL WHERE id=$1`,
+		`UPDATE tax_expenses SET created_by=NULL WHERE id=$1`, // the account still exists
 		`UPDATE tax_expenses SET created_by=` + strconv.FormatInt(other, 10) + ` WHERE id=$1`,
 		`DELETE FROM tax_expenses WHERE id=$1`,
 	} {

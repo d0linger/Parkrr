@@ -209,6 +209,16 @@ func TestBillingAServiceTaskWithLongNames(t *testing.T) {
 	if desc := scalar[string](t, h, `SELECT description FROM charges WHERE vehicle_id=$1`, vid); len(desc) > maxNameLen || !strings.HasSuffix(desc, "ö") {
 		t.Fatalf("description %d bytes: %q", len(desc), desc)
 	}
+	// The title is what tells two tasks of one service apart.
+	mustExec(t, h, `UPDATE service_tasks SET title='Reifen links' WHERE id=$1`, task)
+	mustExec(t, h, `DELETE FROM service_task_log WHERE task_id=$1`, task)
+	if rec := callJSON(h, h.CompleteServiceTask, http.MethodPost, "/api/service-tasks/x/done", idText(task), map[string]any{"vehicle_id": vid, "bill": true}); rec.Code >= 300 {
+		t.Fatalf("complete again: %d %s", rec.Code, rec.Body.String())
+	}
+	if desc := scalar[string](t, h, `SELECT description FROM charges WHERE vehicle_id=$1 ORDER BY id DESC LIMIT 1`, vid); len(desc) > maxNameLen ||
+		!strings.HasPrefix(desc, "ÜÜÜ") || !strings.HasSuffix(desc, " – Reifen links") {
+		t.Fatalf("description %d bytes: %q", len(desc), desc)
+	}
 }
 
 func TestCancelledVehicleLeavesTheSchedule(t *testing.T) {
@@ -272,6 +282,28 @@ func TestTariffWithServiceTasksIsKept(t *testing.T) {
 		t.Fatalf("delete with a task: %d", code)
 	}
 	mustExec(t, h, `DELETE FROM service_tasks WHERE id=$1`, task)
+
+	// A task that is being added at the same moment counts as well.
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	tx, err := h.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if err := tx.QueryRow(ctx, `INSERT INTO service_tasks (title, scope, category_id, interval_days) VALUES ('Reifen', 'category', $1, 30) RETURNING id`, cat).Scan(&task); err != nil {
+		t.Fatal(err)
+	}
+	code := make(chan int, 1)
+	go func() { code <- del() }()
+	waitForLockWait(ctx, t, h, `%FROM categories%`)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-code; got != http.StatusConflict {
+		t.Fatalf("delete while a task is added: %d", got)
+	}
+	mustExec(t, h, `DELETE FROM service_tasks WHERE id=$1`, task)
 	if code := del(); code != http.StatusOK {
 		t.Fatalf("delete without tasks: %d", code)
 	}
@@ -281,7 +313,7 @@ func TestTariffWithServiceTasksIsKept(t *testing.T) {
 func TestExportedVehiclesKeepTheirPriceOnImport(t *testing.T) {
 	h := testHandler(t)
 	pid, vid, _ := seasonFixture(t, h, "")
-	mustExec(t, h, `UPDATE persons SET first_name='Export', last_name=$2 WHERE id=$1`, pid, "Rundreise"+idText(pid))
+	mustExec(t, h, `UPDATE persons SET first_name=$2 WHERE id=$1`, pid, "Rundreise"+idText(pid))
 	for i, rate := range []float64{0, 1234.5} {
 		plate := fmt.Sprintf("RT-%d%d", vid, i)
 		mustExec(t, h, `UPDATE vehicles SET rate=$2, license_plate=$3 WHERE id=$1`, vid, rate, plate)

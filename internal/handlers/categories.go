@@ -243,8 +243,30 @@ func (h *Handler) DeleteCategory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
+	// The row lock keeps new vehicles and service tasks off the tariff until it is gone:
+	// what the counts below did not see would otherwise be deleted with it.
+	tx, err := h.Pool.Begin(r.Context())
+	if err != nil {
+		serverError(w, r, "could not delete category", err)
+		return
+	}
+	defer func() { _ = tx.Rollback(r.Context()) }()
+	// The values name the removed tariff; an id alone is unresolvable afterwards.
+	var delName string
+	var delMonthly, delYearly float64
+	err = tx.QueryRow(r.Context(),
+		`SELECT name, default_monthly_cost, default_yearly_cost FROM categories WHERE id = $1 FOR UPDATE`, id).
+		Scan(&delName, &delMonthly, &delYearly)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "category not found")
+		return
+	}
+	if err != nil {
+		serverError(w, r, "query failed", err)
+		return
+	}
 	var inUse int
-	if err := h.Pool.QueryRow(r.Context(),
+	if err := tx.QueryRow(r.Context(),
 		`SELECT count(*) FROM vehicles WHERE category_id = $1`, id).Scan(&inUse); err != nil {
 		serverError(w, r, "query failed", err)
 		return
@@ -254,7 +276,7 @@ func (h *Handler) DeleteCategory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The service tasks of a tariff, and the record of when they were done, go with it.
-	if err := h.Pool.QueryRow(r.Context(),
+	if err := tx.QueryRow(r.Context(),
 		`SELECT count(*) FROM service_tasks WHERE category_id = $1`, id).Scan(&inUse); err != nil {
 		serverError(w, r, "query failed", err)
 		return
@@ -263,25 +285,11 @@ func (h *Handler) DeleteCategory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "An diesem Tarif hängen Serviceaufgaben. Lösche zuerst diese Aufgaben; ihre Erledigt-Einträge gehen dabei verloren.")
 		return
 	}
-	// RETURNING names the removed tariff; an id alone is unresolvable afterwards.
-	var delName string
-	var delMonthly, delYearly float64
-	err := h.Pool.QueryRow(r.Context(),
-		`DELETE FROM categories c WHERE id = $1
-		    AND NOT EXISTS (SELECT 1 FROM service_tasks t WHERE t.category_id = c.id)
-		 RETURNING name, default_monthly_cost, default_yearly_cost`, id).
-		Scan(&delName, &delMonthly, &delYearly)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "category not found")
-			return
-		}
-		// A vehicle referencing this tariff can be inserted between the count and
-		// the DELETE (ON DELETE RESTRICT) — report that as a clean 409, not a 500.
-		if isForeignKeyViolation(err) {
-			writeError(w, http.StatusConflict, "category is still used by vehicles")
-			return
-		}
+	if _, err := tx.Exec(r.Context(), `DELETE FROM categories WHERE id = $1`, id); err != nil {
+		serverError(w, r, "could not delete category", err)
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
 		serverError(w, r, "could not delete category", err)
 		return
 	}

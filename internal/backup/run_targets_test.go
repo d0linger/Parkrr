@@ -6,6 +6,7 @@ import (
 	"crypto/md5" // #nosec G501 -- S3 defines the ETag as MD5
 	"encoding/hex"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -113,6 +115,7 @@ func TestRunVolumeFreesTheLeftoverBeforeDumping(t *testing.T) {
 	ctx, pool, dbURL := backupRunPool(t)
 	dir := t.TempDir()
 	left := writeFile(t, dir, "parkrr-2026-08-01-030000.dump.enc.part")
+	unverified := writeFile(t, dir, "parkrr-2026-08-02-030000.dump.enc.unverified")
 	good := writeFile(t, dir, "parkrr-2026-07-31-030000.dump.enc")
 
 	if _, verified, err := RunVolume(ctx, pool, otherDatabase(t, dbURL, "no_such_database"), runTestKey, dir, Retention{Keep: 1}); err == nil || verified {
@@ -123,6 +126,14 @@ func TestRunVolumeFreesTheLeftoverBeforeDumping(t *testing.T) {
 	}
 	if _, err := os.Stat(good); err != nil {
 		t.Errorf("a finished archive was touched: %v", err)
+	}
+	// Written completely, only its check failed: it may be the newest usable copy.
+	if _, err := os.Stat(unverified); err != nil {
+		t.Errorf("the unverified archive went without a successor: %v", err)
+	}
+	makeRoomAfter(dir, fmt.Errorf("encrypt pg_dump: %w", syscall.ENOSPC))
+	if _, err := os.Stat(unverified); !os.IsNotExist(err) {
+		t.Errorf("on a full volume the unverified archive still takes up its space (err=%v)", err)
 	}
 	if parts := archivesIn(t, dir, "*.part"); len(parts) != 0 {
 		t.Errorf("the failed dump stayed behind: %v", parts)
@@ -161,6 +172,7 @@ func TestRunVolumeKeepsGoodArchivesWhenTheCheckFails(t *testing.T) {
 	ctx, pool, dbURL := backupRunPool(t)
 	dir := t.TempDir()
 	good := writeFile(t, dir, "parkrr-2026-07-31-030000.dump.enc")
+	previous := writeFile(t, dir, "parkrr-2026-08-01-030000.dump.enc.unverified")
 
 	// A database without Parkrr's tables dumps fine and is no usable backup.
 	if _, verified, err := RunVolume(ctx, pool, otherDatabase(t, dbURL, "postgres"), runTestKey, dir, Retention{Keep: 1}); err != nil || verified {
@@ -169,8 +181,8 @@ func TestRunVolumeKeepsGoodArchivesWhenTheCheckFails(t *testing.T) {
 	if files := archivesIn(t, dir, "parkrr-*.dump.enc"); len(files) != 1 || files[0] != good {
 		t.Fatalf("archives after a failed check: %v", files)
 	}
-	if parts := archivesIn(t, dir, "*.part"); len(parts) != 1 {
-		t.Fatalf("the archive to look into is missing: %v", parts)
+	if left := archivesIn(t, dir, "*.unverified"); len(left) != 1 || left[0] == previous {
+		t.Fatalf("want only the new archive to look into: %v", left)
 	}
 	if st, err := LoadStatus(ctx, pool); err != nil || st.LastVolumeOK {
 		t.Fatalf("status: %+v err=%v", st, err)

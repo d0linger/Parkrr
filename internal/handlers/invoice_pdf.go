@@ -125,13 +125,15 @@ func invoicePDFBytes(iv invoice) ([]byte, error) {
 	bottom := 18.0
 	if footer := strings.TrimSpace(snapStr(seller, "footer")); footer != "" {
 		pdf.SetFont(pdfFontName, "", 7.5)
-		height := min(150, max(24, 9+3.6*float64(len(pdf.SplitText(tr(footer), usableW)))))
+		lines := float64(len(pdf.SplitText(tr(footer), usableW)))
+		height := min(150, max(24, 9+3.6*lines))
+		lineH := min(3.6, (height-9)/lines) // more lines than fit are set smaller
 		bottom = height + 3
 		pdf.SetFooterFunc(func() {
 			pdf.SetY(-height)
-			pdf.SetFont(pdfFontName, "", 7.5)
+			pdf.SetFont(pdfFontName, "", 7.5*lineH/3.6)
 			pdf.SetTextColor(140, 140, 140)
-			pdf.MultiCell(usableW, 3.6, tr(footer), "", "C", false)
+			pdf.MultiCell(usableW, lineH, tr(footer), "", "C", false)
 		})
 	}
 	pdf.SetAutoPageBreak(true, bottom)

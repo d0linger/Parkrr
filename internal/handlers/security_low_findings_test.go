@@ -65,7 +65,7 @@ func TestHugeNumbersInAPlanStaySmall(t *testing.T) {
 	if d := time.Since(start); d > 2*time.Second {
 		t.Errorf("took %v", d)
 	}
-	for _, same := range [][2]string{{`1.50`, `15e-1`}, {`100`, `1E+2`}, {`0.1`, `1e-01`}} {
+	for _, same := range [][2]string{{`1.50`, `15e-1`}, {`100`, `1E+2`}, {`0.1`, `1e-01`}, {`1`, `1e000`}, {`100`, `1e+0002`}} {
 		if !sameJSONDocument([]byte(same[0]), []byte(same[1])) {
 			t.Errorf("%s and %s are the same number", same[0], same[1])
 		}
