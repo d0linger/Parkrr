@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -252,10 +253,12 @@ func TestTOTPRejectedEnrollmentPreservesLifecycleState(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		want int
+		says string
 	}{
-		{name: "password rejected", want: http.StatusForbidden},
-		{name: "code rejected", want: http.StatusBadRequest},
-		{name: "ceremony replaced", want: http.StatusConflict},
+		{name: "password rejected", want: http.StatusForbidden, says: "Passwort ist falsch"},
+		{name: "code rejected", want: http.StatusBadRequest, says: "Der Code stimmt nicht"},
+		{name: "ceremony replaced", want: http.StatusConflict, says: "neu begonnen"},
+		{name: "already enabled", want: http.StatusConflict, says: "bereits aktiviert"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newAuthFixture(t)
@@ -277,14 +280,18 @@ func TestTOTPRejectedEnrollmentPreservesLifecycleState(t *testing.T) {
 				in.Code = "abcdef"
 			case "ceremony replaced":
 				_ = setupTOTPLifecycle(t, f, u)
+			case "already enabled":
+				if _, err := f.h.Pool.Exec(t.Context(), `UPDATE users SET totp_enabled=TRUE WHERE id=$1`, uid); err != nil {
+					t.Fatal(err)
+				}
 			}
 			before := readTOTPLifecycleState(t, f, uid)
 			r := authJSONReq(t, http.MethodPost, "/api/auth/2fa/enable", in)
 			r = r.WithContext(auth.ContextWithUser(r.Context(), u))
 			w := httptest.NewRecorder()
 			f.ah.TOTPEnable(w, r)
-			if w.Code != tc.want {
-				t.Fatalf("rejected enrollment: %d %s; want %d", w.Code, w.Body.String(), tc.want)
+			if w.Code != tc.want || !strings.Contains(w.Body.String(), tc.says) {
+				t.Fatalf("rejected enrollment: %d %s; want %d with %q", w.Code, w.Body.String(), tc.want, tc.says)
 			}
 			if after := readTOTPLifecycleState(t, f, uid); !reflect.DeepEqual(before, after) {
 				t.Fatal("rejected enrollment changed the factor, ceremony, counters, replay step or recovery codes")

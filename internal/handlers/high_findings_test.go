@@ -3,6 +3,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -12,6 +13,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/preining/parkrr/internal/auth"
+	"github.com/preining/parkrr/internal/models"
 )
 
 // Bank remittances run to 140 characters (more in bytes with umlauts); the stored
@@ -257,7 +261,7 @@ func setPeriodPaid(t *testing.T, h *Handler, kind string, ref int64, key string,
 }
 
 // A period paid in full while running is booked once it is complete, dated on the
-// day it was marked, exactly once and without moving the balance.
+// day it was marked, by whoever marked it, exactly once and without moving the balance.
 func TestPrepaidPeriodBookedAfterCompletion(t *testing.T) {
 	for _, kind := range []string{"agreement", "recurring"} {
 		t.Run(kind, func(t *testing.T) {
@@ -265,17 +269,30 @@ func TestPrepaidPeriodBookedAfterCompletion(t *testing.T) {
 			pid := createIntegrationPerson(t, h)
 			start := firstOfMonthMonthsAgo(0)
 			key, today := start.Format("2006-01"), time.Now().Format(dateLayout)
-			var ref int64
+			var ref, uid int64
+			mark := h.SetAgreementPeriodPaid
 			if kind == "agreement" {
 				ref = mkAgreement(t, h, pid, 30, "monthly", start.Format(dateLayout))
 			} else {
-				ref = mkRecurring(t, h, pid, 30, start.Format(dateLayout))
+				ref, mark = mkRecurring(t, h, pid, 30, start.Format(dateLayout)), h.SetRecurringChargePeriodPaid
 			}
+			if err := h.Pool.QueryRow(t.Context(), `INSERT INTO users (username, password_hash) VALUES ($1,'x') RETURNING id`, "marks-"+kind).Scan(&uid); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if _, err := h.Pool.Exec(context.Background(), `DELETE FROM users WHERE id=$1`, uid); err != nil {
+					t.Error(err)
+				}
+			})
 			// Marked, set back to open, marked again: only the last mark counts.
 			setPeriodPaid(t, h, kind, ref, key, true)
 			setPeriodPaid(t, h, kind, ref, key, false)
 			bookPrepaid(t, h)
-			setPeriodPaid(t, h, kind, ref, key, true)
+			if w := periodHistoryRequest(t, func(w http.ResponseWriter, r *http.Request) {
+				mark(w, r.WithContext(auth.ContextWithUser(r.Context(), &models.User{ID: uid, Username: "marks-" + kind})))
+			}, ref, map[string]any{"period_key": key, "paid": true}); w.Code != http.StatusOK {
+				t.Fatalf("mark: %d %s", w.Code, w.Body.String())
+			}
 			bookPrepaid(t, h)
 			if r := prepaidPayments(t, h, kind, ref); r.n != 0 {
 				t.Fatalf("running period already booked: %+v", r)
@@ -288,6 +305,9 @@ func TestPrepaidPeriodBookedAfterCompletion(t *testing.T) {
 			}
 			if r := prepaidPayments(t, h, kind, ref); r.n != 1 || math.Abs(r.amount-30) > 0.005 || r.paidOn != today {
 				t.Errorf("booked %+v, want one payment of 30 on %s", r, today)
+			}
+			if got := integrityCount(t, h, `SELECT count(*) FROM payments WHERE settles_kind=$1 AND settles_ref=$2 AND created_by=$3`, kind, ref, uid); got != 1 {
+				t.Error("the payment must name who marked the period")
 			}
 			if after := personStatsT(t, h, pid).Balance; math.Abs(after-before) > 0.005 {
 				t.Errorf("balance moved from %.2f to %.2f", before, after)

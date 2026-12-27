@@ -274,6 +274,8 @@ The standalone dossiers add emphasis #1E2B28, rules #293A36 / #3A504A and muted 
 
 **The Tabular Rule.** Money, counts and dates that line up use tabular numerals.
 
+**The Day Rule.** A calendar day, such as a payment day or a due date, is the same day everywhere and is never converted to the browser's time zone. Show it with `fmtDate`.
+
 ## Layout
 
 Mobile-first. Below 1024px a glass tab bar (64px) carries the five main destinations at the bottom and secondary places live in the menu sheet; from 1024px the same tab bar becomes a 224px left rail. The header is 56px. Page content is a single column up to 900px with 16px minimum side gutters; the planner takes the full width.
@@ -317,6 +319,8 @@ Crisp but friendly. Cards 14px, larger surfaces 16px, buttons and fields 12px, q
 - **Style:** canvas fill, 1px rule, 12px corners, 16px text.
 - **Focus:** petrol border plus a 3px soft petrol halo.
 - **Required:** a visual asterisk (hidden from screen readers, which hear aria-required) and one sentence under the form explaining it.
+- **Refused by the server:** a form that saves while it is open (`save` of `formModal`) stays open with everything typed. An error that it ties to a field (`err.field`) stands at that field, which takes the focus; any other stands at the top of the form and is scrolled into view.
+- **Enter:** in a one-line field of a `formModal` it sends the form. Where there is nothing to send (a `contentModal`, or a `formModal` without `fields` and `save`), Enter in a field does not close the dialog.
 
 ### Navigation
 - **Tab bar / rail:** five destinations with stroke icons in a pill; active in Petrol Ink on a soft petrol pill. The menu sheet groups places (Betrieb, Verwaltung) and commands (Sitzung), marks the current page, and has its own close button.
@@ -330,7 +334,11 @@ The same goes for every question, and for these dialogs, which carry out themsel
 
 A question belongs to the page it was asked on, and so does a form that works with the plan it was opened over (hall view and layout editor, with the icon dialog). Leaving the page, or its hall being gone, declines the question and closes the form together with what was typed. Saving that is under way is finished; if it fails, a toast names the form and the reason. Every other form stands for itself and stays open.
 
-A dialog that works through a selection (the reminders to everybody overdue, the change of season) does it once: its button then says "Fertig" and only closes. However it is closed, the page behind it is loaded again, so the same work is not offered a second time. While it works it stays open, like a form that is saving. If the browser closes it all the same, the work is finished, a toast says what came of it, and only then can it be opened again.
+A dialog that works through a selection (the reminders to everybody overdue, the change of season) does it once: its button then says "Fertig" and only closes. However it is closed, the page behind it is loaded again, so the same work is not offered a second time. While it works it stays open, like a form that is saving. If it is closed all the same, for example with the session, the work is finished, a toast says what came of it, and only then can it be opened again.
+
+A dialog that must not go yet stays (`holdDialog`): a form with entries asks first; a form that is saving, a selection being worked through and backup codes not confirmed as saved do not close at all. That holds for Escape, however often, and for a tap beside the dialog. The back gesture on a phone cannot be stopped; the dialog then opens again at once with its content. Only the end of the session closes them all.
+
+At the start the app has nothing to show until the server has said who is signed in. If that takes longer than four seconds, a notice says so and offers to load the page again; when the answer does come, the app goes on by itself. The customer portal does the same while it waits for its summary.
 
 A card that saves a setting as a whole shows it only once it was loaded. If that fails, the card says so and offers to try again. It never shows empty values with a button that would store them over the real ones.
 

@@ -6,7 +6,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Der Verlauf (Hundert 56) sammelt die Ereignisse einer Person aus den
@@ -73,5 +79,32 @@ func TestPersonTimelineAggregatesOwnEvents(t *testing.T) {
 		if e.Kind == "payment" || e.Kind == "invoice" || e.Kind == "charge" {
 			t.Errorf("fremdes Ereignis im Verlauf der zweiten Person: %+v", e)
 		}
+	}
+}
+
+// Ein Kalendertag kommt als Mitternacht UTC an, auch wenn der Server in einer anderen Zone rechnet.
+// Nur daran erkennt ihn die App; sonst hinge der gezeigte Tag an der Zeitzone des Browsers.
+func TestPersonTimelineSendsDaysAsUTCMidnight(t *testing.T) {
+	h := testHandler(t)
+	pid := createIntegrationPerson(t, h)
+	if _, err := h.Pool.Exec(t.Context(),
+		`INSERT INTO payments (person_id, amount, method, paid_on) VALUES ($1, 55, 'bar', '2026-09-10')`, pid); err != nil {
+		t.Fatalf("payment: %v", err)
+	}
+	cfg := h.Pool.Config()
+	cfg.AfterConnect = func(_ context.Context, conn *pgx.Conn) error {
+		conn.TypeMap().RegisterType(&pgtype.Type{Name: "timestamptz", OID: pgtype.TimestamptzOID,
+			Codec: &pgtype.TimestamptzCodec{ScanLocation: time.FixedZone("Betrieb", 2*60*60)}})
+		return nil
+	}
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	zoned := New(pool)
+	rec := callJSON(zoned, zoned.PersonTimeline, http.MethodGet, "/api/persons/x/timeline", strconv.FormatInt(pid, 10), nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"at":"2026-09-10T00:00:00Z"`) {
+		t.Errorf("Zahlung vom 10.09.: %d %s", rec.Code, rec.Body.String())
 	}
 }

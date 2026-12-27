@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/preining/parkrr/internal/auth"
 )
 
@@ -89,6 +91,7 @@ type taxYearReport struct {
 	SmallBusinessPercent  float64               `json:"small_business_percent"`
 	SmallBusinessExceeded bool                  `json:"small_business_exceeded"`
 	Locked                bool                  `json:"locked"`
+	PrepaidOpen           []openPrepaidPeriod   `json:"prepaid_open"` // not in the figures above; set by TaxYear only, null if it cannot be told
 	payments              []taxYearPayment      // all rows relevant to the year, for CSV/PDF
 }
 
@@ -329,11 +332,25 @@ func splitTaxKinds(ctx context.Context, q dbQuerier, ps []taxYearPayment) error 
 // TaxYear returns the income report of ?year= (default: the previous year, the
 // one a tax return is usually prepared for).
 func (h *Handler) TaxYear(w http.ResponseWriter, r *http.Request) {
-	rep, err := h.buildTaxYearReport(r.Context(), parseYearParam(r, h.now().Year()-1))
-	if err != nil {
+	var rep taxYearReport
+	var listErr error
+	// All from one moment: a payment booked meanwhile is in the figures or in the list.
+	err := pgx.BeginTxFunc(r.Context(), h.Pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) (err error) {
+		if rep, err = buildTaxYearReport(r.Context(), tx, parseYearParam(r, h.now().Year()-1)); err != nil {
+			return err
+		}
+		rep.PrepaidOpen, listErr = h.openPrepaidPeriods(r.Context(), tx, rep.Year)
+		return listErr
+	})
+	if listErr != nil {
+		// The figures hold without the list. The page says that it is missing, and closing
+		// the year asks again (LockTaxYear).
+		slog.Error("prepaid periods not checked", "tax_year", rep.Year, "err", listErr)
+	} else if err != nil {
 		serverError(w, r, "query failed", err)
 		return
 	}
+	rep.WriteEnabled = h.TaxWritesEnabled
 	writeJSON(w, http.StatusOK, rep)
 }
 

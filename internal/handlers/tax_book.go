@@ -1478,7 +1478,10 @@ func taxYearPath(r *http.Request) (int, bool) {
 	return year, err == nil && year >= minTaxYear && year <= maxTaxYear
 }
 
-// LockTaxYear prevents further ledger changes for one tax year.
+// LockTaxYear prevents further ledger changes for one tax year. It is refused while a payment
+// of that year is still to be booked: a period paid in advance is booked only when it is over
+// (BookPrepaidPeriods). It books nothing itself, since the accounting role may close a year
+// but not post payments.
 func (h *Handler) LockTaxYear(w http.ResponseWriter, r *http.Request) {
 	if !h.requireTaxWrite(w) {
 		return
@@ -1496,6 +1499,13 @@ func (h *Handler) LockTaxYear(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = tx.Rollback(r.Context()) }()
 	if err := acquireTaxYearAdvisoryLock(r.Context(), tx, year); err != nil {
 		serverError(w, r, "Steuerjahr konnte nicht gesperrt werden", err)
+		return
+	}
+	if reason, err := h.prepaidKeepsOpen(r.Context(), tx, year); err != nil {
+		serverError(w, r, "Steuerjahr konnte nicht gesperrt werden", err)
+		return
+	} else if reason != "" {
+		writeError(w, http.StatusConflict, reason)
 		return
 	}
 	var lockedAt time.Time
@@ -1516,7 +1526,8 @@ func (h *Handler) LockTaxYear(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"year": year, "locked": true, "locked_at": lockedAt})
 }
 
-// UnlockTaxYear permits ledger changes for a previously locked tax year.
+// UnlockTaxYear permits ledger changes for a previously locked tax year. It books nothing
+// either: a payment that an older version closed the year without is left to the hourly run.
 func (h *Handler) UnlockTaxYear(w http.ResponseWriter, r *http.Request) {
 	if !h.requireTaxWrite(w) {
 		return

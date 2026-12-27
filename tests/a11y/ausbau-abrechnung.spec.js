@@ -140,8 +140,21 @@ test('Überfällige erinnern: Ohne Auswahl wird nichts gesendet, und der Dialog 
   expect([server.posted, server.lists]).toEqual([[], before]);
 });
 
-// Während gesendet wird, ist der Dialog wie ein Formular beim Speichern. Ganz aufhalten lässt sich das Schließen
-// nicht, etwa mit der Zurück-Geste am Telefon; hier schließt ihn das Skript.
+test('Überfällige erinnern: Enter auf einem Haken schließt den Dialog nicht und sendet nichts', async ({ page }) => {
+  const { server, dlg, remind } = await overdue(page, { fails: [] });
+  await remind.click();
+  const box = dlg.locator('.remind-row input').first();
+  await box.uncheck();
+  await box.press('Enter');
+  await page.waitForTimeout(100); // Zeit, doch zuzugehen
+  await expect(dlg).toBeVisible();
+  await expect(box).not.toBeChecked();
+  expect(server.posted).toEqual([]);
+});
+
+// Während gesendet wird, ist der Dialog wie ein Formular beim Speichern: Auch ein zweites Escape schließt ihn nicht,
+// und nach der Zurück-Geste am Telefon, die nicht aufzuhalten ist, geht er wieder auf. Zu geht er mit der Sitzung;
+// hier schließt ihn das Skript.
 test('Überfällige erinnern: Geht der Dialog mitten im Senden zu, sagt ein Hinweis, was herauskam, und erst dann öffnet er sich wieder', async ({ page }) => {
   let release;
   const { server, dlg, remind, send } = await overdue(page, { fails: [101, 103, 104, 105], hold: new Promise(resolve => { release = resolve; }) });
@@ -150,9 +163,13 @@ test('Überfällige erinnern: Geht der Dialog mitten im Senden zu, sagt ein Hinw
   await send.click();
   await expect(dlg.locator('.remind-out')).toHaveText('Sende 10 von 12 …');
   for (const button of ['#modal-cancel', '#modal-close']) await expect(dlg.locator(button)).toBeDisabled();
-  await page.keyboard.press('Escape');
+  for (let i = 0; i < 3; i++) await page.keyboard.press('Escape');
   await page.mouse.click(4, 4);
+  await page.waitForTimeout(100); // Zeit, doch zuzugehen
   await expect(dlg).toBeVisible();
+  await dlg.evaluate(d => { d.dispatchEvent(new Event('cancel', { cancelable: false })); d.close(); });
+  await expect(dlg).toBeVisible();
+  await expect(dlg.locator('.remind-out')).toHaveText('Sende 10 von 12 …');
   await dlg.evaluate(d => d.close());
   await remind.click();
   await expect(toast).toHaveText('„Überfällige erinnern“ läuft noch, das Ergebnis kommt als Hinweis');
@@ -165,6 +182,24 @@ test('Überfällige erinnern: Geht der Dialog mitten im Senden zu, sagt ein Hinw
   await expect(dlg.locator('.remind-row input:checked')).toHaveCount(4);
   for (const button of ['#modal-cancel', '#modal-close']) await expect(dlg.locator(button)).toBeEnabled();
   expect(server.posted.map(ids => ids.length)).toEqual([10, 2]);
+});
+
+// In einem Tab im Hintergrund meldet der Browser das Schließen erst, wenn er wieder zeichnet.
+test('Überfällige erinnern: Ist die Arbeit fertig, ehe der Dialog nach der Zurück-Geste wieder aufgeht, bleibt er zu', async ({ page }) => {
+  let release;
+  const { dlg, remind, send } = await overdue(page, { fails: [], hold: new Promise(resolve => { release = resolve; }) });
+  await remind.click();
+  await send.click();
+  await expect(dlg.locator('.remind-out')).toHaveText('Sende 10 von 12 …');
+  await dlg.evaluate(d => {
+    d.addEventListener('close', e => e.stopImmediatePropagation(), { capture: true, once: true });
+    d.dispatchEvent(new Event('cancel', { cancelable: false })); d.close();
+  });
+  release();
+  await expect(page.locator('#toast')).toHaveText('Überfällige erinnern: 12 von 12 versendet.');
+  await dlg.evaluate(d => d.dispatchEvent(new Event('close')));
+  await page.waitForTimeout(100); // Zeit, doch aufzugehen
+  await expect(dlg).toBeHidden();
 });
 
 test('Überfällige erinnern: Wer inzwischen auf einer anderen Seite ist, bekommt den Hinweis, und die Seite bleibt, wie sie ist', async ({ page }) => {

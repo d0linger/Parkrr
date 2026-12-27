@@ -930,8 +930,8 @@ func (h *Handler) saveAgreement(r *http.Request, id, personID int64, a models.Fl
 
 // clearAgreementSettlementTx permits source deletion only without payment
 // history. Real receipts and their allocated extras must remain reconstructable.
-func clearAgreementSettlementTx(ctx context.Context, tx pgx.Tx, id int64) error {
-	return preservePeriodPaymentHistoryTx(ctx, tx, "agreement", id)
+func clearAgreementSettlementTx(ctx context.Context, tx pgx.Tx, now time.Time, id int64) error {
+	return preservePeriodPaymentHistoryTx(ctx, tx, now, "agreement", id)
 }
 
 // DeleteAgreement removes only an agreement without financial history.
@@ -977,7 +977,7 @@ func (h *Handler) DeleteAgreement(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "Pauschale ist fakturiert – nicht löschbar (Storno über die Rechnung)")
 		return
 	}
-	if err := clearAgreementSettlementTx(ctx, tx, id); err != nil {
+	if err := clearAgreementSettlementTx(ctx, tx, h.now(), id); err != nil {
 		if writeSettlementConflict(w, err) {
 			return
 		}
@@ -1159,14 +1159,15 @@ func (h *Handler) SetAgreementPaid(w http.ResponseWriter, r *http.Request) {
 	}
 	ag.ID = id
 	pid := ag.PersonID
-	if err := preservePeriodPaymentHistoryTx(ctx, tx, "agreement", id); err != nil {
+	now := h.now() // after the lock: which periods are over is decided once
+	if err := preservePeriodPaymentHistoryTx(ctx, tx, now, "agreement", id); err != nil {
 		if !writeSettlementConflict(w, err) {
 			serverError(w, r, "could not check payment history", err)
 		}
 		return
 	}
 	if req.Paid {
-		periods := ag.ElapsedPeriodsDetailed(h.now())
+		periods := ag.ElapsedPeriodsDetailed(now)
 		if len(periods) == 0 {
 			writeError(w, http.StatusConflict, "Pauschale hat noch keine abgeschlossene Periode")
 			return
@@ -1196,11 +1197,11 @@ func (h *Handler) SetAgreementPaid(w http.ResponseWriter, r *http.Request) {
 	if req.Paid {
 		// (a) Rent: one real Zahlungseingang per COMPLETED elapsed period. A still-
 		// running period keeps the off-book credit (its cost is not final yet).
-		for _, per := range ag.ElapsedPeriodsDetailed(h.now()) {
+		for _, per := range ag.ElapsedPeriodsDetailed(now) {
 			if !per.Complete {
 				continue
 			}
-			if err := recordPeriodPaymentTx(ctx, tx, pid, "agreement", id, per.Key, per.Cost, createdBy); err != nil {
+			if err := recordPeriodPaymentTx(ctx, tx, now, pid, "agreement", id, per.Key, per.Cost, createdBy); err != nil {
 				if writeSettlementConflict(w, err) {
 					return
 				}
@@ -1472,6 +1473,25 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusInternalServerError, "could not update payment")
 			return
 		}
+		// Book the real Zahlungseingang mirroring this off-book settlement (Fix 1): a
+		// completed whole period or an explicit partial. A still-running whole period
+		// stays off-book (its cost isn't final); its payment is booked once complete.
+		// Before the flag changes: a mark that it replaces may have to stay.
+		if amt, ok := periodPaymentAmount(a, key, req.Amount, now); ok {
+			if err := recordPeriodPaymentTx(r.Context(), tx, now, a.PersonID, "agreement", id, key, amt, createdByFrom(r.Context())); err != nil {
+				if writeSettlementConflict(w, err) {
+					return
+				}
+				writeError(w, http.StatusInternalServerError, "could not update payment")
+				return
+			}
+		} else if err := acceptPrepaidMarkTx(r.Context(), tx, "agreement", id, key, now); err != nil {
+			if writeSettlementConflict(w, err) {
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "could not update payment")
+			return
+		}
 		// amount NULL = whole period (prepaid); a value = fixed partial. Upsert so
 		// re-marking switches between the two. The time moves along: it ties the flag to
 		// the audit entry of its latest mark (markedPaidAt), whichever request began first.
@@ -1481,25 +1501,17 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusInternalServerError, "could not update payment")
 			return
 		}
-		// Book the real Zahlungseingang mirroring this off-book settlement (Fix 1): a
-		// completed whole period or an explicit partial. A still-running whole period
-		// stays off-book (its cost isn't final); its payment is booked once complete.
-		if amt, ok := periodPaymentAmount(a, key, req.Amount, now); ok {
-			if err := recordPeriodPaymentTx(r.Context(), tx, a.PersonID, "agreement", id, key, amt, createdByFrom(r.Context())); err != nil {
-				if writeSettlementConflict(w, err) {
-					return
-				}
-				writeError(w, http.StatusInternalServerError, "could not update payment")
-				return
-			}
-		} else if err := deletePeriodPaymentTx(r.Context(), tx, "agreement", id, key); err != nil {
+	} else {
+		// A real Zahlungseingang that this period's settlement had booked (Fix 1) stays, and
+		// so does a mark whose payment is due or missing in a closed tax year. Periods
+		// materialized from a cleared master flag are off-book: they have neither.
+		if err := deletePeriodPaymentTx(r.Context(), tx, now, "agreement", id, key); err != nil {
 			if writeSettlementConflict(w, err) {
 				return
 			}
 			writeError(w, http.StatusInternalServerError, "could not update payment")
 			return
 		}
-	} else {
 		if a.Paid {
 			if _, err := tx.Exec(r.Context(),
 				`INSERT INTO flat_rate_period_payments (period_id, period_key)
@@ -1516,16 +1528,6 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 		}
 		if _, err := tx.Exec(r.Context(),
 			`DELETE FROM flat_rate_period_payments WHERE period_id=$1 AND period_key=$2`, id, key); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not update payment")
-			return
-		}
-		// Remove the real Zahlungseingang this period's settlement had booked (Fix 1).
-		// Periods materialized from a cleared master flag stay off-book (no payment to
-		// delete), so this only drops the one the toggle created.
-		if err := deletePeriodPaymentTx(r.Context(), tx, "agreement", id, key); err != nil {
-			if writeSettlementConflict(w, err) {
-				return
-			}
 			writeError(w, http.StatusInternalServerError, "could not update payment")
 			return
 		}

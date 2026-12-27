@@ -190,10 +190,14 @@ Der Weg ist: `dev` → Pull Request → `main` → Deploy (main ist Produktion).
 2. Neues Image ziehen, Container neu erstellen. Migrationen laufen beim Start
    automatisch und sind per Checksumme gegen nachträgliche Veränderung gesichert
    — eine veränderte, bereits angewandte Migration stoppt den Start absichtlich.
+   Bei mehreren App-Replikaten zuerst alle mit der bisherigen Version beenden, dann
+   die neuen starten: Was eine ältere Version speichert, prüft sie nach ihren Regeln,
+   nicht nach den neuen.
 3. Die Anwendung meldet neuen Code den offenen Browsern selbst („Neue Version
    verfügbar“). Danach alle Parkrr-Tabs schließen und Parkrr neu öffnen.
 
-Rollback: voriges Image-Tag deployen. Migrationen sind vorwärtsgerichtet — wenn
+Rollback: voriges Image-Tag deployen, bei mehreren App-Replikaten ebenso nie zwei
+Versionen nebeneinander. Migrationen sind vorwärtsgerichtet — wenn
 eine neue Version Migrationen mitbrachte, ist der saubere Rückweg die
 Wiederherstellung des Backups von vor dem Update (deshalb Schritt 1).
 In jedem Fall danach wie nach einem Update in allen Browsern sämtliche Parkrr-Tabs
@@ -223,6 +227,18 @@ solche Perioden, wenn sie inzwischen vorbei sind, mit dem Tag der Wiederherstell
 statt mit dem Tag der Markierung. Deshalb die aktuelle Version vor dem Backup noch laufen
 lassen, bis sie gebucht hat (beim Start, danach stündlich), oder die Zahlungen nachher
 prüfen. Eine spätere neue Version ändert das Datum einer gebuchten Zahlung nicht mehr.
+Eine Version, deren Steuerseite solche Perioden noch nicht nennt, schließt ein Jahr auch
+dann ab, wenn ihm eine solche Zahlung noch fehlt. Und sie schützt die Markierung „bezahlt“
+nicht: Wird diese vor der Buchung zurückgenommen oder mit ihrer Position oder Person
+gelöscht, wird die Zahlung nie gebucht. Vor dem Rückweg auf eine solche Version deshalb
+warten, bis die Steuerseite weder im laufenden noch in einem früheren Jahr eine nicht
+gebuchte Periode nennt; fehlt sie einem abgeschlossenen Jahr, dieses dafür entsperren und
+danach wieder abschließen. Meldet die Seite, dass sich das nicht prüfen ließ, ist nichts
+bestätigt: neu laden, bis sie es wieder prüfen kann. Schon vor dieser Prüfung darf niemand
+mehr Zahlungen erfassen oder Perioden markieren, bis alle Instanzen der neueren Version
+beendet sind: Sonst käme danach unbemerkt noch eine hinzu. Lässt sich das Ende einer
+laufenden Periode nicht abwarten, in der älteren Version das Jahr offen lassen und
+Markierung, Position und Person nicht ändern, bis die Zahlung gebucht ist.
 
 ## 4. Die Schalter, die Verhalten ändern (alle Default AUS)
 
@@ -268,11 +284,24 @@ Bereits abgeschlossene Steuerjahre bleiben gesperrt und schützen weiterhin
 auch normale Zahlungskorrekturen. Zum Entsperren ist die bewusste Aktivierung
 der Steuer-Schreibfunktionen nötig; der Lesemodus umgeht diesen Schutz nicht.
 
-**Vor dem Sperren eines Jahres:** Eine im Voraus bezahlte Periode wird erst gebucht,
-wenn sie vorbei ist, dann aber mit dem Tag der Markierung. Ist dessen Jahr bis dahin
-gesperrt, fehlt die Zahlung in diesem Jahr; das betrifft vor allem Jahresbeträge, die im
-Folgejahr enden. Solche Zahlungen vor dem Sperren prüfen. Ist das Jahr schon gesperrt:
-entsperren, die nächste Buchung abwarten (stündlich), wieder sperren.
+**Im Voraus bezahlte Perioden:** Eine laufende Periode, die als ganz bezahlt markiert
+ist, wird erst gebucht, wenn sie vorbei ist, dann aber mit dem Tag der Markierung. Bis
+dahin nennt die Steuerseite sie mit Betrag als „noch nicht gebucht“; in den Zahlen des
+Jahres fehlt sie so lange, und das Jahr lässt sich nicht abschließen. Parkrr bucht von
+selbst: Beim Start und danach stündlich sieht es nach, welche Perioden vorbei sind. Jede
+endet spätestens mit dem Kalenderjahr; nach dem Jahreswechsel steht dem Abschließen also
+keine laufende Periode mehr im Weg. Weder „Jahr abschließen“ noch „Jahr entsperren“ bucht
+etwas. Fehlt einem Jahr, das eine ältere Version abgeschlossen hat, eine solche Zahlung,
+sagt es die Steuerseite; gebucht wird sie erst, wenn das Jahr entsperrt und die Periode
+vorbei ist. Die Exporte (CSV, PDF, ZIP) weisen auf fehlende Zahlungen nicht hin: Vor dem
+Weitergeben auf der Steuerseite nachsehen. In einem abgeschlossenen Jahr lässt sich eine
+laufende Periode nicht als ganz bezahlt markieren. Eine Markierung, deren Zahlung noch
+nicht gebucht ist, lässt sich nur zurücknehmen oder ersetzen, solange ihre Periode läuft
+und das Jahr offen ist; sonst lassen sich auch ihre Position und ihre Person nicht löschen.
+Eine Pauschale lässt sich ab ihrer ersten bezahlten Periode ohnehin nicht löschen. Ist die
+Periode vorbei, bleibt die Markierung stehen, bis die Zahlung gebucht ist, auch wenn das
+erst bei einem späteren Versuch gelingt. Die gebuchte Zahlung ist geschützt wie jede andere
+(siehe „Schutz bestehender Preise und Periodenzahlungen“).
 
 Die Aktivierung ist keine steuerliche Abnahme. E1b bleibt eine Vorschau,
 KU-Voraussetzungen und maßgebliche Jahres-/Vorjahresumsätze müssen fachlich
@@ -351,7 +380,9 @@ alten vereinbarten Preis, einschließlich Sonder- und Nullpreisen.
 Vorläufiger Historien-Schutz: Betrag ersetzen, Bezahlt zurücksetzen oder die
 Pauschale/Nebenkostenquelle löschen wird mit 409 abgewiesen, sobald dadurch
 vorhandene Periodenzahlungen verloren gingen. Das gilt auch für stornierte
-Historie. Betrag, Zahlungsdatum, Zuordnungen und Quelle bleiben unverändert.
+Historie und für eine im Voraus bezahlte, noch nicht gebuchte Periode, sobald sie
+vorbei oder ihr Steuerjahr abgeschlossen ist. Betrag, Zahlungsdatum, Zuordnungen
+und Quelle bleiben unverändert.
 Neue einzelne Perioden können weiter bezahlt werden; eine identische aktive
 Periodenmarkierung erzeugt keinen zweiten Eingang.
 

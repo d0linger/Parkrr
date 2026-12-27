@@ -77,7 +77,10 @@ func (h *Handler) backfillAccrualPayments(ctx context.Context, personID int64, k
 			// The app serves requests meanwhile: take the terms and the mark as they are
 			// now, under the lock, before deciding whose period it is and what it is worth.
 			c := prepaidPeriod{personID: personID, refID: refID, kind: kind, key: key}
-			cur, partial, paid, err := periodMarkTx(ctx, tx, c)
+			if err := lockPeriodSourceTx(ctx, tx, c); err != nil {
+				return err
+			}
+			cur, partial, paid, err := periodMark(ctx, tx, c)
 			if err != nil || !paid {
 				return err
 			}

@@ -349,12 +349,18 @@ func TestPrepaidMarkOrderFollowsTheLock(t *testing.T) {
 // under the lock, releases it and returns the request's status.
 func waitForPersonLock(t *testing.T, h *Handler, pid int64, request func() int, during func(pgx.Tx)) int {
 	t.Helper()
+	return waitForLock(t, h, func(tx pgx.Tx) error { return lockInvoicePersonTx(t.Context(), tx, pid) }, request, during)
+}
+
+// waitForLock is waitForPersonLock for whatever hold takes in its transaction.
+func waitForLock(t *testing.T, h *Handler, hold func(pgx.Tx) error, request func() int, during func(pgx.Tx)) int {
+	t.Helper()
 	tx, err := h.Pool.Begin(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	if err := lockInvoicePersonTx(t.Context(), tx, pid); err != nil {
+	if err := hold(tx); err != nil {
 		t.Fatal(err)
 	}
 	var backend int

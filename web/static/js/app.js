@@ -40,6 +40,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
     const el = (tag, attrs = {}, ...children) => {
         const node = document.createElement(tag);
+        // Ohne type sendet ein Knopf das Formular ab, in dem er steht. Jeder Dialog ist eines, und Absenden schließt ihn.
+        if (tag === 'button') node.type = 'button';
         for (const [k, v] of Object.entries(attrs)) {
             if (k === 'class') node.className = v;
             else if (k === 'html') node.innerHTML = v;
@@ -81,7 +83,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     };
     const euroFormat = new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' });
     const eur = (n) => euroFormat.format(Number(n) || 0);
-    const fmtDate = (s) => (s ? new Date(s).toLocaleDateString('de-DE') : '–');
+    // Ein Kalendertag kommt als „2025-12-03“ oder als dessen Mitternacht in UTC. Er ist überall derselbe, wird also
+    // nicht in die Zeitzone des Browsers umgerechnet: Westlich von UTC stünde sonst der Tag davor da.
+    const CALENDAR_DAY = /^\d{4}-\d\d-\d\d(T00:00:00Z)?$/;
+    const fmtDate = (s, locale = 'de-DE') => (s ? new Date(s).toLocaleDateString(locale, CALENDAR_DAY.test(s) ? { timeZone: 'UTC' } : {}) : '–');
     const fmtDateTime = (s) => (s ? new Date(s).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' }) : '–');
     // Local calendar date (not UTC): toISOString() would yield yesterday between
     // local midnight and the UTC offset, wrong-dating a payment/charge default.
@@ -858,6 +863,26 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         }
     }
 
+    // Hält einen Dialog offen, solange mayClose() ihn nicht zugehen lässt. Escape wird schon am Tastendruck
+    // abgefangen: Das cancel-Ereignis lässt sich nur begrenzt aufhalten (der Browser erlaubt es je Dialog nicht
+    // beliebig oft, und für die Zurück-Geste am Telefon gar nicht verlässlich). Schließt der Browser trotzdem,
+    // sagt broken() es dem close-Ereignis, einmal: Dann öffnet es den Dialog samt Inhalt wieder.
+    function holdDialog(dlg, mayClose) {
+        let broken = false;
+        const onKey = (e) => { if (e.key === 'Escape' && !e.defaultPrevented && !mayClose()) e.preventDefault(); };
+        const onCancel = (e) => {
+            if (mayClose()) return;
+            e.preventDefault();
+            if (!e.cancelable) broken = true;
+        };
+        dlg.addEventListener('cancel', onCancel);
+        dlg.addEventListener('keydown', onKey);
+        return {
+            broken: () => { const was = broken; broken = false; return was; },
+            release: () => { dlg.removeEventListener('cancel', onCancel); dlg.removeEventListener('keydown', onKey); },
+        };
+    }
+
     // save: optional async (data) => Promise. When given, formModal awaits it on
     // submit — showing a "Speichern…" busy button, keeping the modal open, and
     // surfacing a thrown error inline (with retry) instead of closing first.
@@ -1059,8 +1084,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 form.removeEventListener('invalid', onInvalid, true);
                 $('#modal-cancel').removeEventListener('click', onCancel);
                 $('#modal-close').removeEventListener('click', onClose);
-                dlg.removeEventListener('cancel', onEscape);
-                dlg.removeEventListener('keydown', onKey);
+                hold.release();
+                body.removeEventListener('keydown', onEnter);
                 body.removeEventListener('input', markDirty, true);
                 body.removeEventListener('change', markDirty, true);
                 body.removeEventListener('pointerdown', markDrawn);
@@ -1075,25 +1100,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             dlg.addEventListener('close', onDlgClose);
             const onCancel = () => { if (!pending) leave(); };
             const onClose = () => { if (mayClose()) onCancel(); };
-            // Escape wird schon am Tastendruck abgefangen: das cancel-Ereignis lässt sich
-            // nur begrenzt aufhalten (der Browser erlaubt es je Dialog nicht beliebig oft,
-            // und für die Zurück-Geste am Telefon gar nicht verlässlich). Schließt der
-            // Browser trotzdem, obwohl noch Eingaben offen sind, steht `reopen`: das
-            // close-Ereignis öffnet das Formular samt Inhalt wieder und fragt dann.
-            let reopen = false;
-            const onKey = (e) => { if (e.key === 'Escape' && !e.defaultPrevented && !mayClose()) e.preventDefault(); };
-            const onEscape = (e) => {
-                if (mayClose()) return;
-                e.preventDefault();
-                if (!e.cancelable) reopen = true;
-            };
+            // Ohne Felder und ohne save ist nichts abzusenden, der Knopf schließt nur. Enter in einem Feld, das onRender
+            // dazugestellt hat, täte dasselbe, und ein Link, der nur einmal zu sehen ist, wäre weg.
+            const onEnter = (e) => { if (e.key === 'Enter' && e.target.matches('input, select')) e.preventDefault(); };
+            if (!fields.length && !save) body.addEventListener('keydown', onEnter);
             function onDlgClose() {
-                if (reopen && !settled) {
-                    reopen = false;
+                if (hold.broken() && !settled && state.user) { // erst wieder auf, dann fragen, außer es wird gerade gespeichert
                     const ask = $('#confirm');
                     if (ask.open) ask.close(); // lag unter dem wieder geöffneten Formular
                     dlg.showModal();
-                    discardAndClose();
+                    mayClose();
                     return;
                 }
                 // Verspätetes Ereignis eines früheren Dialogs, während dieser noch offen ist.
@@ -1108,8 +1124,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 if (err) { err.textContent = e.target.validationMessage; err.hidden = false; }
                 e.target.setAttribute('aria-invalid', 'true');
             };
-            dlg.addEventListener('cancel', onEscape);
-            dlg.addEventListener('keydown', onKey);
+            const hold = holdDialog(dlg, mayClose);
             // Toggle the modal's busy state while an async save is in flight.
             const setPending = (on) => {
                 pending = on;
@@ -1179,9 +1194,19 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 } catch (err) {
                     // Mit der Seite geschlossen: Was nicht gespeichert ist, sagt ein Hinweis.
                     if (settled) { if (!err.said) toast(title + ': ' + failText(err, 'Speichern fehlgeschlagen'), 'error'); return; }
+                    setPending(false);
+                    // field: An diesem Feld geht es weiter. Dort steht dann auch, was nicht stimmt.
+                    const node = err.field && $('#f_' + err.field, body);
+                    if (node) {
+                        const at = $('#err_' + err.field, body);
+                        at.textContent = err.message; at.hidden = !err.message;
+                        if (err.message) node.setAttribute('aria-invalid', 'true');
+                        revealFormField(node); node.focus(); node.select?.();
+                        return;
+                    }
                     formErr.textContent = err.message || 'Speichern fehlgeschlagen';
                     formErr.hidden = false;
-                    setPending(false);
+                    formErr.scrollIntoView({ block: 'nearest' }); // er steht oben, der Knopf unten
                 }
             };
             form.addEventListener('submit', onSubmit);
@@ -1198,8 +1223,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             body.addEventListener('pointerdown', markDrawn);
             body.addEventListener('click', markPressed, true);
             for (const type of ['click', 'keydown']) dlg.addEventListener(type, onGesture, true);
-            // Accessibility: move focus into the dialog's first field.
-            const firstField = Array.from(body.querySelectorAll('input, select, textarea, button'))
+            // Accessibility: move focus into the dialog's first field, or the one onRender marked with autofocus.
+            const firstField = body.querySelector('[autofocus]') || Array.from(body.querySelectorAll('input, select, textarea, button'))
                 .find((node) => !node.disabled && node.getClientRects().length && !node.closest('details:not([open])'));
             if (firstField) firstField.focus();
         });
@@ -1217,6 +1242,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         dlg.classList.remove('modal-wide');
         $('#modal-title').textContent = title;
         $('#modal-submit').style.display = 'none';
+        // Enter in einem Feld drückt den Absendeknopf, auch einen unsichtbaren, und der schlösse den Dialog samt canClose.
+        $('#modal-submit').disabled = true;
         $('#modal-cancel').textContent = closeLabel;
         $('#modal-cancel').style.display = hideCancel ? 'none' : '';
         $('#modal-cancel').disabled = false; $('#modal-close').disabled = false; // ein gespeichertes Formular lässt sie gesperrt zurück
@@ -1232,7 +1259,6 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const shown = () => dlg.open && dlg._canClose === mayClose;
         const close = () => { if (shown()) dlg.close(); }; // nie seinen Nachfolger
         function onDismiss() { if (mayClose()) close(); }
-        function onCancel(e) { if (!mayClose()) e.preventDefault(); } // Escape
         function onClosed() {
             // The dialog's close event is async: it can be the one of an earlier dialog while this
             // one is open already (a form that closes and opens this one in the same turn). Then it
@@ -1240,16 +1266,17 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             // (setup2FA closes, then synchronously opens showBackupCodes), this one detaches its own
             // listeners, or its buttons would go on working there, and leaves the newer one's gate.
             if (shown()) return;
+            if (hold.broken() && dlg._canClose === mayClose && state.user && !mayClose()) { dlg.showModal(); return; }
             $('#modal-cancel').removeEventListener('click', onDismiss);
             $('#modal-close').removeEventListener('click', onDismiss);
-            dlg.removeEventListener('cancel', onCancel);
+            hold.release();
             dlg.removeEventListener('close', onClosed);
             if (onClose) onClose();
         }
         buildBody(body, close, shown);
         $('#modal-cancel').addEventListener('click', onDismiss);
         $('#modal-close').addEventListener('click', onDismiss);
-        dlg.addEventListener('cancel', onCancel);
+        const hold = holdDialog(dlg, mayClose);
         dlg.addEventListener('close', onClosed);
         dlg.showModal();
         return dlg;
@@ -1258,9 +1285,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Ein Dialog, der eine Auswahl abarbeitet. Das tut er EINMAL: Danach heißt sein Knopf „Fertig“ und
     // schließt nur noch. Auf welchem Weg er dann auch zugeht, die Seite lädt neu; sie zeigt sonst noch den
     // Stand davor und böte dieselbe Arbeit gleich wieder an. Solange er arbeitet, bleibt er offen wie ein
-    // Formular beim Speichern. Geht er doch zu (ein zweites Escape und die Zurück-Geste hält der Browser
-    // nicht auf), läuft die Arbeit zu Ende, ein Hinweis sagt, was sie ergab, und erst dann öffnet er
-    // sich wieder.
+    // Formular beim Speichern. Geht er doch zu, etwa mit der Sitzung, läuft die Arbeit zu Ende, ein Hinweis
+    // sagt, was sie ergab, und erst dann öffnet er sich wieder.
     // build füllt ihn und gibt die Arbeit zurück: work(say) sagt mit say, wie weit sie ist, und am Ende
     // { text, failed: [{ name, error }] }, oder null, wenn nichts getan ist.
     const jobsRunning = new Set(); // Titel
@@ -2369,7 +2395,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         };
         open.forEach((rq) => {
             const pl = asObj(rq.payload);
-            const dd = (v) => v ? new Date(v).toLocaleDateString('de-DE') : '?';
+            const dd = (v) => v ? fmtDate(v) : '?';
             const detail = rq.kind === 'pickup'
                 ? ('Wunschtermin ' + dd(pl.date) + (pl.time ? ' um ' + pl.time : '') + (pl.note ? ' — ' + pl.note : ''))
                 : rq.kind === 'extend'
@@ -2401,7 +2427,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Prüfungen am Server), dann den Wunsch schließen.
     async function applyExtension(rq, node, resolve) {
         const pl = asObj(rq.payload);
-        if (!await confirmDialog('Verlängerung übernehmen?', (pl.vehicle || 'Gefährt') + ' wird bis ' + new Date(pl.until).toLocaleDateString('de-DE') + ' verlängert.', 'Übernehmen', { tone: 'neutral' })) return;
+        if (!await confirmDialog('Verlängerung übernehmen?', (pl.vehicle || 'Gefährt') + ' wird bis ' + fmtDate(pl.until) + ' verlängert.', 'Übernehmen', { tone: 'neutral' })) return;
         try {
             const v = await api.get('/vehicles/' + pl.vehicle_id);
             await api.put('/vehicles/' + v.id, {
@@ -2419,8 +2445,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // dann den Wunsch schließen.
     async function applyPauseRequest(rq, node, resolve) {
         const pl = asObj(rq.payload);
-        const ret = pl.until ? ', zurück am ' + new Date(addDaysYmd(pl.until, 1)).toLocaleDateString('de-DE') : ', Rückkehr offen';
-        if (!await confirmDialog('Kurz weg eintragen?', (pl.vehicle || 'Gefährt') + ' ab ' + new Date(pl.from).toLocaleDateString('de-DE') + ret + '. Der Platz bleibt reserviert.', 'Eintragen', { tone: 'neutral' })) return;
+        const ret = pl.until ? ', zurück am ' + fmtDate(addDaysYmd(pl.until, 1)) : ', Rückkehr offen';
+        if (!await confirmDialog('Kurz weg eintragen?', (pl.vehicle || 'Gefährt') + ' ab ' + fmtDate(pl.from) + ret + '. Der Platz bleibt reserviert.', 'Eintragen', { tone: 'neutral' })) return;
         try {
             await api.post('/vehicles/' + pl.vehicle_id + '/pause', { from: pl.from, until: pl.until || null, hold_spot: true, note: 'Kundenwunsch' + (pl.note ? ': ' + pl.note : '') });
             await resolve(rq, 'done', node);
@@ -3634,7 +3660,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 const rows = events.map((ev) => el('div', { class: 'tl-row' },
                     el('span', { class: 'tl-ic' }, icon(KIND_ICON[ev.kind] || 'log', 14)),
                     el('span', { class: 'tl-text' }, esc(ev.text)),
-                    el('span', { class: 'tl-date' }, new Date(ev.at).toLocaleDateString('de-DE'))));
+                    el('span', { class: 'tl-date' }, fmtDate(ev.at))));
                 // collapsibleRows erwartet Items+Renderer — hier sind die Zeilen schon gebaut.
                 const first = rows.slice(0, 8), rest = rows.slice(8);
                 first.forEach((r) => tlCard.append(r));
@@ -3818,7 +3844,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         return det;
     }
     function paymentRow(p) {
-        const meta = new Date(p.paid_on).toLocaleDateString('de-DE') + (p.note ? ' · ' + p.note : '')
+        const meta = fmtDate(p.paid_on) + (p.note ? ' · ' + p.note : '')
             + (p.reversed ? ' · storniert' : '');
         const head = el('div', { class: 'pay-head' },
             el('div', { class: 'pay-main' },
@@ -3844,7 +3870,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     function delPayment(p, node) {
         // BAO: the payment is not deleted but reversed (Storno) — the record is kept.
         deleteWithUndo('Zahlung stornieren?',
-            eur(p.amount) + ' vom ' + new Date(p.paid_on).toLocaleDateString('de-DE') + ' wird als Erfassungsfehler korrigiert. Der Datensatz bleibt erhalten und zählt nicht mehr als Einnahme. Dies erfasst keine tatsächliche Rückzahlung.',
+            eur(p.amount) + ' vom ' + fmtDate(p.paid_on) + ' wird als Erfassungsfehler korrigiert. Der Datensatz bleibt erhalten und zählt nicht mehr als Einnahme. Dies erfasst keine tatsächliche Rückzahlung.',
             '/payments/' + p.id, () => render(), node, { confirm: 'Stornieren' });
     }
     async function paymentForm(personId, stats) {
@@ -3952,7 +3978,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const main = el('div', { class: 'pay-main' },
             el('div', { class: 'pay-method' }, 'Rechnung ' + esc(iv.number), ' ', invStatusBadge(iv)),
             el('div', { class: 'pay-date' }, (person && iv.person_name ? esc(iv.person_name) + ' · ' : '')
-                + new Date(iv.issued_on).toLocaleDateString('de-DE')
+                + fmtDate(iv.issued_on)
                 + (iv.kleinunternehmer ? '' : ' · inkl. USt')
                 + (iv.status === 'teilbezahlt' ? ' · offen ' + eur(iv.open_amount) : '')
                 // Mahn-Gedächtnis (Hundert 15): sichtbar, wie oft und wann zuletzt —
@@ -4045,8 +4071,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     const metaRow = (l, v) => el('div', { class: 'inv-metarow' }, el('span', { class: 'inv-muted' }, l), el('span', {}, v));
     const totRow = (l, v, strong) => el('div', { class: 'inv-totrow' + (strong ? ' strong' : '') }, el('span', {}, l), el('span', { class: 'num' }, v));
     function leistungLabel(from, to) {
-        const f = new Date(from).toLocaleDateString('de-DE');
-        const t = to ? new Date(to).toLocaleDateString('de-DE') : f;
+        const f = fmtDate(from);
+        const t = to ? fmtDate(to) : f;
         return f === t ? f : (f + ' – ' + t);
     }
     // Titel und Zahlbarkeit eines Belegs — identisch zu invoice_pdf.go, damit
@@ -4078,8 +4104,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 el('div', { class: 'inv-strong' }, esc(b.name || '')),
                 b.address ? el('div', { class: 'inv-muted pre' }, esc(b.address)) : null),
             el('div', { class: 'inv-meta' },
-                metaRow('Rechnungsdatum', new Date(iv.issued_on).toLocaleDateString('de-DE')),
-                iv.due_on ? metaRow('Fällig am', new Date(iv.due_on).toLocaleDateString('de-DE')) : null,
+                metaRow('Rechnungsdatum', fmtDate(iv.issued_on)),
+                iv.due_on ? metaRow('Fällig am', fmtDate(iv.due_on)) : null,
                 // § 11 Abs 1 Z 4: Leistungszeitraum (a period, or a single date if from==to).
                 iv.leistung_from ? metaRow('Leistungszeitraum', leistungLabel(iv.leistung_from, iv.leistung_to)) : null,
                 (iv.cancels_id && iv.cancels_number) ? metaRow('Storniert Rechnung', esc(iv.cancels_number)) : null,
@@ -4106,7 +4132,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         }
         doc.append(tot);
         if (iv.kleinunternehmer) doc.append(el('div', { class: 'inv-note' }, 'Kleinunternehmer gemäß § 6 Abs 1 Z 27 UStG — kein Ausweis von Umsatzsteuer.'));
-        if (s.iban && !invDocDead(iv)) doc.append(el('div', { class: 'inv-pay' }, 'Zahlbar auf IBAN ' + esc(s.iban) + (s.bic ? ' · BIC ' + esc(s.bic) : '') + (iv.due_on ? ' · bis ' + new Date(iv.due_on).toLocaleDateString('de-DE') : '') + ' · Zahlungsreferenz ' + esc(iv.number)));
+        if (s.iban && !invDocDead(iv)) doc.append(el('div', { class: 'inv-pay' }, 'Zahlbar auf IBAN ' + esc(s.iban) + (s.bic ? ' · BIC ' + esc(s.bic) : '') + (iv.due_on ? ' · bis ' + fmtDate(iv.due_on) : '') + ' · Zahlungsreferenz ' + esc(iv.number)));
         if (iv.note) doc.append(el('div', { class: 'inv-note' }, esc(iv.note)));
         if (s.footer) doc.append(el('div', { class: 'inv-footer' }, esc(s.footer)));
         return doc;
@@ -4397,10 +4423,30 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const list = el('ul', { class: 'tax-shift' });
         const item = (p, sign, to) => list.append(el('li', {},
             el('span', { class: 'v' }, sign + ' ' + eur(p.amount)),
-            el('span', {}, new Date(p.paid_on).toLocaleDateString('de-AT') + ' · ' + p.person + ' · Periode ' + p.period + ' → ' + to)));
+            el('span', {}, fmtDate(p.paid_on) + ' · ' + p.person + ' · Periode ' + p.period + ' → ' + to)));
         rep.shifted_in.forEach((p) => item(p, '+', 'zählt zu ' + rep.year));
         rep.shifted_out.forEach((p) => item(p, '−', 'zählt zu ' + p.rule_year));
         return list;
+    }
+    /** Im Voraus bezahlte Perioden, deren Zahlungen in den Zahlen des Jahres noch fehlen. */
+    function taxPrepaidNotice(rep) {
+        if (rep.prepaid_open === null) return el('p', { class: 'card card-meta tax-unchecked' }, 'Ob in diesen Zahlen im Voraus bezahlte Perioden fehlen, ließ sich nicht prüfen. Bitte die Seite neu laden.');
+        const open = rep.prepaid_open || [];
+        if (!open.length) return null;
+        const one = open.length === 1;
+        const what = (one ? 'Eine im Voraus bezahlte Periode ' : open.length + ' im Voraus bezahlte Perioden ')
+            + (rep.locked ? (one ? 'fehlt' : 'fehlen') + ' in diesem Jahr' : 'noch nicht gebucht');
+        const why = !rep.locked
+            ? 'In den Zahlen dieser Seite ist das Geld noch nicht enthalten. Parkrr bucht jede Zahlung, sobald ihre Periode vorbei ist, mit dem Tag, an dem sie als bezahlt markiert wurde.'
+                + (taxWritesEnabled(rep) ? ' Erst danach lässt sich das Jahr abschließen.' : '')
+            : 'Das Jahr wurde abgeschlossen, bevor das Geld gebucht war.'
+                + (taxWritesEnabled(rep) ? ' Ist das Jahr wieder entsperrt, bucht Parkrr jede Zahlung nach, deren Periode vorbei ist.' : '');
+        const list = el('ul', { class: 'tax-shift' });
+        open.forEach((p) => list.append(el('li', {}, el('span', { class: 'v' }, eur(p.amount)),
+            el('span', {}, p.person + ' · ' + (p.kind === 'recurring' ? 'Nebenkosten ' : 'Pauschale ') + p.period
+                + ' · bezahlt am ' + fmtDate(p.marked_on) + (p.running ? ' · läuft noch' : rep.locked ? '' : ' · wird in Kürze gebucht')))));
+        return el('details', { class: 'card tax-details', open: rep.locked },
+            el('summary', {}, what + ' · ' + eur(open.reduce((sum, p) => sum + p.amount, 0))), el('p', { class: 'card-meta' }, why), list);
     }
     /** Wraps a tax form control with its label and optional help text. */
     function taxField(label, control, help) {
@@ -4703,6 +4749,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
 
         const lock = el('button', { class: 'btn ' + (rep.locked ? 'btn-ghost' : 'btn-primary') + ' btn-sm', disabled: !taxWritesEnabled(rep) }, rep.locked ? 'Jahr entsperren' : 'Jahr abschließen');
         lock.addEventListener('click', async () => {
+            // Solange eine Zahlung des Jahres noch zu buchen ist, schließt der Server es nicht ab. Dann gar nicht erst
+            // fragen, und danach neu laden: Womöglich ist sie inzwischen gebucht.
+            const unbooked = rep.locked ? 0 : (rep.prepaid_open || []).length;
+            if (unbooked) {
+                if (await confirmDialog('Jahr noch nicht abschließbar', (unbooked === 1 ? 'Eine im Voraus bezahlte Periode ist' : unbooked + ' im Voraus bezahlte Perioden sind')
+                    + ' noch nicht gebucht. Parkrr bucht jede Zahlung von selbst, sobald ihre Periode vorbei ist, und sieht dafür stündlich nach. Danach lässt sich das Jahr abschließen.',
+                'Verstanden', { tone: 'neutral', single: true })) render();
+                return;
+            }
             const title = rep.locked ? 'Steuerjahr entsperren?' : 'Steuerjahr abschließen?';
             const message = rep.locked ? 'Danach sind wieder Änderungen an Buchungen und Zuflussdaten möglich.'
                 : 'Buchungen, Belege, AfA und Zuflussdaten dieses Jahres werden gegen Änderungen gesperrt.';
@@ -4711,11 +4766,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 if (rep.locked) await api.del('/tax/years/' + rep.year + '/lock');
                 else await api.post('/tax/years/' + rep.year + '/lock', {});
                 toast(rep.locked ? 'Steuerjahr entsperrt' : 'Steuerjahr abgeschlossen', 'success'); render();
-            } catch (err) { toast(err.message, 'error'); }
+            } catch (err) { toast(err.message, 'error'); if (err.status === 409) render(); }
         });
         page.append(el('div', { class: 'tax-toolbar' },
             el('span', { class: 'badge ' + (rep.locked ? 'badge-ok' : '') }, rep.locked ? 'Abgeschlossen' : taxWritesEnabled(rep) ? 'In Bearbeitung' : 'Offen · nur lesend'), lock,
             el('span', { class: 'card-meta' }, 'Keine Steuerberatung · Werte vor Abgabe prüfen.')));
+        const prepaidNotice = taxPrepaidNotice(rep);
+        if (prepaidNotice) page.append(prepaidNotice);
 
         // Cash receipts are not a verified VAT-turnover basis. No misleading
         // threshold gauge or automatic tax-status decision from this ledger.
@@ -4766,7 +4823,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                     catch (err) { toast(err.message, 'error'); }
                 });
                 list.append(el('div', { class: 'tax-ledger-row' }, el('div', {}, el('b', {}, payment.person),
-                    el('small', {}, eur(payment.amount) + ' · Buchung ' + new Date(payment.booked_on).toLocaleDateString('de-AT'))), date,
+                    el('small', {}, eur(payment.amount) + ' · Buchung ' + fmtDate(payment.booked_on))), date,
                     rep.properties.length > 1 ? prop : null, save));
             });
             review.append(list); page.append(review);
@@ -9743,33 +9800,63 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         });
     }
     async function setup2FA() {
-        let info;
-        try { info = await api.post('/auth/2fa/setup'); } catch (e) { toast(e.message, 'error'); return; }
-        contentModal('2FA einrichten', (body, close) => {
-            body.append(el('div', { class: 'setup-step' }, el('span', { class: 'step-n' }, '1'),
-                el('div', {}, el('div', {}, 'In der Authenticator-App scannen'),
-                    el('div', { class: 'field-hint' }, 'oder das Secret manuell eintragen'))));
-            body.append(el('div', { class: 'qr-box' }, el('img', { src: info.qr, alt: 'QR-Code für die Authenticator-App' })));
-            body.append(el('div', { class: 'secret secret-copy' }, el('span', {}, info.secret),
-                el('button', { type: 'button', class: 'linkbtn', onclick: () => copyToClipboard(info.secret, 'Secret kopiert') }, 'Kopieren')));
-            body.append(el('div', { class: 'setup-step', style: 'margin-top:.9rem' }, el('span', { class: 'step-n' }, '2'),
-                el('label', { for: 'totp-enable', style: 'margin:0' }, '6-stelligen Code aus der App eingeben')));
-            const inp = el('input', { id: 'totp-enable', type: 'text', inputmode: 'numeric', maxlength: 6, placeholder: '123456' });
-            body.append(inp);
-            const btn = el('button', { class: 'btn btn-primary btn-block', style: 'margin-top:.8rem' }, 'Aktivieren');
-            btn.addEventListener('click', async () => {
+        let info, codes = null, tried = false;
+        // Eingeschaltet kann sie sein, ohne dass die Seite es weiß: in einem anderen Tab, oder die Antwort ging verloren.
+        // Welcher Fehler dann kam, sagt darüber nichts: ein Gateway, das aufgab, ein zweiter Versuch ohne Netz.
+        const recheck = async () => {
+            let me;
+            try { me = await api.get('/auth/me'); } catch { return; } // die Seite bleibt, wie sie ist
+            if (!me.totp_enabled || !state.user || state.user.totp_enabled) return;
+            state.user.totp_enabled = true; render();
+            if (tried) toast('Zwei-Faktor ist aktiviert. Fehlen die Backup-Codes, bitte neue erstellen.', 'warn');
+        };
+        try { info = await api.post('/auth/2fa/setup'); }
+        catch (e) { toast(e.message, 'error'); if (e.status === 409) recheck(); return; }
+        // Mit save bleibt der Dialog bei einem falschen Code oder Passwort stehen, samt dem QR-Code: Den kennt die App
+        // schon, ein neuer wäre dort ein zweiter Eintrag. Das Passwort verlangt der Server nur, wenn die Anmeldung
+        // länger her ist, und erst dann ist das Feld da.
+        let password;
+        await formModal({
+            title: '2FA einrichten', submitLabel: 'Aktivieren',
+            fields: [{ name: 'code', label: '6-stelligen Code aus der App eingeben', placeholder: '123456', required: true, minLength: 6 },
+                { name: 'password', label: 'Kontopasswort', type: 'password', required: true, help: 'Zur Sicherheit, weil die Anmeldung schon etwas her ist.' }],
+            onRender: (body) => {
+                const code = $('#f_code', body), label = $('label[for="f_code"]', body);
+                code.inputMode = 'numeric'; code.autocomplete = 'one-time-code'; code.maxLength = 7; // „123 456“
+                code.autofocus = matchMedia('(pointer: fine)').matches; // am Telefon schöbe die Tastatur den QR-Code aus dem Bild
+                password = $('#f_password', body);
+                password.autocomplete = 'current-password';
+                password.disabled = password.closest('.form-field').hidden = true;
+                $('.form-grid', body).before(
+                    el('div', { class: 'setup-step' }, el('span', { class: 'step-n' }, '1'),
+                        el('div', {}, el('div', {}, 'In der Authenticator-App scannen'),
+                            el('div', { class: 'field-hint' }, 'oder das Secret manuell eintragen'))),
+                    el('div', { class: 'qr-box' }, el('img', { src: info.qr, alt: 'QR-Code für die Authenticator-App' })),
+                    el('div', { class: 'secret secret-copy', style: 'margin-bottom:.9rem' }, el('span', {}, info.secret),
+                        el('button', { class: 'linkbtn', onclick: () => copyToClipboard(info.secret, 'Secret kopiert') }, 'Kopieren')));
+                const step = el('div', { class: 'setup-step', style: 'margin:0' }, el('span', { class: 'step-n' }, '2'));
+                label.before(step);
+                step.append(label);
+                label.style.margin = 0;
+            },
+            save: async (data) => {
+                tried = true;
                 try {
-                    const res = await withStepUp((pw) => api.post('/auth/2fa/enable', {
-                        code: inp.value, password: pw, setup_id: info.setup_id,
-                    }));
-                    toast('2FA aktiviert', 'success');
-                    close();
-                    state.user.totp_enabled = true;
-                    showBackupCodes(res.backup_codes || []);
-                } catch (e) { if (e && e.cancelled) return; toast(e.message, 'error'); }
-            });
-            body.append(btn);
+                    const res = await api.post('/auth/2fa/enable', { code: data.code.replace(/\s/g, ''), password: data.password, setup_id: info.setup_id });
+                    codes = res.backup_codes || [];
+                } catch (e) {
+                    if (e.message === 'reauth_required') {
+                        password.disabled = password.closest('.form-field').hidden = false;
+                        throw Object.assign(new Error(''), { field: 'password' });
+                    }
+                    throw Object.assign(e, { field: e.status === 400 ? 'code' : e.status === 403 && !password.disabled ? 'password' : null });
+                }
+            },
         });
+        if (!codes) { if (tried && state.user) await recheck(); return; }
+        toast('2FA aktiviert', 'success');
+        state.user.totp_enabled = true;
+        showBackupCodes(codes);
     }
     // Show one-time backup/recovery codes once, with copy & download. "Erledigt"
     // is gated behind an explicit acknowledgement so the codes — shown only now —
@@ -9787,12 +9874,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             row.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: () => copyToClipboard(text, 'Kopiert') }, 'Kopieren'));
             row.append(el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: () => downloadText('parkrr-backup-codes.txt', text) }, 'Herunterladen'));
             body.append(row);
-            const done = el('button', { type: 'button', class: 'btn btn-primary btn-block', style: 'margin-top:.9rem', disabled: true, onclick: () => { close(); render(); } }, 'Erledigt');
+            const done = el('button', { type: 'button', class: 'btn btn-primary btn-block', style: 'margin-top:.9rem', disabled: true, onclick: close }, 'Erledigt');
             chk = el('input', { type: 'checkbox', id: 'bc-saved' });
             chk.addEventListener('change', () => { done.disabled = !chk.checked; });
             body.append(el('label', { class: 'ack-check', for: 'bc-saved' }, chk, el('span', {}, 'Ich habe die Codes sicher gespeichert.')));
             body.append(done);
-        }, { canClose: () => !!(chk && chk.checked), hideCancel: true });
+        }, { canClose: () => !!(chk && chk.checked), hideCancel: true, onClose: () => { if (state.user) render(); } });
     }
     function downloadText(filename, text) {
         const a = el('a', { href: 'data:text/plain;charset=utf-8,' + encodeURIComponent(text), download: filename });
@@ -9826,24 +9913,6 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 toast('2FA deaktiviert', 'success'); state.user.totp_enabled = false; render();
             },
         });
-    }
-    async function regenerateRecoveryCodes() {
-        // Ein falsches Passwort ist hier der WAHRSCHEINLICHSTE Ausgang. Mit save bleibt
-        // der Dialog stehen und meldet es im Formular, statt ihn zu schliessen und den
-        // Nutzer von vorne anfangen zu lassen (Hundert UX-51).
-        let codes = null;
-        await formModal({
-            title: 'Recovery-Codes neu generieren', submitLabel: 'Generieren',
-            danger: 'Alle bisherigen Recovery-Codes werden sofort ungültig.',
-            fields: [{ name: 'password', label: 'Passwort zur Bestätigung', type: 'password', required: true }],
-            save: async (data) => {
-                const res = await api.post('/auth/2fa/backup-codes/regenerate', { password: data.password });
-                codes = res.backup_codes || [];
-            },
-        });
-        if (!codes) return;
-        toast('Neue Recovery-Codes erstellt', 'success');
-        showBackupCodes(codes);
     }
     async function revokeSession(handle) {
         try { await api.del('/auth/sessions/' + handle); toast('Sitzung abgemeldet', 'success'); render(); }
@@ -10611,8 +10680,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             box.append(cell);
         }
     }
-    // leaving: Die Abmeldung ist noch unterwegs. Anmelden geht erst, wenn ihre Antwort da ist.
-    function showLogin(logoutFailed = false, leaving = false) {
+    // instead: Der Hinweis, der statt der Anmeldung dasteht, solange auf eine Antwort gewartet wird.
+    function showLogin(logoutFailed = false, instead = null) {
         // Die Ansicht gibt es nicht mehr: was für sie noch unterwegs ist (eine Löschvorschau, ein
         // ladender Plan), öffnet und baut über der Anmeldung nichts mehr.
         renderSeq++; clearRouteLayout(); leaveQuestions();
@@ -10640,11 +10709,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             $('#login-form button[type="submit"]'),
         ].forEach((n) => { if (n) n.hidden = pkOnly; });
         if (or) or.hidden = !showPk || pkOnly;
-        document.querySelectorAll('#logout-pending, #logout-running').forEach((n) => n.remove());
+        document.querySelectorAll('#logout-pending, #logout-running, #start-waiting').forEach((n) => n.remove());
         // Verborgen samt dem Passkey darin. Den Fokus nimmt ein Feld erst an, wenn es zu sehen ist.
-        $('#login-form').hidden = logoutFailed || leaving;
-        if (!logoutFailed && !leaving) $(pkOnly ? '#passkey-login' : '#login-username').focus();
-        if (leaving) $('#login-form').before(el('div', { id: 'logout-running', class: 'load-notice', role: 'status' }, 'Wird abgemeldet …'));
+        $('#login-form').hidden = logoutFailed || !!instead;
+        if (!logoutFailed && !instead) $(pkOnly ? '#passkey-login' : '#login-username').focus();
+        if (instead) $('#login-form').before(instead);
         if (logoutFailed) {
             // Local privacy lock is not proof that the server session was revoked.
             const retry = el('button', { class: 'btn btn-primary', type: 'button', onclick: async () => {
@@ -10657,6 +10726,20 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             $('#login-form').before(notice);
             retry.focus();
         }
+    }
+    // Beim Start zeigt die Seite erst etwas, wenn der Server geantwortet hat. Bleibt er still, sagt es nach vier Sekunden
+    // ein Hinweis, sonst bliebe sie leer. Die Anfrage läuft weiter: Kommt die Antwort doch noch, geht es mit ihr weiter
+    // wie sonst. Gerufen, bevor gewartet wird; das Ergebnis nimmt den Hinweis zurück, wenn nichts mehr aussteht.
+    function sayWhenSilent() {
+        const timer = setTimeout(() => {
+            const again = el('button', { class: 'btn btn-primary', type: 'button', onclick: reloadPage }, 'Neu laden');
+            showLogin(false, el('div', { id: 'start-waiting', class: 'load-notice', role: 'alert' },
+                el('p', {}, 'Der Server antwortet noch nicht. Sobald er antwortet, geht es hier von selbst weiter.'), again));
+            again.focus();
+            document.documentElement.classList.remove('preboot');
+            syncThemeColor();
+        }, 4000);
+        return () => { clearTimeout(timer); $('#start-waiting')?.remove(); };
     }
     // Die Sitzung, der eine offene Abmeldung gilt: die, die der Browser beim ersten Versuch hatte. Hat er
     // seither eine andere (neu angemeldet, neues Passwort), kann er die gemeinte nicht mehr beenden, und
@@ -10718,7 +10801,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // Ein offener Dialog (z. B. ein Formular, dessen Speichern an der
         // abgelaufenen Sitzung scheiterte) läge sonst modal über der Anmeldung.
         document.querySelectorAll('dialog[open]').forEach((d) => d.close());
-        showLogin(false, true);
+        showLogin(false, el('div', { id: 'logout-running', class: 'load-notice', role: 'status' }, 'Wird abgemeldet …'));
         // Bis zur Antwort geht hier gar nichts. Darum eine Frist für alles, auch für die Nachfrage, die auf
         // eine Ablehnung noch folgt (handle). Erst aufgeben, dann abbrechen: Safari 15 nennt dabei keinen Grund.
         const abort = new AbortController();
@@ -10773,7 +10856,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         authFloor = reqSeq;
         totalCounts.clear();
         // Womit man sich hier wieder anmelden kann, steht erst mit dieser Antwort fest.
-        if (!logoutFailed) await offered;
+        if (!logoutFailed) { const answered = sayWhenSilent(); await offered; answered(); }
         showLogin(logoutFailed);
     }
 
@@ -11362,6 +11445,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             contract_popup: 'Bitte Pop-ups erlauben und den Vertrag erneut öffnen.',
             invoices: 'Rechnungen', no_invoices: 'Keine Rechnungen.', invoice: 'Rechnung ', open_part: 'offen ',
             pdf_err: 'Die Rechnung konnte nicht geladen werden.', skip: 'Zum Inhalt springen', title: 'Übersicht',
+            silent: 'Der Server antwortet noch nicht. Sobald er antwortet, geht es hier von selbst weiter.', again: 'Erneut versuchen',
             scan_pay: 'Scan zum Bezahlen (SEPA)', qr_alt: 'SEPA-Zahlungs-QR', foot: 'Ihre Übersicht · bereitgestellt mit Parkrr',
             requests: 'Anliegen', req_contact: 'Kontaktdaten ändern', req_pickup: 'Abholung anmelden',
             req_email: 'Neue E-Mail', req_phone: 'Neue Telefonnummer', req_address: 'Neue Adresse',
@@ -11385,6 +11469,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             contract_popup: 'Please allow pop-ups and open the contract again.',
             invoices: 'Invoices', no_invoices: 'No invoices.', invoice: 'Invoice ', open_part: 'open ',
             pdf_err: 'The invoice could not be loaded.', skip: 'Skip to content', title: 'Overview',
+            silent: 'The server is not answering yet. This page goes on by itself as soon as it does.', again: 'Try again',
             scan_pay: 'Scan to pay (SEPA)', qr_alt: 'SEPA payment QR', foot: 'Your overview · powered by Parkrr',
             requests: 'Requests', req_contact: 'Update contact details', req_pickup: 'Request pickup',
             req_email: 'New e-mail', req_phone: 'New phone number', req_address: 'New address',
@@ -11455,9 +11540,17 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // '18/09/2026 · 1.234,56 €' in einer Zeile — zwei Konventionen nebeneinander.
         // Uebersetzt werden die WORTE, nicht die Zahlenschreibweise.
         const locale = 'de-DE';
+        // Bleibt der Server still, sagt es die Seite auch hier (sayWhenSilent). Kommt die Antwort doch noch, geht es mit ihr weiter.
+        const silent = setTimeout(() => {
+            if (seq !== portalRenderSeq) return;
+            pv.setAttribute('aria-busy', 'false'); // sonst läse ein Screenreader den Hinweis nicht vor
+            pv.replaceChildren(el('div', { class: 'portal-wrap' }, el('div', { class: 'load-notice', role: 'alert' }, el('p', {}, P9.silent),
+                el('button', { class: 'btn btn-primary', type: 'button', onclick: () => renderPortal(token) }, P9.again))));
+        }, 4000);
         let sum;
         try { sum = await portalFetch(token, '/summary', 'json'); }
         catch (e) {
+            clearTimeout(silent);
             if (seq !== portalRenderSeq) return;
             pv.innerHTML = '';
             pv.setAttribute('aria-busy', 'false');
@@ -11465,9 +11558,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             pv.append(el('div', { class: 'portal-wrap' }, el('div', { class: 'portal-card' },
                 el('h1', {}, 'Parkrr'),
                 el('p', { class: 'muted', role: 'alert' }, expired ? P9.invalid : (lang === 'de' ? 'Der Zugang konnte gerade nicht geladen werden.' : 'Unable to load your portal right now.')),
-                !expired ? el('button', { class: 'btn btn-primary', type: 'button', onclick: () => renderPortal(token) }, lang === 'de' ? 'Erneut versuchen' : 'Try again') : null)));
+                !expired ? el('button', { class: 'btn btn-primary', type: 'button', onclick: () => renderPortal(token) }, P9.again) : null)));
             return;
         }
+        clearTimeout(silent);
         if (seq !== portalRenderSeq) return;
         sum.vehicles = sum.vehicles || []; sum.invoices = sum.invoices || [];
         pv.setAttribute('aria-busy', 'false');
@@ -11566,7 +11660,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 el('button', { class: 'portal-row link', type: 'button',
                     onclick: () => portalOpenPdf(token, iv.id) },
                     el('span', {}, P9.invoice + esc(iv.number),
-                        el('span', { class: 'muted', style: 'display:block;font-size:var(--text-sm)' }, new Date(iv.issued_on).toLocaleDateString(locale) + (iv.status ? ' · ' + (P9.inv_status[iv.status] || esc(iv.status)) : '')),
+                        el('span', { class: 'muted', style: 'display:block;font-size:var(--text-sm)' }, fmtDate(iv.issued_on, locale) + (iv.status ? ' · ' + (P9.inv_status[iv.status] || esc(iv.status)) : '')),
                         // Sichtbarer Hinweis, dass die Zeile das PDF öffnet — bisher stand
                         // "PDF" nur im aria-label.
                         el('span', { class: 'portal-pdf' }, icon('receipt', 13), 'PDF')),
@@ -11659,7 +11753,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             const active = (sum.vehicles || []).filter((v) => v.id && (v.status === 'stored' || v.status === 'reserved'));
             let extendBox = null;
             if (active.length) {
-                const xVeh = el('select', { 'aria-label': P9.req_vehicle }, ...active.map((v) => el('option', { value: v.id }, v.label + (v.end_date ? ' (' + new Date(v.end_date).toLocaleDateString(lang === 'de' ? 'de-AT' : 'en-GB') + ')' : ''))));
+                const xVeh = el('select', { 'aria-label': P9.req_vehicle }, ...active.map((v) => el('option', { value: v.id }, v.label + (v.end_date ? ' (' + fmtDate(v.end_date, lang === 'de' ? 'de-AT' : 'en-GB') + ')' : ''))));
                 const xUntil = el('input', { type: 'date', required: true, 'aria-label': P9.req_until });
                 const xNote = el('input', { type: 'text', placeholder: P9.req_note, 'aria-label': P9.req_note });
                 const xMsg = el('p', { class: 'muted', role: 'status' });
@@ -11723,12 +11817,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             // war, kann inzwischen ein anderes Konto angemeldet sein: Dann beendet erst ein Klick die Sitzung, die da ist (showLogin).
             if (session) await logout(); else showLogin(true);
         } else {
+            const answered = sayWhenSilent();
             await offered;
             // Der Schlüssel VOR der Frage: Wechselt die Sitzung dazwischen, passt er nicht mehr, und
             // die nächste Anfrage klärt es.
             const token = getCookie('parkrr_csrf');
             try { signedIn(await api.get('/auth/me'), token); }
             catch { showLogin(); }
+            answered();
         }
         // View steht (synchron in showApp/showLogin gesetzt) — Blaupause freigeben.
         // Vorher blieb sie waehrend der Auth-Roundtrips als Post-Login-Grund sichtbar.

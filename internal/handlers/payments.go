@@ -279,7 +279,7 @@ func periodPaymentNote(kind, period string) string {
 // active receipt is idempotent; replacing or resetting existing history is
 // blocked until a dedicated reversal/rebooking workflow is available. A zero
 // amount records no row — the settled flag alone marks a 0-cost period paid.
-func recordPeriodPaymentTx(ctx context.Context, tx pgx.Tx, personID int64, kind string, refID int64, period string, amount float64, createdBy *int64) error {
+func recordPeriodPaymentTx(ctx context.Context, tx pgx.Tx, now time.Time, personID int64, kind string, refID int64, period string, amount float64, createdBy *int64) error {
 	// A repeated click is not a new receipt; keep its ID, actual date and metadata.
 	var existing float64
 	err := tx.QueryRow(ctx, `SELECT amount FROM payments WHERE auto AND NOT reversed AND settles_kind=$1 AND settles_ref=$2 AND settles_period=$3 FOR UPDATE`, kind, refID, period).Scan(&existing)
@@ -289,7 +289,7 @@ func recordPeriodPaymentTx(ctx context.Context, tx pgx.Tx, personID int64, kind 
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
-	if err := preservePeriodPaymentHistoryTx(ctx, tx, kind, refID, period); err != nil {
+	if err := preservePeriodPaymentHistoryTx(ctx, tx, now, kind, refID, period); err != nil {
 		return err
 	}
 	if err := protectCurrentReceiptTx(ctx, tx, kind, period); err != nil {
@@ -306,9 +306,11 @@ func recordPeriodPaymentTx(ctx context.Context, tx pgx.Tx, personID int64, kind 
 }
 
 // deletePeriodPaymentTx only permits a flag-only reset when no real payment
-// history exists. It deliberately never deletes an accounting receipt.
-func deletePeriodPaymentTx(ctx context.Context, tx pgx.Tx, kind string, refID int64, period string) error {
-	return preservePeriodPaymentHistoryTx(ctx, tx, kind, refID, period)
+// history exists and the flag does not stand for a payment that is due or missing
+// in a closed tax year. To be asked before the flag is reset. It deliberately never
+// deletes an accounting receipt.
+func deletePeriodPaymentTx(ctx context.Context, tx pgx.Tx, now time.Time, kind string, refID int64, period string) error {
+	return preservePeriodPaymentHistoryTx(ctx, tx, now, kind, refID, period)
 }
 
 // openOwedItems enumerates a person's open individually-owed positions, oldest

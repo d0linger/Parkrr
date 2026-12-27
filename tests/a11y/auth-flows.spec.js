@@ -97,7 +97,7 @@ test('2FA: Einrichtung, Login mit TOTP-Code und mit Recovery-Code', async ({ pag
   const secret = setup.data.secret;
   const enrolledAt = Date.now();
   const enrollmentCode = totp(secret, enrolledAt);
-  // setup_id bindet die Aktivierung an genau diese Einrichtung (sonst 400 "start setup first").
+  // setup_id bindet die Aktivierung an genau diese Einrichtung (sonst 400).
   const enable = await apiCall(page, 'POST', '/auth/2fa/enable', { code: enrollmentCode, setup_id: setup.data.setup_id });
   expect(enable.status, JSON.stringify(enable.data)).toBe(200);
   const backupCodes = enable.data.backup_codes || [];
@@ -157,7 +157,7 @@ test('2FA: deaktivieren und neu einrichten verwirft alte Codes und verbraucht de
       const { secret } = await setup.json();
       const enrolledAt = Date.now();
       const code = totp(secret, enrolledAt);
-      await page.getByLabel('6-stelligen Code aus der App eingeben', { exact: true }).fill(code);
+      await page.getByLabel(/^6-stelligen Code aus der App eingeben/).fill(code);
       const enabled = page.waitForResponse(res =>
         new URL(res.url()).pathname === '/api/auth/2fa/enable' && res.request().method() === 'POST');
       await page.getByRole('button', { name: 'Aktivieren', exact: true }).click();

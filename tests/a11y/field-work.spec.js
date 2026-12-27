@@ -519,6 +519,26 @@ test('Eine verspätete Löschvorschau beantwortet nicht die Rückfrage zum Formu
   await expect(dlg.locator('#f_phone')).toHaveValue(/0664/);
 });
 
+// In diesem Dialog ist nichts abzusenden, sein Knopf schließt nur.
+test('Self-Service: Enter schließt den Dialog nicht, und der Link, den es nur dieses eine Mal zu sehen gibt, bleibt stehen', async ({ page }) => {
+  let made = 0;
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, '/auth/capabilities': { mail: true }, '/persons/1/portal-links': [],
+    '/persons/1/portal-link': route => { made++; return json({ link: '/#/portal/synthetic', has_email: true, emailed: true })(route); } } });
+  await open(page, 'persons/1');
+  await page.getByRole('button', { name: 'Self-Service' }).click();
+  const dlg = page.locator('#modal'), link = dlg.locator('input[readonly]');
+  const holds = async field => { await field.press('Enter'); await page.waitForTimeout(100); await expect(dlg).toBeVisible(); };
+  await holds(dlg.getByRole('combobox'));
+  await holds(dlg.getByRole('checkbox'));
+  expect(made).toBe(0);
+  await dlg.getByRole('button', { name: '+ Link erzeugen' }).press('Enter');
+  await holds(link);
+  await expect(link).toHaveValue(origin + '/#/portal/synthetic');
+  await dlg.locator('#modal-submit').click();
+  await expect(dlg).toBeHidden();
+  expect(made).toBe(1);
+});
+
 test('Formular: ungespeicherte Eingaben überleben Escape und den Tipp daneben', async ({ page }) => {
   await mockUI(page, { role: 'editor', overrides });
   await open(page, 'persons/1');
@@ -586,6 +606,33 @@ test('Formular: ungespeicherte Eingaben überleben Escape und den Tipp daneben',
   await dlg.getByRole('button', { name: 'Abbrechen' }).click();
   await expect(dlg).toBeHidden();
   await expect(confirm).toBeHidden();
+});
+
+// Dass ein Dialog zu ist, meldet der Browser einen Takt später. Kommt dazwischen heraus, dass die Sitzung zu Ende ist,
+// hat das Abmelden diesen Dialog schon nicht mehr offen gesehen.
+test('Schließt der Browser ein Formular beim Speichern und endet dabei die Sitzung, geht es nicht über der Anmeldung wieder auf', async ({ page }) => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...again,
+    '/charges': async route => { if (route.request().method() === 'GET') return json([])(route); await held; return json({ error: 'not authenticated' }, 401)(route); } } });
+  await open(page, 'persons/1');
+  await page.getByRole('button', { name: '+ Position' }).click();
+  const dlg = page.locator('#modal');
+  await dlg.locator('#f_description').fill('Strom');
+  await dlg.locator('#f_amount').fill('45');
+  await dlg.locator('#modal-submit').click();
+  await expect(dlg.locator('#modal-submit')).toBeDisabled();
+  await dlg.evaluate(d => {
+    d.addEventListener('close', e => e.stopImmediatePropagation(), { capture: true, once: true });
+    d.dispatchEvent(new Event('cancel', { cancelable: false })); d.close();
+  });
+  release();
+  await expect(page.locator('#login-view')).toBeVisible();
+  await dlg.evaluate(d => d.dispatchEvent(new Event('close')));
+  await page.waitForTimeout(100); // Zeit, doch aufzugehen
+  await expect(dlg).toBeHidden();
+  await signIn(page);
+  await expect(dlg).toBeHidden();
 });
 
 test('Server nicht erreichbar: Hinweis erscheint, die Eingabe bleibt, und er verschwindet von selbst', async ({ page }) => {
@@ -824,3 +871,52 @@ for (const other of [false, true]) {
     await expect(page.locator('#confirm')).toBeHidden();
   });
 }
+
+// Ein Kalendertag kommt als Mitternacht UTC oder ohne Uhrzeit. Er ist überall derselbe Tag, ein Zeitpunkt nicht.
+test.describe('Browser westlich von UTC', () => {
+  test.use({ timezoneId: 'America/New_York' });
+
+  test('Kalendertage stehen an Person, Rechnung, Wunsch und Portal so da, wie sie sind', async ({ page }) => {
+    const plain = overrides['/invoices/1'];
+    const invoice = { ...plain, issued_on: '2026-09-01T00:00:00Z', due_on: '2026-09-15T00:00:00Z',
+      leistung_from: '2026-01-01T00:00:00Z', leistung_to: '2026-08-31T00:00:00Z', seller: { ...plain.seller, iban: 'AT00 0000 0000 0000 0000' } };
+    const wish = (id, kind, payload) => ({ id, kind, payload, person_id: 1, person_name: 'Demo Berger 1', status: 'offen', created_at: '2026-12-10T02:30:00.5Z' });
+    await mockUI(page, { role: 'admin', overrides: { ...overrides,
+      '/persons/1/payments': [{ id: 1, person_id: 1, amount: 85, paid_on: '2026-12-01T00:00:00Z', method: 'bar', note: '' }],
+      '/persons/1/invoices': [invoice], '/invoices/1': invoice,
+      '/persons/1/timeline': [{ kind: 'handover', text: 'Übergabe', at: '2026-12-10T02:30:00.5Z' }, { kind: 'payment', text: 'Zahlung 85,00 €', at: '2026-12-01T00:00:00Z' }],
+      '/portal-requests': [wish(1, 'extend', { vehicle: 'Hymer', vehicle_id: 1, until: '2027-01-31' }), wish(2, 'pause', { vehicle: 'Hymer', vehicle_id: 1, from: '2026-12-20', until: '2026-12-27' })],
+      '/portal/summary': { ...overrides['/portal/summary'], invoices: [{ id: 1, number: '2026-0012', issued_on: '2026-09-01T00:00:00Z', total: 680, status: 'offen' }],
+        vehicles: [{ id: 1, label: 'Demo Wohnmobil 1', status: 'stored', end_date: '2026-11-30' }] } } });
+    const question = page.locator('#confirm-body'), cancel = page.locator('#confirm-cancel');
+    await open(page, 'person/1');
+    await expect(page.locator('.pay-card .pay-date', { hasText: '1.12.2026' })).toHaveCount(1);
+    await expect(page.locator('.pay-date', { hasText: /^1\.9\.2026/ })).toHaveCount(1);
+    await expect(page.locator('.tl-date')).toHaveText(['9.12.2026', '1.12.2026']); // die Übergabe ist ein Zeitpunkt
+    await page.getByRole('button', { name: 'Zahlung stornieren' }).click();
+    await expect(question).toContainText('vom 1.12.2026 wird');
+    await cancel.click();
+    await open(page, 'invoices/1');
+    await expect(page.locator('.inv-meta')).toContainText('Rechnungsdatum1.9.2026');
+    await expect(page.locator('.inv-meta')).toContainText('Fällig am15.9.2026');
+    await expect(page.locator('.inv-meta')).toContainText('1.1.2026 – 31.8.2026');
+    await expect(page.locator('.inv-pay')).toContainText('bis 15.9.2026');
+    await open(page, 'dashboard');
+    const wishes = page.locator('.pr-row');
+    await expect(wishes.first()).toContainText('Hymer bis 31.1.2027 · 9.12.2026');
+    await expect(wishes.last()).toContainText('Hymer ab 20.12.2026, zurück 28.12.2026');
+    await wishes.first().getByRole('button', { name: 'Übernehmen' }).click();
+    await expect(question).toContainText('wird bis 31.1.2027 verlängert');
+    await cancel.click();
+    await wishes.last().getByRole('button', { name: 'Übernehmen' }).click();
+    await expect(question).toContainText('ab 20.12.2026, zurück am 28.12.2026');
+    await cancel.click();
+    await page.goto('about:blank');
+    await page.goto(origin + '/#/portal/' + 'a'.repeat(43));
+    await expect(page.locator('#portal-view')).toContainText('1.9.2026');
+    const stay = page.locator('#portal-view option').filter({ hasText: 'Demo Wohnmobil 1 (' });
+    await expect(stay).toHaveText('Demo Wohnmobil 1 (30.11.2026)');
+    await page.locator('.portal-lang').click();
+    await expect(stay).toHaveText('Demo Wohnmobil 1 (30/11/2026)');
+  });
+});

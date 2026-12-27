@@ -11,6 +11,33 @@ der Implementierung („neue Spalte in export.go").
 
 ## [Unreleased]
 
+### Steuerjahr abschließen, Start und 2FA · 26. Dezember 2026
+
+- Die Steuerseite nennt im Voraus bezahlte Perioden, deren Zahlung noch nicht gebucht ist
+  und die deshalb in den Zahlen des Jahres fehlen. Solange es eine gibt, lässt sich das
+  Jahr nicht abschließen; Parkrr bucht jede von selbst, sobald sie vorbei ist. Bisher ging
+  das Abschließen trotzdem, und die Zahlung fehlte danach ohne Hinweis.
+- In einem abgeschlossenen Steuerjahr lässt sich eine laufende Periode nicht mehr als ganz
+  bezahlt markieren. Bisher ging das, und auch diese Zahlung fehlte dann ohne Hinweis.
+- Eine Markierung „bezahlt“, deren Zahlung noch nicht gebucht ist, lässt sich nur noch
+  zurücknehmen oder ersetzen, solange ihre Periode läuft und das Steuerjahr offen ist.
+  Sonst lassen sich auch ihre Position und ihre Person nicht löschen. Bisher konnte die
+  Zahlung dabei ohne Hinweis verloren gehen.
+- Ist die Seite geladen, und der Server antwortet nicht auf ihre ersten Anfragen, steht das
+  nach vier Sekunden da, auch im Kundenportal. Bisher blieb die Seite leer, im Portal bei
+  den Platzhaltern. Kommt die Antwort doch noch, geht es von selbst weiter.
+- „2FA einrichten“ bleibt bei einem falschen Code oder Passwort offen und behält den
+  QR-Code. Bisher schloss jeder falsche Code den Dialog, und die Einrichtung begann mit
+  einem neuen QR-Code von vorn. Ging nur die Antwort verloren, fragt die Seite nach dem
+  Schließen beim Server nach, ob die 2FA an ist.
+- Die einmalig gezeigten Backup-Codes gehen nicht mehr zu, bevor sie als gesichert
+  bestätigt sind: nicht mit Enter, nicht mit einem zweiten Escape und nicht mit der
+  Zurück-Geste am Telefon. Enter in einem Feld schließt auch „Überfällige erinnern“,
+  „Saisonwechsel“ und den Dialog mit dem neuen Self-Service-Link nicht mehr.
+- Zahlungstage, Rechnungs- und Fälligkeitsdaten und andere Kalendertage stehen in jeder
+  Zeitzone richtig da. Westlich von Greenwich zeigte der Browser bisher vielerorts den Tag
+  davor.
+
 ### Halle: Zurücknehmen, „Kurz weg“ und offene Dialoge · 25. Dezember 2026
 
 - „Rückgängig“ und Strg+Z nehmen in der Halle Schritt für Schritt zurück, auch wenn
