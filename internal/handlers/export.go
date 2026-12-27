@@ -70,12 +70,12 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 		header = []string{"person_id", "name", "offen_eur"}
 		bal, err := h.outstandingByPerson(r, 0) // map[personID]outstanding, names not included
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 		names, err := h.personNames(r)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 		type ob struct {
@@ -108,7 +108,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			  WHERE $1 = 0 OR extract(year FROM p.paid_on) = $1
 			  ORDER BY p.paid_on DESC, p.id DESC`, parseYearParam(r, 0))
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 		defer rr.Close()
@@ -119,7 +119,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			var vid *int64
 			var reversed bool
 			if err := rr.Scan(&paidOn, &fn, &ln, &amount, &method, &vid, &reversed, &note); err != nil {
-				writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+				serverError(w, r, "Export fehlgeschlagen", err)
 				return
 			}
 			veh := ""
@@ -131,8 +131,8 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 				method, veh, boolJaNein(reversed), note,
 			})
 		}
-		if rr.Err() != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+		if err := rr.Err(); err != nil {
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 
@@ -142,7 +142,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 		rr, err := h.Pool.Query(r.Context(),
 			`SELECT id, first_name, last_name, email, phone, address, notes FROM persons ORDER BY last_name, first_name`)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 		defer rr.Close()
@@ -150,13 +150,13 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			var id int64
 			var fn, ln, email, phone, addr, notes string
 			if err := rr.Scan(&id, &fn, &ln, &email, &phone, &addr, &notes); err != nil {
-				writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+				serverError(w, r, "Export fehlgeschlagen", err)
 				return
 			}
 			rows = append(rows, []string{strconv.FormatInt(id, 10), fn, ln, email, phone, addr, notes})
 		}
-		if rr.Err() != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+		if err := rr.Err(); err != nil {
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 
@@ -171,7 +171,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			   JOIN categories c ON c.id = v.category_id
 			  ORDER BY per.last_name, v.label`)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 		defer rr.Close()
@@ -183,7 +183,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			var end *time.Time
 			var archived bool
 			if err := rr.Scan(&id, &label, &plate, &cat, &fn, &ln, &status, &period, &rate, &start, &end, &archived); err != nil {
-				writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+				serverError(w, r, "Export fehlgeschlagen", err)
 				return
 			}
 			rows = append(rows, []string{
@@ -191,8 +191,8 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 				status, period, csvMoney(rate), csvDate(start), csvDateP(end), boolJaNein(archived),
 			})
 		}
-		if rr.Err() != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+		if err := rr.Err(); err != nil {
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 
@@ -210,7 +210,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			  GROUP BY g.name, h.name
 			  ORDER BY g.name, h.name`)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 		defer rr.Close()
@@ -218,7 +218,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			var garage, halle string
 			var spots, placed int64
 			if err := rr.Scan(&garage, &halle, &spots, &placed); err != nil {
-				writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+				serverError(w, r, "Export fehlgeschlagen", err)
 				return
 			}
 			free := spots - placed
@@ -235,8 +235,8 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 				strconv.FormatFloat(pct, 'f', 0, 64),
 			})
 		}
-		if rr.Err() != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+		if err := rr.Err(); err != nil {
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 
@@ -258,7 +258,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			   LEFT JOIN invoices c ON c.id = i.cancels_id
 			  ORDER BY i.issued_on DESC, i.id DESC`)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 		defer rr.Close()
@@ -270,7 +270,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			var canceled bool
 			if err := rr.Scan(&number, &issuedOn, &dueOn, &fn, &ln,
 				&subtotal, &ustRate, &tax, &total, &paid, &canceled, &cancelsNumber, &note); err != nil {
-				writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+				serverError(w, r, "Export fehlgeschlagen", err)
 				return
 			}
 			rows = append(rows, []string{
@@ -280,8 +280,8 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 				csvMoney(total), csvMoney(paid), boolJaNein(canceled), cancelsNumber, note,
 			})
 		}
-		if rr.Err() != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+		if err := rr.Err(); err != nil {
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 
@@ -296,7 +296,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			   JOIN persons per ON per.id = c.person_id
 			  ORDER BY c.charged_on DESC, c.id DESC`)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 		defer rr.Close()
@@ -307,7 +307,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			var quantity, amount float64
 			var paid bool
 			if err := rr.Scan(&chargedOn, &fn, &ln, &vid, &description, &quantity, &amount, &paid); err != nil {
-				writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+				serverError(w, r, "Export fehlgeschlagen", err)
 				return
 			}
 			veh := ""
@@ -323,8 +323,8 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 				csvMoney(amount * quantity), boolJaNein(paid),
 			})
 		}
-		if rr.Err() != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+		if err := rr.Err(); err != nil {
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 

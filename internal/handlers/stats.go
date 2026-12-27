@@ -416,13 +416,13 @@ func (h *Handler) PersonStats(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "person not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 
 	vehicles, cats, err := h.loadVehiclesWithCategories(r, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 
@@ -445,7 +445,7 @@ func (h *Handler) PersonStats(w http.ResponseWriter, r *http.Request) {
 
 	agreements, err := h.loadAgreements(r.Context(), id, now)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	resp.Agreements = agreements
@@ -460,7 +460,7 @@ func (h *Handler) PersonStats(w http.ResponseWriter, r *http.Request) {
 	vehPaid := vehiclePaidMap(vehicles)
 	recurs, err := h.loadRecurringCharges(r.Context(), id, now)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	resp.RecurringCharges = recurs
@@ -470,7 +470,7 @@ func (h *Handler) PersonStats(w http.ResponseWriter, r *http.Request) {
 	// one-off charges are excluded via until, matching rent/recurring.
 	otMonth, otYear, err := h.chargeChartData(r.Context(), id, year, until)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	recMonth := recurringMonthly(recurs, year, now)
@@ -523,7 +523,7 @@ func (h *Handler) PersonStats(w http.ResponseWriter, r *http.Request) {
 	// a standalone charge when its own flag is set.
 	totalCharges, err := h.personChargeSums(r.Context(), id, agreements, vehPaid, until)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	recAccrued, _ := recurringSums(recurs, agreements, vehPaid, now)
@@ -539,7 +539,7 @@ func (h *Handler) PersonStats(w http.ResponseWriter, r *http.Request) {
 		        COALESCE(SUM(amount) FILTER (WHERE EXTRACT(YEAR FROM paid_on) = $2),0)
 		   FROM payments WHERE person_id=$1 AND NOT reversed`, id, year,
 	).Scan(&resp.PaymentsTotal, &resp.PaymentsYear); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	resp.PaymentsTotal = round2(resp.PaymentsTotal)
@@ -554,7 +554,7 @@ func (h *Handler) PersonStats(w http.ResponseWriter, r *http.Request) {
 	if err := h.Pool.QueryRow(r.Context(),
 		`SELECT COALESCE(SUM(tax_amount),0) FROM invoices
 		   WHERE person_id=$1 AND NOT canceled AND cancels_id IS NULL`, id).Scan(&invoicedTax); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 
@@ -567,12 +567,12 @@ func (h *Handler) PersonStats(w http.ResponseWriter, r *http.Request) {
 	// double-credit invoiced periods → understate owed, so surface it.
 	periodLocked, lerr := h.lockedPositions(r.Context(), id)
 	if lerr != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", lerr)
 		return
 	}
 	periodSettled, serr := h.periodSettledByPayment(r.Context(), id)
 	if serr != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", serr)
 		return
 	}
 	resp.PeriodPaid = personPeriodPaid(agreements, recurs, now, periodLocked, periodSettled)
@@ -587,7 +587,7 @@ func (h *Handler) PersonStats(w http.ResponseWriter, r *http.Request) {
 		`SELECT COALESCE(SUM(total - paid_amount),0) FROM invoices
 		   WHERE person_id=$1 AND NOT canceled AND cancels_id IS NULL AND (total - paid_amount) > 0.005`, id,
 	).Scan(&resp.InvoicedOpen); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	resp.InvoicedOpen = round2(resp.InvoicedOpen)
@@ -769,7 +769,7 @@ func (h *Handler) outstandingByPerson(r *http.Request, personID int64) (map[int6
 func (h *Handler) OutstandingByPerson(w http.ResponseWriter, r *http.Request) {
 	out, err := h.outstandingByPerson(r, 0)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -1343,11 +1343,11 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = tx.Rollback(ctx) }()
 	resp := occupancyResponse{Halls: []hallOccupancy{}}
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM vehicles WHERE NOT archived`).Scan(&resp.Active); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM vehicles WHERE NOT archived AND spot_id IS NOT NULL`).Scan(&resp.Placed); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	rows, err := tx.Query(ctx,
@@ -1360,7 +1360,7 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 		  GROUP BY h.id, h.name, g.name, h.geometry
 		  ORDER BY g.name, h.name`)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	defer rows.Close()
@@ -1368,15 +1368,15 @@ func (h *Handler) Occupancy(w http.ResponseWriter, r *http.Request) {
 		var ho hallOccupancy
 		var geo, excl []byte
 		if err := rows.Scan(&ho.HallID, &ho.Name, &ho.GarageName, &ho.Placed, &geo, &excl); err != nil {
-			writeError(w, http.StatusInternalServerError, "query failed")
+			serverError(w, r, "query failed", err)
 			return
 		}
 		ho.Geometry, ho.Excl = json.RawMessage(geo), json.RawMessage(excl)
 		ho.Spots = []occSpot{}
 		resp.Halls = append(resp.Halls, ho)
 	}
-	if rows.Err() != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+	if err := rows.Err(); err != nil {
+		serverError(w, r, "query failed", err)
 		return
 	}
 	spots, err := hallFootprints(ctx, tx)

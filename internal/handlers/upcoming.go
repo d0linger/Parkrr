@@ -39,7 +39,7 @@ func (h *Handler) EndingSoon(w http.ResponseWriter, r *http.Request) {
 		    AND v.end_date BETWEEN $2::date AND $2::date + $1::int
 		  ORDER BY v.end_date, v.id`, days, h.now().Format(dateLayout))
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	defer rows.Close()
@@ -47,13 +47,13 @@ func (h *Handler) EndingSoon(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var e endingVehicle
 		if err := rows.Scan(&e.ID, &e.Label, &e.PersonName, &e.EndDate, &e.DaysLeft); err != nil {
-			writeError(w, http.StatusInternalServerError, "scan failed")
+			serverError(w, r, "scan failed", err)
 			return
 		}
 		out = append(out, e)
 	}
-	if rows.Err() != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+	if err := rows.Err(); err != nil {
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)

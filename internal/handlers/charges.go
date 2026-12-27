@@ -21,7 +21,7 @@ func (h *Handler) ListServiceTypes(w http.ResponseWriter, r *http.Request) {
 		`SELECT id, name, default_amount, archived, created_at, updated_at
 		 FROM service_types ORDER BY archived, name`)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	defer rows.Close()
@@ -29,7 +29,7 @@ func (h *Handler) ListServiceTypes(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var s models.ServiceType
 		if err := rows.Scan(&s.ID, &s.Name, &s.DefaultAmount, &s.Archived, &s.CreatedAt, &s.UpdatedAt); err != nil {
-			writeError(w, http.StatusInternalServerError, "scan failed")
+			serverError(w, r, "scan failed", err)
 			return
 		}
 		if hallStaff(r) { // Ausbau 35: keine Beträge für den Hallendienst
@@ -38,7 +38,7 @@ func (h *Handler) ListServiceTypes(w http.ResponseWriter, r *http.Request) {
 		out = append(out, s)
 	}
 	if err := rows.Err(); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -72,7 +72,7 @@ func (h *Handler) CreateServiceType(w http.ResponseWriter, r *http.Request) {
 	var id int64
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not create charge")
+		serverError(w, r, "could not create charge", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
@@ -84,16 +84,16 @@ func (h *Handler) CreateServiceType(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "a service with that name already exists")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not create service")
+		serverError(w, r, "could not create service", err)
 		return
 	}
 	if err := h.auditCreatedTx(r.Context(), tx, r, "service_type", id, "created service "+req.Name,
 		map[string]any{"name": req.Name, "default_amount": req.DefaultAmount}); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not create service")
+		serverError(w, r, "could not create service", err)
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not create service")
+		serverError(w, r, "could not create service", err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
@@ -139,7 +139,7 @@ func (h *Handler) UpdateServiceType(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "a service with that name already exists")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not update service")
+		serverError(w, r, "could not update service", err)
 		return
 	}
 	h.auditChange(r, "update", "service_type", id, "updated service "+req.Name, diffFields(prev, req))
@@ -162,7 +162,7 @@ func (h *Handler) DeleteServiceType(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "service not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not delete service")
+		serverError(w, r, "could not delete service", err)
 		return
 	}
 	h.auditDeleted(r, "service_type", id, "deleted service "+delName,
@@ -197,7 +197,7 @@ func (h *Handler) SetServiceArchived(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "service not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not update service")
+		serverError(w, r, "could not update service", err)
 		return
 	}
 	verb := "reactivated service"
@@ -440,7 +440,7 @@ func (h *Handler) CreateCharge(w http.ResponseWriter, r *http.Request) {
 	}
 	chargedOn, badMsg, serr := h.validateCharge(r.Context(), h.Pool, &req)
 	if serr != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", serr)
 		return
 	}
 	if badMsg != "" {
@@ -464,7 +464,7 @@ func (h *Handler) CreateCharge(w http.ResponseWriter, r *http.Request) {
 	}
 	if idem.key != "" {
 		if prior, found, err := idempotentRowID(r.Context(), h.Pool, chargeIdempotencyLookup, idem); err != nil {
-			writeIdempotencyError(w, err)
+			writeIdempotencyError(w, r, err)
 			return
 		} else if found {
 			writeIdempotentReplay(w, prior)
@@ -473,7 +473,7 @@ func (h *Handler) CreateCharge(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not create charge")
+		serverError(w, r, "could not create charge", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
@@ -495,7 +495,7 @@ func (h *Handler) CreateCharge(w http.ResponseWriter, r *http.Request) {
 			_ = tx.Rollback(r.Context())
 			prior, found, lerr := idempotentRowID(r.Context(), h.Pool, chargeIdempotencyLookup, idem)
 			if lerr != nil || !found {
-				writeIdempotencyError(w, lerr)
+				writeIdempotencyError(w, r, lerr)
 				return
 			}
 			writeIdempotentReplay(w, prior)
@@ -507,15 +507,15 @@ func (h *Handler) CreateCharge(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "person or vehicle does not exist")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not create charge")
+		serverError(w, r, "could not create charge", err)
 		return
 	}
 	if err := h.auditChargeCreation(r, tx, id, req); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not create charge")
+		serverError(w, r, "could not create charge", err)
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not create charge")
+		serverError(w, r, "could not create charge", err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
@@ -552,7 +552,7 @@ func (h *Handler) UpdateCharge(w http.ResponseWriter, r *http.Request) {
 	}
 	chargedOn, badMsg, serr := h.validateCharge(r.Context(), h.Pool, &req)
 	if serr != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", serr)
 		return
 	}
 	if badMsg != "" {
@@ -561,7 +561,7 @@ func (h *Handler) UpdateCharge(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update charge")
+		serverError(w, r, "could not update charge", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
@@ -594,7 +594,7 @@ func (h *Handler) UpdateCharge(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "charge not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not update charge")
+		serverError(w, r, "could not update charge", err)
 		return
 	}
 	if billingChanged && chargeLocked {
@@ -630,7 +630,7 @@ func (h *Handler) UpdateCharge(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "person or vehicle does not exist")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not update charge")
+		serverError(w, r, "could not update charge", err)
 		return
 	}
 	prev.ChargedOn = prevChargedOn.Format("2006-01-02")
@@ -642,11 +642,11 @@ func (h *Handler) UpdateCharge(w http.ResponseWriter, r *http.Request) {
 	audited.Quantity = round2(req.Quantity)
 	if err := h.auditChangeTx(r.Context(), tx, r, "update", "charge", id,
 		"updated charge "+req.Description, diffFields(prev, audited)); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update charge")
+		serverError(w, r, "could not update charge", err)
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update charge")
+		serverError(w, r, "could not update charge", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -661,7 +661,7 @@ func (h *Handler) DeleteCharge(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete charge")
+		serverError(w, r, "could not delete charge", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
@@ -669,7 +669,7 @@ func (h *Handler) DeleteCharge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete charge")
+		serverError(w, r, "could not delete charge", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
@@ -685,11 +685,11 @@ func (h *Handler) deleteChargeTx(w http.ResponseWriter, r *http.Request, tx pgx.
 			writeError(w, http.StatusNotFound, "charge not found")
 			return false
 		}
-		writeError(w, http.StatusInternalServerError, "could not delete charge")
+		serverError(w, r, "could not delete charge", err)
 		return false
 	}
 	if inv, ierr := h.refFinanciallyLocked(r.Context(), tx, "charge", id); ierr != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete charge")
+		serverError(w, r, "could not delete charge", ierr)
 		return false
 	} else if inv {
 		writeError(w, http.StatusConflict, "Zusatzkosten sind Teil einer ausgestellten Rechnung und können nicht gelöscht werden (Storno statt Löschen).")
@@ -708,14 +708,14 @@ func (h *Handler) deleteChargeTx(w http.ResponseWriter, r *http.Request, tx pgx.
 			writeError(w, http.StatusNotFound, "charge not found")
 			return false
 		}
-		writeError(w, http.StatusInternalServerError, "could not delete charge")
+		serverError(w, r, "could not delete charge", err)
 		return false
 	}
 	if err := h.auditDeletedTx(r.Context(), tx, r, "charge", id, "deleted charge "+dDesc, map[string]any{
 		"description": dDesc, "amount": dAmount, "quantity": dQty,
 		"person_id": dPerson, "charged_on": dOn.Format("2006-01-02"),
 	}); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete charge")
+		serverError(w, r, "could not delete charge", err)
 		return false
 	}
 	return true
@@ -752,7 +752,7 @@ func (h *Handler) SetChargePaid(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	case e != nil:
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", e)
 		return
 	}
 	// P2.3: read the owed amount and record the auto-payment while still open,
@@ -842,7 +842,7 @@ func (h *Handler) SetChargePaid(w http.ResponseWriter, r *http.Request) {
 		if writeSettlementConflict(w, err) {
 			return
 		}
-		writeError(w, http.StatusInternalServerError, failMsg)
+		serverError(w, r, failMsg, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})

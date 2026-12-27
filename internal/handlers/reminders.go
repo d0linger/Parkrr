@@ -64,7 +64,7 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 	}
 	iv, found, err := h.fetchInvoice(r.Context(), id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	if !found {
@@ -84,7 +84,7 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 	if err := h.Pool.QueryRow(r.Context(),
 		`SELECT email, first_name, last_name FROM persons WHERE id=$1`, iv.PersonID,
 	).Scan(&email, &first, &last); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	email = trim(email)
@@ -290,9 +290,8 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 		// Absage genau das und warnt vor dem zweiten Klick, statt "Senden
 		// fehlgeschlagen" zu behaupten und den Betreiber zur Wiederholung einzuladen.
 		slog.Error("remind invoice: could not record reminder", "invoice_id", iv.ID, "level", level, "err", recErr)
-		writeError(w, http.StatusInternalServerError,
-			reminderLevelName(level)+" wurde versendet, konnte aber nicht festgehalten werden. "+
-				"Bitte NICHT erneut senden — der Kunde bekäme dieselbe Stufe ein zweites Mal.")
+		serverError(w, r, reminderLevelName(level)+" wurde versendet, konnte aber nicht festgehalten werden. "+
+			"Bitte NICHT erneut senden — der Kunde bekäme dieselbe Stufe ein zweites Mal.", recErr)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sent": true, "to": email, "level": level})

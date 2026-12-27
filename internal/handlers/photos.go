@@ -63,7 +63,7 @@ func (h *Handler) ListPhotos(w http.ResponseWriter, r *http.Request) {
 		`SELECT id, vehicle_id, filename, content_type, byte_size, created_at
 		 FROM vehicle_photos WHERE vehicle_id=$1 AND handover_id IS NULL ORDER BY sort_order, created_at DESC`, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	defer rows.Close()
@@ -72,13 +72,13 @@ func (h *Handler) ListPhotos(w http.ResponseWriter, r *http.Request) {
 		var p photoMeta
 		if err := rows.Scan(&p.ID, &p.VehicleID, &p.Filename, &p.ContentType,
 			&p.ByteSize, &p.CreatedAt); err != nil {
-			writeError(w, http.StatusInternalServerError, "scan failed")
+			serverError(w, r, "scan failed", err)
 			return
 		}
 		out = append(out, p)
 	}
 	if err := rows.Err(); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -135,7 +135,7 @@ func (h *Handler) UploadPhoto(w http.ResponseWriter, r *http.Request) {
 	// also genau auf das Verhalten, das Migration 059 beseitigen sollte.
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not store photo")
+		serverError(w, r, "could not store photo", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
@@ -145,14 +145,14 @@ func (h *Handler) UploadPhoto(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "vehicle not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not store photo")
+		serverError(w, r, "could not store photo", err)
 		return
 	}
 	// Protokollfotos (Ausbau 24) zählen nicht zur Galerie: sie haben ihre eigene Grenze.
 	var count int
 	if err := tx.QueryRow(r.Context(),
 		`SELECT count(*) FROM vehicle_photos WHERE vehicle_id=$1 AND handover_id IS NULL`, id).Scan(&count); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	if count >= maxPhotosPerVehicle {
@@ -170,17 +170,17 @@ func (h *Handler) UploadPhoto(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "vehicle not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not store photo")
+		serverError(w, r, "could not store photo", err)
 		return
 	}
 	// Metadata only — image bytes must never enter the audit log.
 	if err := h.auditCreatedTx(r.Context(), tx, r, "photo", photoID, "uploaded photo for vehicle",
 		map[string]any{"vehicle_id": id, "filename": filename, "content_type": contentType, "byte_size": len(data)}); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not store photo")
+		serverError(w, r, "could not store photo", err)
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not store photo")
+		serverError(w, r, "could not store photo", err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, photoMeta{
@@ -298,7 +298,7 @@ func (h *Handler) DeletePhoto(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "photo not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not delete photo")
+		serverError(w, r, "could not delete photo", err)
 		return
 	}
 	h.auditDeleted(r, "photo", id, "deleted photo "+delFile, map[string]any{

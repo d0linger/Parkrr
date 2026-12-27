@@ -205,11 +205,11 @@ func (h *AuthHandler) PasskeyRegisterBegin(w http.ResponseWriter, r *http.Reques
 
 	opts, sd, err := h.WebAuthn.BeginRegistration(r.Context(), u)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not start passkey registration")
+		serverError(w, r, "could not start passkey registration", err)
 		return
 	}
 	if err := h.storeCeremony(r.Context(), w, *sd, body.Name); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not start passkey registration")
+		serverError(w, r, "could not start passkey registration", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, opts)
@@ -248,7 +248,7 @@ func (h *AuthHandler) PasskeyRegisterFinish(w http.ResponseWriter, r *http.Reque
 		if errors.Is(err, auth.ErrWebAuthnInternal) {
 			h.refundReauth(key, ip)
 			slog.Error("passkey registration backend error", "user", u.Username, "err", err)
-			writeError(w, http.StatusInternalServerError, "could not register passkey")
+			serverError(w, r, "could not register passkey", err)
 			return
 		}
 		h.recordReauthFailure(key, ip)
@@ -272,7 +272,7 @@ func (h *AuthHandler) ListPasskeys(w http.ResponseWriter, r *http.Request) {
 	u, _ := auth.UserFrom(r.Context())
 	creds, err := h.WebAuthn.ListCredentials(r.Context(), u.ID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, creds)
@@ -319,7 +319,7 @@ func (h *AuthHandler) DeletePasskey(w http.ResponseWriter, r *http.Request) {
 
 	n, lastCredential, err := h.WebAuthn.DeleteCredentialSafely(r.Context(), u.ID, id, h.PasskeyOnly)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete passkey")
+		serverError(w, r, "could not delete passkey", err)
 		return
 	}
 	if lastCredential {
@@ -387,11 +387,11 @@ func (h *AuthHandler) PasskeyLoginBegin(w http.ResponseWriter, r *http.Request) 
 	}
 	opts, sd, err := h.WebAuthn.BeginLogin()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not start passkey login")
+		serverError(w, r, "could not start passkey login", err)
 		return
 	}
 	if err := h.storeCeremony(r.Context(), w, *sd, ""); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not start passkey login")
+		serverError(w, r, "could not start passkey login", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, opts)
@@ -431,7 +431,7 @@ func (h *AuthHandler) PasskeyLoginFinish(w http.ResponseWriter, r *http.Request)
 		if errors.Is(err, auth.ErrWebAuthnInternal) {
 			h.Limiter.Refund(key)
 			slog.Error("passkey login backend error", "ip", h.Auth.ClientIP(r), "err", err)
-			writeError(w, http.StatusInternalServerError, "passkey login failed")
+			serverError(w, r, "passkey login failed", err)
 			return
 		}
 		slog.Warn("passkey login failed", "ip", h.Auth.ClientIP(r), "err", err)
@@ -472,7 +472,7 @@ func (h *AuthHandler) PasskeyLoginFinish(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		h.Limiter.Refund(key)
-		writeError(w, http.StatusInternalServerError, "could not create session")
+		serverError(w, r, "could not create session", err)
 		return
 	}
 	h.Limiter.Reset(key)

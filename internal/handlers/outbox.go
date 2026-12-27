@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"strings"
 	"time"
@@ -454,14 +452,4 @@ func (h *Handler) reminderStillDue(ctx context.Context, invoiceID int64, level i
 		return "inzwischen wurde von Hand gemahnt", nil
 	}
 	return "", nil
-}
-
-// invoicePDFBytes rendert das unveränderliche Rechnungsdokument, genau wie der Download.
-func invoicePDFBytes(iv invoice) ([]byte, error) {
-	rec := httptest.NewRecorder()
-	writeInvoicePDF(rec, iv)
-	if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
-		return nil, errors.New("PDF konnte nicht erzeugt werden")
-	}
-	return rec.Body.Bytes(), nil
 }

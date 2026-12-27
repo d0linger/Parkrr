@@ -765,7 +765,7 @@ func (h *Handler) CreateTaxExpense(w http.ResponseWriter, r *http.Request) {
 	}
 	if idem.key != "" {
 		if prior, found, err := idempotentRowID(r.Context(), h.Pool, taxExpenseIdempotencyLookup, idem); err != nil {
-			writeIdempotencyError(w, err)
+			writeIdempotencyError(w, r, err)
 			return
 		} else if found {
 			writeIdempotentReplay(w, prior)
@@ -798,7 +798,7 @@ func (h *Handler) CreateTaxExpense(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, pgx.ErrNoRows) {
 			prior, found, lookupErr := idempotentRowID(r.Context(), tx, taxExpenseIdempotencyLookup, idem)
 			if lookupErr != nil || !found {
-				writeIdempotencyError(w, lookupErr)
+				writeIdempotencyError(w, r, lookupErr)
 				return
 			}
 			writeIdempotentReplay(w, prior)

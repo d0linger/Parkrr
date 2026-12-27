@@ -150,7 +150,7 @@ func (h *Handler) PlaceVehicle(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tx, err := h.Pool.Begin(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not place vehicle")
+		serverError(w, r, "could not place vehicle", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
@@ -158,7 +158,7 @@ func (h *Handler) PlaceVehicle(w http.ResponseWriter, r *http.Request) {
 	// Hall first, then the vehicle: MoveSpot takes the hall before any vehicle too.
 	rev, found, err := lockHallPlacements(ctx, tx, hallID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not place vehicle")
+		serverError(w, r, "could not place vehicle", err)
 		return
 	}
 	if !found {
@@ -169,7 +169,7 @@ func (h *Handler) PlaceVehicle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if c, err := spotsSeenConflict(ctx, tx, hallID, req.SpotsSeen, []int64{req.VehicleID}); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not place vehicle")
+		serverError(w, r, "could not place vehicle", err)
 		return
 	} else if c != nil {
 		c.write(w)
@@ -182,11 +182,11 @@ func (h *Handler) PlaceVehicle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not place vehicle")
+		serverError(w, r, "could not place vehicle", err)
 		return
 	}
 	if err := tx.Commit(ctx); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not place vehicle")
+		serverError(w, r, "could not place vehicle", err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"id": placed.ID, "label": placed.Label, "hall_id": hallID, "version": placed.Version, "left_spot": placed.LeftSpot})
@@ -459,7 +459,7 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tx, err := h.Pool.Begin(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not move spot")
+		serverError(w, r, "could not move spot", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
@@ -474,7 +474,7 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "hall not found")
 		return
 	case err != nil:
-		writeError(w, http.StatusInternalServerError, "could not move spot")
+		serverError(w, r, "could not move spot", err)
 		return
 	}
 	if (req.Expect != nil && !req.Expect.matches(prevGeom)) ||
@@ -492,7 +492,7 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 		   FROM vehicles v LEFT JOIN categories cat ON cat.id = v.category_id
 		  WHERE v.spot_id=$1 FOR UPDATE OF v`, spotID).Scan(&vehicleID, &length, &width, &typ)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusInternalServerError, "could not move spot")
+		serverError(w, r, "could not move spot", err)
 		return
 	}
 	// Another vehicle, or none, stands here by now: the client would move something
@@ -507,7 +507,7 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 			refused.write(w)
 			return
 		} else if err != nil {
-			writeError(w, http.StatusInternalServerError, "could not move spot")
+			serverError(w, r, "could not move spot", err)
 			return
 		}
 	}
@@ -517,7 +517,7 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 	before := spotFootprintOf(prevGeom, length, width, typ)
 	after := spotFootprintOf(geom, length, width, typ)
 	if taken, err := footprintOccupied(ctx, tx, toHall, spotID, after); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not move spot")
+		serverError(w, r, "could not move spot", err)
 		return
 	} else if taken {
 		writeConflict(w, "occupied", "another vehicle stands there by now")
@@ -531,7 +531,7 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 	var changes map[string]any
 	if toHall == fromHall {
 		if err := tx.QueryRow(ctx, `UPDATE spots SET geometry=$1, updated_at=now() WHERE id=$2 RETURNING updated_at`, geom, spotID).Scan(&version); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not move spot")
+			serverError(w, r, "could not move spot", err)
 			return
 		}
 		// Hall and spot stay the same; what changed is where the spot stands.
@@ -540,7 +540,7 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 		// A freed spot of an earlier stay may still carry this label in the target hall.
 		newLabel, err := freeSpotLabel(ctx, tx, toHall, label)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "could not move spot")
+			serverError(w, r, "could not move spot", err)
 			return
 		}
 		err = tx.QueryRow(ctx,
@@ -552,7 +552,7 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 			case isUniqueViolation(err):
 				writeError(w, http.StatusConflict, "a spot with that label already exists in the target hall")
 			default:
-				writeError(w, http.StatusInternalServerError, "could not move spot")
+				serverError(w, r, "could not move spot", err)
 			}
 			return
 		}
@@ -560,7 +560,7 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 			// Free first: uq_vehicles_spot allows one vehicle per spot, and the history
 			// trigger records the end of the old stay and the start of the new one.
 			if _, err := tx.Exec(ctx, `UPDATE vehicles SET spot_id=$1, updated_at=now() WHERE id=$2`, resultID, *vehicleID); err != nil {
-				writeError(w, http.StatusInternalServerError, "could not move spot")
+				serverError(w, r, "could not move spot", err)
 				return
 			}
 		}
@@ -568,7 +568,7 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 		// spot was only lent to the one moving on.
 		held, err := pauseHoldsSpot(ctx, tx, spotID)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "could not move spot")
+			serverError(w, r, "could not move spot", err)
 			return
 		}
 		// A kept spot without dimensions of its own showed its vehicle's footprint
@@ -578,18 +578,18 @@ func (h *Handler) MoveSpot(w http.ResponseWriter, r *http.Request) {
 			leave = `UPDATE spots SET updated_at=now() WHERE id=$1`
 		}
 		if _, err := tx.Exec(ctx, leave, spotID); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not move spot")
+			serverError(w, r, "could not move spot", err)
 			return
 		}
 		changes = diffFields(map[string]any{"hall_id": fromHall, "spot_id": spotID, "label": label},
 			map[string]any{"hall_id": toHall, "spot_id": resultID, "label": newLabel})
 	}
 	if err := h.auditChangeTx(ctx, tx, r, "update", "spot", resultID, "moved spot "+label, changes); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not move spot")
+		serverError(w, r, "could not move spot", err)
 		return
 	}
 	if err := tx.Commit(ctx); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not move spot")
+		serverError(w, r, "could not move spot", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": resultID, "hall_id": toHall, "version": version})
@@ -627,7 +627,7 @@ func (h *Handler) GetHallDraft(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "hall not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	if geom == nil {
@@ -737,7 +737,7 @@ func (h *Handler) SaveHallDraft(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tx, err := h.Pool.Begin(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not save draft")
+		serverError(w, r, "could not save draft", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
@@ -749,7 +749,7 @@ func (h *Handler) SaveHallDraft(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "hall not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not save draft")
+		serverError(w, r, "could not save draft", err)
 		return
 	}
 	foreign := cur.foreignTo(actorID)
@@ -763,7 +763,7 @@ func (h *Handler) SaveHallDraft(w http.ResponseWriter, r *http.Request) {
 	if err := tx.QueryRow(ctx,
 		`UPDATE halls SET draft_geometry=$1, draft_by=$2, draft_by_name=$3, draft_at=now(), draft_base_rev=$4
 		  WHERE id=$5 RETURNING draft_at`, geom, actorID, actorName, req.BaseRev, id).Scan(&at); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not save draft")
+		serverError(w, r, "could not save draft", err)
 		return
 	}
 	// Only the start and a takeover are worth a trail entry; the autosaves in
@@ -774,12 +774,12 @@ func (h *Handler) SaveHallDraft(w http.ResponseWriter, r *http.Request) {
 			summary = "took over layout draft from " + cur.ByName
 		}
 		if err := h.auditChangeTx(ctx, tx, r, "update", "hall", id, summary, map[string]any{"base_rev": req.BaseRev}); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not save draft")
+			serverError(w, r, "could not save draft", err)
 			return
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not save draft")
+		serverError(w, r, "could not save draft", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "at": at})
@@ -808,7 +808,7 @@ func (h *Handler) DiscardHallDraft(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tx, err := h.Pool.Begin(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not discard draft")
+		serverError(w, r, "could not discard draft", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
@@ -820,7 +820,7 @@ func (h *Handler) DiscardHallDraft(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "hall not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not discard draft")
+		serverError(w, r, "could not discard draft", err)
 		return
 	}
 	if cur.refuses(w, actorID, false, seenAt) {
@@ -830,18 +830,18 @@ func (h *Handler) DiscardHallDraft(w http.ResponseWriter, r *http.Request) {
 		if _, err := tx.Exec(ctx,
 			`UPDATE halls SET draft_geometry=NULL, draft_by=NULL, draft_by_name='', draft_at=NULL, draft_base_rev=NULL
 			  WHERE id=$1`, id); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not discard draft")
+			serverError(w, r, "could not discard draft", err)
 			return
 		}
 		// In the same transaction as the removal: a discarded draft without its
 		// trail entry could not be explained afterwards.
 		if err := h.auditChangeTx(ctx, tx, r, "update", "hall", id, "discarded layout draft", nil); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not discard draft")
+			serverError(w, r, "could not discard draft", err)
 			return
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not discard draft")
+		serverError(w, r, "could not discard draft", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -1025,7 +1025,7 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tx, err := h.Pool.Begin(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not apply draft")
+		serverError(w, r, "could not apply draft", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
@@ -1040,7 +1040,7 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "hall not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not apply draft")
+		serverError(w, r, "could not apply draft", err)
 		return
 	}
 	if cur.refuses(w, actorID, false, req.SeenAt) {
@@ -1051,11 +1051,11 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := holdTariffs(ctx, tx); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not apply draft")
+		serverError(w, r, "could not apply draft", err)
 		return
 	}
 	if c, err := spotsSeenConflict(ctx, tx, id, req.SpotsSeen, nil); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not apply draft")
+		serverError(w, r, "could not apply draft", err)
 		return
 	} else if c != nil {
 		c.write(w)
@@ -1070,7 +1070,7 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 		        rev=rev+1, updated_at=now(),
 		        draft_geometry=NULL, draft_by=NULL, draft_by_name='', draft_at=NULL, draft_base_rev=NULL
 		  WHERE id=$2 RETURNING geometry`, geom, id).Scan(&newGeom); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not apply draft")
+		serverError(w, r, "could not apply draft", err)
 		return
 	}
 	type hallAudit struct {
@@ -1079,11 +1079,11 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.auditChangeTx(ctx, tx, r, "update", "hall", id, "applied layout draft to hall "+name,
 		diffFields(hallAudit{FloorPlanOf: blobState(prevGeom), Rev: rev}, hallAudit{FloorPlanOf: blobState(newGeom), Rev: rev + 1})); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not apply draft")
+		serverError(w, r, "could not apply draft", err)
 		return
 	}
 	if err := tx.Commit(ctx); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not apply draft")
+		serverError(w, r, "could not apply draft", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "rev": rev + 1})

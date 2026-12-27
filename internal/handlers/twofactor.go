@@ -34,18 +34,18 @@ func (h *AuthHandler) TOTPSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	key, err := auth.GenerateTOTP(u.Username)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not generate secret")
+		serverError(w, r, "could not generate secret", err)
 		return
 	}
 	// Store the pending secret encrypted (enabled only after verification).
 	encSecret, err := h.Auth.EncryptTOTPSecret(key.Secret())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not encrypt secret")
+		serverError(w, r, "could not encrypt secret", err)
 		return
 	}
 	nonceBytes := make([]byte, 24)
 	if _, err := rand.Read(nonceBytes); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not start setup")
+		serverError(w, r, "could not start setup", err)
 		return
 	}
 	setupID := base64.RawURLEncoding.EncodeToString(nonceBytes)
@@ -55,7 +55,7 @@ func (h *AuthHandler) TOTPSetup(w http.ResponseWriter, r *http.Request) {
 		        pending_totp_expires_at=now() + interval '10 minutes', updated_at=now()
 		  WHERE id=$3 AND NOT totp_enabled`, encSecret, setupID, u.ID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not store secret")
+		serverError(w, r, "could not store secret", err)
 		return
 	}
 	if ct.RowsAffected() != 1 {
@@ -74,7 +74,7 @@ func (h *AuthHandler) TOTPSetup(w http.ResponseWriter, r *http.Request) {
 		auditSnapshot(map[string]any{"two_factor_setup_started": true, "two_factor_active": false}))
 	qr, err := auth.QRCodeDataURI(key)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not render QR code")
+		serverError(w, r, "could not render QR code", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{
@@ -128,7 +128,7 @@ func (h *AuthHandler) TOTPEnable(w http.ResponseWriter, r *http.Request) {
 	// the commit, so nothing is shown that is not durably stored.
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not enable two-factor")
+		serverError(w, r, "could not enable two-factor", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
@@ -140,7 +140,7 @@ func (h *AuthHandler) TOTPEnable(w http.ResponseWriter, r *http.Request) {
 		   FROM users WHERE id=$1 FOR UPDATE`, u.ID).
 		Scan(&encSecret, &setupID, &expiresAt, &enabled); err != nil {
 		h.refundReauth(key, ip)
-		writeError(w, http.StatusInternalServerError, "could not enable two-factor")
+		serverError(w, r, "could not enable two-factor", err)
 		return
 	}
 	if enabled {
@@ -165,7 +165,7 @@ func (h *AuthHandler) TOTPEnable(w http.ResponseWriter, r *http.Request) {
 	codes, err := h.Auth.GenerateBackupCodesTx(r.Context(), tx, u.ID)
 	if err != nil {
 		h.refundReauth(key, ip)
-		writeError(w, http.StatusInternalServerError, "could not generate backup codes")
+		serverError(w, r, "could not generate backup codes", err)
 		return
 	}
 	// The new factor replaces the old replay history, but its enrollment code
@@ -178,12 +178,12 @@ func (h *AuthHandler) TOTPEnable(w http.ResponseWriter, r *http.Request) {
 		        updated_at=now()
 		  WHERE id=$1`, u.ID, step); err != nil {
 		h.refundReauth(key, ip)
-		writeError(w, http.StatusInternalServerError, "could not enable two-factor")
+		serverError(w, r, "could not enable two-factor", err)
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
 		h.refundReauth(key, ip)
-		writeError(w, http.StatusInternalServerError, "could not enable two-factor")
+		serverError(w, r, "could not enable two-factor", err)
 		return
 	}
 	// Reset the throttle only after the enable has FULLY succeeded (code valid,
@@ -230,7 +230,7 @@ func (h *AuthHandler) TOTPDisable(w http.ResponseWriter, r *http.Request) {
 	// enrollment, so a concurrent enrollment cannot lose its newly issued codes.
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "Zwei-Faktor konnte nicht deaktiviert werden")
+		serverError(w, r, "Zwei-Faktor konnte nicht deaktiviert werden", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
@@ -240,15 +240,15 @@ func (h *AuthHandler) TOTPDisable(w http.ResponseWriter, r *http.Request) {
 		        totp_failures=0, totp_locked_until=NULL, last_totp_step=0,
 		        updated_at=now() WHERE id=$1`,
 		u.ID); err != nil {
-		writeError(w, http.StatusInternalServerError, "Zwei-Faktor konnte nicht deaktiviert werden")
+		serverError(w, r, "Zwei-Faktor konnte nicht deaktiviert werden", err)
 		return
 	}
 	if _, err := tx.Exec(r.Context(), `DELETE FROM totp_backup_codes WHERE user_id=$1`, u.ID); err != nil {
-		writeError(w, http.StatusInternalServerError, "Zwei-Faktor konnte nicht deaktiviert werden")
+		serverError(w, r, "Zwei-Faktor konnte nicht deaktiviert werden", err)
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "Zwei-Faktor konnte nicht deaktiviert werden")
+		serverError(w, r, "Zwei-Faktor konnte nicht deaktiviert werden", err)
 		return
 	}
 	h.resetReauth(key, ip)
@@ -262,7 +262,7 @@ func (h *AuthHandler) TOTPBackupCount(w http.ResponseWriter, r *http.Request) {
 	u, _ := auth.UserFrom(r.Context())
 	n, err := h.Auth.RemainingBackupCodes(r.Context(), u.ID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"remaining": n, "enabled": u.TOTPEnabled})
@@ -304,7 +304,7 @@ func (h *AuthHandler) TOTPRegenerateBackup(w http.ResponseWriter, r *http.Reques
 
 	codes, err := h.Auth.GenerateBackupCodes(r.Context(), u.ID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not generate recovery codes")
+		serverError(w, r, "could not generate recovery codes", err)
 		return
 	}
 	h.audit(r, "update", "user", u.ID, u.Username+" regenerated recovery codes")

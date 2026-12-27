@@ -20,7 +20,7 @@ func (h *Handler) ListUsers(w http.ResponseWriter, r *http.Request) {
 		`SELECT id, username, email, is_admin, role, totp_enabled, disabled, created_at, updated_at
 		 FROM users ORDER BY username`)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	defer rows.Close()
@@ -30,13 +30,13 @@ func (h *Handler) ListUsers(w http.ResponseWriter, r *http.Request) {
 		var u models.User
 		if err := rows.Scan(&u.ID, &u.Username, &u.Email, &u.IsAdmin, &u.Role,
 			&u.TOTPEnabled, &u.Disabled, &u.CreatedAt, &u.UpdatedAt); err != nil {
-			writeError(w, http.StatusInternalServerError, "scan failed")
+			serverError(w, r, "scan failed", err)
 			return
 		}
 		users = append(users, u)
 	}
 	if err := rows.Err(); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, users)
@@ -94,7 +94,7 @@ func (h *Handler) CreateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	hash, err := auth.HashPassword(req.Password)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not hash password")
+		serverError(w, r, "could not hash password", err)
 		return
 	}
 	var u models.User
@@ -110,7 +110,7 @@ func (h *Handler) CreateUser(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "username already exists")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not create user")
+		serverError(w, r, "could not create user", err)
 		return
 	}
 	h.auditCreated(r, "user", u.ID, "created user "+u.Username+" ("+u.Role+")",
@@ -172,7 +172,7 @@ func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 	// locks the admin rows) and the UPDATE in one transaction (finding SH-04).
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update user")
+		serverError(w, r, "could not update user", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
@@ -189,7 +189,7 @@ func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 	if role != models.RoleAdmin || disabling {
 		count, targetIsAdmin, aerr := adminsRemaining(r.Context(), tx, id, h.PasskeyOnly)
 		if aerr != nil {
-			writeError(w, http.StatusInternalServerError, "could not update user")
+			serverError(w, r, "could not update user", aerr)
 			return
 		}
 		if targetIsAdmin && count <= 1 {
@@ -212,7 +212,7 @@ func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "user not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 
@@ -234,30 +234,30 @@ func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 	if req.Password != "" {
 		hash, err := auth.HashPassword(req.Password)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "could not hash password")
+			serverError(w, r, "could not hash password", err)
 			return
 		}
 		if _, err := tx.Exec(r.Context(),
 			`UPDATE users SET username=$1, email=$2, role=$3, is_admin=$4, password_hash=$5, disabled=$6, updated_at=now()
 			 WHERE id=$7`, req.Username, req.Email, role, isAdmin, hash, disabled, id); err != nil {
-			handleUserUpdateErr(w, err)
+			handleUserUpdateErr(w, r, err)
 			return
 		}
 		// An admin-forced password change must sign the user out everywhere so
 		// the old credentials can no longer ride an existing session.
 		if _, err := tx.Exec(r.Context(), `DELETE FROM sessions WHERE user_id=$1`, id); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not update user")
+			serverError(w, r, "could not update user", err)
 			return
 		}
 		if err := auth.RevokeCredentialBoundLinksTx(r.Context(), tx, id); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not update user")
+			serverError(w, r, "could not update user", err)
 			return
 		}
 	} else {
 		if _, err := tx.Exec(r.Context(),
 			`UPDATE users SET username=$1, email=$2, role=$3, is_admin=$4, disabled=$5, updated_at=now()
 			 WHERE id=$6`, req.Username, req.Email, role, isAdmin, disabled, id); err != nil {
-			handleUserUpdateErr(w, err)
+			handleUserUpdateErr(w, r, err)
 			return
 		}
 	}
@@ -267,16 +267,16 @@ func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 	// je verloren geht.
 	if disabled && !old.Disabled {
 		if _, err := tx.Exec(r.Context(), `DELETE FROM sessions WHERE user_id=$1`, id); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not update user")
+			serverError(w, r, "could not update user", err)
 			return
 		}
 		if err := auth.RevokeCredentialBoundLinksTx(r.Context(), tx, id); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not update user")
+			serverError(w, r, "could not update user", err)
 			return
 		}
 	}
 	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update user")
+		serverError(w, r, "could not update user", err)
 		return
 	}
 	newU := old
@@ -326,13 +326,13 @@ func (h *Handler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 	// leave zero admins (finding SH-04).
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete user")
+		serverError(w, r, "could not delete user", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
 	count, targetIsAdmin, aerr := adminsRemaining(r.Context(), tx, id, h.PasskeyOnly)
 	if aerr != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete user")
+		serverError(w, r, "could not delete user", aerr)
 		return
 	}
 	if h.BootstrapAdminUsername != "" {
@@ -357,11 +357,11 @@ func (h *Handler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "user not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not delete user")
+		serverError(w, r, "could not delete user", err)
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete user")
+		serverError(w, r, "could not delete user", err)
 		return
 	}
 	h.auditDeleted(r, "user", id, "deleted user "+delUser,
@@ -384,7 +384,7 @@ func (h *Handler) ResetUserTOTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "user not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	// TOTP-Reset und das Entfernen ALLER zweiten Faktoren laufen in EINER
@@ -394,14 +394,14 @@ func (h *Handler) ResetUserTOTP(w http.ResponseWriter, r *http.Request) {
 	// lässt einen gültigen Passkey als zweiten Faktor stehen (Code-Review).
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not reset two-factor")
+		serverError(w, r, "could not reset two-factor", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
 	if h.PasskeyOnly {
 		count, targetIsAdmin, err := adminsRemaining(r.Context(), tx, id, true)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "could not check remaining admins")
+			serverError(w, r, "could not check remaining admins", err)
 			return
 		}
 		if targetIsAdmin && count <= 1 {
@@ -423,30 +423,30 @@ func (h *Handler) ResetUserTOTP(w http.ResponseWriter, r *http.Request) {
 		  WHERE id=$1
 		 RETURNING (SELECT totp_enabled FROM prev)`,
 		id).Scan(&prevTOTP); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not reset two-factor")
+		serverError(w, r, "could not reset two-factor", err)
 		return
 	}
 	if _, err := tx.Exec(r.Context(), `DELETE FROM totp_backup_codes WHERE user_id=$1`, id); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not reset two-factor")
+		serverError(w, r, "could not reset two-factor", err)
 		return
 	}
 	pkDel, err := tx.Exec(r.Context(), `DELETE FROM webauthn_credentials WHERE user_id=$1`, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not reset two-factor")
+		serverError(w, r, "could not reset two-factor", err)
 		return
 	}
 	// Revoke active sessions: an administrative 2FA reset indicates account
 	// recovery or factor revocation, so all active sessions must be terminated.
 	if _, err := tx.Exec(r.Context(), `DELETE FROM sessions WHERE user_id=$1`, id); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not reset two-factor")
+		serverError(w, r, "could not reset two-factor", err)
 		return
 	}
 	if err := auth.RevokeCredentialBoundLinksTx(r.Context(), tx, id); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not reset two-factor")
+		serverError(w, r, "could not reset two-factor", err)
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not reset two-factor")
+		serverError(w, r, "could not reset two-factor", err)
 		return
 	}
 	// Die Zahl entfernter Passkeys mit auditieren, damit der Trail die Entfernung
@@ -512,7 +512,7 @@ func adminsRemaining(ctx context.Context, tx pgx.Tx, id int64, passkeyOnly bool)
 	return count, targetIsAdmin, nil
 }
 
-func handleUserUpdateErr(w http.ResponseWriter, err error) {
+func handleUserUpdateErr(w http.ResponseWriter, r *http.Request, err error) {
 	if isUniqueViolation(err) {
 		writeError(w, http.StatusConflict, "username already exists")
 		return
@@ -521,7 +521,7 @@ func handleUserUpdateErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, "user not found")
 		return
 	}
-	writeError(w, http.StatusInternalServerError, "could not update user")
+	serverError(w, r, "could not update user", err)
 }
 
 func isUniqueViolation(err error) bool {

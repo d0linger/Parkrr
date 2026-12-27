@@ -54,7 +54,7 @@ func TestPayQR(t *testing.T) {
 
 	// A fully-paid invoice has nothing to pay → 409 (exercised via the shared helper).
 	pw := httptest.NewRecorder()
-	h.serveInvoicePayQR(pw, invoice{OpenAmount: 0, Total: 10, Number: "PAID-1", Seller: map[string]any{"iban": "AT611904300234573201"}})
+	h.serveInvoicePayQR(pw, req, invoice{OpenAmount: 0, Total: 10, Number: "PAID-1", Seller: map[string]any{"iban": "AT611904300234573201"}})
 	if pw.Code != http.StatusConflict {
 		t.Errorf("paid invoice pay-qr: want 409, got %d", pw.Code)
 	}

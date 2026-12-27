@@ -53,7 +53,7 @@ func (h *Handler) ListPersons(w http.ResponseWriter, r *http.Request) {
 		`SELECT `+personColumns+` FROM persons ORDER BY last_name, first_name LIMIT $1 OFFSET $2`,
 		limit, offset)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	defer rows.Close()
@@ -62,13 +62,13 @@ func (h *Handler) ListPersons(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		p, err := scanPerson(rows)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "scan failed")
+			serverError(w, r, "scan failed", err)
 			return
 		}
 		persons = append(persons, p)
 	}
 	if err := rows.Err(); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, persons)
@@ -132,7 +132,7 @@ func (h *Handler) CreatePerson(w http.ResponseWriter, r *http.Request) {
 		 RETURNING `+personColumns,
 		req.FirstName, req.LastName, req.Email, req.Phone, req.Address, req.Notes))
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not create person")
+		serverError(w, r, "could not create person", err)
 		return
 	}
 	h.auditCreated(r, "person", p.ID, "created person "+trim(p.FirstName+" "+p.LastName), map[string]any{
@@ -182,7 +182,7 @@ func (h *Handler) UpdatePerson(w http.ResponseWriter, r *http.Request) {
 		 WHERE id=$7 AND NOT anonymized`,
 		req.FirstName, req.LastName, req.Email, req.Phone, req.Address, req.Notes, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update person")
+		serverError(w, r, "could not update person", err)
 		return
 	}
 	if ct.RowsAffected() == 0 {
@@ -201,7 +201,7 @@ func (h *Handler) UpdatePerson(w http.ResponseWriter, r *http.Request) {
 			// weg — sagt nichts darüber aus, ob es die Person gibt. Vorher lief er in
 			// dasselbe 404 wie "nicht gefunden": eine Falschaussage, die den Aufrufer
 			// zur falschen Reaktion führt (löschen statt erneut versuchen).
-			writeError(w, http.StatusInternalServerError, "could not update person")
+			serverError(w, r, "could not update person", qerr)
 		case anon:
 			writeError(w, http.StatusConflict,
 				"person is anonymized (DSGVO Art. 17) and cannot be edited")
@@ -486,7 +486,7 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "person not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not delete person")
+		serverError(w, r, "could not delete person", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
@@ -685,16 +685,16 @@ func (h *Handler) AnonymizePerson(w http.ResponseWriter, r *http.Request) {
 			// Nur "keine Zeile" heißt "gibt es nicht". Ein abgebrochener Context oder
 			// eine weggebrochene Datenbank lief vorher ebenfalls in 404 — der Aufrufer
 			// hätte daraus geschlossen, die Person sei weg, statt es zu wiederholen.
-			writeError(w, http.StatusInternalServerError, "could not anonymize person")
+			serverError(w, r, "could not anonymize person", qerr)
 		case already:
 			writeError(w, http.StatusConflict, "person is already anonymized")
 		default:
-			writeError(w, http.StatusInternalServerError, "could not anonymize person")
+			serverError(w, r, "could not anonymize person", qerr)
 		}
 		return
 	}
 	if txErr != nil {
-		writeError(w, http.StatusInternalServerError, "could not anonymize person")
+		serverError(w, r, "could not anonymize person", txErr)
 		return
 	}
 	p, gerr := h.getPerson(r.Context(), id)

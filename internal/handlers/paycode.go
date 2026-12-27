@@ -77,7 +77,7 @@ func epcPayload(name, iban, bic string, amount float64, reference string) (paylo
 }
 
 // serveInvoicePayQR renders the SEPA pay QR for an open invoice as a PNG.
-func (h *Handler) serveInvoicePayQR(w http.ResponseWriter, iv invoice) {
+func (h *Handler) serveInvoicePayQR(w http.ResponseWriter, r *http.Request, iv invoice) {
 	if iv.Canceled || iv.CancelsID != nil {
 		writeError(w, http.StatusConflict, "Rechnung ist storniert")
 		return
@@ -94,7 +94,7 @@ func (h *Handler) serveInvoicePayQR(w http.ResponseWriter, iv invoice) {
 	}
 	pngBytes, err := qrPNG(payload, 320)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "QR konnte nicht erstellt werden")
+		serverError(w, r, "QR konnte nicht erstellt werden", err)
 		return
 	}
 	w.Header().Set("Content-Type", "image/png")
@@ -113,14 +113,14 @@ func (h *Handler) PayQR(w http.ResponseWriter, r *http.Request) {
 	}
 	iv, found, err := h.fetchInvoice(r.Context(), id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	if !found {
 		writeError(w, http.StatusNotFound, "invoice not found")
 		return
 	}
-	h.serveInvoicePayQR(w, iv)
+	h.serveInvoicePayQR(w, r, iv)
 }
 
 // PortalPayQR serves the pay QR for a person's own invoice behind a valid token.
@@ -137,12 +137,12 @@ func (h *Handler) PortalPayQR(w http.ResponseWriter, r *http.Request) {
 	}
 	iv, found, err := h.fetchInvoice(r.Context(), id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	if !found || iv.PersonID != pid {
 		writeError(w, http.StatusNotFound, "invoice not found")
 		return
 	}
-	h.serveInvoicePayQR(w, iv)
+	h.serveInvoicePayQR(w, r, iv)
 }

@@ -837,7 +837,7 @@ func idempotencyFor(w http.ResponseWriter, r *http.Request, payload any) (create
 	}
 	fp, err := requestFingerprint(payload)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not validate request")
+		serverError(w, r, "could not validate request", err)
 		return out, false
 	}
 	out.fingerprint, out.actor = fp, createdByFrom(r.Context())
@@ -864,12 +864,12 @@ func idempotentRowID(ctx context.Context, q rowQuerier, lookup string, idem crea
 
 // writeIdempotencyError answers a failed Idempotency-Key check: 409 for a key
 // reused with a different request, 500 otherwise.
-func writeIdempotencyError(w http.ResponseWriter, err error) {
+func writeIdempotencyError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, errIdempotencyConflict) {
 		writeError(w, http.StatusConflict, "Idempotency-Key was already used for another request")
 		return
 	}
-	writeError(w, http.StatusInternalServerError, "could not check request")
+	serverError(w, r, "could not check request", err)
 }
 
 // writeIdempotentReplay answers a retried create with the first result.
@@ -983,7 +983,7 @@ func (h *Handler) CreatePayment(w http.ResponseWriter, r *http.Request) {
 		var err error
 		fingerprint, err = paymentFingerprint(id, req, paidOn)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "could not validate payment request")
+			serverError(w, r, "could not validate payment request", err)
 			return
 		}
 	}
@@ -995,7 +995,7 @@ func (h *Handler) CreatePayment(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "could not check payment request")
+			serverError(w, r, "could not check payment request", err)
 			return
 		}
 		if found {
@@ -1111,7 +1111,7 @@ func (h *Handler) CreatePayment(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "person does not exist")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not record payment")
+		serverError(w, r, "could not record payment", txErr)
 		return
 	}
 	// Archive now-closed vehicles after the money is durably committed.
@@ -1342,7 +1342,7 @@ func (h *Handler) DeletePayment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if txErr != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete payment")
+		serverError(w, r, "could not delete payment", txErr)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "reversed"})
@@ -1419,7 +1419,7 @@ func (h *Handler) OpenItems(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := h.openOwedItems(r, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	type openItem struct {
@@ -1453,7 +1453,7 @@ func (h *Handler) ApplyCredit(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	items, err := h.openOwedItems(r, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	var invoiceOpen float64
@@ -1468,7 +1468,7 @@ func (h *Handler) ApplyCredit(w http.ResponseWriter, r *http.Request) {
 	}
 	accrued, err := h.personAccruedTotal(r, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	var openTotal, paymentsTotal float64
@@ -1477,14 +1477,14 @@ func (h *Handler) ApplyCredit(w http.ResponseWriter, r *http.Request) {
 	}
 	// Don't swallow: paymentsTotal drives the Guthaben drawdown budget below.
 	if err := h.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(amount),0) FROM payments WHERE person_id=$1 AND NOT reversed`, id).Scan(&paymentsTotal); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	var latestPayment int64
 	// A missing latest payment (no rows) is not an error — it means no Guthaben to
 	// apply; only a real query error should surface.
 	if err := h.Pool.QueryRow(ctx, `SELECT id FROM payments WHERE person_id=$1 AND NOT reversed ORDER BY paid_on DESC, id DESC LIMIT 1`, id).Scan(&latestPayment); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 
@@ -1626,7 +1626,7 @@ func (h *Handler) ApplyCredit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if txErr != nil {
-		writeError(w, http.StatusInternalServerError, "could not apply credit")
+		serverError(w, r, "could not apply credit", txErr)
 		return
 	}
 	for _, vid := range archive {

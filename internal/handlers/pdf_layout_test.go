@@ -5,7 +5,6 @@ import (
 	"compress/zlib"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"regexp"
 	"slices"
 	"strconv"
@@ -64,9 +63,11 @@ func TestInvoiceFooterStandsBelowTheText(t *testing.T) {
 			for i := range items {
 				iv.Items = append(iv.Items, invoiceItem{Pos: i + 1, Description: "Miete 🚗", Quantity: 1})
 			}
-			rec := httptest.NewRecorder()
-			writeInvoicePDF(rec, iv)
-			for n, page := range pdfPages(t, rec.Body.Bytes()) {
+			data, err := invoicePDFBytes(iv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for n, page := range pdfPages(t, data) {
 				text, foot, last := 0.0, 297.0, 0.0
 				for _, d := range page {
 					if strings.Contains(d.text, "Fußzeile") {

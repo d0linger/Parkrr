@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"fmt"
 	"math"
 	"net/http"
 	"strconv"
@@ -97,19 +98,19 @@ func (h *Handler) InvoicePDF(w http.ResponseWriter, r *http.Request) {
 	}
 	iv, found, err := h.fetchInvoice(r.Context(), id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	if !found {
 		writeError(w, http.StatusNotFound, "invoice not found")
 		return
 	}
-	writeInvoicePDF(w, iv)
+	writeInvoicePDF(w, r, iv)
 }
 
-// writeInvoicePDF renders the invoice to an A4 PDF and writes it to w. Shared by
-// the authenticated InvoicePDF endpoint and the public portal PDF endpoint.
-func writeInvoicePDF(w http.ResponseWriter, iv invoice) {
+// invoicePDFBytes renders the invoice to an A4 PDF: the document the download, the
+// portal and the mail attachment share.
+func invoicePDFBytes(iv invoice) ([]byte, error) {
 	const (
 		left    = 20.0
 		right   = 20.0
@@ -302,7 +303,17 @@ func writeInvoicePDF(w http.ResponseWriter, iv invoice) {
 
 	var buf bytes.Buffer
 	if err := pdf.Output(&buf); err != nil {
-		writeError(w, http.StatusInternalServerError, "PDF konnte nicht erstellt werden")
+		return nil, fmt.Errorf("PDF konnte nicht erzeugt werden: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+// writeInvoicePDF writes the invoice document to w. Shared by the authenticated
+// InvoicePDF endpoint and the public portal PDF endpoint.
+func writeInvoicePDF(w http.ResponseWriter, r *http.Request, iv invoice) {
+	data, err := invoicePDFBytes(iv)
+	if err != nil {
+		serverError(w, r, "PDF konnte nicht erstellt werden", err)
 		return
 	}
 	// Sanitize the filename (invoice numbers are alnum/dash, but be defensive).
@@ -313,12 +324,12 @@ func writeInvoicePDF(w http.ResponseWriter, iv invoice) {
 		return r
 	}, "Rechnung-"+iv.Number+".pdf")
 	w.Header().Set("Content-Type", "application/pdf")
-	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.Header().Set("Content-Disposition", `inline; filename="`+fname+`"`)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	// Invoices are sensitive and reachable via a magic-link token — never let a
 	// shared/CDN cache retain them.
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
+	_, _ = w.Write(data)
 }

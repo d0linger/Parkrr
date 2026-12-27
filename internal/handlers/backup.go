@@ -90,7 +90,7 @@ func (h *Handler) CreateBackup(w http.ResponseWriter, r *http.Request) {
 	tmp, err := backup.CreateWorkFile("parkrr-download-", ".dump.enc")
 	if err != nil {
 		slog.Error("backup: create temporary archive failed", "err", err)
-		writeError(w, http.StatusInternalServerError, "backup failed")
+		serverError(w, r, "backup failed", err)
 		return
 	}
 	tmpPath := tmp.Name()
@@ -98,16 +98,16 @@ func (h *Handler) CreateBackup(w http.ResponseWriter, r *http.Request) {
 	if err := backup.DumpEncrypted(ctx, h.DatabaseURL, h.BackupKey, tmp); err != nil {
 		_ = tmp.Close()
 		slog.Error("backup: streamed pg_dump failed", "err", err)
-		writeError(w, http.StatusInternalServerError, "backup failed")
+		serverError(w, r, "backup failed", err)
 		return
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		writeError(w, http.StatusInternalServerError, "backup failed")
+		serverError(w, r, "backup failed", err)
 		return
 	}
 	if err := tmp.Close(); err != nil {
-		writeError(w, http.StatusInternalServerError, "backup failed")
+		serverError(w, r, "backup failed", err)
 		return
 	}
 	name := "parkrr-" + time.Now().Format("2006-01-02-150405") + ".dump.enc"
@@ -240,12 +240,12 @@ func (h *Handler) SaveBackupSchedule(w http.ResponseWriter, r *http.Request) {
 		// user is told "saved" while nothing was written. Refusing also keeps the
 		// retention change from being recorded without the values it changed FROM.
 		slog.Error("backup: cannot read current schedule, refusing to save", "err", prevErr)
-		writeError(w, http.StatusInternalServerError, "could not read the current schedule")
+		serverError(w, r, "could not read the current schedule", prevErr)
 		return
 	}
 	if err := backup.SaveSettings(r.Context(), h.Pool, in); err != nil {
 		slog.Error("backup: save schedule failed", "err", err)
-		writeError(w, http.StatusInternalServerError, "could not save the schedule")
+		serverError(w, r, "could not save the schedule", err)
 		return
 	}
 	// prevErr is handled above (the request is refused), so the diff always has a real
@@ -275,7 +275,7 @@ func (h *Handler) RunScheduledBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	settings, err := backup.LoadSettings(r.Context(), h.Pool)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not load the schedule")
+		serverError(w, r, "could not load the schedule", err)
 		return
 	}
 	// The answer comes only after the backup, long after the general WriteTimeout. The
@@ -325,7 +325,7 @@ func (h *Handler) RunScheduledBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(ran) == 0 {
-		writeError(w, http.StatusInternalServerError, "backup failed")
+		serverError(w, r, "backup failed", firstErr)
 		return
 	}
 	h.audit(r, "backup", "system", 0, "ran scheduled backup now ("+strings.Join(ran, ", ")+")")
@@ -371,7 +371,7 @@ func (h *Handler) BackupDownloadFile(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not read backup")
+		serverError(w, r, "could not read backup", err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")

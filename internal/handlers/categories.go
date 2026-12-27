@@ -117,7 +117,7 @@ func (h *Handler) CreateCategory(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "a category with that name already exists")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not create category")
+		serverError(w, r, "could not create category", err)
 		return
 	}
 	h.auditCreated(r, "category", c.ID, "created tariff "+c.Name, map[string]any{
@@ -246,7 +246,7 @@ func (h *Handler) DeleteCategory(w http.ResponseWriter, r *http.Request) {
 	var inUse int
 	if err := h.Pool.QueryRow(r.Context(),
 		`SELECT count(*) FROM vehicles WHERE category_id = $1`, id).Scan(&inUse); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	if inUse > 0 {
@@ -282,7 +282,7 @@ func (h *Handler) DeleteCategory(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "category is still used by vehicles")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not delete category")
+		serverError(w, r, "could not delete category", err)
 		return
 	}
 	h.auditDeleted(r, "category", id, "deleted tariff "+delName, map[string]any{
@@ -318,7 +318,7 @@ func (h *Handler) SetCategoryArchived(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "category not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not update category")
+		serverError(w, r, "could not update category", err)
 		return
 	}
 	verb := "reactivated tariff"

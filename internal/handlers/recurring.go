@@ -236,7 +236,7 @@ func (h *Handler) ListRecurringCharges(w http.ResponseWriter, r *http.Request) {
 	// no agreements/vehicles load is needed here.
 	list, err := h.loadRecurringCharges(r.Context(), id, h.now())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
@@ -336,7 +336,7 @@ func (h *Handler) CreateRecurringCharge(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if badMsg, verr := h.vehicleBelongsTo(r.Context(), req.VehicleID, personID); verr != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", verr)
 		return
 	} else if badMsg != "" {
 		writeError(w, http.StatusBadRequest, badMsg)
@@ -384,7 +384,7 @@ func (h *Handler) CreateRecurringCharge(w http.ResponseWriter, r *http.Request) 
 			personID, req.VehicleID, desc, amount, period, start, end)
 	} else {
 		if prior, found, lerr := idempotentRowID(r.Context(), h.Pool, recurringIdempotencyLookup, idem); lerr != nil {
-			writeIdempotencyError(w, lerr)
+			writeIdempotencyError(w, r, lerr)
 			return
 		} else if found {
 			writeIdempotentReplay(w, prior)
@@ -401,7 +401,7 @@ func (h *Handler) CreateRecurringCharge(w http.ResponseWriter, r *http.Request) 
 			// A concurrent request with the same key won: replay its row.
 			prior, found, lerr := idempotentRowID(r.Context(), h.Pool, recurringIdempotencyLookup, idem)
 			if lerr != nil || !found {
-				writeIdempotencyError(w, lerr)
+				writeIdempotencyError(w, r, lerr)
 				return
 			}
 			writeIdempotentReplay(w, prior)
@@ -413,7 +413,7 @@ func (h *Handler) CreateRecurringCharge(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusBadRequest, "person or vehicle does not exist")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not create recurring charge")
+		serverError(w, r, "could not create recurring charge", err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
@@ -453,11 +453,11 @@ func (h *Handler) UpdateRecurringCharge(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if gerr != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", gerr)
 		return
 	}
 	if badMsg, verr := vehicleBelongsToFrom(r.Context(), tx, req.VehicleID, existing.PersonID); verr != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", verr)
 		return
 	} else if badMsg != "" {
 		writeError(w, http.StatusBadRequest, badMsg)
@@ -476,12 +476,12 @@ func (h *Handler) UpdateRecurringCharge(w http.ResponseWriter, r *http.Request) 
 	// below an invoiced period (that drops it from accrual while its payment stays).
 	retract, rerr := h.endDateRetractsBelowInvoiced(r.Context(), tx, "recurring", id, end)
 	if rerr != nil {
-		writeError(w, http.StatusInternalServerError, "could not check invoices")
+		serverError(w, r, "could not check invoices", rerr)
 		return
 	}
 	if period != existing.Period || !start.Equal(existing.StartDate) || amount != existing.Amount || retract {
 		if inv, ierr := h.refInvoiced(r.Context(), tx, "recurring", id); ierr != nil {
-			writeError(w, http.StatusInternalServerError, "could not check invoices")
+			serverError(w, r, "could not check invoices", ierr)
 			return
 		} else if inv {
 			writeError(w, http.StatusConflict, "Nebenkosten sind fakturiert – Betrag/Zeitraum nicht änderbar (Storno über die Rechnung)")
@@ -493,7 +493,7 @@ func (h *Handler) UpdateRecurringCharge(w http.ResponseWriter, r *http.Request) 
 		// (agreements refuse the same, errAgreementSettled).
 		locked, lerr := h.refFinanciallyLocked(r.Context(), tx, "recurring", id)
 		if lerr != nil {
-			writeError(w, http.StatusInternalServerError, "could not check payments")
+			serverError(w, r, "could not check payments", lerr)
 			return
 		}
 		if locked || existing.Paid || len(existing.PaidPeriods) > 0 || len(existing.PaidFixed) > 0 {
@@ -540,7 +540,7 @@ func (h *Handler) UpdateRecurringCharge(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusBadRequest, "vehicle does not exist")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not update recurring charge")
+		serverError(w, r, "could not update recurring charge", err)
 		return
 	}
 	if ct.RowsAffected() == 0 {
@@ -588,7 +588,7 @@ func (h *Handler) DeleteRecurringCharge(w http.ResponseWriter, r *http.Request) 
 	// An invoiced recurring charge must not be deleted: it would orphan the
 	// invoice_source lock and sever the invoice→source trail (BAO reconstruction).
 	if inv, err := h.refInvoiced(r.Context(), h.Pool, "recurring", id); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not check invoices")
+		serverError(w, r, "could not check invoices", err)
 		return
 	} else if inv {
 		writeError(w, http.StatusConflict, "Nebenkosten sind fakturiert – nicht löschbar (Storno über die Rechnung)")
@@ -636,7 +636,7 @@ func (h *Handler) DeleteRecurringCharge(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if txErr != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete recurring charge")
+		serverError(w, r, "could not delete recurring charge", txErr)
 		return
 	}
 	if affected == 0 {
@@ -675,7 +675,7 @@ func (h *Handler) SetRecurringChargePaid(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update recurring charge")
+		serverError(w, r, "could not update recurring charge", err)
 		return
 	}
 	verb := "recurring marked open"
@@ -770,7 +770,7 @@ func (h *Handler) SetRecurringChargePaid(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if txErr != nil {
-		writeError(w, http.StatusInternalServerError, "could not update recurring charge")
+		serverError(w, r, "could not update recurring charge", txErr)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -817,7 +817,7 @@ func (h *Handler) SetRecurringChargePeriodPaid(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	// Serialize the read-modify-write of the whole paid_periods/paid_fixed columns
@@ -923,7 +923,7 @@ func (h *Handler) SetRecurringChargePeriodPaid(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if txErr != nil {
-		writeError(w, http.StatusInternalServerError, "could not update recurring charge")
+		serverError(w, r, "could not update recurring charge", txErr)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
