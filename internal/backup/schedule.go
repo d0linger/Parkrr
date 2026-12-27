@@ -324,6 +324,20 @@ func RunVolume(ctx context.Context, pool *pgxpool.Pool, dbURL, key, dir string, 
 		return 0, false, err
 	}
 	defer releaseLease()
+	// Halb geschriebene Reste früherer Läufe wegräumen (OOM-Kill oder Neustart). VOR dem
+	// Dump, nicht danach: auf einem vollen Volume scheitert schon das Schreiben, und der
+	// Platz käme sonst nie wieder frei. Ein fertiges, nur nicht geprüftes Archiv bleibt
+	// dagegen, bis sein Nachfolger fertig ist: scheitert dieser Lauf, kann es der jüngste
+	// brauchbare Stand sein. Nur wenn der Platz ausgeht, weicht es dem nächsten Versuch.
+	halfWritten, unverified := leftovers(dir)
+	removeLeftovers(halfWritten)
+	fail := func(err error) (int64, bool, error) {
+		if outOfSpace(err) {
+			removeLeftovers(unverified)
+		}
+		recordVolumeSafe(ctx, pool, 0, false, false)
+		return 0, false, err
+	}
 	// Erst prüfen, dann sichtbar machen. Geschrieben wird nach *.part; erst nach
 	// bestandener Prüfung wird umbenannt. Vorher landete das Archiv sofort unter
 	// seinem endgültigen Namen — ein durchgefallenes blieb liegen, erschien in der
@@ -336,27 +350,17 @@ func RunVolume(ctx context.Context, pool *pgxpool.Pool, dbURL, key, dir string, 
 	// schrieben ineinander. O_EXCL macht eine Kollision zum Fehler statt zum Salat.
 	name, err := uniqueBackupName(time.Now())
 	if err != nil {
-		recordVolumeSafe(ctx, pool, 0, false, false)
-		return 0, false, err
+		return fail(err)
 	}
 	p := filepath.Join(dir, name)
-	part := p + partSuffix
+	part := p + ".part"
 	// dir is an operator-owned configuration value and the name is generated
 	// locally from a fixed format; no request-controlled path component is used.
 	f, err := os.OpenFile(part, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) // #nosec G304
 	if err != nil {
-		recordVolumeSafe(ctx, pool, 0, false, false)
-		return 0, false, err
+		return fail(err)
 	}
-	// Halb geschriebene Reste früherer Läufe wegräumen (OOM-Kill oder Neustart). Ohne das sammeln
-	// sich Dumps in voller Größe an, die weder in der Übersicht noch beim Aufräumen
-	// auftauchen und irgendwann das Volume füllen. VOR dem Dump, nicht danach: auf
-	// einem vollen Volume scheitert schon das Schreiben, und der Platz käme sonst nie
-	// wieder frei. Die eben angelegte eigene Datei ist ausgenommen. Ein fertiges, nur
-	// nicht geprüftes Archiv (*.unverified) bleibt dagegen, bis sein Nachfolger fertig
-	// ist: scheitert dieser Lauf, kann es der jüngste brauchbare Stand sein.
-	sweepLeftovers(ctx, dir, partSuffix, part)
-	unverified := p + unverifiedSuffix
+	complete := strings.TrimSuffix(p, ".dump.enc") + unverifiedMark + ".dump.enc.part"
 	err = DumpEncrypted(ctx, dbURL, key, f)
 	if err == nil {
 		err = f.Sync()
@@ -365,15 +369,13 @@ func RunVolume(ctx context.Context, pool *pgxpool.Pool, dbURL, key, dir string, 
 		err = cerr
 	}
 	if err == nil {
-		err = os.Rename(part, unverified)
+		err = os.Rename(part, complete)
 	}
 	if err != nil {
 		_ = os.Remove(part)
-		makeRoomAfter(ctx, dir, err)
-		recordVolumeSafe(ctx, pool, 0, false, false)
-		return 0, false, err
+		return fail(err)
 	}
-	sweepLeftovers(ctx, dir, unverifiedSuffix, unverified)
+	removeLeftovers(unverified)
 	// Das ungeprüfte Archiv wird bei einer nicht bestandenen Prüfung BEWUSST NICHT
 	// gelöscht. Ein Prüffehler heißt nicht zwingend "Archiv kaputt": archiveTOC
 	// meldet auch "pg_restore nicht im PATH", "kein Platz für die temporäre Datei"
@@ -386,26 +388,26 @@ func RunVolume(ctx context.Context, pool *pgxpool.Pool, dbURL, key, dir string, 
 	promoted := false
 	defer func() {
 		if !promoted {
-			slog.Warn("backup: keeping the unverified archive for inspection", "path", unverified)
+			slog.Warn("backup: keeping the unverified archive for inspection", "path", complete)
 		}
 	}()
 	// Re-open and hash the durable file. DumpEncrypted propagates short writes and
 	// Sync catches delayed filesystem errors; this confirms the complete archive is
 	// readable without allocating a second full-size copy.
-	_, size, rerr := ChecksumFile(unverified)
+	_, size, rerr := ChecksumFile(complete)
 	if rerr != nil {
-		slog.Warn("backup: read-back failed – the new archive is not listed", "path", unverified, "err", rerr)
+		slog.Warn("backup: read-back failed – the new archive is not listed", "path", complete, "err", rerr)
 		recordVolumeSafe(ctx, pool, 0, false, false)
 		audit(ctx, actionBackupFailed, "Volume-Backup: Rücklesen der Datei fehlgeschlagen",
 			map[string]any{"target": "volume", "stage": "readback", "error": rerr.Error()})
 		return 0, false, nil
 	}
 	// Stufen 3+4: Archivkopf und Kerntabellen.
-	if _, verr := VerifyArchiveFile(ctx, unverified, key); verr != nil {
+	if _, verr := VerifyArchiveFile(ctx, complete, key); verr != nil {
 		// Do NOT rotate the older (verified) archives out behind an UNVERIFIED new
 		// one, and record the run as not-OK — otherwise a persistent verify failure
 		// would prune away the last good backup while last_volume_ok stayed green.
-		slog.Warn("backup: archive verify failed – the new archive is not listed", "path", unverified, "err", verr)
+		slog.Warn("backup: archive verify failed – the new archive is not listed", "path", complete, "err", verr)
 		recordVolumeSafe(ctx, pool, size, false, false)
 		audit(ctx, actionBackupFailed, "Volume-Backup: Wiederherstellungsprüfung fehlgeschlagen",
 			map[string]any{"target": "volume", "stage": "archive", "error": verr.Error()})
@@ -413,7 +415,7 @@ func RunVolume(ctx context.Context, pool *pgxpool.Pool, dbURL, key, dir string, 
 	}
 	// Bestanden: jetzt erst sichtbar machen. Rename ist auf einem Dateisystem atomar,
 	// es gibt also keinen Moment, in dem eine halbe Datei unter dem echten Namen liegt.
-	if err := os.Rename(unverified, p); err != nil {
+	if err := os.Rename(complete, p); err != nil {
 		slog.Error("backup: promoting the verified archive failed", "path", p, "err", err)
 		recordVolumeSafe(ctx, pool, size, false, false)
 		audit(ctx, actionBackupFailed, "Volume-Backup: geprüftes Archiv konnte nicht übernommen werden",
@@ -738,66 +740,48 @@ func fireDue(cron string, last *time.Time, now time.Time) bool {
 	return CronDue(cron, *last, now)
 }
 
-// Endungen eines Archivs, das (noch) kein Backup ist: halb geschrieben, oder fertig
-// geschrieben und nicht geprüft.
-const (
-	partSuffix       = ".part"
-	unverifiedSuffix = ".unverified"
-)
+// unverifiedMark steht im Namen eines Archivs, das fertig geschrieben, aber nicht geprüft
+// ist: parkrr-<Zeit>.unverified.dump.enc.part. Es endet wie eine halb geschriebene Datei,
+// damit auch eine ältere Parkrr-Version nach einem Rollback es als Rest wegräumt.
+const unverifiedMark = ".unverified"
 
-// makeRoomAfter opfert nach einem Lauf, dem der Platz ausging, auch das ungeprüfte
-// Archiv. Sonst käme auf einem vollen Volume nie wieder ein Backup zustande.
-func makeRoomAfter(ctx context.Context, dir string, err error) {
-	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
-		sweepLeftovers(ctx, dir, unverifiedSuffix, "")
+// leftovers nennt, was frühere Läufe in dir hinterlassen haben: halb geschriebene Dateien
+// und fertige, nicht geprüfte Archive. Sie entstehen, wenn der Prozess zwischen Schreiben
+// und Prüfen stirbt oder wenn die Prüfung nicht besteht, und werden von keinem anderen
+// Pfad erfasst: pruneDir und die Backup-Übersicht filtern beide auf parkrr-*.dump.enc,
+// worauf *.part nicht passt. Ohne Aufräumen sammelte sich bei einer Prüfung, die JEDE
+// Nacht scheitert (etwa weil pg_restore im Image fehlt), jede Nacht ein vollständiger Dump
+// an, bis das Volume voll ist.
+//
+// Mehrere Repliken auf einem Verzeichnis (BAK-05): RunVolume fragt einmal, gleich nachdem
+// es die Sperre volumeLeaseName(dir) hat, und räumt später nur weg, was damals schon da
+// war. Eine Datei, die danach entsteht, bleibt liegen: sie gehört dem eigenen Lauf oder,
+// wenn die Sperre unbemerkt verloren ging, dem einer anderen Replik.
+func leftovers(dir string) (halfWritten, unverified []string) {
+	parts, _ := filepath.Glob(filepath.Join(dir, "parkrr-*.dump.enc.part"))
+	for _, f := range parts {
+		if strings.Contains(filepath.Base(f), unverifiedMark+".") {
+			unverified = append(unverified, f)
+		} else {
+			halfWritten = append(halfWritten, f)
+		}
 	}
+	return halfWritten, unverified
 }
 
-// sweepLeftovers entfernt die Reste mit dieser Endung und behält GENAU EINEN: den, den der
-// laufende Vorgang gerade geschrieben hat (keep). Sie entstehen, wenn der Prozess
-// zwischen Schreiben und Prüfen stirbt oder wenn die Prüfung nicht besteht, und
-// werden von keinem anderen Pfad erfasst: pruneDir und die Backup-Übersicht filtern
-// beide auf parkrr-*.dump.enc, worauf keine der Endungen passt.
-//
-// Vorher lief das über eine Altersfrist von 14 Tagen. Genau im Fall, für den die
-// Zwischendatei überhaupt liegen bleibt — eine Prüfung, die JEDE Nacht scheitert,
-// etwa weil pg_restore im Image fehlt — sammelten sich damit bis zu vierzehn
-// vollständige Dumps an, unsichtbar in der Übersicht und im Aufräumen. Bei einer
-// Datenbank von einigen Gigabyte füllt das ein Volume, und das nächste Backup
-// scheitert dann am Platz statt am ursprünglichen Fehler.
-//
-// Die Untersuchbarkeit bleibt: der zuletzt durchgefallene Dump liegt bereit, bis der
-// nächste fertig geschrieben ist. Bei einem wiederkehrenden Fehler ist der neueste ohnehin so
-// aussagekräftig wie der von vor zwei Wochen.
-//
-// keep wird ausdrücklich übergeben und nicht als "der neueste Name" erraten: bei
-// einer rückwärts gestellten Uhr sortierte die gerade geschriebene Datei nicht mehr
-// zuletzt und würde unter den Händen des eigenen Laufs gelöscht.
-//
-// Mehrere Repliken auf einem Verzeichnis (BAK-05): RunVolume hält während des
-// ganzen Laufs die Sperre volumeLeaseName(dir), und jede Datei trägt einen
-// eindeutigen Namen. Solange der Sweep läuft, schreibt deshalb niemand sonst in
-// dieses Verzeichnis — jede andere ist wirklich ein Rest. Ging die Sperre verloren
-// (ctx ist dann beendet), kann eine davon dem Lauf einer anderen Replik gehören, und
-// alle bleiben liegen.
-func sweepLeftovers(ctx context.Context, dir, suffix, keep string) {
-	parts, err := filepath.Glob(filepath.Join(dir, "parkrr-*.dump.enc"+suffix))
-	if err != nil {
-		return
-	}
-	for _, f := range parts {
-		if ctx.Err() != nil {
-			return
-		}
-		if filepath.Base(f) == filepath.Base(keep) {
-			continue
-		}
-		if rerr := os.Remove(f); rerr != nil {
-			slog.Warn("backup: could not remove a leftover file", "path", f, "err", rerr)
+func removeLeftovers(files []string) {
+	for _, f := range files {
+		if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("backup: could not remove a leftover file", "path", f, "err", err)
 			continue
 		}
 		slog.Info("backup: removed a leftover file of an earlier run", "path", f)
 	}
+}
+
+// outOfSpace erkennt ein volles Volume oder ein ausgeschöpftes Kontingent.
+func outOfSpace(err error) bool {
+	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
 }
 
 // pruneDir keeps only the newest `keep` timestamped backups in dir (0 = keep all).

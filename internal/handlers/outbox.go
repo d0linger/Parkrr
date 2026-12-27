@@ -296,8 +296,14 @@ func (h *Handler) deliverReminder(ctx context.Context, row outboxRow, attempts i
 		h.finishOutbox(ctx, row.ID, "failed", "Nicht gesendet: "+reason)
 		return
 	}
-	// Written anew: part of the invoice may have been paid since the mail was queued.
+	// Written anew: part of the invoice may have been paid since the mail was queued. Stored
+	// before the mail goes out: whatever happens after that, the row holds what was sent.
 	row.Body = body
+	if err := h.updateOutbox(ctx, `UPDATE mail_outbox SET recipient=$2, body=$3 WHERE id=$1 AND status='sending'`,
+		row.ID, row.Recipient, row.Body); err != nil {
+		h.retryOrFail(ctx, row, attempts, err)
+		return
+	}
 	if err := h.sendOutboxRow(ctx, row); err != nil {
 		h.retryOrFail(ctx, row, attempts, err)
 		return
@@ -396,8 +402,8 @@ func (h *Handler) requeueSoon(ctx context.Context, id int64, why string) {
 func (h *Handler) markSent(ctx context.Context, row outboxRow, after func(context.Context, pgx.Tx) error) {
 	err := h.withOutboxWrite(ctx, func(wctx context.Context, tx pgx.Tx) error {
 		result, err := tx.Exec(wctx,
-			`UPDATE mail_outbox SET status='sent', sent_at=now(), attachment=NULL, last_error='', recipient=$2, body=$3 WHERE id=$1 AND status='sending'`,
-			row.ID, row.Recipient, row.Body) // recipient and text as sent, both may be newer than the queued ones
+			`UPDATE mail_outbox SET status='sent', sent_at=now(), attachment=NULL, last_error='', recipient=$2 WHERE id=$1 AND status='sending'`,
+			row.ID, row.Recipient) // the address used, it may be newer than the queued one
 		if err != nil || result.RowsAffected() == 0 {
 			return err
 		}
@@ -420,13 +426,7 @@ func (h *Handler) markSent(ctx context.Context, row outboxRow, after func(contex
 	})
 	if err != nil {
 		slog.Error("outbox: zugestellt, aber Buchung fehlgeschlagen", "id", row.ID, "kind", row.Kind, "err", err)
-		// The recipient and the text as sent are kept here too.
-		if err := h.updateOutbox(ctx,
-			`UPDATE mail_outbox SET status='sent', sent_at=now(), attachment=NULL, recipient=$2, body=$3,
-			        last_error='Zugestellt, aber nicht vollständig verbucht' WHERE id=$1 AND status='sending'`,
-			row.ID, row.Recipient, row.Body); err != nil {
-			slog.Warn("outbox: Abschluss nicht schreibbar", "id", row.ID, "err", err)
-		}
+		h.finishOutbox(ctx, row.ID, "sent", "Zugestellt, aber nicht vollständig verbucht")
 	}
 }
 

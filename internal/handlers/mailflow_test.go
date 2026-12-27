@@ -12,8 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"github.com/preining/parkrr/internal/mail"
 )
 
@@ -22,6 +20,8 @@ type attachSender struct {
 	err   error
 	sent  []attachMail
 	calls int
+	// before runs when a mail is handed over.
+	before func()
 }
 
 type attachMail struct {
@@ -37,6 +37,9 @@ func (a *attachSender) Send(ctx context.Context, to []string, subject, body stri
 }
 func (a *attachSender) SendWithAttachments(_ context.Context, to []string, subject, body string, atts []mail.Attachment) error {
 	a.calls++
+	if a.before != nil {
+		a.before()
+	}
 	if a.err != nil {
 		return a.err
 	}
@@ -271,7 +274,12 @@ func TestQueuedReminderSupersededByManual(t *testing.T) {
 func TestQueuedReminderAsksForTheAmountOpenNow(t *testing.T) {
 	h := testHandler(t)
 	pid, iv := mailInvoiceFixture(t, h, "teil@example.com")
-	fake := &attachSender{}
+	// The data export hands out the stored text, so it has to be the one that goes out,
+	// even if nothing can be recorded after that.
+	stored := ""
+	fake := &attachSender{before: func() {
+		stored = scalar[string](t, h, `SELECT body FROM mail_outbox WHERE ref_id=$1 AND kind='reminder'`, iv.ID)
+	}}
 	h.Mail = fake
 	if _, err := enqueueMail(t.Context(), h.Pool, outboxRow{Kind: "reminder", RefID: &iv.ID, PersonID: &pid, Level: 1,
 		Recipient: "teil@example.com", Subject: "x", Body: h.reminderBody(iv, "Eva", 1)}); err != nil {
@@ -286,16 +294,8 @@ func TestQueuedReminderAsksForTheAmountOpenNow(t *testing.T) {
 	if want := "Offener Betrag:   " + pdfMoney(now.OpenAmount); len(fake.sent) != 1 || !strings.Contains(fake.sent[0].body, want) {
 		t.Fatalf("want %q in %+v", want, fake.sent)
 	}
-	// The data export hands out the stored text, so it must be the one that went out.
-	if stored := scalar[string](t, h, `SELECT body FROM mail_outbox WHERE ref_id=$1 AND kind='reminder'`, iv.ID); stored != fake.sent[0].body {
+	if stored != fake.sent[0].body {
 		t.Fatalf("stored text differs from the sent one: %q", stored)
-	}
-	// Even if what follows the delivery cannot be recorded.
-	id := scalar[int64](t, h, `UPDATE mail_outbox SET status='sending', body='alt' WHERE ref_id=$1 AND kind='reminder' RETURNING id`, iv.ID)
-	h.markSent(t.Context(), outboxRow{ID: id, Kind: "reminder", RefID: &iv.ID, Recipient: "teil@example.com", Body: "gesendet"},
-		func(context.Context, pgx.Tx) error { return errors.New("no history") })
-	if got := scalar[string](t, h, `SELECT status || ' ' || body || ' ' || (last_error <> '') FROM mail_outbox WHERE id=$1`, id); got != "sent gesendet true" {
-		t.Fatalf("after a failed bookkeeping: %q", got)
 	}
 }
 

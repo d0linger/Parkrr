@@ -115,7 +115,7 @@ func TestRunVolumeFreesTheLeftoverBeforeDumping(t *testing.T) {
 	ctx, pool, dbURL := backupRunPool(t)
 	dir := t.TempDir()
 	left := writeFile(t, dir, "parkrr-2026-08-01-030000.dump.enc.part")
-	unverified := writeFile(t, dir, "parkrr-2026-08-02-030000.dump.enc.unverified")
+	unverified := writeFile(t, dir, "parkrr-2026-08-02-030000.unverified.dump.enc.part")
 	good := writeFile(t, dir, "parkrr-2026-07-31-030000.dump.enc")
 
 	if _, verified, err := RunVolume(ctx, pool, otherDatabase(t, dbURL, "no_such_database"), runTestKey, dir, Retention{Keep: 1}); err == nil || verified {
@@ -131,7 +131,7 @@ func TestRunVolumeFreesTheLeftoverBeforeDumping(t *testing.T) {
 	if _, err := os.Stat(unverified); err != nil {
 		t.Errorf("the unverified archive went without a successor: %v", err)
 	}
-	if parts := archivesIn(t, dir, "*.part"); len(parts) != 0 {
+	if parts := archivesIn(t, dir, "*.part"); len(parts) != 1 {
 		t.Errorf("the failed dump stayed behind: %v", parts)
 	}
 	if st, err := LoadStatus(ctx, pool); err != nil || st.LastVolumeOK {
@@ -139,27 +139,30 @@ func TestRunVolumeFreesTheLeftoverBeforeDumping(t *testing.T) {
 	}
 }
 
-// The unverified archive goes only when the space ran out, and only while the run still
-// holds the volume: without it the file may belong to another replica.
-func TestUnverifiedArchiveIsGivenUpOnlyForSpace(t *testing.T) {
-	lost, cancel := context.WithCancel(t.Context())
-	cancel()
-	for name, c := range map[string]struct {
-		ctx  context.Context
-		err  error
-		gone bool
-	}{
-		"volume full":         {t.Context(), syscall.ENOSPC, true},
-		"quota used up":       {t.Context(), syscall.EDQUOT, true},
-		"read error":          {t.Context(), syscall.EIO, false},
-		"full, but lock lost": {lost, syscall.ENOSPC, false},
-	} {
-		dir := t.TempDir()
-		archive := writeFile(t, dir, "parkrr-2026-08-02-030000.dump.enc.unverified")
-		makeRoomAfter(c.ctx, dir, fmt.Errorf("encrypt pg_dump: %w", c.err))
-		if _, err := os.Stat(archive); os.IsNotExist(err) != c.gone {
-			t.Errorf("%s: archive gone=%v, want %v", name, os.IsNotExist(err), c.gone)
+// Only a lack of space makes the next attempt fail as well, so only then the unverified
+// archive has to go.
+func TestOutOfSpaceKnowsVolumeAndQuota(t *testing.T) {
+	for err, want := range map[error]bool{syscall.ENOSPC: true, syscall.EDQUOT: true, syscall.EIO: false} {
+		if got := outOfSpace(fmt.Errorf("encrypt pg_dump: %w", err)); got != want {
+			t.Errorf("%v: %v, want %v", err, got, want)
 		}
+	}
+}
+
+// A file that appears after the start can belong to another replica that took over the
+// volume, so a run removes only what it found when it began.
+func TestOnlyEarlierLeftoversAreRemoved(t *testing.T) {
+	dir := t.TempDir()
+	half := writeFile(t, dir, "parkrr-2026-08-01-030000.dump.enc.part")
+	earlier := writeFile(t, dir, "parkrr-2026-08-02-030000.unverified.dump.enc.part")
+	halfWritten, unverified := leftovers(dir)
+	if len(halfWritten) != 1 || halfWritten[0] != half || len(unverified) != 1 || unverified[0] != earlier {
+		t.Fatalf("half written %v, unverified %v", halfWritten, unverified)
+	}
+	later := writeFile(t, dir, "parkrr-2026-08-03-030000.unverified.dump.enc.part")
+	removeLeftovers(unverified)
+	if left := archivesIn(t, dir, "*.unverified.*"); len(left) != 1 || left[0] != later {
+		t.Fatalf("left %v, want only %s", left, later)
 	}
 }
 
@@ -192,7 +195,7 @@ func TestRunVolumeKeepsGoodArchivesWhenTheCheckFails(t *testing.T) {
 	ctx, pool, dbURL := backupRunPool(t)
 	dir := t.TempDir()
 	good := writeFile(t, dir, "parkrr-2026-07-31-030000.dump.enc")
-	previous := writeFile(t, dir, "parkrr-2026-08-01-030000.dump.enc.unverified")
+	previous := writeFile(t, dir, "parkrr-2026-08-01-030000.unverified.dump.enc.part")
 
 	// A database without Parkrr's tables dumps fine and is no usable backup.
 	if _, verified, err := RunVolume(ctx, pool, otherDatabase(t, dbURL, "postgres"), runTestKey, dir, Retention{Keep: 1}); err != nil || verified {
@@ -201,7 +204,7 @@ func TestRunVolumeKeepsGoodArchivesWhenTheCheckFails(t *testing.T) {
 	if files := archivesIn(t, dir, "parkrr-*.dump.enc"); len(files) != 1 || files[0] != good {
 		t.Fatalf("archives after a failed check: %v", files)
 	}
-	if left := archivesIn(t, dir, "*.unverified"); len(left) != 1 || left[0] == previous {
+	if left := archivesIn(t, dir, "*.part"); len(left) != 1 || left[0] == previous {
 		t.Fatalf("want only the new archive to look into: %v", left)
 	}
 	if st, err := LoadStatus(ctx, pool); err != nil || st.LastVolumeOK {
