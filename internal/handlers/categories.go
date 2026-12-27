@@ -253,11 +253,22 @@ func (h *Handler) DeleteCategory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "category is still used by vehicles")
 		return
 	}
+	// The service tasks of a tariff, and the record of when they were done, go with it.
+	if err := h.Pool.QueryRow(r.Context(),
+		`SELECT count(*) FROM service_tasks WHERE category_id = $1`, id).Scan(&inUse); err != nil {
+		serverError(w, r, "query failed", err)
+		return
+	}
+	if inUse > 0 {
+		writeError(w, http.StatusConflict, "An diesem Tarif hängen Serviceaufgaben. Lösche zuerst diese Aufgaben; ihre Erledigt-Einträge gehen dabei verloren.")
+		return
+	}
 	// RETURNING names the removed tariff; an id alone is unresolvable afterwards.
 	var delName string
 	var delMonthly, delYearly float64
 	err := h.Pool.QueryRow(r.Context(),
-		`DELETE FROM categories WHERE id = $1
+		`DELETE FROM categories c WHERE id = $1
+		    AND NOT EXISTS (SELECT 1 FROM service_tasks t WHERE t.category_id = c.id)
 		 RETURNING name, default_monthly_cost, default_yearly_cost`, id).
 		Scan(&delName, &delMonthly, &delYearly)
 	if err != nil {

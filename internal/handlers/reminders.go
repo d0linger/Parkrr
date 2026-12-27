@@ -234,12 +234,20 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 	}
 	var canceled bool
 	if err := tx.QueryRow(r.Context(),
-		`SELECT canceled FROM invoices WHERE id=$1 FOR NO KEY UPDATE`, iv.ID).Scan(&canceled); err != nil {
+		`SELECT canceled, total, paid_amount FROM invoices WHERE id=$1 FOR NO KEY UPDATE`, iv.ID,
+	).Scan(&canceled, &iv.Total, &iv.PaidAmount); err != nil {
 		serverError(w, r, "query failed", err)
 		return
 	}
 	if canceled {
 		writeError(w, http.StatusConflict, "Rechnung ist storniert")
+		return
+	}
+	// A payment may have arrived since the invoice was first read: ask only for what is
+	// still open now, and for nothing when that is nothing.
+	iv.OpenAmount = round2(iv.Total - iv.PaidAmount)
+	if iv.OpenAmount <= 0.005 {
+		writeError(w, http.StatusConflict, "Rechnung ist bereits bezahlt")
 		return
 	}
 

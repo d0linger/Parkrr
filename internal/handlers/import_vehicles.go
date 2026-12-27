@@ -26,7 +26,7 @@ var vehicleHeaderAliases = map[string]string{
 	"beginn": "start", "start": "start", "start_date": "start", "einlagerung": "start", "seit": "start",
 	"ende": "end", "end": "end", "end_date": "end", "bis": "end",
 	"abrechnung": "period", "periode": "period", "billing_period": "period",
-	"preis": "rate", "miete": "rate", "rate": "rate", "satz": "rate",
+	"preis": "rate", "miete": "rate", "rate": "rate", "satz": "rate", "tarif_eur": "rate",
 	"status": "status",
 	"notiz":  "notes", "notizen": "notes", "notes": "notes", "bemerkung": "notes",
 	"länge": "length", "laenge": "length", "length_m": "length",

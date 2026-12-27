@@ -130,16 +130,29 @@ func chargeAmounts(agreements []models.FlatRatePeriod, vehPaid map[int64]bool, v
 	return total, paid
 }
 
+// chargeDueSQL is the condition under which a one-off charge (alias c) counts towards what a
+// person owes: from its date on, like rent and the charts. One that is invoiced or paid
+// ahead of its date counts at once, because the invoice and the payment do, too.
+func chargeDueSQL(until string) string {
+	return `(c.charged_on < ` + until + ` OR c.paid
+		OR EXISTS (SELECT 1 FROM invoice_source s JOIN invoices i ON i.id=s.invoice_id
+		            WHERE s.kind='charge' AND s.ref_id=c.id AND NOT i.canceled)
+		OR EXISTS (SELECT 1 FROM payment_allocations a JOIN payments p ON p.id=a.payment_id
+		            WHERE a.kind='charge' AND a.ref_id=c.id AND NOT p.reversed)
+		OR EXISTS (SELECT 1 FROM payments p
+		            WHERE p.settles_kind='charge' AND p.settles_ref=c.id AND NOT p.reversed))`
+}
+
 // personChargeSums returns a person's total charges and the paid portion, with a
 // vehicle-bound charge settled via its covering Pauschale (or the vehicle's own
 // paid flag). vehPaid maps a vehicle id to its stored paid flag.
-func (h *Handler) personChargeSums(ctx context.Context, personID int64, agreements []models.FlatRatePeriod, vehPaid map[int64]bool) (total float64, err error) {
-	return personChargeSumsFrom(ctx, h.Pool, personID, agreements, vehPaid)
+func (h *Handler) personChargeSums(ctx context.Context, personID int64, agreements []models.FlatRatePeriod, vehPaid map[int64]bool, until time.Time) (total float64, err error) {
+	return personChargeSumsFrom(ctx, h.Pool, personID, agreements, vehPaid, until)
 }
 
-func personChargeSumsFrom(ctx context.Context, q dbQuerier, personID int64, agreements []models.FlatRatePeriod, vehPaid map[int64]bool) (total float64, err error) {
+func personChargeSumsFrom(ctx context.Context, q dbQuerier, personID int64, agreements []models.FlatRatePeriod, vehPaid map[int64]bool, until time.Time) (total float64, err error) {
 	rows, qerr := q.Query(ctx,
-		`SELECT vehicle_id, amount, quantity, charged_on, paid FROM charges WHERE person_id=$1`, personID)
+		`SELECT vehicle_id, amount, quantity, charged_on, paid FROM charges c WHERE person_id=$1 AND `+chargeDueSQL("$2"), personID, until)
 	if qerr != nil {
 		return 0, qerr
 	}
@@ -508,7 +521,7 @@ func (h *Handler) PersonStats(w http.ResponseWriter, r *http.Request) {
 	// Extra charges are billed on top of rent; a bound charge is paid when its
 	// covering Pauschale's period is paid (or the vehicle's own paid flag is set),
 	// a standalone charge when its own flag is set.
-	totalCharges, err := h.personChargeSums(r.Context(), id, agreements, vehPaid)
+	totalCharges, err := h.personChargeSums(r.Context(), id, agreements, vehPaid, until)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
@@ -608,7 +621,7 @@ func (h *Handler) personAccruedTotalFrom(r *http.Request, q dbQuerier, id int64)
 	if err != nil {
 		return 0, err
 	}
-	totalCharges, err := personChargeSumsFrom(ctx, q, id, ags, vehPaid)
+	totalCharges, err := personChargeSumsFrom(ctx, q, id, ags, vehPaid, until)
 	if err != nil {
 		return 0, err
 	}
@@ -653,11 +666,8 @@ func (h *Handler) outstandingByPerson(r *http.Request, personID int64) (map[int6
 	// One-off charges per person (total accrued; the paid portion no longer drives
 	// the payment-based balance, so it is not accumulated).
 	chargesByPerson := map[int64]float64{}
-	chargesSQL := `SELECT person_id, vehicle_id, amount, quantity, charged_on, paid FROM charges`
-	if personID != 0 {
-		chargesSQL += ` WHERE person_id = $1`
-	}
-	crows, err := h.Pool.Query(ctx, chargesSQL, scopeArgs...)
+	crows, err := h.Pool.Query(ctx, `SELECT person_id, vehicle_id, amount, quantity, charged_on, paid FROM charges c
+		WHERE ($1 = 0 OR person_id = $1) AND `+chargeDueSQL("$2"), personID, until)
 	if err != nil {
 		return nil, err
 	}
@@ -1022,7 +1032,7 @@ func (h *Handler) overviewUncached(
 	// Prior-year window of the same length (year-to-date vs same period last
 	// year for the current year; full year vs full year for a past one).
 	prevStart := yearStart.AddDate(-1, 0, 0)
-	prevEnd := prevStart.Add(yearEnd.Sub(yearStart))
+	prevEnd := yearEnd.AddDate(-1, 0, 0) // the same calendar days; a day count is one off around a leap year
 
 	personNames, err := h.personNames(r)
 	if err != nil {
@@ -1055,7 +1065,8 @@ func (h *Handler) overviewUncached(
 	// Per-person charge sums (all + paid). A vehicle-bound charge is settled via
 	// its covering Pauschale's period (or the vehicle's own paid flag); a
 	// standalone charge via its own flag. Reused for the totals and open balances.
-	crows, err := h.Pool.Query(ctx, `SELECT person_id, vehicle_id, amount, quantity, charged_on, paid FROM charges`)
+	crows, err := h.Pool.Query(ctx, `SELECT person_id, vehicle_id, amount, quantity, charged_on, paid FROM charges c
+		WHERE `+chargeDueSQL("$1"), until)
 	if err != nil {
 		serverError(w, r, "query failed", err)
 		return

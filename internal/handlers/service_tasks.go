@@ -445,6 +445,7 @@ func (h *Handler) CompleteServiceTask(w http.ResponseWriter, r *http.Request) {
 		if title != serviceName {
 			desc += " – " + title
 		}
+		desc = truncBytes(desc, maxNameLen) // both names are valid on their own, together they can be too long
 		req := chargeRequest{PersonID: personID, VehicleID: &in.VehicleID,
 			Description: desc, Amount: *amount, Quantity: 1, quantitySet: true, ChargedOn: doneOn.Format(dateLayout)}
 		date, msg, err := h.validateCharge(r.Context(), tx, &req)

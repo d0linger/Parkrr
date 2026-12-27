@@ -333,7 +333,9 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeCSVDownload(w, r, name, header, rows, h.now())
+	if !writeCSVDownload(w, r, name, header, rows, h.now()) {
+		return
+	}
 	// Bulk exports of personal and payment data belong in the trail (who took
 	// which list when), like the Art. 15 export and backup creation.
 	h.auditExport(r, "csv", "CSV-Export "+name+" ("+strconv.Itoa(len(rows))+" Zeilen)")
@@ -351,8 +353,8 @@ func (h *Handler) auditExport(r *http.Request, entity, summary string) {
 // writeCSVDownload sends header and rows as a ;-separated, BOM-prefixed CSV
 // attachment named parkrr-<name>-<date>.csv. Every data cell is guarded against
 // formula injection; the file is built in memory so a writer error becomes a
-// clean 500 instead of a truncated 200 (finding OPS-05).
-func writeCSVDownload(w http.ResponseWriter, r *http.Request, name string, header []string, rows [][]string, now time.Time) {
+// clean 500 instead of a truncated 200 (finding OPS-05). Reports whether the file was sent.
+func writeCSVDownload(w http.ResponseWriter, r *http.Request, name string, header []string, rows [][]string, now time.Time) bool {
 	for i := range rows {
 		for j := range rows[i] {
 			rows[i][j] = csvSafe(rows[i][j])
@@ -364,16 +366,16 @@ func writeCSVDownload(w http.ResponseWriter, r *http.Request, name string, heade
 	cw.Comma = ';'
 	if err := cw.Write(header); err != nil {
 		serverError(w, r, "Export fehlgeschlagen", err)
-		return
+		return false
 	}
 	if err := cw.WriteAll(rows); err != nil {
 		serverError(w, r, "Export fehlgeschlagen", err)
-		return
+		return false
 	}
 	cw.Flush()
 	if err := cw.Error(); err != nil {
 		serverError(w, r, "Export fehlgeschlagen", err)
-		return
+		return false
 	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -381,6 +383,7 @@ func writeCSVDownload(w http.ResponseWriter, r *http.Request, name string, heade
 	w.Header().Set("Content-Disposition",
 		`attachment; filename="parkrr-`+name+`-`+now.Format("2006-01-02")+`.csv"`)
 	_, _ = w.Write(buf.Bytes())
+	return true
 }
 
 func boolJaNein(b bool) string {

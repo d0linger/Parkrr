@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"time"
@@ -52,7 +53,10 @@ func scanRecurring(row pgx.Row) (models.RecurringCharge, error) {
 		rc.PaidPeriods = []string{}
 	}
 	if len(fixedRaw) > 0 {
-		_ = json.Unmarshal(fixedRaw, &rc.PaidFixed)
+		// Never read as "nothing paid": that would bill the paid periods again.
+		if err := json.Unmarshal(fixedRaw, &rc.PaidFixed); err != nil {
+			return rc, err
+		}
 	}
 	return rc, nil
 }
@@ -499,8 +503,10 @@ func (h *Handler) UpdateRecurringCharge(w http.ResponseWriter, r *http.Request) 
 	}
 	// An end-date edit alone passes the block above, but it can still reprice a
 	// settled period: lengthening a paid partial last period, or cutting into a
-	// paid one. Extensions that only add new, unpaid periods stay possible.
-	if endDateRepricesPaidPeriod(existing.EndDate, end, existing.Period, existing.PaidPeriods) {
+	// paid one. Extensions that only add new, unpaid periods stay possible. A period paid
+	// in part is settled as well.
+	settled := slices.Concat(existing.PaidPeriods, slices.Collect(maps.Keys(existing.PaidFixed)))
+	if endDateRepricesPaidPeriod(existing.EndDate, end, existing.Period, settled) {
 		writeError(w, http.StatusConflict, "Nebenkosten haben bezahlte Perioden – das Ende darf keine bezahlte Periode verändern (erst offen stellen)")
 		return
 	}
@@ -508,10 +514,18 @@ func (h *Handler) UpdateRecurringCharge(w http.ResponseWriter, r *http.Request) 
 	// per-period settlement flags — for a person-level charge those flags are the
 	// ONLY record that its periods were paid. Refuse while any settlement exists so
 	// already-paid periods can't silently reopen and re-bill the customer (A2-4).
-	if ptrInt64Differs(existing.VehicleID, req.VehicleID) &&
-		(existing.Paid || len(existing.PaidPeriods) > 0 || len(existing.PaidFixed) > 0) {
-		writeError(w, http.StatusConflict, "Nebenkosten haben bezahlte Perioden – Bindung nicht änderbar (erst offen stellen)")
-		return
+	// An invoice or a payment holds the binding too: a bound charge rests with its
+	// vehicle, so another vehicle can change the cost of a period already billed.
+	if ptrInt64Differs(existing.VehicleID, req.VehicleID) {
+		locked, lerr := h.refFinanciallyLocked(r.Context(), tx, "recurring", id)
+		if lerr != nil {
+			serverError(w, r, "could not check invoices", lerr)
+			return
+		}
+		if locked || existing.Paid || len(existing.PaidPeriods) > 0 || len(existing.PaidFixed) > 0 {
+			writeError(w, http.StatusConflict, "Nebenkosten haben fakturierte oder bezahlte Perioden – Bindung nicht änderbar (erst Rechnung stornieren oder offen stellen)")
+			return
+		}
 	}
 	ct, err := tx.Exec(r.Context(),
 		`UPDATE recurring_charges SET description=$1, amount=$2, period=$3, start_date=$4, end_date=$5,

@@ -229,8 +229,8 @@ func annualTaxDepreciation(basis, usefulYears float64, inService time.Time, disp
 				activeUntil = *disposed
 			}
 			// Austrian half-year depreciation applies unless the asset was used
-			// for more than six months in this calendar year.
-			if !activeUntil.After(activeFrom.AddDate(0, 6, 0)) {
+			// for more than six months in this calendar year. The last day counts.
+			if !activeUntil.AddDate(0, 0, 1).After(activeFrom.AddDate(0, 6, 0)) {
 				factor = 0.5
 			}
 		}
@@ -1051,6 +1051,7 @@ func (h *Handler) GetTaxReceipt(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="`+safeDownloadFilename(filename)+`"`)
 	w.Header().Set("Cache-Control", "private, no-store")
 	_, _ = w.Write(data)
+	h.auditExport(r, "tax_export", "Beleg "+strconv.FormatInt(id, 10)+" heruntergeladen")
 }
 
 // safeDownloadFilename removes control and quoting characters from a download name.

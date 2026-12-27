@@ -71,7 +71,7 @@ func (h *Handler) scheduleEvents(ctx context.Context, from, to time.Time) ([]sch
 		   LEFT JOIN spots s ON s.id = v.spot_id
 		   LEFT JOIN halls hl ON hl.id = s.hall_id
 		   CROSS JOIN LATERAL (VALUES ('leave', vp.start_date), ('return', vp.until + 1)) AS k(kind, day)
-		  WHERE k.day IS NOT NULL AND k.day BETWEEN $1 AND $2`, from, to)
+		  WHERE v.status <> 'cancelled' AND k.day IS NOT NULL AND k.day BETWEEN $1 AND $2`, from, to)
 	if err != nil {
 		return nil, err
 	}
