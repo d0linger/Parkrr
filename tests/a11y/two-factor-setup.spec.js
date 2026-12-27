@@ -200,11 +200,12 @@ test('Ging die Antwort auf das Einschalten verloren, sagt es der nächste Versuc
 for (const [how, { answer, next }] of Object.entries({
   'die Verbindung brach ab': { answer: noAnswer },
   'ein Gateway gab auf': { answer: json({ error: 'Bad Gateway' }, 502) },
-  'die Verbindung brach ab, und der nächste Versuch geht ohne Netz nicht hinaus': { answer: noAnswer, next: async (page, dlg, go) => {
-    await page.context().setOffline(true);
+  'die Verbindung brach ab, und der nächste Versuch kommt nicht an': { answer: noAnswer, next: async (page, dlg, go) => {
+    await page.route('**/api/auth/2fa/enable', route => route.abort());
+    const tried = page.waitForEvent('requestfailed');
     await go.click();
-    await expect(dlg.locator('#modal-form-error')).toHaveText('Keine Internetverbindung – bitte später erneut versuchen.');
-    await page.context().setOffline(false);
+    await tried;
+    await expect(dlg.locator('#modal-form-error')).toHaveText('Keine Verbindung zum Server – bitte erneut versuchen.');
   } },
 })) test('Ging die Antwort auf das Einschalten verloren, zeigt die Seite nach dem Abbrechen, dass die 2FA an ist, und nennt die Backup-Codes: ' + how, async ({ page }) => {
   const server = await settings(page, { answer }), { dlg, code, go } = await begin(page);
