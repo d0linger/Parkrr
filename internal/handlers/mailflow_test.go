@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/preining/parkrr/internal/mail"
 )
 
@@ -287,6 +289,13 @@ func TestQueuedReminderAsksForTheAmountOpenNow(t *testing.T) {
 	// The data export hands out the stored text, so it must be the one that went out.
 	if stored := scalar[string](t, h, `SELECT body FROM mail_outbox WHERE ref_id=$1 AND kind='reminder'`, iv.ID); stored != fake.sent[0].body {
 		t.Fatalf("stored text differs from the sent one: %q", stored)
+	}
+	// Even if what follows the delivery cannot be recorded.
+	id := scalar[int64](t, h, `UPDATE mail_outbox SET status='sending', body='alt' WHERE ref_id=$1 AND kind='reminder' RETURNING id`, iv.ID)
+	h.markSent(t.Context(), outboxRow{ID: id, Kind: "reminder", RefID: &iv.ID, Recipient: "teil@example.com", Body: "gesendet"},
+		func(context.Context, pgx.Tx) error { return errors.New("no history") })
+	if got := scalar[string](t, h, `SELECT status || ' ' || body || ' ' || (last_error <> '') FROM mail_outbox WHERE id=$1`, id); got != "sent gesendet true" {
+		t.Fatalf("after a failed bookkeeping: %q", got)
 	}
 }
 

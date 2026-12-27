@@ -131,15 +131,35 @@ func TestRunVolumeFreesTheLeftoverBeforeDumping(t *testing.T) {
 	if _, err := os.Stat(unverified); err != nil {
 		t.Errorf("the unverified archive went without a successor: %v", err)
 	}
-	makeRoomAfter(dir, fmt.Errorf("encrypt pg_dump: %w", syscall.ENOSPC))
-	if _, err := os.Stat(unverified); !os.IsNotExist(err) {
-		t.Errorf("on a full volume the unverified archive still takes up its space (err=%v)", err)
-	}
 	if parts := archivesIn(t, dir, "*.part"); len(parts) != 0 {
 		t.Errorf("the failed dump stayed behind: %v", parts)
 	}
 	if st, err := LoadStatus(ctx, pool); err != nil || st.LastVolumeOK {
 		t.Errorf("status after a failed run: %+v err=%v", st, err)
+	}
+}
+
+// The unverified archive goes only when the space ran out, and only while the run still
+// holds the volume: without it the file may belong to another replica.
+func TestUnverifiedArchiveIsGivenUpOnlyForSpace(t *testing.T) {
+	lost, cancel := context.WithCancel(t.Context())
+	cancel()
+	for name, c := range map[string]struct {
+		ctx  context.Context
+		err  error
+		gone bool
+	}{
+		"volume full":         {t.Context(), syscall.ENOSPC, true},
+		"quota used up":       {t.Context(), syscall.EDQUOT, true},
+		"read error":          {t.Context(), syscall.EIO, false},
+		"full, but lock lost": {lost, syscall.ENOSPC, false},
+	} {
+		dir := t.TempDir()
+		archive := writeFile(t, dir, "parkrr-2026-08-02-030000.dump.enc.unverified")
+		makeRoomAfter(c.ctx, dir, fmt.Errorf("encrypt pg_dump: %w", c.err))
+		if _, err := os.Stat(archive); os.IsNotExist(err) != c.gone {
+			t.Errorf("%s: archive gone=%v, want %v", name, os.IsNotExist(err), c.gone)
+		}
 	}
 }
 

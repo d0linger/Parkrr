@@ -59,13 +59,18 @@ test('portal: when every slot is taken it says so instead of asking for a date t
 
 test('portal: without slots a date can be wished for, and a sent form is empty again', async ({ page }) => {
   const sent = [];
+  let release;
+  const answer = new Promise((resolve) => { release = resolve; });
   await portal(page, { '/portal/pickup-slots': { active: false, slots: [] },
-    '/portal/requests': (route) => { sent.push(route.request().postDataJSON()); return route.fulfill({ status: 201, json: { status: 'eingereicht', id: sent.length } }); } });
+    '/portal/requests': async (route) => { sent.push(route.request().postDataJSON()); await answer; return route.fulfill({ status: 201, json: { status: 'eingereicht', id: sent.length } }); } });
   await page.getByText('Einlagerung verlängern').click();
   const box = page.locator('.portal-request').nth(2), send = box.getByRole('button', { name: 'Absenden' });
   await page.getByLabel('Verlängern bis').fill('2027-03-31');
   await send.click();
+  await expect(page.getByLabel('Verlängern bis')).toBeDisabled(); // a change made now would be lost
+  release();
   await expect(page.getByLabel('Verlängern bis')).toHaveValue('');
+  await expect(page.getByLabel('Verlängern bis')).toBeEnabled();
   await send.click();
   expect(sent).toHaveLength(1);
   await page.getByText('Abholung anmelden').click();

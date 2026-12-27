@@ -78,7 +78,7 @@ func TestPickupWindowsAndSlots(t *testing.T) {
 	if c := save(`[{"weekday":6,"start_min":540,"end_min":600,"slot_min":30,"capacity":1}]`); c != http.StatusOK {
 		t.Fatalf("save: %d", c)
 	}
-	slots, err := h.pickupSlots(ctx, h.Pool, 7)
+	slots, _, err := h.pickupSlots(ctx, h.Pool, 7)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestPickupWindowsAndSlots(t *testing.T) {
 	if w := portalRequestReq(t, h, tb, map[string]any{"kind": "pickup", "date": "2026-10-17", "time": "11:00"}); w.Code != http.StatusConflict {
 		t.Errorf("time outside any window: %d, want 409", w.Code)
 	}
-	slots, _ = h.pickupSlots(ctx, h.Pool, 7)
+	slots, _, _ = h.pickupSlots(ctx, h.Pool, 7)
 	if len(slots) != 1 || slots[0].Time != "09:30" {
 		t.Errorf("after booking: %+v, want only 09:30", slots)
 	}

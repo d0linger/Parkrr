@@ -420,7 +420,13 @@ func (h *Handler) markSent(ctx context.Context, row outboxRow, after func(contex
 	})
 	if err != nil {
 		slog.Error("outbox: zugestellt, aber Buchung fehlgeschlagen", "id", row.ID, "kind", row.Kind, "err", err)
-		h.finishOutbox(ctx, row.ID, "sent", "Zugestellt, aber nicht vollständig verbucht")
+		// The recipient and the text as sent are kept here too.
+		if err := h.updateOutbox(ctx,
+			`UPDATE mail_outbox SET status='sent', sent_at=now(), attachment=NULL, recipient=$2, body=$3,
+			        last_error='Zugestellt, aber nicht vollständig verbucht' WHERE id=$1 AND status='sending'`,
+			row.ID, row.Recipient, row.Body); err != nil {
+			slog.Warn("outbox: Abschluss nicht schreibbar", "id", row.ID, "err", err)
+		}
 	}
 }
 

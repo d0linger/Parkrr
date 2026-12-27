@@ -106,9 +106,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Die deutsche ue-Schreibweise fällt weiterhin NICHT ("Doebler" findet kein
     // "Döbler"): dafür müssten ue/oe/ae ebenfalls fallen, und dann fielen auch "Bauer"
     // und "Baur" zusammen. Postgres' unaccent hält es genauso.
-    const norm = (s) => String(s ?? '')
+    // Erst klein, dann falten: das große "ẞ" wird nur so zu "ss".
+    const norm = (s) => String(s ?? '').toLowerCase()
         .normalize('NFD').replace(/\p{Diacritic}/gu, '')
-        .replace(/ß/g, 'ss').toLowerCase();
+        .replace(/ß/g, 'ss');
 
     // ---------- icons ----------
     // Consistent stroke icons (inline SVG, themable via currentColor) instead
@@ -11717,13 +11718,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 el('p', { class: 'muted', style: 'font-size:var(--text-sm)' }, P9.req_hint));
             const send = async (body, msgEl, btn) => {
                 if (btn.disabled) return;
-                btn.disabled = true;
+                // Auch die Felder: was jemand während des Sendens ändert, ginge beim Leeren verloren.
+                const fields = [...btn.form.elements].filter((f) => !f.disabled);
+                fields.forEach((f) => { f.disabled = true; });
                 try {
                     await portalFetch(token, '/requests', 'json', { method: 'POST', body: JSON.stringify(body) });
                     btn.form.reset(); // ein zweiter Klick schickte sonst dasselbe noch einmal
                     msgEl.textContent = P9.req_sent; msgEl.className = 'muted';
                 } catch (e) { msgEl.textContent = (e && e.message) || P9.req_err; msgEl.className = 'portal-err'; }
-                btn.disabled = false;
+                fields.forEach((f) => { f.disabled = false; });
             };
             // Kontaktdaten
             const cEmail = el('input', { type: 'email', placeholder: P9.req_email, 'aria-label': P9.req_email });

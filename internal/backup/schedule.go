@@ -355,7 +355,7 @@ func RunVolume(ctx context.Context, pool *pgxpool.Pool, dbURL, key, dir string, 
 	// wieder frei. Die eben angelegte eigene Datei ist ausgenommen. Ein fertiges, nur
 	// nicht geprüftes Archiv (*.unverified) bleibt dagegen, bis sein Nachfolger fertig
 	// ist: scheitert dieser Lauf, kann es der jüngste brauchbare Stand sein.
-	sweepLeftovers(dir, partSuffix, part)
+	sweepLeftovers(ctx, dir, partSuffix, part)
 	unverified := p + unverifiedSuffix
 	err = DumpEncrypted(ctx, dbURL, key, f)
 	if err == nil {
@@ -369,11 +369,11 @@ func RunVolume(ctx context.Context, pool *pgxpool.Pool, dbURL, key, dir string, 
 	}
 	if err != nil {
 		_ = os.Remove(part)
-		makeRoomAfter(dir, err)
+		makeRoomAfter(ctx, dir, err)
 		recordVolumeSafe(ctx, pool, 0, false, false)
 		return 0, false, err
 	}
-	sweepLeftovers(dir, unverifiedSuffix, unverified)
+	sweepLeftovers(ctx, dir, unverifiedSuffix, unverified)
 	// Das ungeprüfte Archiv wird bei einer nicht bestandenen Prüfung BEWUSST NICHT
 	// gelöscht. Ein Prüffehler heißt nicht zwingend "Archiv kaputt": archiveTOC
 	// meldet auch "pg_restore nicht im PATH", "kein Platz für die temporäre Datei"
@@ -747,9 +747,9 @@ const (
 
 // makeRoomAfter opfert nach einem Lauf, dem der Platz ausging, auch das ungeprüfte
 // Archiv. Sonst käme auf einem vollen Volume nie wieder ein Backup zustande.
-func makeRoomAfter(dir string, err error) {
-	if errors.Is(err, syscall.ENOSPC) {
-		sweepLeftovers(dir, unverifiedSuffix, "")
+func makeRoomAfter(ctx context.Context, dir string, err error) {
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+		sweepLeftovers(ctx, dir, unverifiedSuffix, "")
 	}
 }
 
@@ -777,13 +777,18 @@ func makeRoomAfter(dir string, err error) {
 // Mehrere Repliken auf einem Verzeichnis (BAK-05): RunVolume hält während des
 // ganzen Laufs die Sperre volumeLeaseName(dir), und jede Datei trägt einen
 // eindeutigen Namen. Solange der Sweep läuft, schreibt deshalb niemand sonst in
-// dieses Verzeichnis — jede andere ist wirklich ein Rest.
-func sweepLeftovers(dir, suffix, keep string) {
+// dieses Verzeichnis — jede andere ist wirklich ein Rest. Ging die Sperre verloren
+// (ctx ist dann beendet), kann eine davon dem Lauf einer anderen Replik gehören, und
+// alle bleiben liegen.
+func sweepLeftovers(ctx context.Context, dir, suffix, keep string) {
 	parts, err := filepath.Glob(filepath.Join(dir, "parkrr-*.dump.enc"+suffix))
 	if err != nil {
 		return
 	}
 	for _, f := range parts {
+		if ctx.Err() != nil {
+			return
+		}
 		if filepath.Base(f) == filepath.Base(keep) {
 			continue
 		}
