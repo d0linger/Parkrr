@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -1048,10 +1049,17 @@ func (h *Handler) GetTaxReceipt(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+safeDownloadFilename(filename)+`"`)
+	w.Header().Set("Content-Disposition", attachmentAs(filename))
 	w.Header().Set("Cache-Control", "private, no-store")
 	_, _ = w.Write(data)
 	h.auditExport(r, "tax_export", "Beleg "+strconv.FormatInt(id, 10)+" heruntergeladen")
+}
+
+// attachmentAs is the Content-Disposition of a download with this name. Umlauts are in the
+// second form (RFC 5987), the first is for programs that do not know it.
+func attachmentAs(filename string) string {
+	return `attachment; filename="` + safeDownloadFilename(filename) + `"; filename*=UTF-8''` +
+		strings.ReplaceAll(url.QueryEscape(filename), "+", "%20")
 }
 
 // safeDownloadFilename removes control and quoting characters from a download name.

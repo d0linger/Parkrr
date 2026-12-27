@@ -204,7 +204,7 @@ func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 
 	var old models.User
 	if err := tx.QueryRow(r.Context(),
-		`SELECT id, username, email, role, is_admin, disabled FROM users WHERE id=$1`, id).
+		`SELECT id, username, email, role, is_admin, disabled FROM users WHERE id=$1 FOR UPDATE`, id).
 		Scan(&old.ID, &old.Username, &old.Email, &old.Role, &old.IsAdmin, &old.Disabled); err != nil {
 		// A missing user must 404, not silently "succeed": the UPDATE below would
 		// affect 0 rows yet still return 200 with a fabricated audit entry.
@@ -453,7 +453,7 @@ func (h *Handler) ResetUserTOTP(w http.ResponseWriter, r *http.Request) {
 	// des zweiten Faktors belegt und nicht nur den TOTP-Übergang.
 	h.auditChange(r, "update", "user", id,
 		fmt.Sprintf("reset 2FA for %s (%d Passkey(s) entfernt)", username, pkDel.RowsAffected()),
-		diffFields(map[string]any{"totp_enabled": prevTOTP}, map[string]any{"totp_enabled": false}))
+		diffFields(map[string]any{"two_factor_active": prevTOTP}, map[string]any{"two_factor_active": false}))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "reset"})
 }
 

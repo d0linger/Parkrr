@@ -86,34 +86,37 @@ func (m *Manager) GenerateBackupCodesTx(ctx context.Context, tx pgx.Tx, userID i
 }
 
 // ConsumeBackupCode marks a matching unused code as used and returns true if it
-// was valid. Codes are single-use.
-func (m *Manager) ConsumeBackupCode(ctx context.Context, userID int64, code string) bool {
+// was valid. Codes are single-use. An error says that the code could not be checked.
+func (m *Manager) ConsumeBackupCode(ctx context.Context, userID int64, code string) (bool, error) {
 	// bcrypt hashes are salted, so the code can't be looked up by hash; compare
-	// against each of the user's unused codes instead.
+	// against each of the user's unused codes instead. Ten comparisons take about a
+	// second: read them all first, so that no connection is held meanwhile.
+	type stored struct {
+		ID   int64
+		Hash string
+	}
 	rows, err := m.pool.Query(ctx,
 		`SELECT id, code_hash FROM totp_backup_codes WHERE user_id=$1 AND used_at IS NULL`, userID)
 	if err != nil {
-		return false
+		return false, err
 	}
-	defer rows.Close()
+	unused, err := pgx.CollectRows(rows, pgx.RowToStructByPos[stored])
+	if err != nil {
+		return false, err
+	}
 
 	norm := normalizeCode(code)
-	for rows.Next() {
-		var id int64
-		var hash string
-		if err := rows.Scan(&id, &hash); err != nil {
-			return false
-		}
-		if bcrypt.CompareHashAndPassword([]byte(hash), []byte(norm)) != nil {
+	for _, c := range unused {
+		if bcrypt.CompareHashAndPassword([]byte(c.Hash), []byte(norm)) != nil {
 			continue
 		}
 		// Claim the code atomically: the used_at IS NULL guard means a concurrent
 		// spend of the same code affects zero rows and is rejected.
 		ct, err := m.pool.Exec(ctx,
-			`UPDATE totp_backup_codes SET used_at = now() WHERE id = $1 AND used_at IS NULL`, id)
-		return err == nil && ct.RowsAffected() == 1
+			`UPDATE totp_backup_codes SET used_at = now() WHERE id = $1 AND used_at IS NULL`, c.ID)
+		return err == nil && ct.RowsAffected() == 1, err
 	}
-	return false
+	return false, nil
 }
 
 // RemainingBackupCodes counts a user's unused backup codes.

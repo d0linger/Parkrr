@@ -486,7 +486,10 @@ func RunS3(ctx context.Context, pool *pgxpool.Pool, dbURL, key string, s3 S3Conf
 		// Das durchgefallene Objekt wieder entfernen, sonst steht es im Bucket als
 		// NEUESTES und damit naheliegendstes Archiv zur Wiederherstellung bereit —
 		// genau der Zustand, gegen den das Volume-Ziel abgesichert wurde.
-		if derr := DeleteS3(ctx, s3, name); derr != nil {
+		// The run's own time may be what ended the check.
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if derr := DeleteS3(dctx, s3, name); derr != nil {
 			slog.Warn("backup: could not remove the unverified S3 object", "object", name, "err", derr)
 		}
 		recordS3Safe(ctx, pool, false)

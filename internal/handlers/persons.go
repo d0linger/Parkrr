@@ -159,8 +159,20 @@ func (h *Handler) UpdatePerson(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, msg)
 		return
 	}
-	old, _ := h.getPerson(r.Context(), id)
-	ct, err := h.Pool.Exec(r.Context(),
+	tx, err := h.Pool.Begin(r.Context())
+	if err != nil {
+		serverError(w, r, "could not update person", err)
+		return
+	}
+	defer func() { _ = tx.Rollback(r.Context()) }()
+	// Locked, so that the trail shows the values this write replaced. No row: the UPDATE
+	// says below why.
+	old, err := scanPerson(tx.QueryRow(r.Context(), `SELECT `+personColumns+` FROM persons WHERE id=$1 FOR NO KEY UPDATE`, id))
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		serverError(w, r, "could not update person", err)
+		return
+	}
+	ct, err := tx.Exec(r.Context(),
 		// AND NOT anonymized ist der serverseitige Riegel gegen einen gebastelten
 		// PUT, der gelöschte Personendaten wieder einträgt (DSGVO Art. 17). Die
 		// Oberfläche blendet das Formular aus; darauf allein darf man sich nicht
@@ -179,7 +191,7 @@ func (h *Handler) UpdatePerson(w http.ResponseWriter, r *http.Request) {
 		// zweiten Fall falsch und verwirrend — die Person existiert ja, sie darf nur
 		// nicht wiederbefüllt werden.
 		var anon bool
-		qerr := h.Pool.QueryRow(r.Context(),
+		qerr := tx.QueryRow(r.Context(),
 			`SELECT anonymized FROM persons WHERE id=$1`, id).Scan(&anon)
 		switch {
 		case errors.Is(qerr, pgx.ErrNoRows):
@@ -200,9 +212,20 @@ func (h *Handler) UpdatePerson(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	newP, _ := h.getPerson(r.Context(), id)
+	newP, err := scanPerson(tx.QueryRow(r.Context(), `SELECT `+personColumns+` FROM persons WHERE id=$1`, id))
+	if err != nil {
+		serverError(w, r, "could not update person", err)
+		return
+	}
 	changes := diffFields(old, newP, "updated_at", "created_at", "has_flat_rate")
-	h.auditChange(r, "update", "person", id, "updated person "+trim(req.FirstName+" "+req.LastName), changes)
+	if err := h.auditChangeTx(r.Context(), tx, r, "update", "person", id, "updated person "+trim(req.FirstName+" "+req.LastName), changes); err != nil {
+		serverError(w, r, "could not update person", err)
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		serverError(w, r, "could not update person", err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 

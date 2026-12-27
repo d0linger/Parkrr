@@ -311,3 +311,12 @@ func TestMetricsTokenNeedsThirtyTwoBytes(t *testing.T) {
 		t.Fatalf("32-byte metrics token refused: %v", err)
 	}
 }
+
+// An env file saved on Windows ends its lines with \r.
+func TestSwitchesAndNumbersIgnoreSurroundingSpace(t *testing.T) {
+	t.Setenv("PARKRR_TEST_SWITCH", " true\r")
+	t.Setenv("PARKRR_TEST_NUMBER", "42 \r\n")
+	if !getenvBool("PARKRR_TEST_SWITCH", false) || getenvInt("PARKRR_TEST_NUMBER", 7) != 42 {
+		t.Fatal("a value with space around it fell back to the default")
+	}
+}

@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/preining/parkrr/internal/auth"
 )
 
 // auditExportRow ist eine Zeile des revisionssicheren Exports. Die Feldreihenfolge
@@ -216,7 +218,8 @@ func (h *Handler) ExportAudit(w http.ResponseWriter, r *http.Request) {
 			cancel()
 			return
 		}
-		serverError(w, r, "audit export failed", err)
+		slog.Error("audit export aborted", "rows", count, "err", err)
+		auth.SetRequestError(r.Context(), err)
 		return
 	}
 	manifest, _ := json.Marshal(auditExportManifest{

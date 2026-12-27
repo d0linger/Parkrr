@@ -384,6 +384,11 @@ func geometryAudit(prev, next []byte) (before, after string) {
 func exactNumbers(v any) (any, bool) {
 	switch t := v.(type) {
 	case json.Number:
+		// 1e1000000 is a valid JSON number, and its exact value is a million digits long.
+		// What no plan contains compares by its spelling.
+		if e := strings.IndexAny(string(t), "eE"); len(t) > 64 || e >= 0 && len(strings.Trim(string(t[e+1:]), "+-")) > 2 {
+			return "=" + string(t), true
+		}
 		r, ok := new(big.Rat).SetString(string(t))
 		if !ok {
 			return nil, false

@@ -230,14 +230,7 @@ func (h *Handler) GetAttachment(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	// Dateiname RFC-5987-kodiert; das einfache filename= bleibt als ASCII-Fallback.
-	safe := strings.Map(func(r rune) rune {
-		if r < 0x20 || r == '"' || r == '\\' || r > 0x7e {
-			return '_'
-		}
-		return r
-	}, filename)
-	w.Header().Set("Content-Disposition", `attachment; filename="`+safe+`"`)
+	w.Header().Set("Content-Disposition", attachmentAs(filename))
 	w.Header().Set("Cache-Control", "private, no-store")
 	_, _ = w.Write(data)
 }

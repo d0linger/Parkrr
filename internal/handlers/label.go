@@ -125,6 +125,7 @@ func setLabelHeaders(w http.ResponseWriter) {
 		"default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, no-store") // names and plates
 }
 
 // HallLabels serves one printable A4 sheet with a label for every placed, active

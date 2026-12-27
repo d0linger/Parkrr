@@ -15,21 +15,28 @@ import (
 	"github.com/preining/parkrr/internal/handlers"
 )
 
-// runRestore implements "parkrr restore <file.dump.enc> [--force]": decrypt and
-// pg_restore a backup into the configured database. DESTRUCTIVE — requires a
-// typed confirmation unless --force (for non-interactive ops).
-func runRestore(args []string) int {
-	var file string
-	force := false
+// parseRestoreArgs takes one file and --force. Anything else is a typing error, and a guess
+// would overwrite the database with the wrong archive.
+func parseRestoreArgs(args []string) (file string, force, ok bool) {
 	for _, a := range args {
-		switch a {
-		case "--force":
+		switch {
+		case a == "--force":
 			force = true
+		case a == "" || strings.HasPrefix(a, "-") || file != "":
+			return "", false, false
 		default:
 			file = a
 		}
 	}
-	if file == "" {
+	return file, force, file != ""
+}
+
+// runRestore implements "parkrr restore <file.dump.enc> [--force]": decrypt and
+// pg_restore a backup into the configured database. DESTRUCTIVE — requires a
+// typed confirmation unless --force (for non-interactive ops).
+func runRestore(args []string) int {
+	file, force, ok := parseRestoreArgs(args)
+	if !ok {
 		fmt.Fprintln(os.Stderr, "usage: parkrr restore <file.dump.enc> [--force]")
 		return 2
 	}
@@ -108,13 +115,16 @@ func runRestore(args []string) int {
 		fmt.Fprintln(os.Stderr, "restore refused:", err)
 		return 1
 	}
+	// The repair after the commit has time of its own: the restore may use up all of ctx.
+	repairCtx, cancelRepair := context.WithTimeout(context.WithoutCancel(ctx), time.Hour)
+	defer cancelRepair()
 	if err := backup.RestoreFileThen(ctx, cfg.MaintenanceDatabaseURL, file, cfg.BackupKey,
 		live.RestoreEpilogue()+"\n"+database.RestoreCommitStatement(repairID)); err != nil {
 		fmt.Fprintln(os.Stderr, "restore failed:", err)
 		// The error can arrive after PostgreSQL committed (psql exits after the
 		// COMMIT). The marker stays: if the replacement committed, the repair runs
 		// now; otherwise the next start of Parkrr removes the marker.
-		rep, ok, lerr := database.LoadRestoreRepair(context.WithoutCancel(ctx), pool, repairID)
+		rep, ok, lerr := database.LoadRestoreRepair(repairCtx, pool, repairID)
 		if lerr != nil {
 			fmt.Fprintln(os.Stderr, "could not read the restore marker:", lerr)
 			fmt.Fprintln(os.Stderr, "whether the database was replaced is unknown; the next start of Parkrr checks the marker and repairs or clears it.")
@@ -126,19 +136,19 @@ func runRestore(args []string) int {
 		}
 		fmt.Fprintln(os.Stderr, "the database was replaced nevertheless; finishing the repair.")
 		pool.Reset()
-		if err := finishCLIRestore(ctx, pool, cfg.RequestDatabaseUser, rep, live, os.Stdout); err != nil {
+		if err := finishCLIRestore(repairCtx, pool, cfg.RequestDatabaseUser, rep, live, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "restored, but", err, "- the next start of Parkrr repeats the repair.")
 		}
 		return 1
 	}
 	// pg_restore recreated every table; drop connections holding cached plans.
 	pool.Reset()
-	rep, _, err := database.LoadRestoreRepair(ctx, pool, repairID)
+	rep, _, err := database.LoadRestoreRepair(repairCtx, pool, repairID)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "restored, but the restore reference is unreadable:", err)
 		return 1
 	}
-	if err := finishCLIRestore(ctx, pool, cfg.RequestDatabaseUser, rep, live, os.Stdout); err != nil {
+	if err := finishCLIRestore(repairCtx, pool, cfg.RequestDatabaseUser, rep, live, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "restored, but", err)
 		return 1
 	}

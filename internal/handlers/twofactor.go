@@ -191,7 +191,7 @@ func (h *AuthHandler) TOTPEnable(w http.ResponseWriter, r *http.Request) {
 	// accumulated attempts counted.
 	h.resetReauth(key, ip)
 	h.auditChange(r, "update", "user", u.ID, "enabled two-factor authentication",
-		diffFields(map[string]any{"totp_enabled": false}, map[string]any{"totp_enabled": true}))
+		diffFields(map[string]any{"two_factor_active": false}, map[string]any{"two_factor_active": true}))
 	writeJSON(w, http.StatusOK, map[string]any{"status": "enabled", "backup_codes": codes})
 }
 
@@ -253,7 +253,7 @@ func (h *AuthHandler) TOTPDisable(w http.ResponseWriter, r *http.Request) {
 	}
 	h.resetReauth(key, ip)
 	h.auditChange(r, "update", "user", u.ID, u.Username+" disabled two-factor authentication",
-		diffFields(map[string]any{"totp_enabled": true}, map[string]any{"totp_enabled": false}))
+		diffFields(map[string]any{"two_factor_active": true}, map[string]any{"two_factor_active": false}))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "disabled"})
 }
 

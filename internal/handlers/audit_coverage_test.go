@@ -254,26 +254,27 @@ var auditIgnoredPerFunc = map[string]map[string]bool{
 	// nötig; die inhaltliche Übernahme (Kontaktdaten) diffst der Handler separat
 	// mit Vorher/Nachher auf der PERSON.
 	"ResolvePortalRequest": {"resolved_at": true, "resolved_by": true},
-	// TOTPSetup DOES record this column — as `two_factor_active`, because
+	// The 2FA handlers DO record this column — as `two_factor_active`, because
 	// isSecretField substring-matches "totp" and would rewrite a `totp_enabled` key to
 	// ***REDACTED***, turning a harmless boolean into a payload that carries nothing
 	// and falsely signals a leaked credential. The exemption covers the alias, not a
-	// gap; everywhere else `totp_enabled` must still appear in the diff (TOTPEnable and
-	// TOTPDisable audit it directly, and both pass).
+	// gap (TestTwoFactorAuditShowsTheChange); everywhere else it must appear in the diff.
 	"TOTPSetup": {"totp_enabled": true},
 	// Pending enrollment material is intentionally never copied into the trail.
 	// The setup/enable audit events record the ceremony outcome; the nonce, encrypted
 	// secret, and expiry are short-lived authentication internals. Failure counters,
 	// lockouts, and the replay step are discarded with the factor, not user edits.
 	"TOTPDisable": {
+		"totp_enabled":        true,
 		"pending_totp_secret": true, "pending_totp_nonce": true, "pending_totp_expires_at": true,
 		"totp_failures": true, "totp_locked_until": true, "last_totp_step": true,
 	},
 	// The admin 2FA reset discards a half-finished enrollment (audit AUTH-04) and
 	// clears the second-factor failure counter and lock (AUTH-03). Both are
 	// authentication internals cleared as a consequence of the reset, whose own
-	// entry (totp_enabled diff plus passkey count) is the trail.
+	// entry (two_factor_active diff plus passkey count) is the trail.
 	"ResetUserTOTP": {
+		"totp_enabled":        true,
 		"pending_totp_secret": true, "pending_totp_nonce": true, "pending_totp_expires_at": true,
 		"totp_failures": true, "totp_locked_until": true, "last_totp_step": true,
 	},

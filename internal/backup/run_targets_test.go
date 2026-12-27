@@ -183,6 +183,7 @@ type fakeS3 struct {
 	mu      sync.Mutex
 	objects map[string][]byte
 	damage  func([]byte) []byte
+	onRead  func()
 }
 
 func newFakeS3(t *testing.T) (*fakeS3, S3Config) {
@@ -242,6 +243,9 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		delete(f.objects, key)
 		w.WriteHeader(http.StatusNoContent)
 	default:
+		if f.onRead != nil {
+			f.onRead()
+		}
 		data, ok := f.objects[key]
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
@@ -366,5 +370,22 @@ func TestSchedulerTickRunsDueTargetsOnceAndAlerts(t *testing.T) {
 	}
 	if len(alerts) != 1 || !strings.Contains(alerts[0], "S3") {
 		t.Errorf("alerts: %v, want one for S3", alerts)
+	}
+}
+
+// When the run's own time is what ends the check, the object must still go.
+func TestRunS3RemovesTheObjectWhenItsTimeRunsOut(t *testing.T) {
+	needPostgresTools(t)
+	ctx, pool, dbURL := backupRunPool(t)
+	isolateTempDir(t)
+	bucket, cfg := newFakeS3(t)
+	run, cancel := context.WithCancel(ctx)
+	defer cancel()
+	bucket.onRead = cancel
+	if _, err := RunS3(run, pool, dbURL, runTestKey, cfg, Retention{Keep: 1}); err == nil {
+		t.Fatal("the run succeeded")
+	}
+	if got := bucket.names(); len(got) != 0 {
+		t.Fatalf("bucket still holds %v", got)
 	}
 }

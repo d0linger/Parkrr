@@ -291,6 +291,10 @@ func (c *Controller) Submit(ctx context.Context, in SubmitRequest) (Job, error) 
 		ChecksumSHA256: in.ChecksumSHA256,
 		RequestedBy:    in.RequestedBy,
 	}
+	// Watch polls the table and asks for the secret as soon as it sees the row.
+	c.mu.Lock()
+	c.secrets[job.ID] = localSecret{path: in.SourcePath, key: in.Key}
+	c.mu.Unlock()
 	err = c.pool.QueryRow(ctx, `
 		INSERT INTO parkrr_control.restore_jobs
 			(id, owner_instance, phase, source_name, source_path, backup_created,
@@ -301,6 +305,9 @@ func (c *Controller) Submit(ctx context.Context, in SubmitRequest) (Job, error) 
 		job.BackupCreated, job.ArchiveEntries, job.ChecksumSHA256, job.RequestedBy,
 	).Scan(&job.CreatedAt, &job.UpdatedAt)
 	if err != nil {
+		c.mu.Lock()
+		delete(c.secrets, job.ID) // the file stays the caller's
+		c.mu.Unlock()
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" &&
 			pgErr.ConstraintName == "restore_jobs_one_active" {
@@ -310,10 +317,15 @@ func (c *Controller) Submit(ctx context.Context, in SubmitRequest) (Job, error) 
 	}
 	heartbeatCancel := c.StartHeartbeat(c.ctx, job.ID)
 	c.mu.Lock()
-	c.secrets[job.ID] = localSecret{
-		path: in.SourcePath, key: in.Key, heartbeatCancel: heartbeatCancel,
+	secret, waiting := c.secrets[job.ID]
+	if waiting {
+		secret.heartbeatCancel = heartbeatCancel
+		c.secrets[job.ID] = secret
 	}
 	c.mu.Unlock()
+	if !waiting { // the job is already over, or Close ran
+		heartbeatCancel()
+	}
 	return job, nil
 }
 

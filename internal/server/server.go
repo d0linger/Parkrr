@@ -68,8 +68,12 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	// hinter einem Done-Marker, damit der Vollscan über sämtliche Vereinbarungen
 	// nicht bei JEDEM Start erneut anfällt (Hundert 08).
 	startWorker(func() {
-		switch err := h.RunPeriodPaymentBackfillOnce(context.Background()); {
+		ctx, cancel := worker.UntilStop(stop)
+		defer cancel()
+		switch err := h.RunPeriodPaymentBackfillOnce(ctx); {
 		case err == nil:
+		case ctx.Err() != nil:
+			slog.Info("period-payment backfill interrupted; the next start repeats it")
 		case errors.Is(err, handlers.ErrTaskBusy):
 			slog.Info("period-payment backfill runs on another instance")
 		default:
