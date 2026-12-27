@@ -196,8 +196,8 @@ func (h *Handler) InvoiceMailings(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) ListOutbox(w http.ResponseWriter, r *http.Request) {
 	rows, err := h.Pool.Query(r.Context(),
 		`SELECT `+outboxCols+` FROM mail_outbox
-		  WHERE status <> 'sent' OR sent_at > now() - interval '30 days'
-		  ORDER BY (status = 'failed') DESC, id DESC LIMIT 200`)
+		  WHERE status <> 'sent' OR needs_review OR sent_at > now() - interval '30 days'
+		  ORDER BY needs_review DESC, (status = 'failed') DESC, id DESC LIMIT 200`)
 	if err != nil {
 		serverError(w, r, "query failed", err)
 		return

@@ -462,9 +462,15 @@ func (h *Handler) reminderStillDue(ctx context.Context, invoiceID int64, level i
 	}
 	var prior int
 	var name string
+	var unclear bool // one sent by hand after this one was queued
 	if err := h.Pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM invoice_reminders WHERE invoice_id=$1),
-		trim(first_name || ' ' || last_name) FROM persons WHERE id=$2`, invoiceID, iv.PersonID).Scan(&prior, &name); err != nil {
+		trim(first_name || ' ' || last_name),
+		EXISTS (SELECT 1 FROM mail_outbox WHERE kind='reminder' AND ref_id=$1 AND needs_review)
+		FROM persons WHERE id=$2`, invoiceID, iv.PersonID).Scan(&prior, &name, &unclear); err != nil {
 		return "", "", errors.New("konnte Mahnstand nicht lesen")
+	}
+	if unclear {
+		return "", "bei der letzten Mahnung ist unklar, ob sie angekommen ist", nil
 	}
 	if want := min(prior+1, 3); want != level {
 		return "", "inzwischen wurde von Hand gemahnt", nil

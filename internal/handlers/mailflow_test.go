@@ -319,6 +319,19 @@ func TestUnclearReminderHoldsTheNextOne(t *testing.T) {
 		t.Fatalf("no answer after a reminder by hand: %d", code)
 	}
 	id := held("sent by hand", "1 1 0")
+	// One queued just before that one failed does not go out either.
+	late, err := enqueueMail(ctx, h.Pool, outboxRow{Kind: "reminder", RefID: &iv.ID, PersonID: &pid, Level: 1, Recipient: "halt@example.com", Subject: "s", Body: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := fake.calls
+	h.ProcessOutbox(ctx)
+	if st, _, _, msg := outboxStatus(t, h, late); st != "failed" || !strings.Contains(msg, "unklar") || fake.calls != before {
+		t.Fatalf("queued meanwhile: status=%s msg=%q sends=%d", st, msg, fake.calls-before)
+	}
+	if _, err := h.Pool.Exec(ctx, `DELETE FROM mail_outbox WHERE id=$1`, late); err != nil {
+		t.Fatal(err)
+	}
 	if code := call(h.RetryOutbox, id); code != http.StatusOK {
 		t.Fatalf("resend: %d", code)
 	}
@@ -337,6 +350,14 @@ func TestUnclearReminderHoldsTheNextOne(t *testing.T) {
 	h.markSent(ctx, outboxRow{ID: id, Kind: "reminder", RefID: &iv.ID, PersonID: &pid, Level: 1, Recipient: "halt@example.com"},
 		func(context.Context, pgx.Tx) error { return errors.New("not counted") })
 	held("not counted", "1 1 0")
+	if _, err := h.Pool.Exec(ctx, `UPDATE mail_outbox SET sent_at=now()-interval '40 days' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	list := httptest.NewRecorder()
+	h.ListOutbox(list, httptest.NewRequest(http.MethodGet, "/", nil))
+	if !strings.Contains(list.Body.String(), `"needs_review":true`) {
+		t.Fatal("an undecided reminder disappeared from the queue after 30 days")
+	}
 
 	// It arrived: counted once, on the day it was sent, and the next level is due again.
 	if code := call(h.ConfirmOutbox, id); code != http.StatusOK || mails() != "1 0 1" {
