@@ -230,12 +230,16 @@ func anonymizeUnlinkedTraces(
            AND sent_to <> 'anonymisiert'`, personID); err != nil {
 		return err
 	}
-	// Mail-Warteschlange (Ausbau 36): Empfänger, Text und Anhang gehen; was noch
+	// Mail-Warteschlange (Ausbau 36): Empfänger, Betreff, Text und Anhang gehen; was noch
 	// wartete, wird nicht mehr verschickt. Art, Zeitpunkt und Ausgang bleiben als
 	// Versandnachweis wie im mail_log.
+	if err := redactMailErrors(ctx, q, `SELECT id, recipient, last_error FROM mail_outbox WHERE person_id=$1 AND last_error <> ''`,
+		`UPDATE mail_outbox SET last_error=$2 WHERE id=$1`, personID); err != nil {
+		return err
+	}
 	_, err := q.Exec(ctx,
 		`UPDATE mail_outbox
-		    SET recipient = 'anonymisiert', body = '', attachment = NULL,
+		    SET recipient = 'anonymisiert', subject = 'anonymisiert', body = '', attachment = NULL,
 		        last_error = CASE WHEN status IN ('queued', 'sending') THEN 'Person anonymisiert, nicht gesendet' ELSE last_error END,
 		        status = CASE WHEN status IN ('queued', 'sending') THEN 'failed' ELSE status END
 		  WHERE person_id = $1`, personID)
@@ -249,7 +253,18 @@ func anonymizeUnlinkedTraces(
 }
 
 func scrubPersonMail(ctx context.Context, tx pgx.Tx, personID int64) error {
-	rows, err := tx.Query(ctx, `SELECT id, recipients, error FROM mail_log WHERE person_id=$1 AND error <> ''`, personID)
+	if err := redactMailErrors(ctx, tx, `SELECT id, recipients, error FROM mail_log WHERE person_id=$1 AND error <> ''`,
+		`UPDATE mail_log SET error=$2 WHERE id=$1`, personID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `UPDATE mail_log SET person_id=NULL, recipients='anonymisiert', subject='anonymisiert' WHERE person_id=$1`, personID)
+	return err
+}
+
+// redactMailErrors takes a person's addresses out of the error texts of their mails.
+// Mail servers repeat the recipient in them. read returns id, recipients and text.
+func redactMailErrors(ctx context.Context, tx pgx.Tx, read, write string, personID int64) error {
+	rows, err := tx.Query(ctx, read, personID)
 	if err != nil {
 		return err
 	}
@@ -263,12 +278,11 @@ func scrubPersonMail(ctx context.Context, tx pgx.Tx, personID int64) error {
 	}
 	for _, f := range failures {
 		redacted := mail.RedactAddrs(f.Message, strings.Split(f.Recipients, ","))
-		if _, err := tx.Exec(ctx, `UPDATE mail_log SET error=$2 WHERE id=$1`, f.ID, redacted); err != nil {
+		if _, err := tx.Exec(ctx, write, f.ID, redacted); err != nil {
 			return err
 		}
 	}
-	_, err = tx.Exec(ctx, `UPDATE mail_log SET person_id=NULL, recipients='anonymisiert', subject='anonymisiert' WHERE person_id=$1`, personID)
-	return err
+	return nil
 }
 
 // Reasons that keep a person from being deleted; personDeleteBlock words them.

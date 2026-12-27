@@ -278,7 +278,10 @@ func (h *Handler) RunScheduledBackup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not load the schedule")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
+	// The answer comes only after the backup, long after the general WriteTimeout. The
+	// extra minute lets a run that used up its time still say so.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(backupResponseDeadline + time.Minute))
+	ctx, cancel := context.WithTimeout(r.Context(), backupResponseDeadline)
 	defer cancel()
 
 	ran := []string{}

@@ -512,9 +512,14 @@ func (h *Handler) TaxYearPDF(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+const taxPackageDeadline = 5 * time.Minute
+
 // TaxYearPackage exports one self-contained adviser package: summary PDF, CSVs
 // and every immutable receipt attached to an expense of the selected year.
 func (h *Handler) TaxYearPackage(w http.ResponseWriter, r *http.Request) {
+	// Collecting a year of receipts and sending them can take longer than the server's
+	// general WriteTimeout (30 s), which would cut the archive off.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(taxPackageDeadline))
 	year := parseYearParam(r, h.now().Year()-1)
 	snapshot, err := buildTaxExportSnapshot(
 		r.Context(),
