@@ -5,6 +5,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // A year of its own, so that no mark of another test counts in it.
@@ -289,6 +291,11 @@ func TestTaxYearShowsItsFiguresWithoutTheList(t *testing.T) {
 		VALUES ('update','flatrate',$1,'Pauschale', jsonb_build_object('period', jsonb_build_object('new',$2::text),
 		        'paid', jsonb_build_object('new',true), 'marked_on', jsonb_build_object('new','no day')))`, id, december); err != nil {
 		t.Fatal(err)
+	}
+	// It is the list that fails, and for this mark's day.
+	var pgErr *pgconn.PgError
+	if _, err := h.openPrepaidPeriods(t.Context(), h.Pool, prepaidTestYear); !errors.As(err, &pgErr) || pgErr.Code != "22007" || !strings.Contains(pgErr.Message, "no day") {
+		t.Fatalf("reading the list: %v, want the invalid day of the mark", err)
 	}
 	rec := httptest.NewRecorder()
 	h.TaxYear(rec, taxYearRequest(prepaidTestYear))
