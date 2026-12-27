@@ -181,8 +181,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             'validation.min': 'Mindestens {n} Zeichen',
             'validation.numberMin': 'Muss mindestens {n} sein',
             'validation.number': 'Bitte eine gültige Zahl eingeben',
-            'offline.banner': 'Offline – Änderungen werden erst nach erneuter Verbindung möglich.',
-            'offline.action': 'Keine Internetverbindung – bitte später erneut versuchen.',
+            'offline.banner': 'Keine Internetverbindung – Änderungen gelingen nur, wenn der Server trotzdem erreichbar ist.',
             'offline.server': 'Server nicht erreichbar – Änderungen sind erst nach erneuter Verbindung möglich.',
             // Bewusst ohne „nicht gespeichert“: geht nur die ANTWORT verloren, ist die
             // Änderung angekommen. Der Satz behauptet nur, was sicher ist.
@@ -235,7 +234,6 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         sessionToken,
         handle,
         nextSequence: () => ++reqSeq,
-        offlineMessage: t('offline.action'),
         unreachableMessage: t('offline.unreachable'),
         onUnreachable: () => setServerDown(true),
         onReached: () => setServerDown(false),
@@ -1723,6 +1721,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         search.addEventListener('input', () => {
             clearTimeout(searchTimer);
             searchTimer = setTimeout(() => {
+                if (!search.isConnected) return; // die Liste ist schon neu aufgebaut oder verlassen
                 qRaw = search.value; q = norm(qRaw); pageNum = 1; refresh();
             }, 200);
         });
@@ -2194,8 +2193,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         page.append(nav);
         let rows = [];
         const draw = () => {
-            const q = filter.value.trim().toLocaleLowerCase('de');
-            const shown = q ? rows.filter((r) => (r.title + ' ' + r.sub).toLocaleLowerCase('de').includes(q)) : rows;
+            const q = norm(filter.value.trim());
+            const shown = q ? rows.filter((r) => norm(r.title + ' ' + r.sub).includes(q)) : rows;
             count.textContent = shown.length === rows.length ? String(rows.length) : shown.length + ' von ' + rows.length;
             list.replaceChildren(...shown.map((r) => el('li', {}, el('a', { class: 'reg-row' + (r.id === id ? ' is-current' : '') + (r.mini ? ' has-mini' : ''), href: r.href,
                 'aria-current': r.id === id ? 'page' : null },
@@ -2947,24 +2946,26 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         await refreshLookups();
         // Open balance per person, batched in one request so each row can show its
         // settlement status (and a status-coloured rail) without an N+1 of stats.
+        // Ohne Einblick in Beträge fragt die Seite nicht danach und bietet auch nichts dazu an.
+        const money = seesMoney();
         let oweMap = {};
-        let oweOk = true;
-        try { oweMap = (await api.get('/persons/outstanding')) || {}; }
+        let oweOk = money;
+        try { if (money) oweMap = (await api.get('/persons/outstanding')) || {}; }
         catch (e) { oweOk = false; toast('Salden konnten nicht geladen werden', 'error'); }
         // Overdue invoices → worst days-overdue per person, for a Fälligkeits-Badge.
         const overdueByPerson = {};
-        try { ((await api.get('/invoices/overdue')) || []).forEach((o) => { overdueByPerson[o.person_id] = Math.max(overdueByPerson[o.person_id] || 0, o.days_overdue); }); }
+        try { if (money) ((await api.get('/invoices/overdue')) || []).forEach((o) => { overdueByPerson[o.person_id] = Math.max(overdueByPerson[o.person_id] || 0, o.days_overdue); }); }
         catch (e) { /* dashboard already surfaces overdue; ignore here */ }
         const personListState = listState.get('persons') || {};
         personListState.controlState = personListState.controlState || {};
-        personListState.controlState.owedOnly = query.get('owed') === '1';
-        personListState.controlState.overdueOnly = query.get('overdue') === '1';
+        personListState.controlState.owedOnly = money && query.get('owed') === '1';
+        personListState.controlState.overdueOnly = money && query.get('overdue') === '1';
         listState.set('persons', personListState);
         mountList(page, {
             stateKey: 'persons', // fester Schluessel, unabhaengig vom Anzeigetitel
             title: 'Personen', emptyIcon: 'users', emptyText: 'Noch keine Personen.', sourcePath: '/persons',
             density: true,
-            views: { base: 'persons', system: [
+            views: { base: 'persons', system: !money ? [] : [
                 { name: 'Mit offenem Saldo', q: 'owed=1' },
                 { name: 'Überfällige Rechnung', q: 'overdue=1' },
             ] },
@@ -2982,7 +2983,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                     'Nur offen');
                 const overdueBtn = el('button', { class: 'btn btn-sm ' + (cs.overdueOnly ? 'btn-primary' : 'btn-ghost'), type: 'button', 'aria-pressed': String(!!cs.overdueOnly),
                     onclick: () => updateRouteQuery({ overdue: cs.overdueOnly ? null : 1 }) }, 'Überfällig');
-                const out = [btn, overdueBtn];
+                const out = money ? [btn, overdueBtn] : [];
                 // CSV bulk import (editor+): opens a dialog to download an example
                 // file or pick a CSV. Round-trips the "Personen" export.
                 if (canManage()) {
@@ -3003,9 +3004,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             sorts: [
                 { label: 'Name A–Z', cmp: (a, b) => personName(a).localeCompare(personName(b)) },
                 { label: 'Name Z–A', cmp: (a, b) => personName(b).localeCompare(personName(a)) },
-                { label: 'Offen zuerst', cmp: (a, b) => (Number(oweMap[b.id]) || 0) - (Number(oweMap[a.id]) || 0) },
+                money && { label: 'Offen zuerst', cmp: (a, b) => (Number(oweMap[b.id]) || 0) - (Number(oweMap[a.id]) || 0) },
                 { label: 'Neueste zuerst', cmp: (a, b) => b.id - a.id },
-            ],
+            ].filter(Boolean),
             render: (p) => {
                 // "known" = the person has billing activity, i.e. appears in the
                 // outstanding map (has a Gefährt / Pauschale / Zusatzkosten). A person
@@ -5031,8 +5032,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // im Protokoll, Fotos mitkopiert); bereits wieder eingestellte fehlen in der Liste.
     async function seasonRolloverDialog(vehicles) {
         const t = today();
-        const yearAgo = new Date(Date.now() - 365 * 86400000).toISOString().slice(0, 10);
-        const key = (v) => String(v.person_id) + '|' + (norm(v.license_plate || '') || norm(v.label || ''));
+        const yearAgo = addDaysYmd(t, -365);
+        // Ohne Kennzeichen und Bezeichnung zählt der Tarif: Sonst gälten alle namenlosen einer Person als eines.
+        const key = (v) => String(v.person_id) + '|' + (norm(v.license_plate || '') || norm(v.label || '') || 'tarif ' + v.category_id);
         const restored = new Set(vehicles.filter((v) => v.status !== 'cancelled' && !(v.status === 'collected')).map(key));
         const candidates = vehicles.filter((v) => v.status === 'collected' && v.end_date && v.end_date.slice(0, 10) >= yearAgo && !restored.has(key(v)));
         if (!candidates.length) { toast('Keine abgeholten Gefährte der letzten zwölf Monate, die noch nicht wieder eingestellt sind'); return; }
@@ -5140,7 +5142,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                                     await refreshLookups();
                                     toast('Person angelegt', 'success');
                                     navigate('persons/' + res.person_id);
-                                    setTimeout(() => vehicleForm(null, res.person_id, { person_name: e.name, category_id: e.category_id || undefined, start_date: e.wanted_from ? e.wanted_from.slice(0, 10) : undefined }), 400);
+                                    setTimeout(() => location.hash === '#/persons/' + res.person_id && vehicleForm(null, res.person_id, { person_name: e.name, category_id: e.category_id || undefined, start_date: e.wanted_from ? e.wanted_from.slice(0, 10) : undefined }), 400);
                                 } catch (err) { toast(err.message, 'error'); }
                             } }, 'Übernehmen') : null,
                             e.person_id ? el('a', { class: 'btn btn-ghost btn-sm', href: '#/persons/' + e.person_id }, 'Person') : null,
@@ -5468,8 +5470,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             sorts: [
                 { label: 'Neueste zuerst', cmp: (a, b) => new Date(b.start_date) - new Date(a.start_date) },
                 { label: 'Bezeichnung', cmp: (a, b) => norm(a.label || a.license_plate).localeCompare(norm(b.label || b.license_plate)) },
-                { label: 'Kosten absteigend', cmp: (a, b) => b.accrued_cost - a.accrued_cost },
-            ],
+                seesMoney() && { label: 'Kosten absteigend', cmp: (a, b) => b.accrued_cost - a.accrued_cost },
+            ].filter(Boolean),
             controls: (refresh, cs) => {
                 // Nur VORbelegen, nicht zuruecksetzen: der Filterzustand ueberlebt ein
                 // render() (siehe mountList), und ihn hier blind zu leeren machte genau
@@ -5548,8 +5550,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 (!cs.status || v.status === cs.status) && (!cs.person || String(v.person_id) === cs.person) &&
                 (!cs.activeOnly || (!v.archived && (v.status === 'stored' || v.status === 'reserved'))) &&
                 (!cs.unplacedOnly || (!v.archived && !v.spot_id)) &&
-                (!cs.endingDays || (v.end_date && new Date(v.end_date) >= new Date(today() + 'T00:00:00') &&
-                    new Date(v.end_date) <= new Date(Date.now() + cs.endingDays * 86400000))) &&
+                (!cs.endingDays || (v.end_date && v.end_date.slice(0, 10) >= today() && v.end_date.slice(0, 10) <= addDaysYmd(today(), cs.endingDays))) &&
                 (!cs.missing || vehicleMissing(v, cs)),
             // Was der Filter ausblendet, faellt aus der Auswahl. bulkSel lebte als
             // Modulzustand neben der Liste und wurde nie abgeglichen: wer auf Seite 1
@@ -6826,16 +6827,21 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const toggle = el('button', { class: 'combo-btn combo-toggle', type: 'button', tabindex: '-1', 'aria-label': listLabel + ' anzeigen' }, icon('chevron', 16));
         wrap.append(input, el('span', { class: 'combo-btns' }, clear, toggle), list);
 
-        const fold = (s) => String(s ?? '').toLocaleLowerCase('de').normalize('NFD').replace(/\p{Diacritic}/gu, '');
         let typed = false, shown = [], active = -1;
         const isOpen = () => !list.hidden;
         const syncClear = () => { clear.hidden = !input.value; };
         // Treffer im Namen hervorheben, ohne innerHTML.
         const highlight = (text, query) => {
-            if (!query) return [text];
-            const at = fold(text).indexOf(fold(query));
+            const wanted = norm(query);
+            if (!wanted) return [text];
+            // from[k]: aus welchem Zeichen des Textes das k-te gesuchte stammt; ein „ß“ wird zu zweien.
+            const chars = [...text], from = [];
+            let folded = '';
+            chars.forEach((c, i) => { const n = norm(c); for (let k = 0; k < n.length; k++) from.push(i); folded += n; });
+            const at = folded.indexOf(wanted);
             if (at < 0) return [text];
-            return [text.slice(0, at), el('mark', {}, text.slice(at, at + query.length)), text.slice(at + query.length)];
+            const a = from[at], b = from[at + wanted.length - 1] + 1;
+            return [chars.slice(0, a).join(''), el('mark', {}, chars.slice(a, b).join('')), chars.slice(b).join('')];
         };
         const setActive = (i) => {
             active = i;
@@ -6846,7 +6852,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         };
         const render = () => {
             const query = typed ? input.value.trim() : '';
-            shown = options().filter((o) => !query || fold(o.label + ' ' + (o.meta || '')).includes(fold(query)));
+            shown = options().filter((o) => !query || norm(o.label + ' ' + (o.meta || '')).includes(norm(query)));
             list.replaceChildren();
             shown.forEach((o, i) => {
                 const selected = o.label === input.value;
@@ -7169,7 +7175,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const [v, photos, history, handovers, rateChanges, contract] = await Promise.all([
             api.get('/vehicles/' + id).catch((err) => { if (err.status === 404) return null; throw err; }), api.get('/vehicles/' + id + '/photos'), api.get('/vehicles/' + id + '/history'),
             api.get('/vehicles/' + id + '/handovers').catch(() => null),
-            api.get('/vehicles/' + id + '/rate-changes').catch(() => []),
+            seesMoney() ? api.get('/vehicles/' + id + '/rate-changes').catch(() => []) : [],
             api.get('/contract-template').catch(() => null),
         ]);
         if (!v) { page.innerHTML = ''; page.append(emptyState('car', 'Gefährt nicht gefunden.')); return; }
@@ -7571,7 +7577,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             api.get('/handover-templates').catch(() => []),
             api.get('/vehicles/' + vehicleId + '/handovers').catch(() => []),
             ownerId ? api.get('/persons/' + ownerId + '/access-media').catch(() => []) : Promise.resolve([]),
-            ownerId ? api.get('/persons/' + ownerId + '/deposits').catch(() => null) : Promise.resolve(null),
+            ownerId && seesMoney() ? api.get('/persons/' + ownerId + '/deposits').catch(() => null) : Promise.resolve(null),
         ]);
         // Das Laden hat gedauert. Ist die Ansicht inzwischen eine andere oder steht schon
         // ein anderes Formular offen, wird dieses nicht mehr darübergelegt.
@@ -10141,8 +10147,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     async function garageForm(g) {
         await formModal({ title: g ? 'Garage umbenennen' : 'Neue Garage', submitLabel: 'Speichern',
             fields: [{ name: 'name', label: 'Name', required: true, value: g ? g.name : '' }],
-            save: async (d) => { if (g) await api.put('/garages/' + g.id, { name: d.name.trim() }); else await api.post('/garages', { name: d.name.trim() }); } });
-        render();
+            save: async (d) => { if (g) await api.put('/garages/' + g.id, { name: d.name.trim() }); else await api.post('/garages', { name: d.name.trim() }); render(); } });
     }
     function delGarage(g, node) {
         // deleteWithUndo (Hundert UX-52): eine Garage nimmt alle Hallen und Plätze
@@ -10190,8 +10195,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             save: async (d) => {
                 if (hl) await api.put('/halls/' + hl.id + '/name', { name: d.name.trim() });
                 else await api.post('/garages/' + garageID + '/halls', { name: d.name.trim(), geometry: { floor: [[0, 0], [14, 0], [14, 9], [0, 9]], Wm: 14, Hm: 9, tor: 3, load: 5, shape: 'rect', excl: [] } });
+                render();
             } });
-        render();
     }
     // Eine neue Halle mit demselben Grundriss, samt Flächen und Plätzen, ohne die Gefährte.
     async function copyHall(garageID, hl) {
@@ -10233,7 +10238,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // erst an, nachdem eine neuere Route übernommen hat, wird sofort aufgeräumt statt
     // es an die neue Seite zu hängen.
     const hallApp = (seq) => ({
-        el, api, toast, toastAction, toastTurn, confirmDialog, askedNow, sessionMark, formModal: (form) => formModal({ ...form, ofPage: true }), navigate, canManage, canHall, catFoot, fmtDate, today,
+        el, api, norm, toast, toastAction, toastTurn, confirmDialog, askedNow, sessionMark, formModal: (form) => formModal({ ...form, ofPage: true }), navigate, canManage, canHall, catFoot, fmtDate, today,
         userId: state.user ? state.user.id : null, failText, timeLimit, vehIcon: hallVehIcon, symbols: SYMBOLS, symbolOptions, withSymbol, handoverForm, mayPause, pauseSheet, iconsDialog: plannerIconsDialog,
         setCleanup: (fn) => { if (seq !== renderSeq) { fn(); return; } const prev = routeLayoutCleanup; routeLayoutCleanup = () => { if (prev) prev(); fn(); }; },
         onReload: (fn) => { if (seq === renderSeq) routeReload = { fn, at: location.hash }; },
@@ -11212,7 +11217,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     const CMDK_NAV = [
         { label: 'Übersicht', sub: 'Dashboard', url: '#/dashboard', kw: 'start home uebersicht zahlen kennzahlen' },
         { label: 'Personen', sub: 'Stammdaten', url: '#/persons', kw: 'kunde halter mieter adresse kontakt' },
-        { label: 'Warteliste', sub: 'Interessenten ohne freien Platz', url: '#/waitlist', kw: 'warteliste interessent anfrage voll warten' },
+        { edit: true, label: 'Warteliste', sub: 'Interessenten ohne freien Platz', url: '#/waitlist', kw: 'warteliste interessent anfrage voll warten' },
         { label: 'Serviceaufgaben', sub: 'Laden, Reifendruck, lüften', url: '#/service', kw: 'service aufgabe batterie laden reifen lueften wartung faellig' },
         { label: 'Schlüsselbuch', sub: 'Schlüssel, Handsender, Karten', url: '#/keys', kw: 'schluessel handsender fernbedienung karte zugang tor code' },
         { money: true, label: 'Kontoauszug', sub: 'camt.053 einlesen, Zahlungen zuordnen', url: '#/bank', kw: 'konto bank camt auszug ueberweisung zahlung zuordnen import' },
@@ -11291,7 +11296,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const go = (it) => { close(); if (it.run) it.run(); else navigate(String(it.url).replace(/^#\/?/, '')); };
 
         const navHits = (q) => CMDK_NAV.concat(isAdmin() ? CMDK_NAV_ADMIN : [])
-            .filter((c) => !c.money || seesMoney())
+            .filter((c) => (!c.money || seesMoney()) && (!c.edit || canManage()))
             .filter((c) => norm(c.label + ' ' + c.sub + ' ' + c.kw).includes(q))
             .map((c) => ({ kind: 'nav', label: c.label, sub: c.sub, url: c.url }));
         // Aktionen zuerst: "neu" oder "anlegen" soll sofort zum Dialog führen. Ohne
@@ -11712,6 +11717,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 btn.disabled = true;
                 try {
                     await portalFetch(token, '/requests', 'json', { method: 'POST', body: JSON.stringify(body) });
+                    btn.form.reset(); // ein zweiter Klick schickte sonst dasselbe noch einmal
                     msgEl.textContent = P9.req_sent; msgEl.className = 'muted';
                 } catch (e) { msgEl.textContent = (e && e.message) || P9.req_err; msgEl.className = 'portal-err'; }
                 btn.disabled = false;
@@ -11743,11 +11749,16 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             const pSlotLabel = el('label', { hidden: true }, P9.req_slot, pSlot);
             const pickup = el('form', { class: 'portal-form' }, pDateLabel, pSlotLabel, el('label', {}, P9.req_note, pNote), pBtn);
             let slotsActive = false;
-            portalFetch(token, '/pickup-slots', 'json').then((slots) => {
-                if (!Array.isArray(slots) || !slots.length) return;
-                slotsActive = true; pDateLabel.hidden = true; pDate.required = false; pSlotLabel.hidden = false; pSlot.hidden = false;
-                slots.forEach((sl) => pSlot.append(el('option', { value: sl.date + ' ' + sl.time },
-                    new Date(sl.date + 'T00:00:00').toLocaleDateString(lang === 'de' ? 'de-AT' : 'en-GB', { weekday: 'short', day: '2-digit', month: '2-digit' }) + ' ' + sl.time)));
+            portalFetch(token, '/pickup-slots', 'json').then(({ active, slots }) => {
+                if (!active) return;
+                slotsActive = true; pDateLabel.hidden = true; pDate.required = false;
+                if (!slots.length) { pickup.replaceChildren(el('p', { class: 'muted' }, P9.req_no_slots)); return; }
+                pSlotLabel.hidden = false; pSlot.hidden = false;
+                slots.forEach((sl) => {
+                    const day = new Date(sl.date + 'T00:00:00');
+                    pSlot.append(el('option', { value: sl.date + ' ' + sl.time }, day.toLocaleDateString(lang, { weekday: 'short' }) + ', '
+                        + day.toLocaleDateString(locale, { day: '2-digit', month: '2-digit' }) + ' ' + sl.time));
+                });
             }).catch(() => { /* ohne Fenster bleibt das Datum */ });
             pickup.addEventListener('submit', e => {
                 e.preventDefault();
@@ -11759,7 +11770,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             const active = (sum.vehicles || []).filter((v) => v.id && (v.status === 'stored' || v.status === 'reserved'));
             let extendBox = null;
             if (active.length) {
-                const xVeh = el('select', { 'aria-label': P9.req_vehicle }, ...active.map((v) => el('option', { value: v.id }, v.label + (v.end_date ? ' (' + fmtDate(v.end_date, lang === 'de' ? 'de-AT' : 'en-GB') + ')' : ''))));
+                const xVeh = el('select', { 'aria-label': P9.req_vehicle }, ...active.map((v) => el('option', { value: v.id }, v.label + (v.end_date ? ' (' + fmtDate(v.end_date, locale) + ')' : ''))));
                 const xUntil = el('input', { type: 'date', required: true, 'aria-label': P9.req_until });
                 const xNote = el('input', { type: 'text', placeholder: P9.req_note, 'aria-label': P9.req_note });
                 const xMsg = el('p', { class: 'muted', role: 'status' });

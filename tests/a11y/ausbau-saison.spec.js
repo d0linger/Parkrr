@@ -114,7 +114,7 @@ test('Portal: Termin aus den freien Zeitpunkten, Verlängerung für ein eigenes 
   const sent = [];
   await mockUI(page, { role: 'editor', overrides: { ...overrides,
     '/portal/summary': { ...overrides['/portal/summary'], vehicles: [{ id: 1, label: 'Demo Wohnmobil 1', status: 'stored', end_date: '2026-11-30' }] },
-    '/portal/pickup-slots': json([{ date: '2026-10-24', time: '09:00', free: 2 }, { date: '2026-10-24', time: '09:30', free: 1 }]),
+    '/portal/pickup-slots': json({ active: true, slots: [{ date: '2026-10-24', time: '09:00', free: 2 }, { date: '2026-10-24', time: '09:30', free: 1 }] }),
     '/portal/requests': route => { sent.push(bodyOf(route)); return json({ status: 'eingereicht', id: 5 }, 201)(route); } } });
   await open(page, 'portal/demo');
   await page.getByText('Abholung anmelden').click();

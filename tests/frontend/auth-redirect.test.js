@@ -49,7 +49,7 @@ function signIn({ cookie = 'first', me = [], limits = true, stored = new Map() }
         return Array.isArray(now) ? answer(...now) : answer(200, now);
     } });
     const api = createAPI({ sessionToken: (...args) => page.sessionToken(...args), handle: (...args) => page.handle(...args), nextSequence: () => page.next(),
-        offlineMessage: 'offline', unreachableMessage: 'unreachable', onUnreachable: () => { seen.down++; }, onReached() {} });
+        unreachableMessage: 'unreachable', onUnreachable: () => { seen.down++; }, onReached() {} });
     const sandbox = { state, jar, seen, stored, api, login, t: key => key,
         getCookie: name => (name === 'parkrr_csrf' ? jar.cookie : ''),
         // reach(): its time is up, for the answers that are to come too late.

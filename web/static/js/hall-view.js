@@ -444,12 +444,12 @@ export function mountHallView(page, ctx) {
         legend.replaceChildren(...L.map(([cls, lab]) => el('span', { class: 'hv-leg' }, el('i', { class: 'hv-leg-sw ' + cls }), lab)));
     }
     function hits() {
-        const t = q.trim().toLowerCase();
+        const t = app.norm(q.trim());
         if (!t) return null;
         const set = new Set();
         for (const s of m.spots) {
             const pz = placeOf(m, s);
-            if ([s.label, s.plate, s.personName, s.type, pz ? pz.name : ''].some((x) => x && x.toLowerCase().includes(t))) set.add(s.id);
+            if ([s.label, s.plate, s.personName, s.type, pz ? pz.name : ''].some((x) => app.norm(x).includes(t))) set.add(s.id);
         }
         return set;
     }
@@ -473,7 +473,7 @@ export function mountHallView(page, ctx) {
     const vehThumb = (v) => { const src = app.vehIcon(v); const i = el('span', { class: 'hv-thumb', 'aria-hidden': 'true' }); if (src) { const img = el('img', { src, alt: '', loading: 'lazy' }); img.addEventListener('error', () => img.remove()); i.append(img); } return i; };
     function paintList() { keepFocus(list, drawList); }
     function drawList() {
-        const t = q.trim().toLowerCase();
+        const t = app.norm(q.trim());
         list.replaceChildren();
         const empty = (text) => list.append(el('p', { class: 'hv-empty' }, text));
         if (tab === 'plan') {
@@ -504,7 +504,7 @@ export function mountHallView(page, ctx) {
                     el('span', { class: 'hv-row-badges' }, ...badges)));
             }
         } else if (tab === 'frei') {
-            const rows = unplaced.filter((v) => !t || [v.label, v.plate, v.person_name, v.type].some((x) => x && x.toLowerCase().includes(t)));
+            const rows = unplaced.filter((v) => !t || [v.label, v.plate, v.person_name, v.type].some((x) => app.norm(x).includes(t)));
             if (!rows.length) empty(t ? 'Kein nicht platziertes Gefährt passt zu „' + q.trim() + '“.' : 'Alle Gefährte haben einen Stellplatz.');
             if (canAct && !t && unplaced.length > 1) list.append(el('button', { type: 'button', class: 'btn btn-sm hv-all', title: 'Stellt alle nicht platzierten Gefährte so ein, dass jedes einen Weg zur Fahrstraße behält. Bereits platzierte bleiben stehen.', onclick: placeAll }, 'Alle automatisch einstellen'));
             for (const v of rows) {
@@ -517,7 +517,7 @@ export function mountHallView(page, ctx) {
             }
         } else {
             const pl = places(m);
-            const rows = pl.list.filter((p) => !t || p.name.toLowerCase().includes(t) || p.spots.some((s) => s.label.toLowerCase().includes(t)));
+            const rows = pl.list.filter((p) => !t || app.norm(p.name).includes(t) || p.spots.some((s) => app.norm(s.label).includes(t)));
             if (!rows.length) empty('Kein Platz passt zu „' + q.trim() + '“.');
             for (const p of rows) {
                 const s = p.spots[0];

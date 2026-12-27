@@ -1,7 +1,6 @@
 // Small, dependency-injected HTTP client. Application-specific session handling
 // remains in app.js; this module owns only request construction and transport.
-export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, unreachableMessage, onUnreachable, onReached }) {
-    const offline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
+export function createAPI({ sessionToken, handle, nextSequence, unreachableMessage, onUnreachable, onReached }) {
     // fetch rejects only when no response arrived at all (no network, server down,
     // connection reset). navigator.onLine misses most of these: a phone with bars
     // but no route, or an app started from the offline cache, still reports "online".
@@ -9,7 +8,7 @@ export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, 
     // and turned into a sentence instead of the browser's "Failed to fetch".
     const unreachable = (cause) => {
         if (onUnreachable) onUnreachable();
-        const err = new Error(unreachableMessage || offlineMessage);
+        const err = new Error(unreachableMessage);
         err.network = true;
         err.cause = cause;
         return err;
@@ -54,7 +53,8 @@ export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, 
     }));
     const api = {
         async request(method, path, body, headers = {}, rawJSON = false, signal = undefined, within = undefined) {
-            if (method !== 'GET' && offline()) throw new Error(offlineMessage);
+            // No veto on navigator.onLine, here and in upload: the flag can be wrong while a route
+            // to the server exists, and a request that cannot leave fails with a sentence.
             // Rejects unless this page's account is the one signed in, and with within unless that very
             // session goes on: nothing is sent then. Whether an answer is for this page is checked in
             // handle, which therefore gets the token the request went out with.
@@ -75,8 +75,6 @@ export function createAPI({ sessionToken, handle, nextSequence, offlineMessage, 
                 { write: method !== 'GET', token, until: (lookup) => orAborted(lookup, signal) });
         },
         async upload(path, formData, method = 'POST') {
-            // No veto on navigator.onLine here: the flag can be wrong while a route to the
-            // server exists, and an upload that cannot leave fails below with a sentence.
             const token = await sessionToken(path);
             const sequence = nextSequence();
             const response = await send('/api' + path, {

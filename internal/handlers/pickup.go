@@ -169,10 +169,16 @@ func (h *Handler) pickupSlots(ctx context.Context, q dbQuerier, days int) ([]pic
 }
 
 // PortalPickupSlots: GET /api/portal/pickup-slots (Portal-Token) — freie Zeitpunkte
-// der nächsten 28 Tage; leer, wenn der Betreiber keine Fenster festgelegt hat.
+// der nächsten 28 Tage. active sagt, ob es überhaupt Fenster gibt: ohne sie wünscht
+// sich der Kunde ein Datum, mit ihnen kann auch alles belegt sein.
 func (h *Handler) PortalPickupSlots(w http.ResponseWriter, r *http.Request) {
 	if _, ok := h.portalPerson(r); !ok {
 		writeError(w, http.StatusNotFound, "Link ungültig oder abgelaufen")
+		return
+	}
+	active, err := h.pickupWindowsActive(r.Context(), h.Pool)
+	if err != nil {
+		serverError(w, r, "query failed", err)
 		return
 	}
 	slots, err := h.pickupSlots(r.Context(), h.Pool, 28)
@@ -180,7 +186,7 @@ func (h *Handler) PortalPickupSlots(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "query failed", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, slots)
+	writeJSON(w, http.StatusOK, map[string]any{"active": active, "slots": slots})
 }
 
 // slotStillFree prüft in der Einreichungstransaktion, ob der gewählte Zeitpunkt in
