@@ -3,11 +3,17 @@ package main
 import (
 	"os"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
 	"go.yaml.in/yaml/v4"
 )
+
+type composeLogging struct {
+	Driver  string            `yaml:"driver"`
+	Options map[string]string `yaml:"options"`
+}
 
 // composeSpec contains the Compose settings that must agree in both deployments.
 type composeSpec struct {
@@ -21,6 +27,7 @@ type composeSpec struct {
 			} `yaml:"build"`
 			Environment map[string]string `yaml:"environment"`
 			Image       string            `yaml:"image"`
+			Logging     composeLogging    `yaml:"logging"`
 			Volumes     []string          `yaml:"volumes"`
 		} `yaml:"db"`
 		// Pointer so an entirely MISSING services.app is nil (not a zero-value that
@@ -28,6 +35,7 @@ type composeSpec struct {
 		App *struct {
 			StopGracePeriod string            `yaml:"stop_grace_period"`
 			Environment     map[string]string `yaml:"environment"`
+			Logging         composeLogging    `yaml:"logging"`
 			Volumes         []string          `yaml:"volumes"`
 		} `yaml:"app"`
 	} `yaml:"services"`
@@ -82,6 +90,38 @@ func TestGHCRComposeParity(t *testing.T) {
 	if !reflect.DeepEqual(base.Volumes, ghcr.Volumes) {
 		t.Errorf("app volumes drifted: base=%v ghcr=%v (the /backups mount must match).",
 			base.Volumes, ghcr.Volumes)
+	}
+}
+
+// TestComposePassesEverySettingOn finds a documented setting that never reaches the app:
+// Compose hands over only the variables it names, so PARKRR_ADMIN_PASSWORD_FORCE in .env,
+// the way back in for a locked-out admin, did nothing.
+func TestComposePassesEverySettingOn(t *testing.T) {
+	source, err := os.ReadFile("../../internal/config/config.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := decodeCompose(t, "../../docker-compose.yml").Services.App.Environment
+	names := regexp.MustCompile(`"(PARKRR_[A-Z0-9_]+)"`).FindAllStringSubmatch(string(source), -1)
+	if len(names) < 40 {
+		t.Fatalf("found only %d settings in config.go", len(names))
+	}
+	for _, m := range names {
+		if _, ok := env[m[1]]; !ok {
+			t.Errorf("docker-compose.yml does not pass %s to the app", m[1])
+		}
+	}
+}
+
+// Without a limit the container log grows until the disk is full.
+func TestComposeLimitsContainerLogs(t *testing.T) {
+	for _, path := range []string{"../../docker-compose.yml", "../../docker-compose.ghcr.yml"} {
+		spec := decodeCompose(t, path)
+		for name, l := range map[string]composeLogging{"db": spec.Services.DB.Logging, "app": spec.Services.App.Logging} {
+			if l.Driver != "json-file" || l.Options["max-size"] == "" || l.Options["max-file"] == "" {
+				t.Errorf("%s: %s has no log limit: %+v", path, name, l)
+			}
+		}
 	}
 }
 

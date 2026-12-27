@@ -5,6 +5,10 @@ graphify-out/graph.json merge=graphify
 *.yml text eol=lf
 *.yaml text eol=lf
 
+# These run in Linux containers, where a CRLF breaks them.
+*.sh text eol=lf
+*.jq text eol=lf
+
 # Git hooks must also run under POSIX shells after a Windows checkout.
 .githooks/* text eol=lf
 
