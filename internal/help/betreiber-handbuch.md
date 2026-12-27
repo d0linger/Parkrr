@@ -169,7 +169,8 @@ haben; eine nicht aktivierte Replik hält den exklusiven Restore sonst sicher an
 # Zuerst ALLE Parkrr-App-Instanzen stoppen. Der Befehl verweigert den Restore,
 # solange auch nur eine Instanz ihre Datenbank-Lease hält.
 
-# Aus einer Archivdatei (destruktiv — überschreibt die Datenbank, atomar):
+# Aus einer Archivdatei (destruktiv — überschreibt die Datenbank, atomar).
+# Genau eine Datei; bei unbekannten Zusätzen bricht der Befehl vorher ab.
 parkrr restore /backups/parkrr-2026-09-07-030000.dump.enc
 
 # Aus S3: Archiv im Backup-Reiter herunterladen, dann ebenfalls offline mit
@@ -221,7 +222,7 @@ betroffenen Halle den Bauplan im Grundriss-Editor entfernen und „Übernehmen�
 Parkrr stoppen, das Backup von vor dem Update wiederherstellen und die ältere Version
 erst danach starten; dabei geht verloren, was seit dem Update eingetragen wurde.
 Baupläne, die schon in diesem Backup sind, sehen dort wieder alle, wie vor dem Update.
-Im Voraus bezahlte Perioden beim Rollback: Eine Version von vor dem 22. Dezember 2026
+Im Voraus bezahlte Perioden beim Rollback: Eine Version von vor dem 26. Dezember 2026
 bucht sie nicht nach. Wird mit ihr ein neueres Backup wiederhergestellt, bucht sie
 solche Perioden, wenn sie inzwischen vorbei sind, mit dem Tag der Wiederherstellung
 statt mit dem Tag der Markierung. Deshalb die aktuelle Version vor dem Backup noch laufen
@@ -446,8 +447,8 @@ wer ihn hat, sieht Saldo, Rechnungen (mit Zahlungs-QR), Gefährte und
   Nummer.
 - **Übergabeprotokolle sind unveränderlich**, sobald unterschrieben.
 - **DSGVO-Löschung** (Person → anonymisieren): leert die Personenzeile,
-  widerruft Portal-Links und entfernt Name+Unterschrift aus den
-  Übergabeprotokollen — die Belege selbst bleiben (aufbewahrungspflichtig).
+  widerruft Portal-Links, leert Betreff und Adressen in der Mail-Warteschlange
+  und entfernt Name+Unterschrift aus den Übergabeprotokollen — die Belege selbst bleiben (aufbewahrungspflichtig).
   Konten ausscheidender MITARBEITER dagegen: **sperren statt löschen**
   (Benutzerverwaltung → „Zugang sperren"), sonst verlieren Rechnungen und
   Zahlungen ihre Urheber-Zuordnung.
@@ -502,6 +503,7 @@ unempfindlich — nachschärfen gehört zum Betrieb.
 | Alles langsam | Grafana/`parkrr_db_pool_*`: wartet die Anwendung auf DB-Verbindungen? Dann Langläufer in `pg_stat_activity` suchen, nicht den Pool vergrößern. |
 | Viele 429 im Log | Der Per-IP-Limiter (`PARKRR_RATE_LIMIT_PER_MIN`, Default 600). Hinter einem Reverse-Proxy `PARKRR_TRUSTED_PROXY` + CIDRs setzen, sonst zählen alle Nutzer als eine IP. |
 | Login klemmt trotz richtigem Passwort | Konto gesperrt? (Benutzerverwaltung). Lockout nach Fehlversuchen? 10 Minuten warten. `disabled`-Konten bekommen absichtlich dieselbe Meldung wie falsche Zugangsdaten. |
+| Kein Admin kommt mehr hinein | `PARKRR_ADMIN_PASSWORD_FORCE=true` setzen und neu starten: Es gilt wieder das Passwort aus `PARKRR_ADMIN_PASSWORD`, die Sperre ist aufgehoben. Danach auf `false` zurück. Eigene Compose-Dateien und Portainer-Stacks müssen die Variable an die Anwendung durchreichen. |
 | Backup-Kachel rot | Änderungsprotokoll → Aktion „Backup fehlgeschlagen": dort steht die Stufe (Dump, Prüfung, Upload) samt Fehler. |
 | Mail kommt nicht an | Audit-Log → „E-Mail-Versand": jeder Versuch mit SMTP-Diagnose. |
 | Rechnung oder Mahnung ging nicht automatisch raus | Mail-Automatik eingeschaltet (§10)? Für Rechnungen außerdem: Läuft der automatische Rechnungslauf (`PARKRR_AUTO_INVOICE_CRON`, §4)? Bei der Person „Nicht automatisch mahnen" gesetzt? Danach Audit-Log → „E-Mail-Versand". Eine Sendung mit „Zustellung unklar" wiederholt Parkrr absichtlich nicht von selbst, damit nichts doppelt ankommt; bei Bedarf von Hand erneut senden. |
@@ -571,7 +573,7 @@ Rolle getestet.
   mit Einwilligung, Löschung nach zwölf Monaten.
 - **Abholzeitfenster** (Einstellungen): Wochenfenster, aus denen Kunden im Portal
   einen freien Zeitpunkt wählen. Ohne Fenster nennen Kunden wie bisher ein
-  Wunschdatum.
+  Wunschdatum; sind alle Zeitpunkte belegt, steht das dort.
 - **Verlängerung und „Kurz abholen“** fragen Kunden im Portal an; beides landet
   als Kundenwunsch auf dem Dashboard (§5).
 
