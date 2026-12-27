@@ -285,7 +285,7 @@ func (h *Handler) deliverReminder(ctx context.Context, row outboxRow, attempts i
 	if !h.holdRecipient(ctx, ctx, tx, &row) {
 		return
 	}
-	reason, err := h.reminderStillDue(ctx, *row.RefID, row.Level)
+	body, reason, err := h.reminderStillDue(ctx, *row.RefID, row.Level)
 	if err != nil {
 		// SMTP has not been called. Even if the lookup timed out, persist its
 		// retry decision before releasing the recipient and reminder locks.
@@ -296,6 +296,8 @@ func (h *Handler) deliverReminder(ctx context.Context, row outboxRow, attempts i
 		h.finishOutbox(ctx, row.ID, "failed", "Nicht gesendet: "+reason)
 		return
 	}
+	// Written anew: part of the invoice may have been paid since the mail was queued.
+	row.Body = body
 	if err := h.sendOutboxRow(ctx, row); err != nil {
 		h.retryOrFail(ctx, row, attempts, err)
 		return
@@ -432,24 +434,27 @@ func (h *Handler) finishOutbox(ctx context.Context, id int64, status, msg string
 	}
 }
 
-// reminderStillDue prüft, ob die vorgemerkte Stufe noch stimmt. Leer = senden.
-func (h *Handler) reminderStillDue(ctx context.Context, invoiceID int64, level int) (string, error) {
+// reminderStillDue checks that the queued level still fits. An empty reason means send,
+// with the returned text, which names the amount open now.
+func (h *Handler) reminderStillDue(ctx context.Context, invoiceID int64, level int) (body, reason string, err error) {
 	iv, found, err := h.fetchInvoice(ctx, invoiceID)
 	if err != nil {
-		return "", errors.New("konnte Rechnung nicht lesen")
+		return "", "", errors.New("konnte Rechnung nicht lesen")
 	}
 	if !found || iv.Canceled || iv.CancelsID != nil {
-		return "Rechnung storniert", nil
+		return "", "Rechnung storniert", nil
 	}
 	if iv.OpenAmount <= 0.005 {
-		return "Rechnung ist inzwischen bezahlt", nil
+		return "", "Rechnung ist inzwischen bezahlt", nil
 	}
 	var prior int
-	if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM invoice_reminders WHERE invoice_id=$1`, invoiceID).Scan(&prior); err != nil {
-		return "", errors.New("konnte Mahnstand nicht lesen")
+	var name string
+	if err := h.Pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM invoice_reminders WHERE invoice_id=$1),
+		trim(first_name || ' ' || last_name) FROM persons WHERE id=$2`, invoiceID, iv.PersonID).Scan(&prior, &name); err != nil {
+		return "", "", errors.New("konnte Mahnstand nicht lesen")
 	}
 	if want := min(prior+1, 3); want != level {
-		return "inzwischen wurde von Hand gemahnt", nil
+		return "", "inzwischen wurde von Hand gemahnt", nil
 	}
-	return "", nil
+	return h.reminderBody(iv, name, level), "", nil
 }

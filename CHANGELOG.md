@@ -28,10 +28,12 @@ der Implementierung („neue Spalte in export.go").
 - Durch eine bezahlte Rechnung erledigte Perioden einer Pauschale stehen als bezahlt da.
   Bisher zeigte die App „offen“ mit einem Regler, der nur eine Fehlermeldung brachte.
 - Guthaben aus einem abgeschlossenen Steuerjahr hält neueres Guthaben nicht mehr auf.
-- Zahlungserinnerungen nennen den Betrag, der beim Senden offen ist. Ist die Rechnung
+- Zahlungserinnerungen, auch die automatischen, nennen den Betrag, der beim Senden offen ist. Ist die Rechnung
   inzwischen bezahlt, geht keine hinaus.
 - Zusatzkosten mit einem Datum in der Zukunft zählen erst ab diesem Tag zum Saldo. Bereits
-  verrechnete oder bezahlte zählen wie bisher sofort.
+  verrechnete oder bezahlte zählen wie bisher sofort. „Guthaben anrechnen“ und die
+  automatische Zuordnung einer Zahlung lassen sie bis dahin offen; von Hand auswählen lassen
+  sie sich.
 - Die Übersicht vergleicht das Vorjahr nach Kalendertagen, auch rund um Schaltjahre.
 - Scheidet eine Anlage am 1. Juli aus, zählt für das Jahr die ganze Abschreibung statt der
   halben.
@@ -52,10 +54,12 @@ der Implementierung („neue Spalte in export.go").
   landen.
 - Ein Gefährt mit einer Kaution lässt sich keiner anderen Person mehr zuordnen, ein Tarif
   mit Serviceaufgaben nicht mehr löschen. Bisher gingen die Aufgaben still mit verloren.
-- Auslaufende Verträge und der Kalender zeigen keine abgeholten oder stornierten Gefährte
-  mehr. „Endet bald“ zählt ganze Tage.
-- „Alle automatisch einstellen“ braucht auch in vollen Hallen unter einer halben Sekunde
-  Rechenzeit. Bisher stand die Seite dabei mehrere Sekunden still.
+- Unter den auslaufenden Verträgen und „Endet bald“ stehen keine abgeholten oder
+  stornierten Gefährte mehr, im Kalender keine stornierten. Wird ein Gefährt während „Kurz
+  weg“ abgeholt, entfällt seine Rückkehr. „Endet bald“ zählt ganze Tage.
+- „Alle automatisch einstellen“ rechnet viel schneller: Wo die Seite bisher 5 bis 14
+  Sekunden stillstand, ist es weniger als eine. Nur sehr große Hallen mit rund hundert
+  Gefährten brauchen noch einige Sekunden.
 - Im Grundriss-Editor nimmt ein gezogener Wandpunkt keine Bodenecken mehr mit, an denen er
   nur vorbeikommt. Ein ersetztes Symbol erscheint sofort, auch im offenen Plan.
 - Suchfelder in Formularen, in der Halle und im Register finden Umlaute und „ß“ auch ohne
@@ -63,7 +67,8 @@ der Implementierung („neue Spalte in export.go").
 - Der Hallendienst sieht beim Öffnen von „Personen“ keine Fehlermeldung mehr und nichts,
   was mit Beträgen zu tun hat.
 - Im Kundenportal steht, wenn alle Abholtermine belegt sind. Bisher bot es dann ein
-  Wunschdatum an, das der Server ablehnte. Ein abgeschicktes Formular ist danach leer.
+  Wunschdatum an, das der Server ablehnte. Ein abgeschicktes Formular ist danach leer, und
+  einen Termin wählt der Kunde immer selbst.
 
 **Konten, Datenschutz und Betrieb**
 

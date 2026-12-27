@@ -75,7 +75,7 @@ test('portal: without slots a date can be wished for, and a sent form is empty a
 test('portal in English: slots and end dates are written like every other date there', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('parkrr_portal_lang', 'en'));
   await portal(page, { '/portal/pickup-slots': { active: true, slots: [{ date: '2026-10-24', time: '09:00', free: 1 }] } });
-  await expect(page.locator('.portal-request').nth(1).locator('option')).toHaveText('Sat, 24.10. 09:00');
+  await expect(page.locator('.portal-request').nth(1).locator('option')).toHaveText(['Please choose', 'Sat, 24.10. 09:00']);
   await expect(page.locator('.portal-request').nth(2).locator('option')).toHaveText('Demo Wohnmobil (30.11.2026)');
 });
 
@@ -108,12 +108,38 @@ test('typing in the list search and leaving at once does not search the page lef
   await expect(page.locator('#page .search')).toHaveValue('');
 });
 
+test('payment: a charge dated ahead is not counted by itself and starts unticked', async ({ page }) => {
+  const sent = [];
+  await mockUI(page, { overrides: { ...overrides, '/persons/1/open-items': [
+    { kind: 'charge', id: 4, label: 'Strom', owed: 10 }, { kind: 'charge', id: 5, label: 'Folie', owed: 80, due_from: '2027-08-01' }],
+  '/persons/1/payments': (route) => {
+    if (route.request().method() !== 'POST') return route.fulfill({ json: [] });
+    sent.push(JSON.parse(route.request().postData())); return route.fulfill({ status: 201, json: { id: 1, settled: 1 } });
+  } } });
+  await page.goto(origin + '/#/person/1');
+  await idle(page);
+  await page.getByRole('button', { name: /Zahlung erfassen|\+ Zahlung/ }).first().click();
+  const modal = page.locator('#modal');
+  await modal.locator('#f_amount').fill('100');
+  await expect(modal.locator('.alloc-foot')).toContainText('Guthaben 90,00');
+  await modal.locator('.alloc-auto').click();
+  await expect(modal.locator('.alloc-item')).toContainText(['Strom', 'Folie (ab 1.8.2027)']);
+  await expect(modal.locator('.alloc-item input')).toHaveCount(2);
+  await expect(modal.locator('.alloc-item input').nth(0)).toBeChecked();
+  await expect(modal.locator('.alloc-item input').nth(1)).not.toBeChecked();
+  await modal.getByRole('button', { name: 'Speichern' }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0].allocations).toEqual([{ kind: 'charge', id: 4 }]);
+});
+
 const base = { person_id: 1, person_name: 'Demo Berger 1', category_id: 1, billing_period: 'monthly', rate: 85, effective_rate: 85, accrued_cost: 0, start_date: '2025-11-01' };
 test.describe('late in the evening', () => {
   test('„Endet bald“ counts whole days: today and the thirtieth day are in, the next is not', async ({ page }) => {
     await page.clock.setFixedTime(new Date('2026-10-16T22:30:00Z')); // in Wien schon der 17.
     const ends = ['2026-10-16', '2026-10-17', '2026-11-16', '2026-11-17'];
-    await mockUI(page, { overrides: { '/vehicles': ends.map((d, i) => ({ ...base, id: i + 1, label: 'Bis ' + d, license_plate: 'E-' + i, status: 'stored', end_date: d + 'T00:00:00Z' })) } });
+    const row = (d, i, status, label = 'Bis ' + d) => ({ ...base, id: i + 1, label, license_plate: 'E-' + i, status, end_date: d + 'T00:00:00Z' });
+    await mockUI(page, { overrides: { '/vehicles': [...ends.map((d, i) => row(d, i, 'stored')),
+      row('2026-10-30', 8, 'collected', 'Schon abgeholt'), row('2026-10-30', 9, 'cancelled', 'Storniert')] } });
     await page.goto(origin + '/#/vehicles?ending=30');
     await idle(page);
     const text = page.locator('#page');
@@ -121,6 +147,8 @@ test.describe('late in the evening', () => {
     await expect(text).toContainText('Bis 2026-11-16');
     await expect(text).not.toContainText('Bis 2026-10-16');
     await expect(text).not.toContainText('Bis 2026-11-17');
+    await expect(text).not.toContainText('E-8');
+    await expect(text).not.toContainText('E-9');
   });
 
   test('season change: a vehicle without plate and name is offered although another nameless one is stored', async ({ page }) => {

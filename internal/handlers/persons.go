@@ -689,7 +689,7 @@ func (h *Handler) AnonymizePerson(w http.ResponseWriter, r *http.Request) {
 		case already:
 			writeError(w, http.StatusConflict, "person is already anonymized")
 		default:
-			serverError(w, r, "could not anonymize person", qerr)
+			serverError(w, r, "could not anonymize person", errors.New("person changed while anonymizing"))
 		}
 		return
 	}

@@ -265,6 +265,27 @@ func TestQueuedReminderSupersededByManual(t *testing.T) {
 	}
 }
 
+// A queued reminder asks for what is open when it is sent, not when it was queued.
+func TestQueuedReminderAsksForTheAmountOpenNow(t *testing.T) {
+	h := testHandler(t)
+	pid, iv := mailInvoiceFixture(t, h, "teil@example.com")
+	fake := &attachSender{}
+	h.Mail = fake
+	if _, err := enqueueMail(t.Context(), h.Pool, outboxRow{Kind: "reminder", RefID: &iv.ID, PersonID: &pid, Level: 1,
+		Recipient: "teil@example.com", Subject: "x", Body: h.reminderBody(iv, "Eva", 1)}); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, h, `UPDATE invoices SET paid_amount=round(total/4, 2) WHERE id=$1`, iv.ID)
+	h.ProcessOutbox(t.Context())
+	now, _, err := h.fetchInvoice(t.Context(), iv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "Offener Betrag:   " + pdfMoney(now.OpenAmount); len(fake.sent) != 1 || !strings.Contains(fake.sent[0].body, want) {
+		t.Fatalf("want %q in %+v", want, fake.sent)
+	}
+}
+
 func TestRemindInvoicesBulk(t *testing.T) {
 	h := testHandler(t)
 	_, a := mailInvoiceFixture(t, h, "bulk.a@example.com")

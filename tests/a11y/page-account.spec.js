@@ -430,7 +430,7 @@ test('Fehlt die Verbindung, sagt der Streifen das; danach wieder, wer angemeldet
   await comeBack(page);
   await expect(banner(page)).toHaveText(SAID + '. Neu laden');
   await context.setOffline(true);
-  await expect(banner(page)).toHaveText(/^Offline/);
+  await expect(banner(page)).toHaveText(/^Keine Internetverbindung/);
   await expect(banner(page).getByRole('button')).toHaveCount(0);
   await context.setOffline(false);
   await expect(banner(page)).toHaveText(SAID + '. Neu laden');

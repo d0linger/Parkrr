@@ -419,6 +419,15 @@ func (h *Handler) openOwedItemsFrom(r *http.Request, q dbQuerier, personID int64
 	return items, nil
 }
 
+// dueItems drops the charges dated ahead. They do not count towards the balance yet
+// (chargeDueSQL), so nothing may settle them by itself; paying one ahead is a choice.
+func (h *Handler) dueItems(items []owedItem) []owedItem {
+	until := models.DayAfter(h.now())
+	return slices.DeleteFunc(slices.Clone(items), func(it owedItem) bool {
+		return it.Kind == "charge" && !it.Date.Before(until)
+	})
+}
+
 // boundCharge is one open Zusatzkosten charge bound to a vehicle: a vehicle's
 // slider also settles the charges bound to it (they follow the Gefährt via
 // chargeSettled), so their open amount folds into the same auto-payment — the
@@ -722,7 +731,7 @@ func (h *Handler) settlePaymentTx(ctx context.Context, tx pgx.Tx, paymentID int6
 			}
 		}
 	} else if req.Allocate {
-		targets = items
+		targets = h.dueItems(items)
 		strict = true // auto: stop at the first item the amount can't cover
 	}
 
@@ -868,6 +877,9 @@ func writeIdempotencyError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, errIdempotencyConflict) {
 		writeError(w, http.StatusConflict, "Idempotency-Key was already used for another request")
 		return
+	}
+	if err == nil {
+		err = errors.New("the first request's row is gone")
 	}
 	serverError(w, r, "could not check request", err)
 }
@@ -1427,10 +1439,17 @@ func (h *Handler) OpenItems(w http.ResponseWriter, r *http.Request) {
 		ID    int64   `json:"id"`
 		Label string  `json:"label"`
 		Owed  float64 `json:"owed"`
+		// DueFrom is set for a charge dated ahead: only an explicit choice pays it.
+		DueFrom string `json:"due_from,omitempty"`
 	}
 	out := make([]openItem, 0, len(items))
+	until := models.DayAfter(h.now())
 	for _, it := range items {
-		out = append(out, openItem{Kind: it.Kind, ID: it.ID, Label: it.Label, Owed: it.LineTotal})
+		item := openItem{Kind: it.Kind, ID: it.ID, Label: it.Label, Owed: it.LineTotal}
+		if it.Kind == "charge" && !it.Date.Before(until) {
+			item.DueFrom = it.Date.Format("2006-01-02")
+		}
+		out = append(out, item)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -1456,6 +1475,7 @@ func (h *Handler) ApplyCredit(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "query failed", err)
 		return
 	}
+	items = h.dueItems(items)
 	var invoiceOpen float64
 	if err := h.Pool.QueryRow(ctx, `SELECT COALESCE(sum(total-paid_amount),0) FROM invoices
 		WHERE person_id=$1 AND NOT canceled AND cancels_id IS NULL AND total-paid_amount>0.005`, id).Scan(&invoiceOpen); err != nil {
@@ -1517,6 +1537,7 @@ func (h *Handler) ApplyCredit(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
+		items = h.dueItems(items)
 		accrued, err = h.personAccruedTotalFrom(r, tx, id)
 		if err != nil {
 			return err

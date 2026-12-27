@@ -121,9 +121,12 @@ test('Portal: Termin aus den freien Zeitpunkten, Verlängerung für ein eigenes 
   const slot = page.getByRole('combobox', { name: 'Termin' });
   await expect(slot).toBeVisible();
   await expect(page.getByLabel('Wunschtermin')).toBeHidden();
-  await slot.selectOption({ index: 1 });
-  await page.locator('.portal-request').nth(1).getByRole('button', { name: 'Absenden' }).click();
+  const send = page.locator('.portal-request').nth(1).getByRole('button', { name: 'Absenden' });
+  await send.click(); // nichts gewählt: nichts geht hinaus
+  await slot.selectOption('2026-10-24 09:30');
+  await send.click();
   await expect.poll(() => sent.length).toBe(1);
+  await expect(slot).toHaveValue('');
   expect(sent[0]).toEqual({ kind: 'pickup', date: '2026-10-24', time: '09:30', note: '' });
   await page.getByText('Einlagerung verlängern').click();
   await page.getByLabel('Verlängern bis').fill('2027-03-31');

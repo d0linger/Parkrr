@@ -155,6 +155,47 @@ func TestChargeDatedAheadCountsFromItsDateOn(t *testing.T) {
 	check("its date has come", 110)
 }
 
+// The balance leaves a charge dated ahead out, so credit and the automatic allocation do,
+// too: they would spend money that belongs to the Pauschale. Choosing it still works.
+func TestChargeDatedAheadIsNotSettledByItself(t *testing.T) {
+	h := testHandler(t)
+	pinClock(h, bilDay(t, "2026-06-15"))
+	paid := func(id int64) bool { return scalar[bool](t, h, `SELECT paid FROM charges WHERE id=$1`, id) }
+	pay := func(pid int64, body map[string]any) {
+		t.Helper()
+		if rec := callJSON(h, h.CreatePayment, http.MethodPost, "/api/persons/x/payments", idText(pid), body); rec.Code >= 300 {
+			t.Fatalf("payment: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	pid := createIntegrationPerson(t, h)
+	mustExec(t, h, `INSERT INTO recurring_charges (person_id, description, amount, period, start_date) VALUES ($1, 'Strom', 500, 'monthly', '2026-06-01')`, pid)
+	pay(pid, map[string]any{"amount": 510, "paid_on": "2026-06-15"})
+	before := personStatsT(t, h, pid).Balance
+	ahead := mkChargeP(t, h, pid, "später", 80, "2026-08-01")
+	if rec := callJSON(h, h.ApplyCredit, http.MethodPost, "/api/persons/x/apply-credit", idText(pid), nil); rec.Code >= 300 {
+		t.Fatalf("credit: %d %s", rec.Code, rec.Body.String())
+	}
+	if after := personStatsT(t, h, pid).Balance; paid(ahead) || math.Abs(after-before) > 0.005 {
+		t.Errorf("credit settled a charge dated ahead: paid=%t, balance %.2f to %.2f", paid(ahead), before, after)
+	}
+
+	pid = createIntegrationPerson(t, h)
+	now, ahead := mkChargeP(t, h, pid, "heute", 10, "2026-06-15"), mkChargeP(t, h, pid, "später", 80, "2026-08-01")
+	pay(pid, map[string]any{"amount": 200, "paid_on": "2026-06-15", "allocate": true})
+	if !paid(now) || paid(ahead) {
+		t.Errorf("automatic allocation: today=%t ahead=%t", paid(now), paid(ahead))
+	}
+	rec := callJSON(h, h.OpenItems, http.MethodGet, "/api/persons/x/open-items", idText(pid), nil)
+	if !strings.Contains(rec.Body.String(), `"due_from":"2026-08-01"`) {
+		t.Errorf("open items: %s", rec.Body.String())
+	}
+	pay(pid, map[string]any{"amount": 80, "paid_on": "2026-06-15", "allocations": []map[string]any{{"kind": "charge", "id": ahead}}})
+	if !paid(ahead) {
+		t.Error("a chosen charge dated ahead stays open")
+	}
+}
+
 func TestBillingAServiceTaskWithLongNames(t *testing.T) {
 	h := testHandler(t)
 	_, vid, _ := seasonFixture(t, h, "")
@@ -188,6 +229,10 @@ func TestCancelledVehicleLeavesTheSchedule(t *testing.T) {
 	}
 	if n := count(); n != 2 {
 		t.Fatalf("stored vehicle: %d events, want 2", n)
+	}
+	mustExec(t, h, `UPDATE vehicles SET status='collected', end_date='2027-02-05' WHERE id=$1`, vid)
+	if n := count(); n != 2 { // it left and was collected, but does not return
+		t.Fatalf("collected vehicle: %d events, want 2", n)
 	}
 	mustExec(t, h, `UPDATE vehicles SET status='cancelled' WHERE id=$1`, vid)
 	if n := count(); n != 0 {

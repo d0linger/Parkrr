@@ -917,6 +917,6 @@ test.describe('Browser westlich von UTC', () => {
     const stay = page.locator('#portal-view option').filter({ hasText: 'Demo Wohnmobil 1 (' });
     await expect(stay).toHaveText('Demo Wohnmobil 1 (30.11.2026)');
     await page.locator('.portal-lang').click();
-    await expect(stay).toHaveText('Demo Wohnmobil 1 (30/11/2026)');
+    await expect(stay).toHaveText('Demo Wohnmobil 1 (30.11.2026)'); // wie die übrigen Daten im Portal
   });
 });

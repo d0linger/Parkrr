@@ -3878,7 +3878,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         let items = [];
         try { items = (await api.get('/persons/' + personId + '/open-items')) || []; } catch (e) { /* keep empty */ }
         // Selection state: default = automatic (oldest first), everything ticked.
-        const sel = { auto: true, checked: new Set(items.map((i) => i.kind + ':' + i.id)) };
+        // A charge dated ahead (due_from) is not owed yet: only ticking it pays it.
+        const due = items.filter((i) => !i.due_from);
+        const sel = { auto: true, checked: new Set(due.map((i) => i.kind + ':' + i.id)) };
         // Keep one key for the lifetime of this modal: a network retry can safely
         // return the first result instead of recording the money twice.
         const paymentKey = idempotencyKey();
@@ -3903,7 +3905,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                     let selTotal = 0;
                     items.forEach((it) => { if (sel.checked.has(it.kind + ':' + it.id)) selTotal += Number(it.owed) || 0; });
                     list.style.display = sel.auto ? 'none' : '';
-                    const covered = sel.auto ? Math.min(amt, items.reduce((s, i) => s + (Number(i.owed) || 0), 0)) : Math.min(amt, selTotal);
+                    const covered = sel.auto ? Math.min(amt, due.reduce((s, i) => s + (Number(i.owed) || 0), 0)) : Math.min(amt, selTotal);
                     const credit = Math.max(0, amt - covered);
                     foot.innerHTML = '';
                     foot.append(el('span', {}, sel.auto ? 'Automatisch – älteste zuerst' : ('Zugeordnet ' + eur(covered))));
@@ -3919,10 +3921,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 } else {
                     items.forEach((it) => {
                         const key = it.kind + ':' + it.id;
-                        const cb = el('input', { type: 'checkbox' }); cb.checked = true;
+                        const cb = el('input', { type: 'checkbox' }); cb.checked = !it.due_from;
                         cb.addEventListener('change', () => { if (cb.checked) sel.checked.add(key); else sel.checked.delete(key); refresh(); });
                         list.append(el('label', { class: 'alloc-item' }, cb,
-                            el('span', { class: 'ai-m' }, esc(it.label)),
+                            el('span', { class: 'ai-m' }, esc(it.label) + (it.due_from ? ' (ab ' + fmtDate(it.due_from) + ')' : '')),
                             el('span', { class: 'ai-a' }, eur(it.owed))));
                     });
                     box.append(list);
@@ -5550,7 +5552,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 (!cs.status || v.status === cs.status) && (!cs.person || String(v.person_id) === cs.person) &&
                 (!cs.activeOnly || (!v.archived && (v.status === 'stored' || v.status === 'reserved'))) &&
                 (!cs.unplacedOnly || (!v.archived && !v.spot_id)) &&
-                (!cs.endingDays || (v.end_date && v.end_date.slice(0, 10) >= today() && v.end_date.slice(0, 10) <= addDaysYmd(today(), cs.endingDays))) &&
+                (!cs.endingDays || (v.status !== 'collected' && v.status !== 'cancelled' && v.end_date && v.end_date.slice(0, 10) >= today() && v.end_date.slice(0, 10) <= addDaysYmd(today(), cs.endingDays))) &&
                 (!cs.missing || vehicleMissing(v, cs)),
             // Was der Filter ausblendet, faellt aus der Auswahl. bulkSel lebte als
             // Modulzustand neben der Liste und wurde nie abgeglichen: wer auf Seite 1
@@ -10027,7 +10029,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         };
         vehicles.forEach((v) => {
             const who = v.label || v.category_name || 'Gefährt';
-            if (v.status !== 'cancelled') add(v.end_date, 'pickup', 'Abholung: ', who, '#/vehicles/' + v.id);
+            if (v.status === 'cancelled') return;
+            add(v.end_date, 'pickup', 'Abholung: ', who, '#/vehicles/' + v.id);
             add(v.reserved_from, 'reserve', 'Reservierung: ', who, '#/vehicles/' + v.id);
         });
         (overdue || []).forEach((iv) => add(iv.due_on, 'due', 'Fällig: ', 'Rechnung ' + iv.number, '#/invoices/' + iv.id));
@@ -11461,7 +11464,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             requests: 'Anliegen', req_contact: 'Kontaktdaten ändern', req_pickup: 'Abholung anmelden',
             req_email: 'Neue E-Mail', req_phone: 'Neue Telefonnummer', req_address: 'Neue Adresse',
             req_date: 'Wunschtermin', req_note: 'Anmerkung (optional)', req_send: 'Absenden',
-            req_slot: 'Termin', req_extend: 'Einlagerung verlängern', req_vehicle: 'Gefährt', req_until: 'Verlängern bis', req_no_slots: 'Zurzeit sind keine Abholtermine frei. Bitte melden Sie sich beim Betreiber.',
+            req_slot: 'Termin', req_slot_pick: 'Bitte wählen', req_extend: 'Einlagerung verlängern', req_vehicle: 'Gefährt', req_until: 'Verlängern bis', req_no_slots: 'Zurzeit sind keine Abholtermine frei. Bitte melden Sie sich beim Betreiber.',
             req_sent: 'Übermittelt — der Betreiber meldet sich.', req_err: 'Senden fehlgeschlagen.',
             req_hint: 'Änderungen werden vom Betreiber geprüft und übernommen.', sign_out: 'Portal verlassen',
             // Dieselben Worte wie in der Betreiberansicht (STATUS_LABEL): der Kunde las
@@ -11485,7 +11488,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             requests: 'Requests', req_contact: 'Update contact details', req_pickup: 'Request pickup',
             req_email: 'New e-mail', req_phone: 'New phone number', req_address: 'New address',
             req_date: 'Preferred date', req_note: 'Note (optional)', req_send: 'Send',
-            req_slot: 'Time slot', req_extend: 'Extend storage', req_vehicle: 'Vehicle', req_until: 'Extend until', req_no_slots: 'No pickup slots are available right now. Please contact the operator.',
+            req_slot: 'Time slot', req_slot_pick: 'Please choose', req_extend: 'Extend storage', req_vehicle: 'Vehicle', req_until: 'Extend until', req_no_slots: 'No pickup slots are available right now. Please contact the operator.',
             req_sent: 'Submitted — the operator will get back to you.', req_err: 'Sending failed.',
             req_hint: 'Changes are reviewed and applied by the operator.', sign_out: 'Leave portal',
             status: { reserved: 'reserved', stored: 'stored', collected: 'collected', cancelled: 'cancelled' },
@@ -11753,7 +11756,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 if (!active) return;
                 slotsActive = true; pDateLabel.hidden = true; pDate.required = false;
                 if (!slots.length) { pickup.replaceChildren(el('p', { class: 'muted' }, P9.req_no_slots)); return; }
-                pSlotLabel.hidden = false; pSlot.hidden = false;
+                pSlotLabel.hidden = false; pSlot.hidden = false; pSlot.required = true;
+                pSlot.append(el('option', { value: '' }, P9.req_slot_pick)); // sonst stünde nach dem Senden ein fremder Termin da
                 slots.forEach((sl) => {
                     const day = new Date(sl.date + 'T00:00:00');
                     pSlot.append(el('option', { value: sl.date + ' ' + sl.time }, day.toLocaleDateString(lang, { weekday: 'short' }) + ', '
