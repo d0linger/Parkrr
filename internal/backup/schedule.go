@@ -347,6 +347,13 @@ func RunVolume(ctx context.Context, pool *pgxpool.Pool, dbURL, key, dir string, 
 		recordVolumeSafe(ctx, pool, 0, false, false)
 		return 0, false, err
 	}
+	// Reste früherer Läufe wegräumen (OOM-Kill oder Neustart zwischen Schreiben und
+	// Prüfen, und die Zwischendatei eines durchgefallenen Laufs). Ohne das sammeln
+	// sich Dumps in voller Größe an, die weder in der Übersicht noch beim Aufräumen
+	// auftauchen und irgendwann das Volume füllen. VOR dem Dump, nicht danach: auf
+	// einem vollen Volume scheitert schon das Schreiben, und der Platz käme sonst nie
+	// wieder frei. Die eben angelegte eigene Datei ist ausgenommen.
+	sweepStaleParts(dir, part)
 	if err := DumpEncrypted(ctx, dbURL, key, f); err != nil {
 		_ = f.Close()
 		_ = os.Remove(part)
@@ -369,20 +376,14 @@ func RunVolume(ctx context.Context, pool *pgxpool.Pool, dbURL, key, dir string, 
 	// sonst jede Nacht einen einwandfreien Dump erzeugen und sofort wieder löschen —
 	// der letzte gute Stand friert ein, ohne dass jemand etwas sieht.
 	// Die .part bleibt also liegen: nicht als Backup gelistet (das Glob-Muster
-	// greift nicht), aber für den Betreiber vorhanden. Weggeräumt wird sie erst vom
-	// nächsten Lauf, siehe sweepStaleParts weiter unten.
+	// greift nicht), aber für den Betreiber vorhanden. Weggeräumt wird sie erst zu
+	// Beginn des nächsten Laufs, siehe sweepStaleParts oben.
 	promoted := false
 	defer func() {
 		if !promoted {
 			slog.Warn("backup: keeping the unverified archive for inspection", "path", part)
 		}
 	}()
-	// Reste früherer Läufe wegräumen (OOM-Kill oder Neustart zwischen Schreiben und
-	// Prüfen, und die Zwischendatei eines durchgefallenen Laufs). Ohne das sammeln
-	// sich Dumps in voller Größe an, die weder in der Übersicht noch beim Aufräumen
-	// auftauchen und irgendwann das Volume füllen. Die gerade geschriebene Datei ist
-	// ausgenommen — sie wird gleich geprüft.
-	sweepStaleParts(dir, part)
 	// Re-open and hash the durable file. DumpEncrypted propagates short writes and
 	// Sync catches delayed filesystem errors; this confirms the complete archive is
 	// readable without allocating a second full-size copy.
