@@ -396,8 +396,8 @@ func (h *Handler) requeueSoon(ctx context.Context, id int64, why string) {
 func (h *Handler) markSent(ctx context.Context, row outboxRow, after func(context.Context, pgx.Tx) error) {
 	err := h.withOutboxWrite(ctx, func(wctx context.Context, tx pgx.Tx) error {
 		result, err := tx.Exec(wctx,
-			`UPDATE mail_outbox SET status='sent', sent_at=now(), attachment=NULL, last_error='', recipient=$2 WHERE id=$1 AND status='sending'`,
-			row.ID, row.Recipient)
+			`UPDATE mail_outbox SET status='sent', sent_at=now(), attachment=NULL, last_error='', recipient=$2, body=$3 WHERE id=$1 AND status='sending'`,
+			row.ID, row.Recipient, row.Body) // recipient and text as sent, both may be newer than the queued ones
 		if err != nil || result.RowsAffected() == 0 {
 			return err
 		}

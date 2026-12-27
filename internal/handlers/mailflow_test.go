@@ -284,6 +284,10 @@ func TestQueuedReminderAsksForTheAmountOpenNow(t *testing.T) {
 	if want := "Offener Betrag:   " + pdfMoney(now.OpenAmount); len(fake.sent) != 1 || !strings.Contains(fake.sent[0].body, want) {
 		t.Fatalf("want %q in %+v", want, fake.sent)
 	}
+	// The data export hands out the stored text, so it must be the one that went out.
+	if stored := scalar[string](t, h, `SELECT body FROM mail_outbox WHERE ref_id=$1 AND kind='reminder'`, iv.ID); stored != fake.sent[0].body {
+		t.Fatalf("stored text differs from the sent one: %q", stored)
+	}
 }
 
 func TestRemindInvoicesBulk(t *testing.T) {

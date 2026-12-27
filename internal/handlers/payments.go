@@ -420,7 +420,7 @@ func (h *Handler) openOwedItemsFrom(r *http.Request, q dbQuerier, personID int64
 }
 
 // dueItems drops the charges dated ahead. They do not count towards the balance yet
-// (chargeDueSQL), so nothing may settle them by itself; paying one ahead is a choice.
+// (chargeDueSQL), so credit and the automatic allocation leave them; paying one ahead is a choice.
 func (h *Handler) dueItems(items []owedItem) []owedItem {
 	until := models.DayAfter(h.now())
 	return slices.DeleteFunc(slices.Clone(items), func(it owedItem) bool {
