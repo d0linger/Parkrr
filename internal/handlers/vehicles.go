@@ -436,7 +436,8 @@ func (h *Handler) vehicleOwnerReferenced(ctx context.Context, q rowQuerier, vehi
 		     OR EXISTS(SELECT 1 FROM invoice_source WHERE kind='vehicle' AND ref_id=$1)
 		     OR EXISTS(SELECT 1 FROM payment_allocations WHERE kind='vehicle' AND ref_id=$1)
 		     OR EXISTS(SELECT 1 FROM handover_protocols WHERE vehicle_id=$1)
-		     OR EXISTS(SELECT 1 FROM attachments WHERE vehicle_id=$1)`,
+		     OR EXISTS(SELECT 1 FROM attachments WHERE vehicle_id=$1)
+		     OR EXISTS(SELECT 1 FROM deposits WHERE vehicle_id=$1)`,
 		vehicleID).Scan(&referenced)
 	return referenced, err
 }
@@ -469,6 +470,10 @@ func (h *Handler) CreateVehicle(w http.ResponseWriter, r *http.Request) {
 	pv, err := h.parseVehicleRequest(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !pv.endIfClosed(nil, businessDay(h.now())) {
+		writeError(w, http.StatusBadRequest, "Enddatum darf nicht vor Mietbeginn liegen")
 		return
 	}
 	tx, err := h.Pool.Begin(r.Context())
@@ -548,6 +553,38 @@ func (h *Handler) insertVehicleTx(r *http.Request, tx pgx.Tx, pv *parsedVehicle)
 	return id, nil
 }
 
+// endIfClosed gives a closed vehicle without an end date one, or its rent would run on
+// forever: the end already known, else today, like changeVehicleStatusTx. A cancelled booking
+// ends no earlier than it starts; for a collected vehicle it reports false then.
+func (pv *parsedVehicle) endIfClosed(known *time.Time, today time.Time) bool {
+	collected, cancelled := pv.req.Status == models.StatusCollected, pv.req.Status == models.StatusCancelled
+	if pv.endDate != nil || !collected && !cancelled {
+		return true
+	}
+	end := today
+	if known != nil {
+		end = *known
+	}
+	if end.Before(pv.startDate) {
+		if collected {
+			return false
+		}
+		end = pv.startDate
+	}
+	pv.endDate = &end
+	return true
+}
+
+// releasePausedSpotTx gives up the spot that "Kurz weg" kept for a vehicle now closed. The
+// pause itself stays: it decides which days are free of rent.
+func releasePausedSpotTx(ctx context.Context, tx pgx.Tx, vehicleID int64) error {
+	_, err := tx.Exec(ctx, `UPDATE vehicle_pauses vp SET prev_spot_id = NULL, updated_at = now()
+		  FROM vehicles v
+		 WHERE v.id = $1 AND vp.vehicle_id = v.id AND vp.prev_spot_id IS NOT NULL
+		   AND v.status IN ('collected', 'cancelled')`, vehicleID)
+	return err
+}
+
 // UpdateVehicle edits a vehicle.
 func (h *Handler) UpdateVehicle(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
@@ -592,6 +629,10 @@ func (h *Handler) UpdateVehicle(w http.ResponseWriter, r *http.Request) {
 			&oldLabel, &oldPlate, &oldNotes, &oldCategoryID, &oldCostOverride,
 			&oldEnd, &oldResFrom, &oldResUntil, &oldNeedsPower, &oldSymbol)
 	if !ensureVehicleWritable(w, archived, scanErr) {
+		return
+	}
+	if !pv.endIfClosed(oldEnd, businessDay(h.now())) {
+		writeError(w, http.StatusBadRequest, "Enddatum darf nicht vor Mietbeginn liegen")
 		return
 	}
 	// Fallback is the existing rate, so an omitted rate keeps the locked price.
@@ -641,7 +682,7 @@ func (h *Handler) UpdateVehicle(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "could not check vehicle references")
 			return
 		} else if referenced {
-			writeError(w, http.StatusConflict, "Fahrzeug mit Buchungen, Pauschale, Übergabeprotokoll oder Anhängen kann nicht direkt einer anderen Person zugeordnet werden")
+			writeError(w, http.StatusConflict, "Fahrzeug mit Buchungen, Pauschale, Kaution, Übergabeprotokoll oder Anhängen kann nicht direkt einer anderen Person zugeordnet werden")
 			return
 		}
 	}
@@ -679,6 +720,10 @@ func (h *Handler) UpdateVehicle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if err := releasePausedSpotTx(r.Context(), tx, id); err != nil {
+		serverError(w, r, "could not update vehicle", err)
+		return
+	}
 	// status/rate/period/start/person were read above for the writability checks,
 	// so the before/after of the billing-relevant fields costs no extra query.
 	if err := h.auditChangeTx(r.Context(), tx, r, "update", "vehicle", id,
@@ -694,7 +739,7 @@ func (h *Handler) UpdateVehicle(w http.ResponseWriter, r *http.Request) {
 				"start_date": pv.req.StartDate, "person_id": pv.req.PersonID,
 				"label": pv.req.Label, "license_plate": pv.req.LicensePlate, "notes": pv.req.Notes,
 				"category_id": pv.req.CategoryID, "cost_override": costOverride,
-				"end_date": strPtr(pv.req.EndDate), "reserved_from": strPtr(pv.req.ReservedFrom),
+				"end_date": auditDate(pv.endDate), "reserved_from": strPtr(pv.req.ReservedFrom),
 				"reserved_until": strPtr(pv.req.ReservedUntil), "needs_power": pv.req.NeedsPower,
 				"planner_symbol": pv.req.PlannerSymbol})); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not update vehicle")
@@ -1106,6 +1151,9 @@ func (h *Handler) changeVehicleStatusTx(r *http.Request, tx pgx.Tx, id int64, re
 	}
 	if ct.RowsAffected() == 0 {
 		return &vehicleStatusError{status: http.StatusNotFound, msg: "vehicle not found"}
+	}
+	if err := releasePausedSpotTx(ctx, tx, id); err != nil {
+		return &vehicleStatusError{msg: "could not change status", cause: err}
 	}
 	if err := h.recordStatusTx(r, tx, id, oldStatus, req.Status, trim(req.Note)); err != nil {
 		return &vehicleStatusError{msg: "could not record status history", cause: err}

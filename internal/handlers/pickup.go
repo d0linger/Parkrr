@@ -137,6 +137,9 @@ func (h *Handler) pickupSlots(ctx context.Context, q dbQuerier, days int) ([]pic
 		taken[d+" "+t]++
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	nowMin := now.Hour()*60 + now.Minute()
 	out := []pickupSlot{}
 	for d := today; !d.After(last); d = d.AddDate(0, 0, 1) {

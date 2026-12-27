@@ -78,15 +78,19 @@ func (h *Handler) OutstandingReportPDF(w http.ResponseWriter, r *http.Request) {
 		pdf.SetTextColor(40, 40, 40)
 		pdf.CellFormat(cName, 7, tr("Person"), "", 0, "L", true, 0, "")
 		pdf.CellFormat(cOpen, 7, tr("Offen"), "", 1, "R", true, 0, "")
+		pdf.SetFont(pdfFontName, "", 9)
+		pdf.SetTextColor(20, 20, 20)
 	}
 	head()
-	pdf.SetFont(pdfFontName, "", 9)
-	pdf.SetTextColor(20, 20, 20)
 	if len(rows) == 0 {
 		pdf.SetTextColor(110, 110, 110)
 		pdf.CellFormat(0, 8, tr("Keine offenen Posten — alles beglichen."), "", 1, "L", false, 0, "")
 	}
 	for _, rw := range rows {
+		if pdf.GetY()+6.5 > 297-18 {
+			pdf.AddPage()
+			head()
+		}
 		// fitText kürzt überlange Namen, damit die Betragsspalte stehen bleibt.
 		pdf.CellFormat(cName, 6.5, tr(fitText(pdf, rw.name, cName)), "B", 0, "L", false, 0, "")
 		pdf.CellFormat(cOpen, 6.5, tr(pdfMoney(rw.open)), "B", 1, "R", false, 0, "")

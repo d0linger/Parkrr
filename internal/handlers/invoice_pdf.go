@@ -118,10 +118,23 @@ func writeInvoicePDF(w http.ResponseWriter, iv invoice) {
 	)
 	pdf, tr := newPDF() // eingebettete Unicode-Schrift; tr ist damit die Identität (Hundert 14) // cp1252: umlauts, §, €, – …
 	pdf.SetMargins(left, 18, right)
-	pdf.SetAutoPageBreak(true, 18)
-	pdf.AddPage()
-
 	seller, buyer := iv.Seller, iv.Buyer
+	// The footer note stands at the bottom of every page (small, grey), and the text of
+	// the invoice breaks above it.
+	bottom := 18.0
+	if footer := strings.TrimSpace(snapStr(seller, "footer")); footer != "" {
+		pdf.SetFont(pdfFontName, "", 7.5)
+		height := min(150, max(24, 9+3.6*float64(len(pdf.SplitText(tr(footer), usableW)))))
+		bottom = height + 3
+		pdf.SetFooterFunc(func() {
+			pdf.SetY(-height)
+			pdf.SetFont(pdfFontName, "", 7.5)
+			pdf.SetTextColor(140, 140, 140)
+			pdf.MultiCell(usableW, 3.6, tr(footer), "", "C", false)
+		})
+	}
+	pdf.SetAutoPageBreak(true, bottom)
+	pdf.AddPage()
 
 	// Sender one-liner (small, grey) above the recipient block.
 	sender := snapStr(seller, "name")
@@ -264,6 +277,9 @@ func writeInvoicePDF(w http.ResponseWriter, iv invoice) {
 		if payload, problem := epcPayload(snapStr(seller, "name"), iban, bic, qrAmount, iv.Number); problem == "" {
 			if qrBytes, err := qrPNG(payload, 240); err == nil {
 				pdf.RegisterImageOptionsReader("payqr", fpdf.ImageOptions{ImageType: "PNG"}, bytes.NewReader(qrBytes))
+				if pdf.GetY()+30 > 297-bottom { // an image does not break the page by itself
+					pdf.AddPage()
+				}
 				y := pdf.GetY() + 2
 				pdf.ImageOptions("payqr", left, y, 26, 26, false, fpdf.ImageOptions{ImageType: "PNG"}, 0, "")
 				pdf.SetXY(left+30, y+3)
@@ -282,14 +298,6 @@ func writeInvoicePDF(w http.ResponseWriter, iv invoice) {
 		pdf.Ln(1)
 		pdf.SetTextColor(70, 70, 70)
 		pdf.MultiCell(usableW, 4.6, tr(iv.Note), "", "L", false)
-	}
-
-	// Footer note from billing settings (bottom of page, small grey).
-	if footer := strings.TrimSpace(snapStr(seller, "footer")); footer != "" {
-		pdf.SetY(-24)
-		pdf.SetFont(pdfFontName, "", 7.5)
-		pdf.SetTextColor(140, 140, 140)
-		pdf.MultiCell(usableW, 3.6, tr(footer), "", "C", false)
 	}
 
 	var buf bytes.Buffer

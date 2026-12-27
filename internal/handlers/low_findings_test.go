@@ -291,3 +291,125 @@ func TestPreviousYearIsComparedByCalendarDays(t *testing.T) {
 		t.Fatalf("31 December 2024 adds %.2f to the previous year, want 70", got)
 	}
 }
+
+func vehicleForm(pid, cat int64, status, start, end string) map[string]any {
+	m := map[string]any{"person_id": pid, "category_id": cat, "label": "Form", "license_plate": "", "billing_period": "monthly",
+		"rate": 60, "start_date": start, "status": status}
+	if end != "" {
+		m["end_date"] = end
+	}
+	return m
+}
+
+// Closing a vehicle in its form ends its rent, even when the date is left out.
+func TestClosedVehicleAlwaysHasAnEndDate(t *testing.T) {
+	h := testHandler(t)
+	pinClock(h, bilDay(t, "2026-06-15"))
+	pid, vid, cat := seasonFixture(t, h, "")
+	end := func(id int64) string {
+		return scalar[string](t, h, `SELECT COALESCE(end_date::text, 'none') FROM vehicles WHERE id=$1`, id)
+	}
+	put := func(status, start, date, want string) {
+		t.Helper()
+		rec := callJSON(h, h.UpdateVehicle, http.MethodPut, "/api/vehicles/x", idText(vid), vehicleForm(pid, cat, status, start, date))
+		if rec.Code != http.StatusOK || end(vid) != want {
+			t.Errorf("%s from %s with end %q: %d, end %s, want %s: %s", status, start, date, rec.Code, end(vid), want, rec.Body.String())
+		}
+	}
+	put("stored", "2025-11-01", "", "none")
+	put("stored", "2025-11-01", "2026-10-31", "2026-10-31") // an end known ahead is fine
+	put("collected", "2025-11-01", "", "2026-10-31")
+	mustExec(t, h, `UPDATE vehicles SET end_date=NULL WHERE id=$1`, vid)
+	put("collected", "2025-11-01", "", "2026-06-15")
+	put("stored", "2025-11-01", "", "none")
+	put("collected", "2025-11-01", "2026-05-02", "2026-05-02")
+	mustExec(t, h, `UPDATE vehicles SET end_date=NULL, status='reserved' WHERE id=$1`, vid)
+	if rec := callJSON(h, h.UpdateVehicle, http.MethodPut, "/api/vehicles/x", idText(vid), vehicleForm(pid, cat, "collected", "2026-08-01", "")); rec.Code != http.StatusBadRequest {
+		t.Errorf("collected before it starts: %d", rec.Code)
+	}
+	put("cancelled", "2026-08-01", "", "2026-08-01")
+
+	rec := callJSON(h, h.CreateVehicle, http.MethodPost, "/api/vehicles", "", vehicleForm(pid, cat, "collected", "2026-01-01", ""))
+	var created struct {
+		ID int64 `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+	if rec.Code != http.StatusCreated || end(created.ID) != "2026-06-15" {
+		t.Errorf("new collected vehicle: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// A vehicle that leaves for good while it is "kurz weg" gives up the spot kept for it.
+func TestClosedVehicleGivesUpItsPausedSpot(t *testing.T) {
+	h := testHandler(t)
+	pinClock(h, bilDay(t, "2026-06-15"))
+	for name, closeIt := range map[string]func(pid, vid, cat int64) int{
+		"slider": func(_, vid, _ int64) int { return changeStatus(t, h, vid, map[string]any{"status": "collected"}).Code },
+		"form": func(pid, vid, cat int64) int {
+			return callJSON(h, h.UpdateVehicle, http.MethodPut, "/api/vehicles/x", idText(vid), vehicleForm(pid, cat, "collected", "2025-11-01", "")).Code
+		},
+	} {
+		pid, vid, cat := seasonFixture(t, h, "")
+		garage := scalar[int64](t, h, `INSERT INTO garages (name) VALUES ('Garage '||$1) RETURNING id`, idText(vid))
+		t.Cleanup(func() { _, _ = h.Pool.Exec(context.Background(), `DELETE FROM garages WHERE id=$1`, garage) })
+		hall := scalar[int64](t, h, `INSERT INTO halls (garage_id, name) VALUES ($1, 'Halle') RETURNING id`, garage)
+		spot := scalar[int64](t, h, `INSERT INTO spots (hall_id, label) VALUES ($1, 'A1') RETURNING id`, hall)
+		mustExec(t, h, `UPDATE vehicles SET spot_id=$2 WHERE id=$1`, vid, spot)
+		p, code, msg := startPause(t, h, vid, `{"from":"2026-05-01","hold_spot":false}`)
+		if p == nil {
+			t.Fatalf("pause: %d %s", code, msg)
+		}
+		due := func() bool {
+			return strings.Contains(callJSON(h, h.PausesDue, http.MethodGet, "/api/pauses/due", "", nil).Body.String(), fmt.Sprintf(`"pause_id":%d,`, p.ID))
+		}
+		if !due() {
+			t.Errorf("%s: a pause that runs for 45 days is not on the list", name)
+		}
+		if code := closeIt(pid, vid, cat); code != http.StatusOK {
+			t.Fatalf("%s: %d", name, code)
+		}
+		if due() {
+			t.Errorf("%s: the closed vehicle is still expected back", name)
+		}
+		if rec := callJSONRaw(h, h.ReturnFromPause, http.MethodPost, "/api/vehicle-pauses/x/return", idText(p.ID), `{"on":"2026-06-10"}`); rec.Code != http.StatusOK {
+			t.Fatalf("%s: return %d %s", name, rec.Code, rec.Body.String())
+		}
+		if scalar[bool](t, h, `SELECT EXISTS (SELECT 1 FROM vehicles WHERE spot_id=$1)`, spot) {
+			t.Errorf("%s: the collected vehicle stands on its spot again", name)
+		}
+	}
+}
+
+func TestDepositHoldsTheOwnerOfAVehicle(t *testing.T) {
+	h := testHandler(t)
+	pid, vid, cat := seasonFixture(t, h, "")
+	other := createIntegrationPerson(t, h)
+	mustExec(t, h, `INSERT INTO deposits (person_id, vehicle_id, kind, amount, booked_on, method) VALUES ($1, $2, 'erhalten', 100, '2026-01-01', 'bar')`, pid, vid)
+	if rec := callJSON(h, h.UpdateVehicle, http.MethodPut, "/api/vehicles/x", idText(vid), vehicleForm(other, cat, "stored", "2025-11-01", "")); rec.Code != http.StatusConflict {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// Two people with one address: only the name can tell whose vehicle it is.
+func TestImportDoesNotGuessBetweenPeopleWithOneEmail(t *testing.T) {
+	h := testHandler(t)
+	_, _, cat := seasonFixture(t, h, "")
+	tariff := scalar[string](t, h, `SELECT name FROM categories WHERE id=$1`, cat)
+	tag := idText(time.Now().UnixNano())
+	var ids [2]int64
+	for i, first := range []string{"Anna", "Bert"} {
+		ids[i] = scalar[int64](t, h, `INSERT INTO persons (first_name, last_name, email) VALUES ($1, 'Integration', $2) RETURNING id`, first+tag, "paar"+tag+"@example.com")
+	}
+	w := httptest.NewRecorder()
+	h.ImportVehicles(w, csvUpload(t, "email;person;kategorie;beginn;kennzeichen;status;ende\n"+
+		"paar"+tag+"@example.com;;"+tariff+";01.01.2026;P1-"+tag+";;\n"+
+		"paar"+tag+"@example.com;Bert"+tag+" Integration;"+tariff+";01.01.2026;P2-"+tag+";;\n"+
+		"paar"+tag+"@example.com;Bert"+tag+" Integration;"+tariff+";01.01.2026;P3-"+tag+";abgeholt;\n"+
+		"paar"+tag+"@example.com;Bert"+tag+" Integration;"+tariff+";01.01.2026;P4-"+tag+";abgeholt;01.03.2026\n"))
+	const owner = `SELECT COALESCE((SELECT person_id FROM vehicles WHERE license_plate=$1), 0)`
+	for plate, want := range map[string]int64{"P1-": 0, "P2-": ids[1], "P3-": 0, "P4-": ids[1]} {
+		if got := scalar[int64](t, h, owner, plate+tag); got != want {
+			t.Errorf("%s belongs to %d, want %d: %s", plate, got, want, w.Body.String())
+		}
+	}
+}

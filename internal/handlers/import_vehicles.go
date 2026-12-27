@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/preining/parkrr/internal/models"
 )
 
 // Gefährte per CSV importieren (Ausbau 9). Derselbe Ablauf wie beim Personen-Import:
@@ -180,7 +183,7 @@ func (h *Handler) ImportVehicles(w http.ResponseWriter, r *http.Request) {
 
 	// Nachschlagetabellen einmal laden: Personen nach E-Mail und Name, Tarife nach Name,
 	// Kennzeichen der aktiven Gefährte.
-	byEmail, byName := map[string]int64{}, map[string][]int64{}
+	byEmail, byName := map[string][]int64{}, map[string][]int64{}
 	prows, err := tx.Query(ctx, `SELECT id, lower(email), trim(first_name || ' ' || last_name) FROM persons WHERE NOT anonymized`)
 	if err != nil {
 		serverError(w, r, "Import fehlgeschlagen – nichts wurde übernommen", err)
@@ -195,13 +198,15 @@ func (h *Handler) ImportVehicles(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if email != "" {
-			if _, dup := byEmail[email]; !dup {
-				byEmail[email] = id
-			}
+			byEmail[email] = append(byEmail[email], id)
 		}
 		byName[normName(name)] = append(byName[normName(name)], id)
 	}
 	prows.Close()
+	if err := prows.Err(); err != nil {
+		serverError(w, r, "Import fehlgeschlagen – nichts wurde übernommen", err)
+		return
+	}
 	cats := map[string]int64{}
 	crows, err := tx.Query(ctx, `SELECT id, lower(name) FROM categories ORDER BY archived, id`)
 	if err != nil {
@@ -221,6 +226,10 @@ func (h *Handler) ImportVehicles(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	crows.Close()
+	if err := crows.Err(); err != nil {
+		serverError(w, r, "Import fehlgeschlagen – nichts wurde übernommen", err)
+		return
+	}
 	plates := map[string]bool{}
 	vrows, err := tx.Query(ctx, `SELECT license_plate FROM vehicles WHERE NOT archived AND btrim(license_plate) <> ''`)
 	if err != nil {
@@ -237,6 +246,10 @@ func (h *Handler) ImportVehicles(w http.ResponseWriter, r *http.Request) {
 		plates[normPlate(p)] = true
 	}
 	vrows.Close()
+	if err := vrows.Err(); err != nil {
+		serverError(w, r, "Import fehlgeschlagen – nichts wurde übernommen", err)
+		return
+	}
 
 	res := importResult{Errors: []importRowError{}}
 	fail := func(row int, msg string) {
@@ -252,15 +265,23 @@ func (h *Handler) ImportVehicles(w http.ResponseWriter, r *http.Request) {
 		}
 		// Person: E-Mail zuerst, sonst eindeutiger Name.
 		var pid int64
-		if e := strings.ToLower(get(rec, "email")); e != "" {
-			pid = byEmail[e]
+		sameMail := byEmail[strings.ToLower(get(rec, "email"))]
+		if len(sameMail) == 1 {
+			pid = sameMail[0]
 		}
 		if pid == 0 {
 			name := get(rec, "person")
 			if name == "" {
 				name = strings.TrimSpace(get(rec, "first") + " " + get(rec, "last"))
 			}
-			switch ids := byName[normName(name)]; {
+			ids := byName[normName(name)]
+			if len(sameMail) > 1 { // couples and firms share an address: the name decides between them
+				ids = slices.DeleteFunc(slices.Clone(sameMail), func(id int64) bool { return !slices.Contains(ids, id) })
+			}
+			switch {
+			case len(sameMail) > 1 && len(ids) != 1:
+				fail(rowNo, "Die E-Mail gehört zu mehreren Personen, bitte auch den genauen Namen angeben")
+				continue
 			case name == "" && get(rec, "email") == "":
 				fail(rowNo, "Person fehlt (E-Mail oder Name)")
 				continue
@@ -308,6 +329,10 @@ func (h *Handler) ImportVehicles(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		req.Status = status
+		if (status == models.StatusCollected || status == models.StatusCancelled) && req.EndDate == nil {
+			fail(rowNo, "Ende fehlt (ein abgeholtes Gefährt braucht das Abholdatum)")
+			continue
+		}
 		rate, err := parseImportMoney(get(rec, "rate"))
 		if err != nil {
 			fail(rowNo, "Preis ist keine eindeutige Zahl (richtig sind z. B. 1200, 1.200 oder 1.200,50)")

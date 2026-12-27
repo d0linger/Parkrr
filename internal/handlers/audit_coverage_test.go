@@ -304,7 +304,7 @@ var auditIgnoredPerFunc = map[string]map[string]bool{
 	// keeps its id for the retained bookings, but its identifiers go with the
 	// erasure. A diff would copy the plate into the append-only log (audit
 	// 2026-12-11, finding on erasure scope).
-	"AnonymizePerson": {"revoked": true, "payload": true, "recipients": true, "sent_to": true, "error": true, "note": true, "subject": true, "person_id": true,
+	"AnonymizePerson": {"revoked": true, "payload": true, "recipients": true, "sent_to": true, "error": true, "last_error": true, "note": true, "subject": true, "person_id": true,
 		"label": true, "license_plate": true, "notes": true},
 }
 
