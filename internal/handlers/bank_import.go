@@ -62,6 +62,7 @@ type camtEntry struct {
 }
 
 type camtTxDtl struct {
+	CdtDbtInd   string   `xml:"CdtDbtInd"`
 	AcctSvcrRef string   `xml:"Refs>AcctSvcrRef"`
 	EndToEndID  string   `xml:"Refs>EndToEndId"`
 	Amt         camtAmt  `xml:"AmtDtls>TxAmt>Amt"`
@@ -120,7 +121,17 @@ func parseCamt053(data []byte) ([]bankTx, int, error) {
 			if len(details) == 0 {
 				details = []camtTxDtl{{}}
 			}
+			placeholders := 0
 			for di, d := range details {
+				own := firstNonEmpty(d.AcctSvcrRef)
+				if own == "" && d.AcctSvcrRef != "" {
+					placeholders++
+				}
+				// Eine Sammelbuchung kann Belastungen enthalten (Rücklastschrift, Spesen).
+				if len(details) > 1 && strings.TrimSpace(d.CdtDbtInd) != "" && strings.TrimSpace(d.CdtDbtInd) != "CRDT" {
+					skipped++
+					continue
+				}
 				amt := e.Amt
 				if len(details) > 1 {
 					amt = d.Amt
@@ -145,8 +156,11 @@ func parseCamt053(data []byte) ([]bankTx, int, error) {
 				if remit == "" {
 					remit = strings.Join(strings.Fields(d.AddtlInfo), " ")
 				}
-				ref := firstNonEmpty(d.AcctSvcrRef, e.AcctSvcrRef, e.NtryRef)
-				if ref != "" && len(details) > 1 && d.AcctSvcrRef == "" {
+				// Die Referenz erkennt einen schon importierten Auszug wieder. Der erste Posten
+				// mit Platzhalter („NOTPROVIDED“) behält die der Buchung: So steht er seit jeher
+				// in der Datenbank. Früher bekamen sie alle, und die übrigen galten als doppelt.
+				ref := firstNonEmpty(own, e.AcctSvcrRef, e.NtryRef)
+				if ref != "" && len(details) > 1 && own == "" && (d.AcctSvcrRef == "" || placeholders > 1) {
 					ref += "/" + strconv.Itoa(di+1)
 				}
 				if ref == "" {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/csv"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,15 +29,19 @@ func csvDateP(t *time.Time) string {
 	return t.Format("2006-01-02")
 }
 
+// csvNegative is a negative amount as csvMoney writes it: a number, never a formula.
+var csvNegative = regexp.MustCompile(`^-\d+,\d{2}$`)
+
 // csvSafe neutralizes spreadsheet formula injection (CWE-1236): a cell whose
 // first byte is a formula trigger (= + - @ | %) or a control char (TAB/CR) is
 // prefixed with a single apostrophe, which Excel/LibreOffice render as a text
 // literal. A leading apostrophe is itself doubled, so a literal value such as
 // "'|calc" survives the round-trip (import can't otherwise tell that apostrophe
 // from an export-added guard). Parkrr's own CSV import strips this guard again
-// (see csvUnguard) so an exported file re-imports losslessly.
+// (see csvUnguard) so an exported file re-imports losslessly. A negative amount stays
+// a number: as text, a spreadsheet leaves it out of every sum.
 func csvSafe(s string) string {
-	if s == "" {
+	if s == "" || csvNegative.MatchString(s) {
 		return s
 	}
 	switch s[0] {

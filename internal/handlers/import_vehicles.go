@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -49,7 +50,27 @@ func parseImportDate(s string) (string, bool) {
 	return "", false
 }
 
-// parseImportNumber accepts "85", "85,50" and "85.50"; empty is "not given".
+var (
+	importNumber   = regexp.MustCompile(`^[+-]?(\d+(\.\d*)?|\.\d+)$`)
+	importGrouped  = regexp.MustCompile(`^[+-]?[1-9]\d{0,2}(\.\d{3})+(,\d{1,2})?$`)
+	importDecimals = regexp.MustCompile(`[.,]\d{3,}$`)
+)
+
+// parseImportMoney reads an amount in euros. German thousands count ("1.200" and
+// "1.200,50" are twelve hundred). Three decimals are refused: "1,200" may mean 1.20 or
+// 1200, and a wrong guess would become somebody's price.
+func parseImportMoney(s string) (*float64, error) {
+	s = strings.ReplaceAll(trim(s), " ", "")
+	if importGrouped.MatchString(s) {
+		s = strings.ReplaceAll(s, ".", "")
+	} else if importDecimals.MatchString(s) {
+		return nil, strconv.ErrSyntax
+	}
+	return parseImportNumber(s)
+}
+
+// parseImportNumber accepts "85", "85,50" and "85.50"; empty is "not given". A dot is
+// always a decimal point here ("1.200" metres); amounts go through parseImportMoney.
 func parseImportNumber(s string) (*float64, error) {
 	s = strings.ReplaceAll(trim(s), " ", "")
 	if s == "" {
@@ -57,6 +78,9 @@ func parseImportNumber(s string) (*float64, error) {
 	}
 	if strings.Count(s, ",") == 1 && !strings.Contains(s, ".") {
 		s = strings.Replace(s, ",", ".", 1)
+	}
+	if !importNumber.MatchString(s) { // ParseFloat also takes NaN, Inf and hexadecimal
+		return nil, strconv.ErrSyntax
 	}
 	v, err := strconv.ParseFloat(s, 64)
 	if err != nil {
@@ -284,9 +308,9 @@ func (h *Handler) ImportVehicles(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		req.Status = status
-		rate, err := parseImportNumber(get(rec, "rate"))
+		rate, err := parseImportMoney(get(rec, "rate"))
 		if err != nil {
-			fail(rowNo, "Preis ist keine Zahl")
+			fail(rowNo, "Preis ist keine eindeutige Zahl (richtig sind z. B. 1200, 1.200 oder 1.200,50)")
 			continue
 		}
 		req.Rate = rate

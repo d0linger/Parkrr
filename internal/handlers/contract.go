@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -111,13 +112,15 @@ func (h *Handler) contractFields(ctx context.Context, q rowQuerier, vehicleID in
 		category                          models.Category
 		start                             time.Time
 		end                               *time.Time
+		rateChanges                       []byte
 		hall, spot, seller, sellerAddress string
 	)
 	err := q.QueryRow(ctx,
 		`SELECT v.person_id, trim(p.first_name || ' ' || p.last_name), p.address,
 		        COALESCE(NULLIF(v.label,''), c.name), v.license_plate, c.name, v.billing_period,
 		        v.rate, v.cost_override, c.default_monthly_cost, c.default_yearly_cost,
-		        v.start_date, v.end_date, COALESCE(hl.name, ''), COALESCE(s.label, ''), bs.seller_name, bs.seller_address
+		        v.start_date, v.end_date, COALESCE(hl.name, ''), COALESCE(s.label, ''), bs.seller_name, bs.seller_address,
+		        `+rateChangesJSON+`
 		   FROM vehicles v
 		   JOIN persons p ON p.id = v.person_id
 		   JOIN categories c ON c.id = v.category_id
@@ -127,13 +130,23 @@ func (h *Handler) contractFields(ctx context.Context, q rowQuerier, vehicleID in
 		  WHERE v.id = $1`, vehicleID).
 		Scan(&pid, &name, &addr, &label, &plate, &cat, &vehicle.BillingPeriod,
 			&vehicle.Rate, &vehicle.CostOverride, &category.DefaultMonthlyCost, &category.DefaultYearlyCost,
-			&start, &end, &hall, &spot, &seller, &sellerAddress)
+			&start, &end, &hall, &spot, &seller, &sellerAddress, &rateChanges)
 	if err != nil {
 		return nil, 0, err
 	}
+	if len(rateChanges) > 0 {
+		if err := json.Unmarshal(rateChanges, &vehicle.RateChanges); err != nil {
+			return nil, 0, err
+		}
+	}
+	// The price that applies today, or on the first day of a contract that starts later.
+	priceDay := businessDay(h.now())
+	if start.After(priceDay) {
+		priceDay = start
+	}
 	f := map[string]string{
 		"name": name, "anschrift": strings.TrimSpace(addr), "gefaehrt": label, "kennzeichen": plate, "tarif": cat,
-		"preis": pdfMoney(vehicle.EffectiveRateFor(category)), "abrechnung": map[string]string{"yearly": "jährlich", "monthly": "monatlich"}[vehicle.BillingPeriod],
+		"preis": pdfMoney(vehicle.RateAt(category, priceDay)), "abrechnung": map[string]string{"yearly": "jährlich", "monthly": "monatlich"}[vehicle.BillingPeriod],
 		"beginn": start.Format("02.01.2006"), "ende": "unbefristet", "halle": hall, "stellplatz": spot,
 		"betreiber": strings.TrimSpace(seller), "betreiber_anschrift": strings.TrimSpace(sellerAddress),
 		"datum": h.now().Format("02.01.2006"),

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1507,6 +1508,11 @@ func (h *Handler) ApplyCredit(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
+		usable, closed, blocked, err := openCreditTx(ctx, tx, creditIDs)
+		if err != nil {
+			return err
+		}
+		blockedUse := false
 		items, err = h.openOwedItemsFrom(r, tx, id)
 		if err != nil {
 			return err
@@ -1543,13 +1549,14 @@ func (h *Handler) ApplyCredit(w http.ResponseWriter, r *http.Request) {
 			perr := tx.QueryRow(ctx, `
 				SELECT p.id FROM payments p
 				 WHERE p.person_id = $1 AND NOT p.reversed AND p.settles_kind IS NULL
+				   AND p.id = ANY($3)
 				   AND p.amount
 				       - COALESCE((SELECT SUM(amount) FROM payment_allocations WHERE payment_id = p.id), 0)
 				       - COALESCE((SELECT SUM(amount) FROM invoice_payments   WHERE payment_id = p.id), 0)
 				       >= $2 - 0.005
-				 ORDER BY p.paid_on, p.id
+				 ORDER BY p.id = ANY($4), p.paid_on, p.id
 				 LIMIT 1
-				 FOR UPDATE OF p`, id, it.LineTotal).Scan(&payID)
+				 FOR UPDATE OF p`, id, it.LineTotal, creditIDs, closed).Scan(&payID)
 			if errors.Is(perr, pgx.ErrNoRows) {
 				continue // no single payment covers this item — split credit stays unsettled
 			}
@@ -1572,8 +1579,9 @@ func (h *Handler) ApplyCredit(w http.ResponseWriter, r *http.Request) {
 			if remaining+0.005 < it.LineTotal {
 				continue // lost the remaining budget to a concurrent settlement
 			}
-			if err := protectPaymentChangesTx(ctx, tx, []int64{payID}); err != nil {
-				return err
+			if slices.Contains(closed, payID) {
+				blockedUse = true // only a receipt of a closed tax year would cover it
+				continue
 			}
 			ok, veh, serr := settleItemTx(ctx, tx, payID, it, businessDay(h.now()))
 			if serr != nil {
@@ -1588,11 +1596,23 @@ func (h *Handler) ApplyCredit(w http.ResponseWriter, r *http.Request) {
 			budget -= it.LineTotal
 			settled++
 		}
-		invoiceCount, err := h.applyInvoiceCreditTx(r, tx, id, creditIDs)
+		invoiceCount, err := h.applyInvoiceCreditTx(r, tx, id, usable)
 		if err != nil {
 			return err
 		}
 		settled += invoiceCount
+		if settled == 0 && blocked != nil {
+			// Say why nothing happened, but only if the closed year is the reason.
+			if !blockedUse {
+				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM invoices WHERE person_id=$1
+					AND NOT canceled AND cancels_id IS NULL AND total-paid_amount>0.005)`, id).Scan(&blockedUse); err != nil {
+					return err
+				}
+			}
+			if blockedUse {
+				return blocked
+			}
+		}
 		if settled > 0 {
 			// The drawdown may now span several payments, so audit the PERSON whose
 			// Guthaben was applied rather than a single payment id.

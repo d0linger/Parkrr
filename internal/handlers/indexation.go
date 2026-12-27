@@ -635,9 +635,9 @@ func priceChangeBody(name string, v indexVehicle, month time.Time, seller string
 	if v.Period == models.BillingYearly {
 		per = "Jahr"
 	}
-	fmt.Fprintf(&b, "der Einstellpreis für %s ist an den Verbraucherpreisindex gebunden. Der Index hat sich seit %s um %.2f %% verändert (Stand %s).\n\n",
-		v.Label, v.BaseMonth.Format("01/2006"), v.ChangePct, month.Format("01/2006"))
-	fmt.Fprintf(&b, "Ab %s beträgt der Preis %s € pro %s (bisher %s €).\n\n", v.EffectiveFrom.Format("02.01.2006"), pdfMoney(v.NewRate), per, pdfMoney(v.OldRate))
+	fmt.Fprintf(&b, "der Einstellpreis für %s ist an den Verbraucherpreisindex gebunden. Der Index hat sich seit %s um %s %% verändert (Stand %s).\n\n",
+		v.Label, v.BaseMonth.Format("01/2006"), csvMoney(v.ChangePct), month.Format("01/2006"))
+	fmt.Fprintf(&b, "Ab %s beträgt der Preis %s pro %s (bisher %s).\n\n", v.EffectiveFrom.Format("02.01.2006"), pdfMoney(v.NewRate), per, pdfMoney(v.OldRate))
 	b.WriteString("Frühere Zeiträume bleiben unverändert.\n\nMit freundlichen Grüßen\n")
 	if seller != "" {
 		b.WriteString(seller + "\n")

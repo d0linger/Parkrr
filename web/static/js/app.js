@@ -6235,7 +6235,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                     amt != null ? el('span', { class: 'period-amt' }, ' · ' + eur(amt)) : null,
                     running ? el('span', { class: 'period-amt', title: '„bezahlt": ganze Periode im Voraus – oder Teilbetrag wählen' }, ' · läuft') : null,
                     fx != null ? el('span', { class: 'period-amt', title: 'Teilbetrag bezahlt – Rest offen' }, ' · Teil ' + eur(fx)) : null),
-                agreementPeriodSlider(a, p.key, running, amt)));
+                periodPayControl(a, p.key, () => agreementPeriodSlider(a, p.key, running, amt))));
         }
         det.append(box);
         return det;
@@ -6254,6 +6254,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         }));
     }
     const periodFixed = (a, key) => (a.paid_fixed && a.paid_fixed[key] != null) ? a.paid_fixed[key] : null;
+    // Von einer bezahlten Rechnung gedeckt: bezahlt, aber nur über die Rechnung zu ändern.
+    // Ein Regler würde hier „offen“ zeigen und beim Antippen abgewiesen (409).
+    const periodPayControl = (a, key, slider) => (a.invoice_paid_periods || []).includes(key)
+        ? el('span', { class: 'badge badge-active', title: 'Über eine bezahlte Rechnung beglichen' }, 'bezahlt · Rechnung')
+        : slider();
     const periodPaid = (a, key) => !!a.paid || (a.paid_periods || []).includes(key) || periodFixed(a, key) != null;
     // Nebenkosten: `paid` ist abgeleitet (alle ABGESCHLOSSENEN Perioden bezahlt) und
     // gilt nie für die laufende Periode — pro Periode zählen nur die eigenen Schlüssel.
@@ -6375,7 +6380,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                         amt != null ? el('span', { class: 'period-amt' }, ' · ' + eur(amt)) : null,
                         running ? el('span', { class: 'period-amt', title: '„bezahlt": ganze Periode im Voraus – oder Teilbetrag wählen' }, ' · läuft') : null,
                         fx != null ? el('span', { class: 'period-amt', title: 'Teilbetrag bezahlt – Rest offen' }, ' · Teil ' + eur(fx)) : null),
-                    recurringPeriodSlider(rc, p.key, running, amt)));
+                    periodPayControl(rc, p.key, () => recurringPeriodSlider(rc, p.key, running, amt))));
             }
             det.append(box);
             wrap.append(det);
