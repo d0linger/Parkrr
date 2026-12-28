@@ -353,6 +353,8 @@ func (h *Handler) ConfirmOutbox(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "could not confirm", err)
 		return
 	}
+	old := map[string]any{"status": status, "needs_review": true, "sent_at": before}
+	now := map[string]any{"status": "sent", "needs_review": false, "sent_at": &sentAt}
 	action, entity, entityID, summary := "update", "mail_outbox", id, "Mail von Hand als zugestellt bestätigt"
 	if kind == "reminder" && ref != nil {
 		// Its sender holds this lock as long as it can still count the reminder itself.
@@ -375,20 +377,31 @@ func (h *Handler) ConfirmOutbox(w http.ResponseWriter, r *http.Request) {
 			serverError(w, r, "could not confirm", err)
 			return
 		}
+		now["reminder_sent_at"] = &sentAt
 		if booked.RowsAffected() == 0 {
 			note += " (diese Stufe zählte bereits)"
-			// The wait for the next level starts with the later of the two.
-			if _, err := tx.Exec(r.Context(),
-				`UPDATE invoice_reminders SET sent_at=$3, sent_to=$4 WHERE invoice_id=$1 AND level=$2 AND sent_at < $3`, *ref, level, sentAt, recipient); err != nil {
+			var counted *time.Time
+			if err := tx.QueryRow(r.Context(),
+				`SELECT max(sent_at) FROM invoice_reminders WHERE invoice_id=$1 AND level=$2`, *ref, level).Scan(&counted); err != nil {
 				serverError(w, r, "could not confirm", err)
 				return
+			}
+			// The wait for the next level starts with the later of the two.
+			moved, err := tx.Exec(r.Context(),
+				`UPDATE invoice_reminders SET sent_at=$3, sent_to=$4 WHERE invoice_id=$1 AND level=$2 AND sent_at < $3`, *ref, level, sentAt, recipient)
+			if err != nil {
+				serverError(w, r, "could not confirm", err)
+				return
+			}
+			old["reminder_sent_at"] = counted
+			if moved.RowsAffected() == 0 {
+				now["reminder_sent_at"] = counted
 			}
 		}
 		action, entity, entityID, summary = "remind", "invoice", *ref, reminderLevelName(level)+" von Hand als zugestellt bestätigt"
 	}
 	err = h.auditChangeTx(r.Context(), tx, r, action, entity, entityID, summary+note,
-		diffFields(map[string]any{"status": status, "needs_review": true, "sent_at": before},
-			map[string]any{"status": "sent", "needs_review": false, "sent_at": &sentAt}))
+		diffFields(old, now))
 	if err == nil {
 		err = tx.Commit(r.Context())
 	}

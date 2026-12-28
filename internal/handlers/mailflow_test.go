@@ -581,6 +581,13 @@ func confirmRestored(t *testing.T, status string) {
 				t.Fatalf("%s: confirm: %d %s", name, rec.Code, rec.Body.String())
 			}
 		}
+		// The log names every date the entry had: the first one, and the one it was moved from.
+		dates := scalar[string](t, h, `SELECT string_agg(CASE WHEN changes->'reminder_sent_at' IS NULL THEN 'same'
+				WHEN changes->'reminder_sent_at'->>'old' IS NULL THEN 'first' ELSE 'moved' END, ' ' ORDER BY id)
+			FROM audit_log WHERE entity='invoice' AND action='remind' AND entity_id=$1`, iv.ID)
+		if want := map[bool]string{false: "first same", true: "first moved"}[twinFirst]; dates != want {
+			t.Fatalf("%s: audit entries %q, want %q", name, dates, want)
+		}
 		// Whatever the order: one level, counted from today, and no address claimed for it.
 		if got := scalar[string](t, h, `SELECT count(*) || ' ' || bool_and(r.sent_to='' AND r.sent_at > now()-interval '1 minute' AND m.recipient='' AND m.sent_at=r.sent_at)
 			FROM invoice_reminders r JOIN mail_outbox m ON m.id=$1 WHERE r.invoice_id=m.ref_id`, id); got != "1 true" {
