@@ -194,8 +194,7 @@ func (h *Handler) HoldRestoredMail(ctx context.Context) (int64, error) {
 	ct, err := h.Pool.Exec(ctx,
 		`UPDATE mail_outbox
 		    SET status = 'failed', needs_review = true,
-		        -- Still waiting in the backup: when and where it went after that is unknown.
-		        claimed_at = CASE WHEN status = 'sending' THEN claimed_at END,
+		        claimed_at = NULL, -- when and where it went after the backup is unknown
 		        last_error = 'Aus einer Sicherung wiederhergestellt, Zustellung unklar. Bitte prüfen und bei Bedarf erneut senden.'
 		  WHERE status IN ('queued', 'sending')`)
 	if err != nil {

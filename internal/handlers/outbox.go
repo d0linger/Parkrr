@@ -441,21 +441,22 @@ func (h *Handler) markSent(ctx context.Context, row outboxRow, after func(contex
 
 func (h *Handler) finishOutbox(ctx context.Context, id int64, status, msg string) {
 	if err := h.withOutboxWrite(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		return finishOutboxOn(ctx, tx, id, status, msg)
+		return finishOutboxOn(ctx, tx, id, nil, status, msg)
 	}); err != nil {
 		slog.Warn("outbox: Abschluss nicht schreibbar", "id", id, "err", err)
 	}
 }
 
-// finishOutboxOn does it on a connection the caller already holds.
-func finishOutboxOn(ctx context.Context, q execer, id int64, status, msg string) error {
+// finishOutboxOn does it on a connection the caller already holds, and only for the given
+// attempt (next_attempt_at) if there is one.
+func finishOutboxOn(ctx context.Context, q execer, id int64, attempt *time.Time, status, msg string) error {
 	_, err := q.Exec(ctx,
 		`UPDATE mail_outbox SET status=$2, last_error=$3,
 		        attachment=CASE WHEN $2 IN ('failed', 'sent') THEN NULL ELSE attachment END,
 		        sent_at=CASE WHEN $2='sent' THEN COALESCE(sent_at, now()) ELSE sent_at END,
 		        needs_review=($4 AND kind='reminder')
-		  WHERE id=$1 AND status='sending'`, id, status, msg,
-		msg == outboxUnclear || msg == outboxUncounted)
+		  WHERE id=$1 AND status='sending' AND ($5::timestamptz IS NULL OR next_attempt_at=$5)`, id, status, msg,
+		msg == outboxUnclear || msg == outboxUncounted, attempt)
 	return err
 }
 

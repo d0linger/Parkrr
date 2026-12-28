@@ -4293,15 +4293,22 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const act = (label, path, done, next) => row.append(el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: async (e) => {
             const btn = e.currentTarget;
             btn.disabled = true;
-            try {
-                const res = await api.post('/mail-outbox/' + m.id + path, { next_attempt_at: m.next_attempt_at }); // dieser Versuch, kein späterer
-                toast(done, 'success');
-                const fresh = outboxRow({ ...m, last_error: '', needs_review: false, ...next(res || {}) });
+            const follow = (now) => {
+                const fresh = outboxRow(now);
                 row.replaceWith(fresh);
                 fresh.tabIndex = -1; fresh.focus();
                 render();
+            };
+            try {
+                const res = await api.post('/mail-outbox/' + m.id + path, { next_attempt_at: m.next_attempt_at }); // dieser Versuch, kein späterer
+                toast(done, 'success');
+                follow({ ...m, last_error: '', needs_review: false, ...next(res || {}) });
+            } catch (err) {
+                toast(err.message || 'Nicht möglich', 'error');
+                // 409: Inzwischen hat jemand anderes entschieden. Dann den jetzigen Stand zeigen.
+                const now = err.status === 409 && (await api.get('/mail-outbox').catch(() => null) || []).find((x) => x.id === m.id);
+                if (now) follow(now); else btn.disabled = false;
             }
-            catch (err) { toast(err.message || 'Nicht möglich', 'error'); btn.disabled = false; }
         } }, label));
         if (canBill() && m.recipient !== 'anonymisiert') {
             if (m.needs_review) act('Ist angekommen', '/delivered', 'Als zugestellt vermerkt', (res) => ({ status: 'sent', sent_at: res.sent_at }));

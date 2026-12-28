@@ -251,7 +251,8 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	var noted int64
-	forget := func() { // nothing went out
+	var attempt time.Time // of the note: a resend sets a new one, and then the row is no longer ours
+	forget := func() {    // nothing went out
 		if tx != nil {
 			_ = tx.Rollback(recCtx)
 		}
@@ -259,7 +260,7 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		settle(recCtx, func(ctx context.Context, q execer) error {
-			_, err := q.Exec(ctx, `DELETE FROM mail_outbox WHERE id=$1`, noted)
+			_, err := q.Exec(ctx, `DELETE FROM mail_outbox WHERE id=$1 AND next_attempt_at=$2`, noted, attempt)
 			return err
 		})
 	}
@@ -293,8 +294,8 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 		if noted == 0 {
 			err = tx.QueryRow(recCtx,
 				`INSERT INTO mail_outbox (kind, ref_id, person_id, level, recipient, subject, body, status, attempts, claimed_at)
-				 VALUES ('reminder',$1,$2,$3,$4,$5,$6,'sending',1,now()) RETURNING id`,
-				iv.ID, iv.PersonID, level, email, subject, body).Scan(&noted)
+				 VALUES ('reminder',$1,$2,$3,$4,$5,$6,'sending',1,now()) RETURNING id, next_attempt_at`,
+				iv.ID, iv.PersonID, level, email, subject, body).Scan(&noted, &attempt)
 		} else {
 			_, err = tx.Exec(recCtx, `UPDATE mail_outbox SET recipient=$2, body=$3 WHERE id=$1 AND status='sending'`, noted, email, body)
 		}
@@ -324,7 +325,7 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, mail.ErrUncertain) {
 			_ = tx.Rollback(recCtx)
 			settle(recCtx, func(ctx context.Context, q execer) error {
-				return finishOutboxOn(ctx, q, noted, "failed", outboxUnclear)
+				return finishOutboxOn(ctx, q, noted, &attempt, "failed", outboxUnclear)
 			})
 			writeError(w, http.StatusBadGateway, "Zustellung unklar: Der Mailserver hat nach dem Absenden nicht geantwortet. Bitte prüfen, ob die Mail angekommen ist, und an der Rechnung unter „Versand“ entscheiden.")
 			return
@@ -351,7 +352,7 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 			iv.ID, level, email); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(recCtx, `DELETE FROM mail_outbox WHERE id=$1`, noted); err != nil {
+		if _, err := tx.Exec(recCtx, `DELETE FROM mail_outbox WHERE id=$1 AND next_attempt_at=$2`, noted, attempt); err != nil {
 			return err
 		}
 		if err := h.auditChangeTx(recCtx, tx, r, "remind", "invoice", iv.ID,
@@ -367,7 +368,7 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 		slog.Error("remind invoice: could not record reminder", "invoice_id", iv.ID, "level", level, "err", recErr)
 		_ = tx.Rollback(recCtx)
 		settle(recCtx, func(ctx context.Context, q execer) error {
-			return finishOutboxOn(ctx, q, noted, "sent", outboxUncounted)
+			return finishOutboxOn(ctx, q, noted, &attempt, "sent", outboxUncounted)
 		})
 		serverError(w, r, reminderLevelName(level)+" wurde versendet, konnte aber nicht festgehalten werden. "+
 			"Bitte NICHT erneut senden — der Kunde bekäme dieselbe Stufe ein zweites Mal. "+

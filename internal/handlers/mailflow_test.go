@@ -507,9 +507,41 @@ func TestReminderOutcomeSurvivesALostConnection(t *testing.T) {
 	}
 }
 
-// A reminder still waiting in a restored backup: nobody knows when and where it went. Once
+// Recovery has handed the row to a resend while the first sender was stalled: whatever became
+// of the first mail, it leaves the row of the second alone.
+func TestLateReminderLeavesTheResendAlone(t *testing.T) {
+	h := testHandler(t)
+	ctx := t.Context()
+	_, iv := mailInvoiceFixture(t, h, "spaet@example.com")
+	fake := &attachSender{before: func() {
+		if _, err := h.Pool.Exec(ctx, `UPDATE mail_outbox SET next_attempt_at=now(), claimed_at=now() WHERE ref_id=$1 AND kind='reminder'`, iv.ID); err != nil {
+			t.Error(err)
+		}
+	}}
+	h.Mail = fake
+	for _, err := range []error{errors.New("550 refused"), mail.ErrUncertain, nil} {
+		fake.err = err
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		req.SetPathValue("id", strconv.FormatInt(iv.ID, 10))
+		h.RemindInvoice(httptest.NewRecorder(), req)
+		if got := scalar[string](t, h, `SELECT COALESCE(string_agg(status, ','), 'gone') FROM mail_outbox WHERE ref_id=$1`, iv.ID); got != "sending" {
+			t.Fatalf("%v: the resend is %q", err, got)
+		}
+		if _, err := h.Pool.Exec(ctx, `DELETE FROM mail_outbox WHERE ref_id=$1`, iv.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A reminder still waiting or being sent in a restored backup: nobody knows when and where it went. Once
 // confirmed it counts from that day, without claiming an address.
 func TestConfirmRestoredReminder(t *testing.T) {
+	for _, status := range []string{"queued", "sending"} {
+		t.Run(status, func(t *testing.T) { confirmRestored(t, status) })
+	}
+}
+
+func confirmRestored(t *testing.T, status string) {
 	h := testHandler(t)
 	ctx := t.Context()
 	pid, iv := mailInvoiceFixture(t, h, "vorher@example.com")
@@ -517,7 +549,7 @@ func TestConfirmRestoredReminder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	attempt := scalar[time.Time](t, h, `UPDATE mail_outbox SET created_at=now()-interval '30 days', claimed_at=now()-interval '29 days' WHERE id=$1 RETURNING next_attempt_at`, id)
+	attempt := scalar[time.Time](t, h, `UPDATE mail_outbox SET created_at=now()-interval '30 days', claimed_at=now()-interval '29 days', status=$2 WHERE id=$1 RETURNING next_attempt_at`, id, status)
 	if _, err := h.HoldRestoredMail(ctx); err != nil {
 		t.Fatal(err)
 	}
