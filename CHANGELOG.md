@@ -11,6 +11,17 @@ der Implementierung („neue Spalte in export.go").
 
 ## [Unreleased]
 
+### Aktualisierte Bausteine · 28. Dezember 2026
+
+- Der Datenbanktreiber (pgx 5.14.1) schließt vier Sicherheitslücken. Drei betreffen
+  Funktionen, die Parkrr von sich aus nicht verwendet, die vierte nur die Einstellung
+  `verify-ca`.
+- Für Betreiber mit externer Datenbank: `verify-ca` ohne eigenes Stammzertifikat prüft jetzt
+  auch den Servernamen. Passt er nicht zum Zertifikat, gibt es keine Verbindung. Empfohlen
+  bleibt `verify-full`; mit der mitgelieferten Datenbank ändert sich nichts.
+- Grafana im optionalen Monitoring ist auf 13.4.1 aktualisiert, eine Version mit
+  Sicherheitskorrekturen.
+
 ### Prüfung aller Bereiche: Geld, Import, Halle und Betrieb · 27. Dezember 2026
 
 **Geld und Belege**
