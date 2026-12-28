@@ -443,7 +443,12 @@ func (h *Handler) CompleteServiceTask(w http.ResponseWriter, r *http.Request) {
 	if in.Bill {
 		desc := serviceName
 		if title != serviceName {
-			desc += " – " + title
+			// Both names are valid on their own, together they can be too long. The title
+			// tells two tasks of the same service apart, so the service gives way.
+			desc = truncBytes(title, maxNameLen)
+			if room := maxNameLen - len(" – "+title); room > 0 {
+				desc = trim(truncBytes(serviceName, room)) + " – " + title
+			}
 		}
 		req := chargeRequest{PersonID: personID, VehicleID: &in.VehicleID,
 			Description: desc, Amount: *amount, Quantity: 1, quantitySet: true, ChargedOn: doneOn.Format(dateLayout)}

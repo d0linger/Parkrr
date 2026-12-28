@@ -95,13 +95,24 @@ func (h *Handler) backfillAccrualPayments(ctx context.Context, personID int64, k
 			if err := protectCurrentReceiptTx(ctx, tx, kind, key); err != nil {
 				return err
 			}
-			_, err = tx.Exec(ctx,
+			var id int64
+			err = tx.QueryRow(ctx,
 				`INSERT INTO payments (person_id, amount, method, note, auto, settles_kind, settles_ref, settles_period)
 			 SELECT $1,$2,'bar',$3,true,$4,$5,$6
 			 WHERE NOT EXISTS (SELECT 1 FROM payments WHERE settles_kind=$4 AND settles_ref=$5 AND settles_period=$6)
-			 ON CONFLICT (settles_kind, settles_ref, settles_period) WHERE settles_kind IS NOT NULL DO NOTHING`,
-				personID, amt, periodPaymentNote(kind, key), kind, refID, key)
-			return err
+			 ON CONFLICT (settles_kind, settles_ref, settles_period) WHERE settles_kind IS NOT NULL DO NOTHING
+			 RETURNING id`,
+				personID, amt, periodPaymentNote(kind, key), kind, refID, key).Scan(&id)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			return auditExec(ctx, tx, 0, "system", "create", "payment", id,
+				"Früher als bezahlt markierte Periode nachgebucht: "+periodPaymentNote(kind, key),
+				auditSnapshot(map[string]any{"person_id": personID, "amount": amt,
+					"settles_kind": kind, "settles_ref": refID, "settles_period": key}))
 		})
 		var conflict *settlementConflictError
 		if errors.As(err, &conflict) {

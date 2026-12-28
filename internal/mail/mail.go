@@ -12,6 +12,7 @@ import (
 	"net"
 	netmail "net/mail"
 	"net/smtp"
+	"net/textproto"
 	"regexp"
 	"strconv"
 	"strings"
@@ -22,6 +23,10 @@ import (
 
 // ErrDisabled is returned by Send when SMTP is not configured.
 var ErrDisabled = errors.New("mail: SMTP not configured")
+
+// ErrUncertain marks a message that was handed over completely without an answer from the
+// relay. It may have been accepted, so sending it again can deliver it twice.
+var ErrUncertain = errors.New("mail: no answer from the relay after the message, delivery unclear")
 
 // Config describes an SMTP relay. Host empty means "disabled".
 type Config struct {
@@ -156,7 +161,11 @@ func (s *smtpSender) deliver(ctx context.Context, to []string, build func(rcpts 
 		return fmt.Errorf("mail: write: %w", err)
 	}
 	if err := wc.Close(); err != nil {
-		return fmt.Errorf("mail: body close: %w", err)
+		// An answer of the relay is a refusal; anything else leaves its decision open.
+		if reply := (*textproto.Error)(nil); errors.As(err, &reply) {
+			return fmt.Errorf("mail: body close: %w", err)
+		}
+		return fmt.Errorf("%w: %w", ErrUncertain, err)
 	}
 	// The relay accepted responsibility in its reply to the end of DATA.
 	// A disconnect during QUIT must not schedule the same message again.

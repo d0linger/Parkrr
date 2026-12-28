@@ -776,7 +776,7 @@ func (h *Handler) PausesDue(w http.ResponseWriter, r *http.Request) {
 		   JOIN vehicles v ON v.id = vp.vehicle_id
 		   JOIN persons p ON p.id = v.person_id
 		   JOIN categories c ON c.id = v.category_id
-		  WHERE NOT vp.ended AND NOT v.archived
+		  WHERE NOT vp.ended AND NOT v.archived AND v.status = 'stored'
 		    AND ((vp.until IS NOT NULL AND vp.until + 1 <= $1) OR (vp.until IS NULL AND vp.start_date <= $1 - 30))
 		  ORDER BY COALESCE(vp.until + 1, vp.start_date), vp.id`, today)
 	if err != nil {

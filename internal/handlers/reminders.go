@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/preining/parkrr/internal/mail"
 )
@@ -64,7 +67,7 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 	}
 	iv, found, err := h.fetchInvoice(r.Context(), id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	if !found {
@@ -84,7 +87,7 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 	if err := h.Pool.QueryRow(r.Context(),
 		`SELECT email, first_name, last_name FROM persons WHERE id=$1`, iv.PersonID,
 	).Scan(&email, &first, &last); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	email = trim(email)
@@ -141,7 +144,24 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 	}
 	deliveryCtx, flushMailLog := mail.BufferLog(r.Context())
 	defer flushMailLog()
+	// settle ends the note in the mail queue on conn. If conn broke meanwhile, it does so on
+	// another connection, once this one is released.
+	var retry func(context.Context, execer) error
+	defer func() {
+		if retry == nil {
+			return
+		}
+		if err := h.withOutboxWrite(r.Context(), func(ctx context.Context, tx pgx.Tx) error { return retry(ctx, tx) }); err != nil {
+			slog.Error("remind invoice: could not update the note in the mail queue", "invoice_id", iv.ID, "err", err)
+		}
+	}()
 	defer conn.Release()
+	settle := func(ctx context.Context, write func(context.Context, execer) error) {
+		if err := write(ctx, conn); err != nil {
+			slog.Warn("remind invoice: the connection failed, trying another one", "invoice_id", iv.ID, "err", err)
+			retry = write
+		}
+	}
 	var gotLock bool
 	if err := conn.QueryRow(r.Context(),
 		`SELECT pg_try_advisory_lock($1)`, lockKey).Scan(&gotLock); err != nil {
@@ -158,19 +178,6 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "Für diese Rechnung läuft bereits eine Mahnung")
 		return
 	}
-	// Eine automatische Mahnung aus der Warteschlange (Ausbau 20) ist schon vorgemerkt:
-	// ihre Stufe stünde sonst zweimal draußen.
-	var pending bool
-	if err := conn.QueryRow(r.Context(),
-		`SELECT EXISTS (SELECT 1 FROM mail_outbox WHERE kind='reminder' AND ref_id=$1 AND status IN ('queued','sending'))`,
-		iv.ID).Scan(&pending); err != nil {
-		serverError(w, r, "query failed", err)
-		return
-	}
-	if pending {
-		writeError(w, http.StatusConflict, "Für diese Rechnung ist bereits eine automatische Mahnung unterwegs")
-		return
-	}
 	defer func() {
 		// Eigene Frist: context.WithoutCancel allein hat GAR keine, und eine hängende
 		// Verbindung hielte sonst Bearbeiter und Poolplatz fest, bis TCP aufgibt.
@@ -185,6 +192,26 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 			"invoice_id", iv.ID, "unlocked", unlocked, "err", err)
 		discardLockedConn(conn)
 	}()
+
+	// Eine automatische Mahnung aus der Warteschlange (Ausbau 20) ist schon vorgemerkt:
+	// ihre Stufe stünde sonst zweimal draußen.
+	// Bei einer mit unklarer Zustellung muss erst jemand sagen, ob sie angekommen ist.
+	var pending, unclear bool
+	if err := conn.QueryRow(r.Context(),
+		`SELECT COALESCE(bool_or(status IN ('queued','sending')), false), COALESCE(bool_or(needs_review), false)
+		   FROM mail_outbox WHERE kind='reminder' AND ref_id=$1`,
+		iv.ID).Scan(&pending, &unclear); err != nil {
+		serverError(w, r, "query failed", err)
+		return
+	}
+	if pending {
+		writeError(w, http.StatusConflict, "Für diese Rechnung ist bereits eine Mahnung unterwegs")
+		return
+	}
+	if unclear {
+		writeError(w, http.StatusConflict, "Bei der letzten Mahnung ist unklar, ob sie angekommen ist. Bitte zuerst an der Rechnung unter „Versand“ entscheiden.")
+		return
+	}
 
 	// Mahn-Gedächtnis (Hundert 15): die Stufe entsteht aus der Zahl der bisherigen
 	// Versendungen. 1 = Zahlungserinnerung, 2 = 1. Mahnung, 3 = 2./letzte Mahnung;
@@ -210,46 +237,100 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 	// Eintrag bleiben, auch wenn der Browser inzwischen geschlossen wurde.
 	recCtx, recCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
 	defer recCancel()
-	tx, err := conn.Begin(recCtx)
-	if err != nil {
-		serverError(w, r, "query failed", err)
-		return
-	}
-	defer func() { _ = tx.Rollback(recCtx) }()
-	var anonymized bool
-	if err := tx.QueryRow(r.Context(),
-		`SELECT email, first_name, last_name, anonymized FROM persons WHERE id=$1 FOR SHARE`, iv.PersonID,
-	).Scan(&email, &first, &last, &anonymized); err != nil {
-		serverError(w, r, "query failed", err)
-		return
-	}
-	if anonymized {
-		writeError(w, http.StatusConflict, "Person ist anonymisiert – keine Mahnung möglich")
-		return
-	}
-	email = trim(email)
-	if email == "" {
-		writeError(w, http.StatusBadRequest, "Kein E-Mail-Kontakt für diese Person hinterlegt")
-		return
-	}
-	var canceled bool
-	if err := tx.QueryRow(r.Context(),
-		`SELECT canceled FROM invoices WHERE id=$1 FOR NO KEY UPDATE`, iv.ID).Scan(&canceled); err != nil {
-		serverError(w, r, "query failed", err)
-		return
-	}
-	if canceled {
-		writeError(w, http.StatusConflict, "Rechnung ist storniert")
-		return
-	}
 
-	subject := reminderSubject(level, iv.Number)
-	body := h.reminderBody(iv, trim(first+" "+last), level)
+	// The mail is noted in the queue before it goes out, and the note is gone again with the
+	// entry below. If anything breaks in between, it stays and holds the next reminder until
+	// someone says whether this one arrived (needs_review). It is written under the locks,
+	// so an erasure finds it, and committed first, so they are taken again after it; whatever
+	// changed meanwhile is noted anew. All of it
+	// on conn: waiting for a second connection while holding one could block for good.
+	var tx pgx.Tx
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback(recCtx)
+		}
+	}()
+	var noted int64
+	var attempt time.Time // of the note: a resend sets a new one, and then the row is no longer ours
+	forget := func() {    // nothing went out
+		if tx != nil {
+			_ = tx.Rollback(recCtx)
+		}
+		if noted == 0 {
+			return
+		}
+		settle(recCtx, func(ctx context.Context, q execer) error {
+			_, err := q.Exec(ctx, `DELETE FROM mail_outbox WHERE id=$1 AND next_attempt_at=$2`, noted, attempt)
+			return err
+		})
+	}
+	subject, body := reminderSubject(level, iv.Number), ""
+	for tries := 0; ; tries++ {
+		if tx, err = conn.Begin(recCtx); err != nil {
+			forget()
+			serverError(w, r, "query failed", err)
+			return
+		}
+		to, text, status, refusal, err := h.lockReminder(recCtx, tx, &iv, level)
+		if err != nil {
+			forget()
+			serverError(w, r, "query failed", err)
+			return
+		}
+		if refusal != "" {
+			forget()
+			writeError(w, status, refusal)
+			return
+		}
+		if noted != 0 && to == email && text == body {
+			break
+		}
+		if tries == 3 {
+			forget()
+			writeError(w, http.StatusConflict, "Rechnung oder Person wird gerade geändert — bitte gleich nochmal versuchen")
+			return
+		}
+		email, body = to, text
+		if noted == 0 {
+			err = tx.QueryRow(recCtx,
+				`INSERT INTO mail_outbox (kind, ref_id, person_id, level, recipient, subject, body, status, attempts, claimed_at)
+				 VALUES ('reminder',$1,$2,$3,$4,$5,$6,'sending',1,now()) RETURNING id, next_attempt_at`,
+				iv.ID, iv.PersonID, level, email, subject, body).Scan(&noted, &attempt)
+		} else {
+			_, err = tx.Exec(recCtx, `UPDATE mail_outbox SET recipient=$2, body=$3 WHERE id=$1 AND status='sending'`, noted, email, body)
+		}
+		if err == nil {
+			err = tx.Commit(recCtx)
+		}
+		if isUniqueViolation(err) {
+			writeError(w, http.StatusConflict, "Für diese Rechnung ist bereits eine Mahnung unterwegs")
+			return
+		}
+		if err != nil {
+			forget()
+			serverError(w, r, "could not record reminder", err)
+			return
+		}
+	}
 
 	ctx, cancel := context.WithTimeout(deliveryCtx, 20*time.Second)
 	defer cancel()
-	if err := h.Mail.Send(mail.ForPerson(ctx, iv.PersonID), []string{email}, subject, body); err != nil {
+	sendErr := h.Mail.Send(mail.ForPerson(ctx, iv.PersonID), []string{email}, subject, body)
+	// Time of its own for the outcome: waiting for the locks may have used up the first.
+	outCtx, outCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+	defer outCancel()
+	recCtx = outCtx
+	if err := sendErr; err != nil {
 		slog.Error("remind invoice email failed", "invoice_id", iv.ID, "err", err)
+		if errors.Is(err, mail.ErrUncertain) {
+			_ = tx.Rollback(recCtx)
+			settle(recCtx, func(ctx context.Context, q execer) error {
+				return finishOutboxOn(ctx, q, noted, &attempt, "failed", outboxUnclear)
+			})
+			writeError(w, http.StatusBadGateway, "Zustellung unklar: Der Mailserver hat nach dem Absenden nicht geantwortet. Bitte prüfen, ob die Mail angekommen ist, und an der Rechnung unter „Versand“ entscheiden.")
+			return
+		}
+		forget()
 		writeError(w, http.StatusBadGateway, "E-Mail konnte nicht gesendet werden")
 		return
 	}
@@ -271,6 +352,9 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 			iv.ID, level, email); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(recCtx, `DELETE FROM mail_outbox WHERE id=$1 AND next_attempt_at=$2`, noted, attempt); err != nil {
+			return err
+		}
 		if err := h.auditChangeTx(recCtx, tx, r, "remind", "invoice", iv.ID,
 			fmt.Sprintf("%s für Rechnung %s versendet", reminderLevelName(level), iv.Number), nil); err != nil {
 			return err
@@ -282,12 +366,49 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 		// Absage genau das und warnt vor dem zweiten Klick, statt "Senden
 		// fehlgeschlagen" zu behaupten und den Betreiber zur Wiederholung einzuladen.
 		slog.Error("remind invoice: could not record reminder", "invoice_id", iv.ID, "level", level, "err", recErr)
-		writeError(w, http.StatusInternalServerError,
-			reminderLevelName(level)+" wurde versendet, konnte aber nicht festgehalten werden. "+
-				"Bitte NICHT erneut senden — der Kunde bekäme dieselbe Stufe ein zweites Mal.")
+		_ = tx.Rollback(recCtx)
+		settle(recCtx, func(ctx context.Context, q execer) error {
+			return finishOutboxOn(ctx, q, noted, &attempt, "sent", outboxUncounted)
+		})
+		serverError(w, r, reminderLevelName(level)+" wurde versendet, konnte aber nicht festgehalten werden. "+
+			"Bitte NICHT erneut senden — der Kunde bekäme dieselbe Stufe ein zweites Mal. "+
+			"Mit „Ist angekommen“ an der Rechnung unter „Versand“ holen Sie den Eintrag nach.", recErr)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sent": true, "to": email, "level": level})
+}
+
+// lockReminder locks the person and the invoice until tx ends and says what to send now. A
+// refusal means nothing may go out.
+func (h *Handler) lockReminder(ctx context.Context, tx pgx.Tx, iv *invoice, level int) (email, body string, status int, refusal string, err error) {
+	var first, last string
+	var anonymized, canceled bool
+	if err = tx.QueryRow(ctx,
+		`SELECT email, first_name, last_name, anonymized FROM persons WHERE id=$1 FOR SHARE`, iv.PersonID,
+	).Scan(&email, &first, &last, &anonymized); err != nil {
+		return
+	}
+	if anonymized {
+		return "", "", http.StatusConflict, "Person ist anonymisiert – keine Mahnung möglich", nil
+	}
+	if email = trim(email); email == "" {
+		return "", "", http.StatusBadRequest, "Kein E-Mail-Kontakt für diese Person hinterlegt", nil
+	}
+	if err = tx.QueryRow(ctx,
+		`SELECT canceled, total, paid_amount FROM invoices WHERE id=$1 FOR NO KEY UPDATE`, iv.ID,
+	).Scan(&canceled, &iv.Total, &iv.PaidAmount); err != nil {
+		return
+	}
+	if canceled {
+		return "", "", http.StatusConflict, "Rechnung ist storniert", nil
+	}
+	// A payment may have arrived since the invoice was first read: ask only for what is
+	// still open now, and for nothing when that is nothing.
+	iv.OpenAmount = round2(iv.Total - iv.PaidAmount)
+	if iv.OpenAmount <= 0.005 {
+		return "", "", http.StatusConflict, "Rechnung ist bereits bezahlt", nil
+	}
+	return email, h.reminderBody(*iv, trim(first+" "+last), level), 0, "", nil
 }
 
 // reminderLevelName benennt die Stufe so, wie sie auch im Betreff steht.

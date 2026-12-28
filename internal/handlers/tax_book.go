@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -229,8 +230,8 @@ func annualTaxDepreciation(basis, usefulYears float64, inService time.Time, disp
 				activeUntil = *disposed
 			}
 			// Austrian half-year depreciation applies unless the asset was used
-			// for more than six months in this calendar year.
-			if !activeUntil.After(activeFrom.AddDate(0, 6, 0)) {
+			// for more than six months in this calendar year. The last day counts.
+			if !activeUntil.AddDate(0, 0, 1).After(activeFrom.AddDate(0, 6, 0)) {
 				factor = 0.5
 			}
 		}
@@ -764,7 +765,7 @@ func (h *Handler) CreateTaxExpense(w http.ResponseWriter, r *http.Request) {
 	}
 	if idem.key != "" {
 		if prior, found, err := idempotentRowID(r.Context(), h.Pool, taxExpenseIdempotencyLookup, idem); err != nil {
-			writeIdempotencyError(w, err)
+			writeIdempotencyError(w, r, err)
 			return
 		} else if found {
 			writeIdempotentReplay(w, prior)
@@ -797,7 +798,7 @@ func (h *Handler) CreateTaxExpense(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, pgx.ErrNoRows) {
 			prior, found, lookupErr := idempotentRowID(r.Context(), tx, taxExpenseIdempotencyLookup, idem)
 			if lookupErr != nil || !found {
-				writeIdempotencyError(w, lookupErr)
+				writeIdempotencyError(w, r, lookupErr)
 				return
 			}
 			writeIdempotentReplay(w, prior)
@@ -1048,9 +1049,17 @@ func (h *Handler) GetTaxReceipt(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+safeDownloadFilename(filename)+`"`)
+	w.Header().Set("Content-Disposition", attachmentAs(filename))
 	w.Header().Set("Cache-Control", "private, no-store")
-	_, _ = w.Write(data)
+	_, err := w.Write(data)
+	h.auditDownload(r, "tax_export", "Beleg "+strconv.FormatInt(id, 10)+" heruntergeladen", err)
+}
+
+// attachmentAs is the Content-Disposition of a download with this name. Umlauts are in the
+// second form (RFC 5987), the first is for programs that do not know it.
+func attachmentAs(filename string) string {
+	return `attachment; filename="` + safeDownloadFilename(filename) + `"; filename*=UTF-8''` +
+		strings.ReplaceAll(url.QueryEscape(filename), "+", "%20")
 }
 
 // safeDownloadFilename removes control and quoting characters from a download name.

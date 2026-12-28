@@ -31,16 +31,15 @@ func (h *Handler) EndingSoon(w http.ResponseWriter, r *http.Request) {
 	rows, err := h.Pool.Query(r.Context(),
 		`SELECT v.id, COALESCE(NULLIF(v.label, ''), c.name),
 		        trim(p.first_name || ' ' || p.last_name),
-		        v.end_date, (v.end_date - CURRENT_DATE)
+		        v.end_date, (v.end_date - $2::date)
 		   FROM vehicles v
 		   JOIN persons p ON p.id = v.person_id
 		   JOIN categories c ON c.id = v.category_id
-		  WHERE NOT v.archived AND v.end_date IS NOT NULL
-		    AND v.end_date >= CURRENT_DATE
-		    AND v.end_date <= CURRENT_DATE + ($1 || ' days')::interval
-		  ORDER BY v.end_date, v.id`, strconv.Itoa(days))
+		  WHERE NOT v.archived AND v.status NOT IN ('collected', 'cancelled')
+		    AND v.end_date BETWEEN $2::date AND $2::date + $1::int
+		  ORDER BY v.end_date, v.id`, days, h.now().Format(dateLayout))
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	defer rows.Close()
@@ -48,13 +47,13 @@ func (h *Handler) EndingSoon(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var e endingVehicle
 		if err := rows.Scan(&e.ID, &e.Label, &e.PersonName, &e.EndDate, &e.DaysLeft); err != nil {
-			writeError(w, http.StatusInternalServerError, "scan failed")
+			serverError(w, r, "scan failed", err)
 			return
 		}
 		out = append(out, e)
 	}
-	if rows.Err() != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+	if err := rows.Err(); err != nil {
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)

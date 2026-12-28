@@ -1,6 +1,9 @@
 version: "2"
 run:
   tests: true
+  # The database tests are code as well.
+  build-tags:
+    - integration
 linters:
   enable:
     - bodyclose

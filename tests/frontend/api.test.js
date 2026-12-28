@@ -35,7 +35,6 @@ function harness({ online = true, failure, refused, lookup = null } = {}) {
             handled.push({ result, requestPath, requestSequence });
             return { preview: true, persisted: false };
         },
-        offlineMessage: 'Synthetischer Offline-Hinweis',
         unreachableMessage: 'Synthetischer Server-Hinweis',
         onUnreachable: () => reach.push('down'),
         onReached: () => reach.push('up'),
@@ -116,11 +115,11 @@ test('raw JSON uses the existing sequencing and response handler alongside norma
     assert.deepEqual(handled.map(item => item.requestSequence), [1, 2, 3]);
 });
 
-test('offline raw JSON preview fails before fetching and does not enter the response handler', async () => {
-    const { api, calls, handled } = harness({ online: false });
-    await assert.rejects(api.postJSONText('/reports/tax-import/preview', '{}'), /Synthetischer Offline-Hinweis/);
-    assert.equal(calls.length, 0);
+test('a write that cannot leave says so and does not enter the response handler', async () => {
+    const { api, handled, reach } = harness({ online: false, failure: new Error('synthetic network failure') });
+    await assert.rejects(api.postJSONText('/reports/tax-import/preview', '{}'), error => error.network === true);
     assert.equal(handled.length, 0);
+    assert.deepEqual(reach, ['down']);
 });
 
 test('raw JSON preview propagates network failures for retry without a false success', async () => {
@@ -142,10 +141,12 @@ test('every answered request reports the server as reachable, uploads included',
     assert.deepEqual(reach, ['up', 'up']);
 });
 
-test('uploads are attempted whatever the offline flag says and fail like requests when unreachable', async () => {
+test('writes and uploads are attempted whatever the offline flag says and fail like requests when unreachable', async () => {
     const offline = harness({ online: false });
     await offline.api.upload('/bank-import', {});
-    assert.equal(offline.calls.length, 1);
+    await offline.api.post('/persons', {});
+    await offline.api.del('/persons/3');
+    assert.equal(offline.calls.length, 3);
     const failure = new Error('synthetic network failure');
     const down = harness({ failure });
     await assert.rejects(down.api.upload('/bank-import', {}), error => error.network === true && error.cause === failure);
@@ -169,12 +170,6 @@ test('existing DELETE callers still send no request body', async () => {
     assert.equal(calls[0].options.body, undefined);
     assert.equal(calls[0].options.headers['Content-Type'], undefined);
     assert.equal(calls[0].options.headers['X-CSRF-Token'], 'synthetic-csrf-token');
-});
-
-test('offline DELETE does not send step-up credentials', async () => {
-    const { api, calls } = harness({ online: false });
-    await assert.rejects(api.del('/passkeys/12', { password: 'synthetic-password' }), /Offline/);
-    assert.equal(calls.length, 0);
 });
 
 test('a connection that breaks while the body is read counts as unreachable, bad JSON does not', async () => {

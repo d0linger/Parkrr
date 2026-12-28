@@ -342,7 +342,7 @@ func getenv(key, def string) string {
 }
 
 func getenvInt(key string, def int) int {
-	v := os.Getenv(key)
+	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
 		return def
 	}
@@ -369,7 +369,7 @@ func splitList(s string) []string {
 }
 
 func getenvBool(key string, def bool) bool {
-	v := os.Getenv(key)
+	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
 		return def
 	}

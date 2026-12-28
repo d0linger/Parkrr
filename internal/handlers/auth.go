@@ -308,7 +308,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			h.refundLogin(key, ip)
-			writeError(w, http.StatusInternalServerError, "Zwei-Faktor-Code konnte nicht geprüft werden")
+			serverError(w, r, "Zwei-Faktor-Code konnte nicht geprüft werden", lerr)
 			return
 		}
 		if lockedFor > 0 {
@@ -322,6 +322,18 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		// A check that could not run is no wrong code: it must not count toward the lockout.
+		notChecked := func(err error) {
+			h.refundLogin(key, ip)
+			if rerr := h.Auth.ReleaseSecondFactorAttempt(r.Context(), u.ID, u.TOTPSecret); rerr != nil {
+				if errors.Is(rerr, auth.ErrCredentialChanged) {
+					writeError(w, http.StatusUnauthorized, "Benutzername oder Passwort ist falsch")
+					return
+				}
+				slog.Warn("could not release second-factor attempt", "user_id", u.ID, "err", rerr)
+			}
+			serverError(w, r, "Zwei-Faktor-Code konnte nicht geprüft werden", fmt.Errorf("second factor of user %d: %w", u.ID, err))
+		}
 		ok := false
 		if step, matched := h.Auth.ValidateEncryptedTOTPStep(u.TOTPSecret, code, time.Now()); matched {
 			// Replay guard: consume the code by advancing last_totp_step atomically.
@@ -331,17 +343,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 				  WHERE id=$2 AND last_totp_step < $1 AND totp_enabled AND totp_secret=$3`,
 				step, u.ID, u.TOTPSecret)
 			if uerr != nil {
-				// Fail closed on a DB error rather than mislabelling a valid code as a
-				// replay and counting it toward the account lockout.
-				h.refundLogin(key, ip)
-				if rerr := h.Auth.ReleaseSecondFactorAttempt(r.Context(), u.ID, u.TOTPSecret); rerr != nil {
-					if errors.Is(rerr, auth.ErrCredentialChanged) {
-						writeError(w, http.StatusUnauthorized, "Benutzername oder Passwort ist falsch")
-						return
-					}
-					slog.Warn("could not release second-factor attempt", "user_id", u.ID, "err", rerr)
-				}
-				writeError(w, http.StatusInternalServerError, "Zwei-Faktor-Code konnte nicht geprüft werden")
+				notChecked(uerr)
 				return
 			}
 			if ct.RowsAffected() == 1 {
@@ -351,7 +353,11 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !ok {
-			ok = h.Auth.ConsumeBackupCode(r.Context(), u.ID, code)
+			var cerr error
+			if ok, cerr = h.Auth.ConsumeBackupCode(r.Context(), u.ID, code); cerr != nil {
+				notChecked(cerr)
+				return
+			}
 		}
 		if !ok {
 			h.recordLoginFailure(key, ip)
@@ -393,7 +399,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnauthorized, "Benutzername oder Passwort ist falsch")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not create session")
+		serverError(w, r, "could not create session", err)
 		return
 	}
 	h.Auth.SetKnownDevice(w, r, u.Username)
@@ -492,12 +498,12 @@ func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 
 	hash, err := auth.HashPassword(req.NewPassword)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not hash password")
+		serverError(w, r, "could not hash password", err)
 		return
 	}
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update password")
+		serverError(w, r, "could not update password", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
@@ -509,7 +515,7 @@ func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 		`UPDATE users SET password_hash=$1, updated_at=now() WHERE id=$2 AND password_hash=$3`,
 		hash, u.ID, verified.PasswordHash)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update password")
+		serverError(w, r, "could not update password", err)
 		return
 	}
 	if ct.RowsAffected() != 1 {
@@ -521,11 +527,11 @@ func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	// after commit, so a failed session insert cannot leave a changed password.
 	writeSessionCookies, err := h.Auth.RotateSessionTx(r.Context(), tx, r, u.ID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not refresh session")
+		serverError(w, r, "could not refresh session", err)
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update password")
+		serverError(w, r, "could not update password", err)
 		return
 	}
 	writeSessionCookies(w)
@@ -540,7 +546,7 @@ func (h *AuthHandler) ListSessions(w http.ResponseWriter, r *http.Request) {
 	u, _ := auth.UserFrom(r.Context())
 	sessions, err := h.Auth.ListSessions(r.Context(), u.ID, auth.CurrentToken(r))
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, sessions)
@@ -556,7 +562,7 @@ func (h *AuthHandler) RevokeSession(w http.ResponseWriter, r *http.Request) {
 	}
 	n, err := h.Auth.RevokeSession(r.Context(), u.ID, handle)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not revoke session")
+		serverError(w, r, "could not revoke session", err)
 		return
 	}
 	if n == 0 {
@@ -581,7 +587,7 @@ func (h *AuthHandler) RevokeSession(w http.ResponseWriter, r *http.Request) {
 func (h *AuthHandler) RevokeOtherSessions(w http.ResponseWriter, r *http.Request) {
 	u, _ := auth.UserFrom(r.Context())
 	if err := h.Auth.RevokeOtherSessions(r.Context(), u.ID, auth.CurrentToken(r)); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not revoke sessions")
+		serverError(w, r, "could not revoke sessions", err)
 		return
 	}
 	// Signing out every other device is the standard follow-up to a suspected

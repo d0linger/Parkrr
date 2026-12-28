@@ -44,6 +44,7 @@ func TestAnnualTaxDepreciation(t *testing.T) {
 		{name: "final year is capped remainder", basis: 1000, life: 10, inService: "2030-07-01", year: 2040, halfYear: true, want: 50},
 		{name: "nothing after basis consumed", basis: 1000, life: 10, inService: "2030-07-01", year: 2041, halfYear: true, want: 0},
 		{name: "disposal in first half gets half year", basis: 1000, life: 10, inService: "2030-01-01", disposed: "2035-06-30", year: 2035, halfYear: true, want: 50},
+		{name: "disposal on 1 July is six months and a day", basis: 1000, life: 10, inService: "2030-01-01", disposed: "2035-07-01", year: 2035, halfYear: true, want: 100},
 		{name: "disposal after more than six months gets full year", basis: 1000, life: 10, inService: "2030-01-01", disposed: "2035-07-02", year: 2035, halfYear: true, want: 100},
 	}
 	for _, tc := range tests {

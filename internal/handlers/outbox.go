@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"strings"
 	"time"
@@ -80,15 +78,19 @@ func (h *Handler) KickOutbox() {
 	}
 }
 
+const outboxUnclear = "Versand wurde unterbrochen, Zustellung unklar. Bitte prüfen und bei Bedarf erneut senden."
+
+// outboxUncounted: the relay took the mail, but what follows from it could not be stored.
+const outboxUncounted = "Zugestellt, aber nicht vollständig verbucht"
+
 // ProcessOutbox verschickt fällige Mails und meldet, wie viele es angefasst hat.
 // Mehrere Prozesse dürfen gleichzeitig laufen: FOR UPDATE SKIP LOCKED verteilt die Zeilen.
 func (h *Handler) ProcessOutbox(ctx context.Context) int {
 	ctx = auth.ContextWithSystemActor(ctx)
 	if _, err := h.Pool.Exec(ctx,
-		`UPDATE mail_outbox SET status='failed', attachment=NULL,
-		        last_error='Versand wurde unterbrochen, Zustellung unklar. Bitte prüfen und bei Bedarf erneut senden.'
+		`UPDATE mail_outbox SET status='failed', attachment=NULL, last_error=$2, needs_review=true
 		  WHERE status='sending' AND claimed_at < now() - make_interval(secs => $1)`,
-		outboxStuckAfter.Seconds()); err != nil {
+		outboxStuckAfter.Seconds(), outboxUnclear); err != nil {
 		slog.Warn("outbox: unterbrochene Sendungen nicht markierbar", "err", err)
 	}
 	if h.Mail == nil || !h.Mail.Enabled() {
@@ -287,7 +289,7 @@ func (h *Handler) deliverReminder(ctx context.Context, row outboxRow, attempts i
 	if !h.holdRecipient(ctx, ctx, tx, &row) {
 		return
 	}
-	reason, err := h.reminderStillDue(ctx, *row.RefID, row.Level)
+	body, reason, err := h.reminderStillDue(ctx, *row.RefID, row.Level)
 	if err != nil {
 		// SMTP has not been called. Even if the lookup timed out, persist its
 		// retry decision before releasing the recipient and reminder locks.
@@ -296,6 +298,14 @@ func (h *Handler) deliverReminder(ctx context.Context, row outboxRow, attempts i
 	}
 	if reason != "" {
 		h.finishOutbox(ctx, row.ID, "failed", "Nicht gesendet: "+reason)
+		return
+	}
+	// Written anew: part of the invoice may have been paid since the mail was queued. Stored
+	// before the mail goes out: whatever happens after that, the row holds what was sent.
+	row.Body = body
+	if err := h.updateOutbox(ctx, `UPDATE mail_outbox SET recipient=$2, body=$3 WHERE id=$1 AND status='sending'`,
+		row.ID, row.Recipient, row.Body); err != nil {
+		h.retryOrFail(ctx, row, attempts, err)
 		return
 	}
 	if err := h.sendOutboxRow(ctx, row); err != nil {
@@ -361,11 +371,16 @@ func (h *Handler) updateOutbox(ctx context.Context, query string, args ...any) e
 
 func (h *Handler) retryOrFail(ctx context.Context, row outboxRow, attempts int, sendErr error) {
 	msg := mail.RedactAddrs(sendErr.Error(), []string{row.Recipient})
-	if attempts > len(outboxBackoff) {
+	unclear := errors.Is(sendErr, mail.ErrUncertain)
+	if unclear || attempts > len(outboxBackoff) {
+		why := "Endgültig fehlgeschlagen nach " + strconv.Itoa(attempts) + " Versuchen: " + msg
+		if unclear { // it may have arrived: never a second time without a person deciding it
+			why = outboxUnclear
+		}
 		// Like the retry and success paths: record the address actually tried.
 		if err := h.updateOutbox(ctx,
-			`UPDATE mail_outbox SET status='failed', attachment=NULL, last_error=$2, recipient=$3 WHERE id=$1 AND status='sending'`,
-			row.ID, "Endgültig fehlgeschlagen nach "+strconv.Itoa(attempts)+" Versuchen: "+msg, row.Recipient); err != nil {
+			`UPDATE mail_outbox SET status='failed', attachment=NULL, last_error=$2, recipient=$3, needs_review=$4 WHERE id=$1 AND status='sending'`,
+			row.ID, why, row.Recipient, unclear); err != nil {
 			slog.Warn("outbox: Abschluss nicht schreibbar", "id", row.ID, "err", err)
 		}
 		return
@@ -397,7 +412,7 @@ func (h *Handler) markSent(ctx context.Context, row outboxRow, after func(contex
 	err := h.withOutboxWrite(ctx, func(wctx context.Context, tx pgx.Tx) error {
 		result, err := tx.Exec(wctx,
 			`UPDATE mail_outbox SET status='sent', sent_at=now(), attachment=NULL, last_error='', recipient=$2 WHERE id=$1 AND status='sending'`,
-			row.ID, row.Recipient)
+			row.ID, row.Recipient) // the address used, it may be newer than the queued one
 		if err != nil || result.RowsAffected() == 0 {
 			return err
 		}
@@ -420,48 +435,58 @@ func (h *Handler) markSent(ctx context.Context, row outboxRow, after func(contex
 	})
 	if err != nil {
 		slog.Error("outbox: zugestellt, aber Buchung fehlgeschlagen", "id", row.ID, "kind", row.Kind, "err", err)
-		h.finishOutbox(ctx, row.ID, "sent", "Zugestellt, aber nicht vollständig verbucht")
+		h.finishOutbox(ctx, row.ID, "sent", outboxUncounted)
 	}
 }
 
 func (h *Handler) finishOutbox(ctx context.Context, id int64, status, msg string) {
-	if err := h.updateOutbox(ctx,
-		`UPDATE mail_outbox SET status=$2, last_error=$3,
-		        attachment=CASE WHEN $2 IN ('failed', 'sent') THEN NULL ELSE attachment END,
-		        sent_at=CASE WHEN $2='sent' THEN COALESCE(sent_at, now()) ELSE sent_at END
-		  WHERE id=$1 AND status='sending'`, id, status, msg); err != nil {
+	if err := h.withOutboxWrite(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		return finishOutboxOn(ctx, tx, id, nil, status, msg)
+	}); err != nil {
 		slog.Warn("outbox: Abschluss nicht schreibbar", "id", id, "err", err)
 	}
 }
 
-// reminderStillDue prüft, ob die vorgemerkte Stufe noch stimmt. Leer = senden.
-func (h *Handler) reminderStillDue(ctx context.Context, invoiceID int64, level int) (string, error) {
-	iv, found, err := h.fetchInvoice(ctx, invoiceID)
-	if err != nil {
-		return "", errors.New("konnte Rechnung nicht lesen")
-	}
-	if !found || iv.Canceled || iv.CancelsID != nil {
-		return "Rechnung storniert", nil
-	}
-	if iv.OpenAmount <= 0.005 {
-		return "Rechnung ist inzwischen bezahlt", nil
-	}
-	var prior int
-	if err := h.Pool.QueryRow(ctx, `SELECT count(*) FROM invoice_reminders WHERE invoice_id=$1`, invoiceID).Scan(&prior); err != nil {
-		return "", errors.New("konnte Mahnstand nicht lesen")
-	}
-	if want := min(prior+1, 3); want != level {
-		return "inzwischen wurde von Hand gemahnt", nil
-	}
-	return "", nil
+// finishOutboxOn does it on a connection the caller already holds, and only for the given
+// attempt (next_attempt_at) if there is one.
+func finishOutboxOn(ctx context.Context, q execer, id int64, attempt *time.Time, status, msg string) error {
+	_, err := q.Exec(ctx,
+		`UPDATE mail_outbox SET status=$2, last_error=$3,
+		        attachment=CASE WHEN $2 IN ('failed', 'sent') THEN NULL ELSE attachment END,
+		        sent_at=CASE WHEN $2='sent' THEN COALESCE(sent_at, now()) ELSE sent_at END,
+		        needs_review=($4 AND kind='reminder')
+		  WHERE id=$1 AND status='sending' AND ($5::timestamptz IS NULL OR next_attempt_at=$5)`, id, status, msg,
+		msg == outboxUnclear || msg == outboxUncounted, attempt)
+	return err
 }
 
-// invoicePDFBytes rendert das unveränderliche Rechnungsdokument, genau wie der Download.
-func invoicePDFBytes(iv invoice) ([]byte, error) {
-	rec := httptest.NewRecorder()
-	writeInvoicePDF(rec, iv)
-	if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
-		return nil, errors.New("PDF konnte nicht erzeugt werden")
+// reminderStillDue checks that the queued level still fits. An empty reason means send,
+// with the returned text, which names the amount open now.
+func (h *Handler) reminderStillDue(ctx context.Context, invoiceID int64, level int) (body, reason string, err error) {
+	iv, found, err := h.fetchInvoice(ctx, invoiceID)
+	if err != nil {
+		return "", "", errors.New("konnte Rechnung nicht lesen")
 	}
-	return rec.Body.Bytes(), nil
+	if !found || iv.Canceled || iv.CancelsID != nil {
+		return "", "Rechnung storniert", nil
+	}
+	if iv.OpenAmount <= 0.005 {
+		return "", "Rechnung ist inzwischen bezahlt", nil
+	}
+	var prior int
+	var name string
+	var unclear bool // one sent by hand after this one was queued
+	if err := h.Pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM invoice_reminders WHERE invoice_id=$1),
+		trim(first_name || ' ' || last_name),
+		EXISTS (SELECT 1 FROM mail_outbox WHERE kind='reminder' AND ref_id=$1 AND needs_review)
+		FROM persons WHERE id=$2`, invoiceID, iv.PersonID).Scan(&prior, &name, &unclear); err != nil {
+		return "", "", errors.New("konnte Mahnstand nicht lesen")
+	}
+	if unclear {
+		return "", "bei der letzten Mahnung ist unklar, ob sie angekommen ist", nil
+	}
+	if want := min(prior+1, 3); want != level {
+		return "", "inzwischen wurde von Hand gemahnt", nil
+	}
+	return h.reminderBody(iv, name, level), "", nil
 }

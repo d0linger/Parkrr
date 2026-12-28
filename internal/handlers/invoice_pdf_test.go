@@ -61,12 +61,11 @@ func TestInvoicePDFPaymentQRRespectsBalance(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			iv := invoice{Number: "DEMO-QR", Total: 100, PaidAmount: tc.paid, OpenAmount: 100 - tc.paid, Canceled: tc.canceled,
 				Seller: map[string]any{"name": "Synthetic Demo", "iban": "AT611904300234573201"}}
-			rec := httptest.NewRecorder()
-			writeInvoicePDF(rec, iv)
-			if !bytes.HasPrefix(rec.Body.Bytes(), []byte("%PDF-")) {
-				t.Fatal("invalid PDF")
+			data, err := invoicePDFBytes(iv)
+			if err != nil || !bytes.HasPrefix(data, []byte("%PDF-")) {
+				t.Fatalf("invalid PDF: %v", err)
 			}
-			if got := bytes.Contains(rec.Body.Bytes(), []byte("/Subtype /Image")); got != tc.wantQR {
+			if got := bytes.Contains(data, []byte("/Subtype /Image")); got != tc.wantQR {
 				t.Fatalf("payment image: got %v want %v", got, tc.wantQR)
 			}
 		})

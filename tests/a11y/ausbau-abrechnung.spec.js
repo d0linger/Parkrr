@@ -32,12 +32,12 @@ test('Rechnung: per Mail senden und Versandstand mit „Erneut senden“', async
     '/invoices/1/mailings': json([
       { id: 7, kind: 'invoice', recipient: 'demo0@example.invalid', status: 'sent', attempts: 1, created_at: '2026-10-16T09:00:00Z', sent_at: '2026-10-16T09:00:20Z', next_attempt_at: '2026-10-16T09:00:00Z' },
       { id: 6, kind: 'reminder', level: 1, recipient: 'demo0@example.invalid', status: 'failed', attempts: 6, last_error: 'Endgültig fehlgeschlagen nach 6 Versuchen: 550 mailbox unavailable', created_at: '2026-10-10T09:00:00Z', next_attempt_at: '2026-10-11T09:00:00Z' }]),
-    '/mail-outbox/6/retry': route => { calls.push('retry 6'); return json({ queued: true })(route); } } });
+    '/mail-outbox/6/retry': route => { calls.push('retry 6'); expect(route.request().postDataJSON()).toEqual({ next_attempt_at: '2026-10-11T09:00:00Z' }); return json({ queued: true })(route); } } });
   await open(page, 'invoices/1');
   const versand = page.locator('.invoice-mailings');
   await expect(versand).toContainText('Rechnung als PDF');
   await expect(versand).toContainText('zugestellt');
-  await expect(versand).toContainText('Zahlungserinnerung (automatisch)');
+  await expect(versand).toContainText('Zahlungserinnerung');
   await expect(versand).toContainText('550 mailbox unavailable');
   expect((await new AxeBuilder({ page }).include('.invoice-mailings').analyze()).violations.map(v => v.id)).toEqual([]);
   await versand.getByRole('button', { name: 'Erneut senden' }).click();
@@ -45,6 +45,72 @@ test('Rechnung: per Mail senden und Versandstand mit „Erneut senden“', async
   await page.getByRole('button', { name: 'Per Mail' }).click();
   await page.locator('#confirm').getByRole('button', { name: 'Senden' }).click();
   await expect.poll(() => calls).toContain('POST send');
+});
+
+test('Rechnung: eine Mahnung mit unklarer Zustellung lässt sich als angekommen vermerken', async ({ page }) => {
+  let confirmed = 0, recipient = 'demo0@example.invalid';
+  const reminder = { id: 8, kind: 'reminder', level: 1, recipient: 'demo0@example.invalid', status: 'failed', attempts: 1, needs_review: true,
+    last_error: 'Versand wurde unterbrochen, Zustellung unklar.', created_at: '2026-10-10T09:00:00Z', next_attempt_at: '2026-10-10T09:00:00Z' };
+  await mockUI(page, { role: 'admin', overrides: { ...overrides, ...mailOn,
+    '/invoices/1/mailings': route => json([confirmed ? { ...reminder, status: 'sent', needs_review: false, last_error: '', sent_at: '2026-10-10T09:00:10Z' } : reminder])(route),
+    '/mail-log': [], '/mail-outbox': [reminder],
+    '/mail-outbox/8/delivered': route => {
+      expect(route.request().postDataJSON()).toEqual({ next_attempt_at: reminder.next_attempt_at });
+      confirmed++;
+      return json({ sent_at: '2026-10-10T09:00:10Z', recipient })(route);
+    } } });
+  await open(page, 'invoices/1');
+  const versand = page.locator('.invoice-mailings');
+  await expect(versand.locator('.badge')).toHaveText('Zustellung unklar');
+  await expect(versand.getByRole('button', { name: 'Erneut senden' })).toBeVisible();
+  expect((await new AxeBuilder({ page }).include('.invoice-mailings').analyze()).violations.map(v => v.id)).toEqual([]);
+  await versand.getByRole('button', { name: 'Ist angekommen' }).click();
+  await expect(versand.locator('.badge')).toHaveText('zugestellt');
+  await expect(versand.getByRole('button')).toHaveCount(0);
+  expect(confirmed).toBe(1);
+
+  // In the window of all mails the row itself has to follow, only the page behind it is drawn anew.
+  // This one comes from a restored backup: nobody knows where it went.
+  confirmed = 0; recipient = '';
+  await open(page, 'audit');
+  await page.getByRole('button', { name: /E-Mail-Versand/ }).click();
+  const row = page.locator('#modal .outbox-row');
+  await expect(row.locator('.badge')).toHaveText('Zustellung unklar');
+  await row.getByRole('button', { name: 'Ist angekommen' }).click();
+  await expect(row.locator('.badge')).toHaveText('zugestellt');
+  await expect(row.getByRole('button')).toHaveCount(0);
+  await expect(row).toContainText('Adresse unbekannt · als angekommen vermerkt');
+  await expect(row).toBeFocused();
+  expect(confirmed).toBe(1);
+});
+
+test('Rechnung: hat inzwischen jemand anderes entschieden, zeigt die Zeile den jetzigen Stand', async ({ page, browserErrors }) => {
+  let row = { id: 8, kind: 'reminder', level: 1, recipient: 'demo0@example.invalid', status: 'failed', attempts: 1, needs_review: true, created_at: '2026-10-10T09:00:00Z', next_attempt_at: '2026-10-10T09:00:00Z' };
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...mailOn,
+    '/invoices/1/mailings': route => json([row])(route), '/mail-outbox': route => json([row])(route),
+    '/mail-outbox/8/delivered': route => {
+      row = { ...row, status: 'queued', attempts: 0, needs_review: false, next_attempt_at: '2026-10-12T09:00:00Z' };
+      return json({ error: 'Die Mail wurde inzwischen verändert. Bitte neu laden.' }, 409)(route);
+    } } });
+  await open(page, 'invoices/1');
+  const versand = page.locator('.invoice-mailings');
+  await versand.getByRole('button', { name: 'Ist angekommen' }).click();
+  await expect(versand.locator('.badge')).toHaveText('wartet');
+  await expect(versand.getByRole('button')).toHaveCount(0);
+  browserErrors.splice(0, browserErrors.length, ...browserErrors.filter(e => !/409/.test(e))); // the answer itself
+});
+
+test('Rechnung: bleibt eine Mahnung von Hand unklar, steht sie gleich unter „Versand“', async ({ page, browserErrors }) => {
+  let tried = false;
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...mailOn,
+    '/invoices/1/mailings': route => json(tried ? [{ id: 9, kind: 'reminder', level: 1, recipient: 'demo0@example.invalid', status: 'failed', attempts: 1, needs_review: true, created_at: '2026-10-16T09:00:00Z', next_attempt_at: '2026-10-16T09:00:00Z' }] : [])(route),
+    '/invoices/1/remind': route => { tried = true; return json({ error: 'Zustellung unklar' }, 502)(route); } } });
+  await open(page, 'invoices/1');
+  await expect(page.locator('.invoice-mailings')).toBeHidden();
+  await page.getByRole('button', { name: /mahnen|erinner/i }).first().click();
+  await page.locator('#confirm').getByRole('button', { name: 'Senden' }).click();
+  await expect(page.locator('.invoice-mailings').getByRole('button', { name: 'Ist angekommen' })).toBeVisible();
+  browserErrors.splice(0, browserErrors.length, ...browserErrors.filter(e => !/502/.test(e))); // the answer itself
 });
 
 test('Rechnungsliste: Überfällige erinnern schickt in Paketen und nennt Fehler', async ({ page }) => {

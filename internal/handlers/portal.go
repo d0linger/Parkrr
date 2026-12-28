@@ -144,7 +144,7 @@ func (h *Handler) CreatePortalLink(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "person not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	// DSGVO Art. 17: Anonymisierte Personen haben keinen aktiven Portalzugang mehr.
@@ -171,7 +171,7 @@ func (h *Handler) CreatePortalLink(w http.ResponseWriter, r *http.Request) {
 
 	raw, hash, err := newPortalToken()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not create token")
+		serverError(w, r, "could not create token", err)
 		return
 	}
 	var createdBy *int64
@@ -222,7 +222,7 @@ func (h *Handler) CreatePortalLink(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "person is anonymized (DSGVO Art. 17)")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not store token")
+		serverError(w, r, "could not store token", err)
 		return
 	}
 
@@ -352,7 +352,7 @@ func (h *Handler) ListPortalLinks(w http.ResponseWriter, r *http.Request) {
 		  WHERE t.person_id = $1
 		  ORDER BY t.created_at DESC`, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	defer rows.Close()
@@ -361,7 +361,7 @@ func (h *Handler) ListPortalLinks(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var li portalLinkInfo
 		if err := rows.Scan(&li.ID, &li.CreatedAt, &li.ExpiresAt, &li.LastUsedAt, &li.Revoked, &li.CreatedBy); err != nil {
-			writeError(w, http.StatusInternalServerError, "scan failed")
+			serverError(w, r, "scan failed", err)
 			return
 		}
 		switch {
@@ -374,8 +374,8 @@ func (h *Handler) ListPortalLinks(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, li)
 	}
-	if rows.Err() != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+	if err := rows.Err(); err != nil {
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -391,7 +391,7 @@ func (h *Handler) RevokePortalLink(w http.ResponseWriter, r *http.Request) {
 	tag, err := h.Pool.Exec(r.Context(),
 		`UPDATE self_service_tokens SET revoked = TRUE WHERE id = $1 AND NOT revoked`, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not revoke")
+		serverError(w, r, "could not revoke", err)
 		return
 	}
 	n := tag.RowsAffected()
@@ -412,7 +412,7 @@ func (h *Handler) RevokePortalLinks(w http.ResponseWriter, r *http.Request) {
 	tag, err := h.Pool.Exec(r.Context(),
 		`UPDATE self_service_tokens SET revoked = TRUE WHERE person_id=$1 AND NOT revoked`, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not revoke")
+		serverError(w, r, "could not revoke", err)
 		return
 	}
 	n := tag.RowsAffected()
@@ -498,7 +498,7 @@ func (h *Handler) PortalSummary(w http.ResponseWriter, r *http.Request) {
 
 	if err := h.Pool.QueryRow(r.Context(),
 		`SELECT trim(first_name || ' ' || last_name) FROM persons WHERE id=$1`, pid).Scan(&out.PersonName); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 
@@ -510,20 +510,20 @@ func (h *Handler) PortalSummary(w http.ResponseWriter, r *http.Request) {
 		  WHERE v.person_id=$1 AND NOT v.archived
 		  ORDER BY v.id`, pid)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	defer vrows.Close()
 	for vrows.Next() {
 		var pv portalVehicle
 		if err := vrows.Scan(&pv.ID, &pv.Label, &pv.Status, &pv.EndDate, &pv.ContractAccepted); err != nil {
-			writeError(w, http.StatusInternalServerError, "scan failed")
+			serverError(w, r, "scan failed", err)
 			return
 		}
 		out.Vehicles = append(out.Vehicles, pv)
 	}
-	if vrows.Err() != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+	if err := vrows.Err(); err != nil {
+		serverError(w, r, "query failed", err)
 		return
 	}
 
@@ -532,7 +532,7 @@ func (h *Handler) PortalSummary(w http.ResponseWriter, r *http.Request) {
 		   FROM invoices WHERE person_id=$1
 		  ORDER BY issued_on DESC, id DESC`, pid)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	defer irows.Close()
@@ -544,7 +544,7 @@ func (h *Handler) PortalSummary(w http.ResponseWriter, r *http.Request) {
 			cancelsID *int64
 		)
 		if err := irows.Scan(&pi.ID, &pi.Number, &pi.IssuedOn, &pi.DueOn, &pi.Total, &paid, &canceled, &cancelsID); err != nil {
-			writeError(w, http.StatusInternalServerError, "scan failed")
+			serverError(w, r, "scan failed", err)
 			return
 		}
 		pi.Open = round2(pi.Total - paid)
@@ -556,8 +556,8 @@ func (h *Handler) PortalSummary(w http.ResponseWriter, r *http.Request) {
 		}
 		out.Invoices = append(out.Invoices, pi)
 	}
-	if irows.Err() != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+	if err := irows.Err(); err != nil {
+		serverError(w, r, "query failed", err)
 		return
 	}
 
@@ -574,21 +574,21 @@ func (h *Handler) PortalSummary(w http.ResponseWriter, r *http.Request) {
 		  WHERE ho.person_id = $1
 		  ORDER BY ho.created_at DESC LIMIT 50`, pid)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	for hrows.Next() {
 		var ph portalHandover
 		if err := hrows.Scan(&ph.VehicleLabel, &ph.Direction, &ph.Notes, &ph.SignerName, &ph.CreatedAt); err != nil {
 			hrows.Close()
-			writeError(w, http.StatusInternalServerError, "query failed")
+			serverError(w, r, "query failed", err)
 			return
 		}
 		out.Handovers = append(out.Handovers, ph)
 	}
 	hrows.Close()
-	if hrows.Err() != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+	if err := hrows.Err(); err != nil {
+		serverError(w, r, "query failed", err)
 		return
 	}
 
@@ -598,7 +598,7 @@ func (h *Handler) PortalSummary(w http.ResponseWriter, r *http.Request) {
 	// invoices wrongly showed 0,00 € for a person who has never been invoiced.
 	bal, err := h.outstandingByPerson(r, pid)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	out.OpenTotal = round2(bal[pid])
@@ -606,7 +606,7 @@ func (h *Handler) PortalSummary(w http.ResponseWriter, r *http.Request) {
 		out.OpenTotal = 0 // credit balance → nothing to pay
 	}
 	if c, err := h.currentContract(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	} else if c != nil {
 		out.Contract = &portalContract{Version: c.Version, Title: c.Title}
@@ -628,7 +628,7 @@ func (h *Handler) PortalInvoicePDF(w http.ResponseWriter, r *http.Request) {
 	}
 	iv, found, err := h.fetchInvoice(r.Context(), id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	// Not found and not-owned are answered identically so the token can't be used
@@ -637,5 +637,5 @@ func (h *Handler) PortalInvoicePDF(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "invoice not found")
 		return
 	}
-	writeInvoicePDF(w, iv)
+	writeInvoicePDF(w, r, iv)
 }

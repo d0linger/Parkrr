@@ -192,7 +192,7 @@ func (h *Handler) CreateHandover(w http.ResponseWriter, r *http.Request) {
 	}
 	damagesJSON, err := json.Marshal(damages)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not store protocol")
+		serverError(w, r, "could not store protocol", err)
 		return
 	}
 	sig, err := decodeSignature(req.Signature)
@@ -233,7 +233,7 @@ func (h *Handler) CreateHandover(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "vehicle not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not store protocol")
+		serverError(w, r, "could not store protocol", err)
 		return
 	}
 	meta.Damages, meta.Photos, meta.PhotosOpen = damages, []handoverPhoto{}, true
@@ -257,7 +257,7 @@ func (h *Handler) ListHandovers(w http.ResponseWriter, r *http.Request) {
 		  WHERE h.vehicle_id = $1
 		  ORDER BY h.created_at DESC, h.id DESC`, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	defer rows.Close()
@@ -267,7 +267,7 @@ func (h *Handler) ListHandovers(w http.ResponseWriter, r *http.Request) {
 		var m handoverMeta
 		if err := rows.Scan(&m.ID, &m.VehicleID, &m.Direction, &m.Notes, &m.SignerName,
 			&m.HasSignature, &m.CreatedAt, &m.CreatedBy, &m.Damages); err != nil {
-			writeError(w, http.StatusInternalServerError, "scan failed")
+			serverError(w, r, "scan failed", err)
 			return
 		}
 		if m.Damages == nil {
@@ -276,8 +276,8 @@ func (h *Handler) ListHandovers(w http.ResponseWriter, r *http.Request) {
 		m.Photos, m.PhotosOpen = []handoverPhoto{}, m.CreatedAt.After(cutoff)
 		out = append(out, m)
 	}
-	if rows.Err() != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+	if err := rows.Err(); err != nil {
+		serverError(w, r, "query failed", err)
 		return
 	}
 	rows.Close()
@@ -307,7 +307,7 @@ func (h *Handler) GetHandoverSignature(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "protocol not found")
 		} else {
-			writeError(w, http.StatusInternalServerError, "query failed")
+			serverError(w, r, "query failed", err)
 		}
 		return
 	}
@@ -343,7 +343,7 @@ func (h *Handler) DeleteHandover(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "protocol not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not delete protocol")
+		serverError(w, r, "could not delete protocol", err)
 		return
 	}
 	h.auditDeleted(r, "handover", id, "Übergabeprotokoll gelöscht ("+delDirection+")", map[string]any{
@@ -387,7 +387,7 @@ func (h *Handler) writeHandoverPDF(w http.ResponseWriter, r *http.Request, custo
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "protocol not found")
 		} else {
-			writeError(w, http.StatusInternalServerError, "query failed")
+			serverError(w, r, "query failed", err)
 		}
 		return
 	}
@@ -497,7 +497,7 @@ func (h *Handler) writeHandoverPDF(w http.ResponseWriter, r *http.Request, custo
 
 	var buf bytes.Buffer
 	if err := pdf.Output(&buf); err != nil {
-		writeError(w, http.StatusInternalServerError, "PDF konnte nicht erstellt werden")
+		serverError(w, r, "PDF konnte nicht erstellt werden", err)
 		return
 	}
 	fname := "Uebergabeprotokoll-" + strconv.FormatInt(id, 10) + ".pdf"

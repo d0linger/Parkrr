@@ -5,9 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/preining/parkrr/internal/models"
 )
 
 // Gefährte per CSV importieren (Ausbau 9). Derselbe Ablauf wie beim Personen-Import:
@@ -25,7 +29,7 @@ var vehicleHeaderAliases = map[string]string{
 	"beginn": "start", "start": "start", "start_date": "start", "einlagerung": "start", "seit": "start",
 	"ende": "end", "end": "end", "end_date": "end", "bis": "end",
 	"abrechnung": "period", "periode": "period", "billing_period": "period",
-	"preis": "rate", "miete": "rate", "rate": "rate", "satz": "rate",
+	"preis": "rate", "miete": "rate", "rate": "rate", "satz": "rate", "tarif_eur": "rate",
 	"status": "status",
 	"notiz":  "notes", "notizen": "notes", "notes": "notes", "bemerkung": "notes",
 	"länge": "length", "laenge": "length", "length_m": "length",
@@ -49,7 +53,27 @@ func parseImportDate(s string) (string, bool) {
 	return "", false
 }
 
-// parseImportNumber accepts "85", "85,50" and "85.50"; empty is "not given".
+var (
+	importNumber   = regexp.MustCompile(`^[+-]?(\d+(\.\d*)?|\.\d+)$`)
+	importGrouped  = regexp.MustCompile(`^[+-]?[1-9]\d{0,2}(\.\d{3})+(,\d{1,2})?$`)
+	importDecimals = regexp.MustCompile(`[.,]\d{3,}$`)
+)
+
+// parseImportMoney reads an amount in euros. German thousands count ("1.200" and
+// "1.200,50" are twelve hundred). Three decimals are refused: "1,200" may mean 1.20 or
+// 1200, and a wrong guess would become somebody's price.
+func parseImportMoney(s string) (*float64, error) {
+	s = strings.ReplaceAll(trim(s), " ", "")
+	if importGrouped.MatchString(s) {
+		s = strings.ReplaceAll(s, ".", "")
+	} else if importDecimals.MatchString(s) {
+		return nil, strconv.ErrSyntax
+	}
+	return parseImportNumber(s)
+}
+
+// parseImportNumber accepts "85", "85,50" and "85.50"; empty is "not given". A dot is
+// always a decimal point here ("1.200" meters); amounts go through parseImportMoney.
 func parseImportNumber(s string) (*float64, error) {
 	s = strings.ReplaceAll(trim(s), " ", "")
 	if s == "" {
@@ -57,6 +81,9 @@ func parseImportNumber(s string) (*float64, error) {
 	}
 	if strings.Count(s, ",") == 1 && !strings.Contains(s, ".") {
 		s = strings.Replace(s, ",", ".", 1)
+	}
+	if !importNumber.MatchString(s) { // ParseFloat also takes NaN, Inf and hexadecimal
+		return nil, strconv.ErrSyntax
 	}
 	v, err := strconv.ParseFloat(s, 64)
 	if err != nil {
@@ -156,7 +183,7 @@ func (h *Handler) ImportVehicles(w http.ResponseWriter, r *http.Request) {
 
 	// Nachschlagetabellen einmal laden: Personen nach E-Mail und Name, Tarife nach Name,
 	// Kennzeichen der aktiven Gefährte.
-	byEmail, byName := map[string]int64{}, map[string][]int64{}
+	byEmail, byName := map[string][]int64{}, map[string][]int64{}
 	prows, err := tx.Query(ctx, `SELECT id, lower(email), trim(first_name || ' ' || last_name) FROM persons WHERE NOT anonymized`)
 	if err != nil {
 		serverError(w, r, "Import fehlgeschlagen – nichts wurde übernommen", err)
@@ -171,13 +198,15 @@ func (h *Handler) ImportVehicles(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if email != "" {
-			if _, dup := byEmail[email]; !dup {
-				byEmail[email] = id
-			}
+			byEmail[email] = append(byEmail[email], id)
 		}
 		byName[normName(name)] = append(byName[normName(name)], id)
 	}
 	prows.Close()
+	if err := prows.Err(); err != nil {
+		serverError(w, r, "Import fehlgeschlagen – nichts wurde übernommen", err)
+		return
+	}
 	cats := map[string]int64{}
 	crows, err := tx.Query(ctx, `SELECT id, lower(name) FROM categories ORDER BY archived, id`)
 	if err != nil {
@@ -197,6 +226,10 @@ func (h *Handler) ImportVehicles(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	crows.Close()
+	if err := crows.Err(); err != nil {
+		serverError(w, r, "Import fehlgeschlagen – nichts wurde übernommen", err)
+		return
+	}
 	plates := map[string]bool{}
 	vrows, err := tx.Query(ctx, `SELECT license_plate FROM vehicles WHERE NOT archived AND btrim(license_plate) <> ''`)
 	if err != nil {
@@ -213,6 +246,10 @@ func (h *Handler) ImportVehicles(w http.ResponseWriter, r *http.Request) {
 		plates[normPlate(p)] = true
 	}
 	vrows.Close()
+	if err := vrows.Err(); err != nil {
+		serverError(w, r, "Import fehlgeschlagen – nichts wurde übernommen", err)
+		return
+	}
 
 	res := importResult{Errors: []importRowError{}}
 	fail := func(row int, msg string) {
@@ -228,15 +265,23 @@ func (h *Handler) ImportVehicles(w http.ResponseWriter, r *http.Request) {
 		}
 		// Person: E-Mail zuerst, sonst eindeutiger Name.
 		var pid int64
-		if e := strings.ToLower(get(rec, "email")); e != "" {
-			pid = byEmail[e]
+		sameMail := byEmail[strings.ToLower(get(rec, "email"))]
+		if len(sameMail) == 1 {
+			pid = sameMail[0]
 		}
 		if pid == 0 {
 			name := get(rec, "person")
 			if name == "" {
 				name = strings.TrimSpace(get(rec, "first") + " " + get(rec, "last"))
 			}
-			switch ids := byName[normName(name)]; {
+			ids := byName[normName(name)]
+			if len(sameMail) > 1 { // couples and firms share an address: the name decides between them
+				ids = slices.DeleteFunc(slices.Clone(sameMail), func(id int64) bool { return !slices.Contains(ids, id) })
+			}
+			switch {
+			case len(sameMail) > 1 && len(ids) != 1:
+				fail(rowNo, "Die E-Mail gehört zu mehreren Personen, bitte auch den genauen Namen angeben")
+				continue
 			case name == "" && get(rec, "email") == "":
 				fail(rowNo, "Person fehlt (E-Mail oder Name)")
 				continue
@@ -284,9 +329,13 @@ func (h *Handler) ImportVehicles(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		req.Status = status
-		rate, err := parseImportNumber(get(rec, "rate"))
+		if (status == models.StatusCollected || status == models.StatusCancelled) && req.EndDate == nil {
+			fail(rowNo, "Ende fehlt (ein abgeholtes Gefährt braucht das Abholdatum)")
+			continue
+		}
+		rate, err := parseImportMoney(get(rec, "rate"))
 		if err != nil {
-			fail(rowNo, "Preis ist keine Zahl")
+			fail(rowNo, "Preis ist keine eindeutige Zahl (richtig sind z. B. 1200, 1.200 oder 1.200,50)")
 			continue
 		}
 		req.Rate = rate

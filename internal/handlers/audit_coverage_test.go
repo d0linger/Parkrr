@@ -199,6 +199,15 @@ var auditIgnoredPerFunc = map[string]map[string]bool{
 	// Vorher/Nachher-Werte im Änderungsprotokoll würden diese Frist unterlaufen. Der
 	// Eintrag vermerkt deshalb nur „Kontaktdaten geändert“, die Sachfelder stehen im Diff.
 	"UpdateWaitlist": {"name": true, "email": true, "phone": true, "note": true},
+	// ConfirmOutbox clears the error text of the mail queue. It can quote the address, which
+	// an anonymization could not remove from the audit log again.
+	// The attachment is a copy of the stored invoice and goes after every delivery.
+	// The recipient is emptied when it is unknown; the entry says so, the log keeps no address.
+	// sent_to: likewise, in the reminder history.
+	"ConfirmOutbox": {"recipient": true, "sent_to": true, "last_error": true, "attachment": true},
+	// RemindInvoice notes the mail in the queue while it is on its way (finishOutbox). That
+	// state is not a change of the invoice; the audit entry names the reminder itself.
+	"RemindInvoice": {"recipient": true, "body": true, "status": true, "last_error": true, "attachment": true, "sent_at": true, "needs_review": true},
 	// DeletePayment reverses a payment and clears `paid` on the vehicles/charges that
 	// payment had stamped. That is the mechanical cascade of un-booking it, not an edit
 	// of those records — the payment's own entry is the trail. Everywhere else `paid` is
@@ -254,26 +263,27 @@ var auditIgnoredPerFunc = map[string]map[string]bool{
 	// nötig; die inhaltliche Übernahme (Kontaktdaten) diffst der Handler separat
 	// mit Vorher/Nachher auf der PERSON.
 	"ResolvePortalRequest": {"resolved_at": true, "resolved_by": true},
-	// TOTPSetup DOES record this column — as `two_factor_active`, because
+	// The 2FA handlers DO record this column — as `two_factor_active`, because
 	// isSecretField substring-matches "totp" and would rewrite a `totp_enabled` key to
 	// ***REDACTED***, turning a harmless boolean into a payload that carries nothing
 	// and falsely signals a leaked credential. The exemption covers the alias, not a
-	// gap; everywhere else `totp_enabled` must still appear in the diff (TOTPEnable and
-	// TOTPDisable audit it directly, and both pass).
+	// gap (TestTwoFactorAuditShowsTheChange); everywhere else it must appear in the diff.
 	"TOTPSetup": {"totp_enabled": true},
 	// Pending enrollment material is intentionally never copied into the trail.
 	// The setup/enable audit events record the ceremony outcome; the nonce, encrypted
 	// secret, and expiry are short-lived authentication internals. Failure counters,
 	// lockouts, and the replay step are discarded with the factor, not user edits.
 	"TOTPDisable": {
+		"totp_enabled":        true,
 		"pending_totp_secret": true, "pending_totp_nonce": true, "pending_totp_expires_at": true,
 		"totp_failures": true, "totp_locked_until": true, "last_totp_step": true,
 	},
 	// The admin 2FA reset discards a half-finished enrollment (audit AUTH-04) and
 	// clears the second-factor failure counter and lock (AUTH-03). Both are
 	// authentication internals cleared as a consequence of the reset, whose own
-	// entry (totp_enabled diff plus passkey count) is the trail.
+	// entry (two_factor_active diff plus passkey count) is the trail.
 	"ResetUserTOTP": {
+		"totp_enabled":        true,
 		"pending_totp_secret": true, "pending_totp_nonce": true, "pending_totp_expires_at": true,
 		"totp_failures": true, "totp_locked_until": true, "last_totp_step": true,
 	},
@@ -304,7 +314,7 @@ var auditIgnoredPerFunc = map[string]map[string]bool{
 	// keeps its id for the retained bookings, but its identifiers go with the
 	// erasure. A diff would copy the plate into the append-only log (audit
 	// 2026-12-11, finding on erasure scope).
-	"AnonymizePerson": {"revoked": true, "payload": true, "recipients": true, "sent_to": true, "error": true, "note": true, "subject": true, "person_id": true,
+	"AnonymizePerson": {"revoked": true, "payload": true, "recipients": true, "sent_to": true, "error": true, "last_error": true, "note": true, "subject": true, "person_id": true,
 		"label": true, "license_plate": true, "notes": true},
 }
 

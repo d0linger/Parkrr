@@ -1,7 +1,10 @@
 package handlers
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -34,7 +37,7 @@ func (h *Handler) ListPlannerIcons(w http.ResponseWriter, r *http.Request) {
 		`SELECT id, name, content_type, byte_size, created_at
 		 FROM planner_icons ORDER BY lower(name)`)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	defer rows.Close()
@@ -42,13 +45,13 @@ func (h *Handler) ListPlannerIcons(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var p plannerIconMeta
 		if err := rows.Scan(&p.ID, &p.Name, &p.ContentType, &p.ByteSize, &p.CreatedAt); err != nil {
-			writeError(w, http.StatusInternalServerError, "scan failed")
+			serverError(w, r, "scan failed", err)
 			return
 		}
 		out = append(out, p)
 	}
 	if err := rows.Err(); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -99,17 +102,17 @@ func (h *Handler) UploadPlannerIcon(w http.ResponseWriter, r *http.Request) {
 	// concurrent uploads cannot both observe a count below the cap and then exceed it.
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not store icon")
+		serverError(w, r, "could not store icon", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
 	if _, err := tx.Exec(r.Context(), `SELECT pg_advisory_xact_lock($1)`, plannerIconLock); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not store icon")
+		serverError(w, r, "could not store icon", err)
 		return
 	}
 	var count int
 	if err := tx.QueryRow(r.Context(), `SELECT count(*) FROM planner_icons`).Scan(&count); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	if count >= maxPlannerIcons {
@@ -126,11 +129,11 @@ func (h *Handler) UploadPlannerIcon(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "an icon with that name already exists")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not store icon")
+		serverError(w, r, "could not store icon", err)
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not store icon")
+		serverError(w, r, "could not store icon", err)
 		return
 	}
 	h.auditCreated(r, "planner_icon", iconID, "uploaded planner icon "+name,
@@ -246,7 +249,7 @@ func (h *Handler) UpdatePlannerIcon(w http.ResponseWriter, r *http.Request) {
 	})
 	switch {
 	case txErr != nil:
-		writeError(w, http.StatusInternalServerError, "could not update icon")
+		serverError(w, r, "could not update icon", txErr)
 		return
 	case dupName:
 		writeError(w, http.StatusConflict, "an icon with that name already exists")
@@ -279,8 +282,10 @@ func (h *Handler) GetPlannerIcon(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Disposition", "inline")
-	w.Header().Set("Cache-Control", "private, max-age=86400")
-	_, _ = w.Write(data)
+	// An icon is replaced under its own address, so a copy is asked for again each time.
+	w.Header().Set("Cache-Control", "private, no-cache")
+	w.Header().Set("ETag", fmt.Sprintf(`"%x"`, sha256.Sum256(data)))
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
 }
 
 // DeletePlannerIcon removes a custom icon. Vehicles still referencing it fall back to
@@ -296,7 +301,7 @@ func (h *Handler) DeletePlannerIcon(w http.ResponseWriter, r *http.Request) {
 	// update would reject (400 from normPlannerSymbol).
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete icon")
+		serverError(w, r, "could not delete icon", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
@@ -304,7 +309,7 @@ func (h *Handler) DeletePlannerIcon(w http.ResponseWriter, r *http.Request) {
 		`WITH due AS (SELECT id FROM vehicles WHERE planner_symbol=$1 ORDER BY id FOR NO KEY UPDATE)
 		 UPDATE vehicles v SET planner_symbol=NULL, updated_at=now() FROM due WHERE v.id=due.id`,
 		"custom:"+strconv.FormatInt(id, 10)); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete icon")
+		serverError(w, r, "could not delete icon", err)
 		return
 	}
 	var delName string
@@ -314,11 +319,11 @@ func (h *Handler) DeletePlannerIcon(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "icon not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not delete icon")
+		serverError(w, r, "could not delete icon", err)
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete icon")
+		serverError(w, r, "could not delete icon", err)
 		return
 	}
 	h.auditDeleted(r, "planner_icon", id, "deleted planner icon "+delName, map[string]any{"name": delName})

@@ -114,16 +114,19 @@ test('Portal: Termin aus den freien Zeitpunkten, Verlängerung für ein eigenes 
   const sent = [];
   await mockUI(page, { role: 'editor', overrides: { ...overrides,
     '/portal/summary': { ...overrides['/portal/summary'], vehicles: [{ id: 1, label: 'Demo Wohnmobil 1', status: 'stored', end_date: '2026-11-30' }] },
-    '/portal/pickup-slots': json([{ date: '2026-10-24', time: '09:00', free: 2 }, { date: '2026-10-24', time: '09:30', free: 1 }]),
+    '/portal/pickup-slots': json({ active: true, slots: [{ date: '2026-10-24', time: '09:00', free: 2 }, { date: '2026-10-24', time: '09:30', free: 1 }] }),
     '/portal/requests': route => { sent.push(bodyOf(route)); return json({ status: 'eingereicht', id: 5 }, 201)(route); } } });
   await open(page, 'portal/demo');
   await page.getByText('Abholung anmelden').click();
   const slot = page.getByRole('combobox', { name: 'Termin' });
   await expect(slot).toBeVisible();
   await expect(page.getByLabel('Wunschtermin')).toBeHidden();
-  await slot.selectOption({ index: 1 });
-  await page.locator('.portal-request').nth(1).getByRole('button', { name: 'Absenden' }).click();
+  const send = page.locator('.portal-request').nth(1).getByRole('button', { name: 'Absenden' });
+  await send.click(); // nichts gewählt: nichts geht hinaus
+  await slot.selectOption('2026-10-24 09:30');
+  await send.click();
   await expect.poll(() => sent.length).toBe(1);
+  await expect(slot).toHaveValue('');
   expect(sent[0]).toEqual({ kind: 'pickup', date: '2026-10-24', time: '09:30', note: '' });
   await page.getByText('Einlagerung verlängern').click();
   await page.getByLabel('Verlängern bis').fill('2027-03-31');

@@ -120,7 +120,7 @@ func (h *Handler) loadBillingSettings(ctx context.Context) (billingSettings, err
 func (h *Handler) GetBillingSettings(w http.ResponseWriter, r *http.Request) {
 	s, err := h.loadBillingSettings(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not load billing settings")
+		serverError(w, r, "could not load billing settings", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, s)
@@ -257,7 +257,7 @@ func (h *Handler) SaveBillingSettings(w http.ResponseWriter, r *http.Request) {
 				"payment_terms_days": in.PaymentTermsDays, "footer_note": in.FooterNote}))
 	})
 	if txErr != nil {
-		writeError(w, http.StatusInternalServerError, "could not save billing settings")
+		serverError(w, r, "could not save billing settings", txErr)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
@@ -761,7 +761,7 @@ func (h *Handler) createInvoice(w http.ResponseWriter, r *http.Request, automati
 	var paymentWatermark int64
 	if err := h.Pool.QueryRow(r.Context(),
 		`SELECT COALESCE(max(id), 0) FROM payments WHERE person_id=$1`, pid).Scan(&paymentWatermark); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not create invoice")
+		serverError(w, r, "could not create invoice", err)
 		return
 	}
 
@@ -968,7 +968,7 @@ func (h *Handler) createInvoice(w http.ResponseWriter, r *http.Request, automati
 			writeError(w, http.StatusConflict, "Positionen wurden soeben abgerechnet – bitte neu laden")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not create invoice")
+		serverError(w, r, "could not create invoice", txErr)
 		return
 	}
 	if queued {
@@ -1006,7 +1006,7 @@ func (h *Handler) CancelInvoice(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "invoice not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	if o.canceled {
@@ -1032,21 +1032,21 @@ func (h *Handler) CancelInvoice(w http.ResponseWriter, r *http.Request) {
 	irows, err := h.Pool.Query(r.Context(),
 		`SELECT pos, description, quantity, unit_amount, line_total FROM invoice_items WHERE invoice_id=$1 ORDER BY pos`, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	for irows.Next() {
 		var it row
 		if err := irows.Scan(&it.pos, &it.desc, &it.qty, &it.unit, &it.lineTotal); err != nil {
 			irows.Close()
-			writeError(w, http.StatusInternalServerError, "query failed")
+			serverError(w, r, "query failed", err)
 			return
 		}
 		origItems = append(origItems, it)
 	}
 	irows.Close()
-	if irows.Err() != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+	if err := irows.Err(); err != nil {
+		serverError(w, r, "query failed", err)
 		return
 	}
 
@@ -1170,7 +1170,7 @@ func (h *Handler) CancelInvoice(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "Rechnung ist bereits storniert")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not cancel invoice")
+		serverError(w, r, "could not cancel invoice", txErr)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -1611,7 +1611,7 @@ func (h *Handler) ListInvoices(w http.ResponseWriter, r *http.Request) {
 		        (SELECT max(ir.sent_at) FROM invoice_reminders ir WHERE ir.invoice_id = i.id)
 		   FROM invoices i WHERE i.person_id=$1 ORDER BY i.issued_on DESC, i.id DESC LIMIT $2 OFFSET $3`, pid, limit, offset)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	defer rows.Close()
@@ -1622,21 +1622,21 @@ func (h *Handler) ListInvoices(w http.ResponseWriter, r *http.Request) {
 		if err := rows.Scan(&iv.ID, &iv.Number, &iv.IssuedOn, &iv.DueOn, &iv.Subtotal,
 			&iv.UStRate, &iv.TaxAmount, &iv.Total, &iv.Kleinunternehmer, &iv.Canceled, &iv.CancelsID, &iv.PaidAmount,
 			&iv.ReminderCount, &iv.LastRemindedAt); err != nil {
-			writeError(w, http.StatusInternalServerError, "query failed")
+			serverError(w, r, "query failed", err)
 			return
 		}
 		iv.OpenAmount = round2(iv.Total - iv.PaidAmount)
 		iv.Status = invoiceStatus(iv.Total, iv.PaidAmount, iv.Canceled, iv.CancelsID)
 		out = append(out, iv)
 	}
-	if rows.Err() != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+	if err := rows.Err(); err != nil {
+		serverError(w, r, "query failed", err)
 		return
 	}
 	// Attach the structured "what does it bill" summary (Gefährt/Pauschale + Periode).
 	pos, perr := h.resolveInvoiceItems(r.Context(), pid)
 	if perr != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", perr)
 		return
 	}
 	for i := range out {
@@ -1745,7 +1745,7 @@ func (h *Handler) GetInvoice(w http.ResponseWriter, r *http.Request) {
 	}
 	iv, found, err := h.fetchInvoice(r.Context(), id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	if !found {

@@ -498,3 +498,26 @@ test('parseDXF — ARC with angles of any size ends, ordinary arcs stay as they 
     const quarter = arc('-90', '0');
     near(quarter[0], [0, -1]); near(quarter.at(-1), [1, 0]);
 });
+
+// The packer keeps each vehicle's way out in mind instead of searching it again for every
+// candidate. Whatever it remembers, the finished hall has to pass the full check.
+test('packRects routing — everyone can still drive out of a packed hall', () => {
+    let seed = 7;
+    const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+    let placed = 0;
+    for (let run = 0; run < 12; run++) {
+        const W = 16 + rnd() * 16, H = 10 + rnd() * 8, gx = W / 2 - 2;
+        const walls = [{ x: 0, y: 0, w: W, h: 0.2 }, { x: 0, y: 0, w: 0.2, h: H }, { x: W - 0.2, y: 0, w: 0.2, h: H },
+            { x: 0, y: H - 0.2, w: gx, h: 0.2 }, { x: gx + 4, y: H - 0.2, w: W - gx - 4, h: 0.2 },
+            { x: W * rnd(), y: H * 0.3, w: 0.2, h: H * 0.3, rot: rnd() < 0.5 ? 20 : 0 }];
+        const gates = [{ x: gx, y: H - 0.2, w: 4, h: 0.2 }], bounds = { minX: 0, minY: 0, maxX: W, maxY: H };
+        const way = (v, others) => PG.hasExitPath(v, walls.concat(others), gates, bounds, { clearance: Math.min(v.w, v.h) / 2 + 0.15, exitTol: 0.7 });
+        const pre = [{ x: 1 + rnd() * 5, y: 1 + rnd() * 3, w: 4, h: 2, rot: 0 }].filter((v) => way(v, []));
+        const items = Array.from({ length: 14 }, (_, id) => ({ id, w: 3.5 + rnd() * 4, h: 1.8 + rnd() * 0.7 }));
+        const r = PG.packRects(items, walls.concat(pre), bounds, null, { margin: 0.2, gap: 0.2, gates, routeObstacles: walls, preplaced: pre });
+        const all = pre.concat(r.placements.filter((p) => p.ok).map((p) => ({ x: p.x, y: p.y, rot: p.rot, w: items[p.id].w, h: items[p.id].h })));
+        placed += r.placed;
+        for (const v of all) assert.ok(way(v, all.filter((o) => o !== v)), 'run ' + run + ': shut in at ' + v.x + ',' + v.y);
+    }
+    assert.ok(placed > 20, 'only ' + placed + ' placed');
+});

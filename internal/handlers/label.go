@@ -63,7 +63,7 @@ func (h *Handler) VehicleLabel(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "vehicle not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	// In a hall with numbered places the label names the place, not the spot's
@@ -76,7 +76,7 @@ func (h *Handler) VehicleLabel(w http.ResponseWriter, r *http.Request) {
 
 	qrURI, err := qrDataURI(h.vehicleLink(r, id), 260)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not render QR")
+		serverError(w, r, "could not render QR", err)
 		return
 	}
 
@@ -125,6 +125,7 @@ func setLabelHeaders(w http.ResponseWriter) {
 		"default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, no-store") // names and plates
 }
 
 // HallLabels serves one printable A4 sheet with a label for every placed, active
@@ -188,7 +189,7 @@ func (h *Handler) HallLabels(w http.ResponseWriter, r *http.Request) {
 		}
 		qrURI, err := qrDataURI(h.vehicleLink(r, vid), 260)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "could not render QR")
+			serverError(w, r, "could not render QR", err)
 			return
 		}
 		cards.WriteString(labelCard(html.EscapeString(label), html.EscapeString(plate),

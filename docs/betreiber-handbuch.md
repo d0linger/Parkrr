@@ -169,7 +169,8 @@ haben; eine nicht aktivierte Replik hält den exklusiven Restore sonst sicher an
 # Zuerst ALLE Parkrr-App-Instanzen stoppen. Der Befehl verweigert den Restore,
 # solange auch nur eine Instanz ihre Datenbank-Lease hält.
 
-# Aus einer Archivdatei (destruktiv — überschreibt die Datenbank, atomar):
+# Aus einer Archivdatei (destruktiv — überschreibt die Datenbank, atomar).
+# Genau eine Datei; bei unbekannten Zusätzen bricht der Befehl vorher ab.
 parkrr restore /backups/parkrr-2026-09-07-030000.dump.enc
 
 # Aus S3: Archiv im Backup-Reiter herunterladen, dann ebenfalls offline mit
@@ -214,6 +215,12 @@ und könnte so eine andere beenden als die gemeinte.
 Nennt nach dem Abmelden der Streifen am unteren Rand ein Konto, dessen Abmeldung nicht
 bestätigt ist, in den Einstellungen dieses Kontos unter „Aktive Sitzungen“ nachsehen, ob
 die Sitzung noch besteht: Eine ältere Version sagt der Seite nicht, ob sie sie beendet hat.
+Backup-Ordner beim Rollback: Liegt dort ein Archiv `….unverified.dump.enc.part` (fertig
+geschrieben, aber nicht bestätigt), kopieren Sie es vorher an einen anderen Ort, wenn Sie
+es behalten wollen. Ältere Versionen löschen es beim nächsten Backup, je nach Version noch
+bevor das neue geschrieben ist. Prüfen Sie nach dem Rollback, ob genug Platz frei ist und
+das nächste Backup gelingt.
+
 Baupläne beim Rollback: Ältere Versionen liefern den Bauplan einer Halle an jedes
 angemeldete Konto aus, auch an Hallendienst und Buchhaltung, nicht nur an
 Administrator und Bearbeiter. Soll ihn sonst niemand sehen, vor dem Rückweg in jeder
@@ -221,7 +228,7 @@ betroffenen Halle den Bauplan im Grundriss-Editor entfernen und „Übernehmen�
 Parkrr stoppen, das Backup von vor dem Update wiederherstellen und die ältere Version
 erst danach starten; dabei geht verloren, was seit dem Update eingetragen wurde.
 Baupläne, die schon in diesem Backup sind, sehen dort wieder alle, wie vor dem Update.
-Im Voraus bezahlte Perioden beim Rollback: Eine Version von vor dem 22. Dezember 2026
+Im Voraus bezahlte Perioden beim Rollback: Eine Version von vor dem 26. Dezember 2026
 bucht sie nicht nach. Wird mit ihr ein neueres Backup wiederhergestellt, bucht sie
 solche Perioden, wenn sie inzwischen vorbei sind, mit dem Tag der Wiederherstellung
 statt mit dem Tag der Markierung. Deshalb die aktuelle Version vor dem Backup noch laufen
@@ -446,8 +453,8 @@ wer ihn hat, sieht Saldo, Rechnungen (mit Zahlungs-QR), Gefährte und
   Nummer.
 - **Übergabeprotokolle sind unveränderlich**, sobald unterschrieben.
 - **DSGVO-Löschung** (Person → anonymisieren): leert die Personenzeile,
-  widerruft Portal-Links und entfernt Name+Unterschrift aus den
-  Übergabeprotokollen — die Belege selbst bleiben (aufbewahrungspflichtig).
+  widerruft Portal-Links, leert Betreff und Adressen in der Mail-Warteschlange
+  und entfernt Name+Unterschrift aus den Übergabeprotokollen — die Belege selbst bleiben (aufbewahrungspflichtig).
   Konten ausscheidender MITARBEITER dagegen: **sperren statt löschen**
   (Benutzerverwaltung → „Zugang sperren"), sonst verlieren Rechnungen und
   Zahlungen ihre Urheber-Zuordnung.
@@ -502,9 +509,10 @@ unempfindlich — nachschärfen gehört zum Betrieb.
 | Alles langsam | Grafana/`parkrr_db_pool_*`: wartet die Anwendung auf DB-Verbindungen? Dann Langläufer in `pg_stat_activity` suchen, nicht den Pool vergrößern. |
 | Viele 429 im Log | Der Per-IP-Limiter (`PARKRR_RATE_LIMIT_PER_MIN`, Default 600). Hinter einem Reverse-Proxy `PARKRR_TRUSTED_PROXY` + CIDRs setzen, sonst zählen alle Nutzer als eine IP. |
 | Login klemmt trotz richtigem Passwort | Konto gesperrt? (Benutzerverwaltung). Lockout nach Fehlversuchen? 10 Minuten warten. `disabled`-Konten bekommen absichtlich dieselbe Meldung wie falsche Zugangsdaten. |
-| Backup-Kachel rot | Änderungsprotokoll → Aktion „Backup fehlgeschlagen": dort steht die Stufe (Dump, Prüfung, Upload) samt Fehler. |
+| Kein Admin kommt mehr hinein | `PARKRR_ADMIN_PASSWORD_FORCE=true` setzen und neu starten: Es gilt wieder das Passwort aus `PARKRR_ADMIN_PASSWORD`, die Sperre ist aufgehoben. Danach auf `false` zurück. Eigene Compose-Dateien und Portainer-Stacks müssen die Variable an die Anwendung durchreichen. |
+| Backup-Kachel rot | Änderungsprotokoll → Aktion „Backup fehlgeschlagen": dort steht die Stufe (Dump, Prüfung, Upload) samt Fehler. Ein fertig geschriebenes, aber nicht bestätigtes Archiv liegt als `….unverified.dump.enc.part` im Backup-Ordner, bis das nächste fertig geschrieben ist oder der Platz ausgeht. |
 | Mail kommt nicht an | Audit-Log → „E-Mail-Versand": jeder Versuch mit SMTP-Diagnose. |
-| Rechnung oder Mahnung ging nicht automatisch raus | Mail-Automatik eingeschaltet (§10)? Für Rechnungen außerdem: Läuft der automatische Rechnungslauf (`PARKRR_AUTO_INVOICE_CRON`, §4)? Bei der Person „Nicht automatisch mahnen" gesetzt? Danach Audit-Log → „E-Mail-Versand". Eine Sendung mit „Zustellung unklar" wiederholt Parkrr absichtlich nicht von selbst, damit nichts doppelt ankommt; bei Bedarf von Hand erneut senden. |
+| Rechnung oder Mahnung ging nicht automatisch raus | Mail-Automatik eingeschaltet (§10)? Für Rechnungen außerdem: Läuft der automatische Rechnungslauf (`PARKRR_AUTO_INVOICE_CRON`, §4)? Bei der Person „Nicht automatisch mahnen" gesetzt? Danach Audit-Log → „E-Mail-Versand". Eine Sendung mit „Zustellung unklar" wiederholt Parkrr absichtlich nicht von selbst, damit nichts doppelt ankommt. Wählen Sie an der Rechnung unter „Versand" oder in der Warteschlange „Ist angekommen" oder „Erneut senden". Mit „Erneut senden" gilt die erste Sendung als nicht angekommen, das lässt sich nicht zurücknehmen. Steht dort „nicht verbucht", hat der Mailserver die Mahnung angenommen, nur der Eintrag fehlt; dann gibt es nur „Ist angekommen". Bei einer Mail, die in einer zurückgespielten Sicherung noch nicht zugestellt war, kennt Parkrr Zeitpunkt und Adresse nicht; es zählt der Tag Ihrer Bestätigung. Bei einer Mahnung geht bis zu Ihrer Wahl für diese Rechnung keine weitere hinaus, auch nicht von Hand. |
 | Startseite zeigt bei einer Halle keine Prozent | Der Text daneben nennt den Grund: Der Grundriss ist noch nicht gezeichnet, er lässt keine nutzbare Fläche übrig, oder sie lässt sich nicht berechnen (mehr als 200 Sperrflächen oder unmögliche Maße). Im Grundriss-Editor beheben. |
 | Ruhezeit lässt sich nicht eintragen (409) | Der Monat ist schon abgerechnet; die Meldung nennt den frühesten möglichen Tag. Eine Korrektur geht über Storno und Gutschrift. |
 | Hallendienst sieht keine Beträge | Gewollt (§10, Rollen). |
@@ -571,7 +579,7 @@ Rolle getestet.
   mit Einwilligung, Löschung nach zwölf Monaten.
 - **Abholzeitfenster** (Einstellungen): Wochenfenster, aus denen Kunden im Portal
   einen freien Zeitpunkt wählen. Ohne Fenster nennen Kunden wie bisher ein
-  Wunschdatum.
+  Wunschdatum; sind alle Zeitpunkte belegt, steht das dort.
 - **Verlängerung und „Kurz abholen“** fragen Kunden im Portal an; beides landet
   als Kundenwunsch auf dem Dashboard (§5).
 

@@ -199,7 +199,7 @@ func (h *Handler) Search(w http.ResponseWriter, r *http.Request) {
 	res, err := h.searchWith(r.Context(), q, h.searchCapabilities(r.Context()))
 	if err != nil {
 		slog.Error("search failed", "err", err)
-		writeError(w, http.StatusInternalServerError, "search failed")
+		serverError(w, r, "search failed", err)
 		return
 	}
 	if hallStaff(r) { // Ausbau 35: Rechnungen sind Beträge

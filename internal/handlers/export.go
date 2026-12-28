@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/csv"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/preining/parkrr/internal/auth"
 )
 
 // CSV export for accounting/backups. Written with a semicolon delimiter and a
@@ -28,15 +31,19 @@ func csvDateP(t *time.Time) string {
 	return t.Format("2006-01-02")
 }
 
+// csvNegative is a negative amount as csvMoney writes it: a number, never a formula.
+var csvNegative = regexp.MustCompile(`^-\d+,\d{2}$`)
+
 // csvSafe neutralizes spreadsheet formula injection (CWE-1236): a cell whose
 // first byte is a formula trigger (= + - @ | %) or a control char (TAB/CR) is
 // prefixed with a single apostrophe, which Excel/LibreOffice render as a text
 // literal. A leading apostrophe is itself doubled, so a literal value such as
 // "'|calc" survives the round-trip (import can't otherwise tell that apostrophe
 // from an export-added guard). Parkrr's own CSV import strips this guard again
-// (see csvUnguard) so an exported file re-imports losslessly.
+// (see csvUnguard) so an exported file re-imports losslessly. A negative amount stays
+// a number: as text, a spreadsheet leaves it out of every sum.
 func csvSafe(s string) string {
-	if s == "" {
+	if s == "" || csvNegative.MatchString(s) {
 		return s
 	}
 	switch s[0] {
@@ -65,12 +72,12 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 		header = []string{"person_id", "name", "offen_eur"}
 		bal, err := h.outstandingByPerson(r, 0) // map[personID]outstanding, names not included
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 		names, err := h.personNames(r)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 		type ob struct {
@@ -103,7 +110,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			  WHERE $1 = 0 OR extract(year FROM p.paid_on) = $1
 			  ORDER BY p.paid_on DESC, p.id DESC`, parseYearParam(r, 0))
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 		defer rr.Close()
@@ -114,7 +121,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			var vid *int64
 			var reversed bool
 			if err := rr.Scan(&paidOn, &fn, &ln, &amount, &method, &vid, &reversed, &note); err != nil {
-				writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+				serverError(w, r, "Export fehlgeschlagen", err)
 				return
 			}
 			veh := ""
@@ -126,8 +133,8 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 				method, veh, boolJaNein(reversed), note,
 			})
 		}
-		if rr.Err() != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+		if err := rr.Err(); err != nil {
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 
@@ -137,7 +144,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 		rr, err := h.Pool.Query(r.Context(),
 			`SELECT id, first_name, last_name, email, phone, address, notes FROM persons ORDER BY last_name, first_name`)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 		defer rr.Close()
@@ -145,13 +152,13 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			var id int64
 			var fn, ln, email, phone, addr, notes string
 			if err := rr.Scan(&id, &fn, &ln, &email, &phone, &addr, &notes); err != nil {
-				writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+				serverError(w, r, "Export fehlgeschlagen", err)
 				return
 			}
 			rows = append(rows, []string{strconv.FormatInt(id, 10), fn, ln, email, phone, addr, notes})
 		}
-		if rr.Err() != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+		if err := rr.Err(); err != nil {
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 
@@ -166,7 +173,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			   JOIN categories c ON c.id = v.category_id
 			  ORDER BY per.last_name, v.label`)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 		defer rr.Close()
@@ -178,7 +185,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			var end *time.Time
 			var archived bool
 			if err := rr.Scan(&id, &label, &plate, &cat, &fn, &ln, &status, &period, &rate, &start, &end, &archived); err != nil {
-				writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+				serverError(w, r, "Export fehlgeschlagen", err)
 				return
 			}
 			rows = append(rows, []string{
@@ -186,8 +193,8 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 				status, period, csvMoney(rate), csvDate(start), csvDateP(end), boolJaNein(archived),
 			})
 		}
-		if rr.Err() != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+		if err := rr.Err(); err != nil {
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 
@@ -205,7 +212,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			  GROUP BY g.name, h.name
 			  ORDER BY g.name, h.name`)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 		defer rr.Close()
@@ -213,7 +220,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			var garage, halle string
 			var spots, placed int64
 			if err := rr.Scan(&garage, &halle, &spots, &placed); err != nil {
-				writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+				serverError(w, r, "Export fehlgeschlagen", err)
 				return
 			}
 			free := spots - placed
@@ -230,8 +237,8 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 				strconv.FormatFloat(pct, 'f', 0, 64),
 			})
 		}
-		if rr.Err() != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+		if err := rr.Err(); err != nil {
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 
@@ -253,7 +260,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			   LEFT JOIN invoices c ON c.id = i.cancels_id
 			  ORDER BY i.issued_on DESC, i.id DESC`)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 		defer rr.Close()
@@ -265,7 +272,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			var canceled bool
 			if err := rr.Scan(&number, &issuedOn, &dueOn, &fn, &ln,
 				&subtotal, &ustRate, &tax, &total, &paid, &canceled, &cancelsNumber, &note); err != nil {
-				writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+				serverError(w, r, "Export fehlgeschlagen", err)
 				return
 			}
 			rows = append(rows, []string{
@@ -275,8 +282,8 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 				csvMoney(total), csvMoney(paid), boolJaNein(canceled), cancelsNumber, note,
 			})
 		}
-		if rr.Err() != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+		if err := rr.Err(); err != nil {
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 
@@ -291,7 +298,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			   JOIN persons per ON per.id = c.person_id
 			  ORDER BY c.charged_on DESC, c.id DESC`)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 		defer rr.Close()
@@ -302,7 +309,7 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			var quantity, amount float64
 			var paid bool
 			if err := rr.Scan(&chargedOn, &fn, &ln, &vid, &description, &quantity, &amount, &paid); err != nil {
-				writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+				serverError(w, r, "Export fehlgeschlagen", err)
 				return
 			}
 			veh := ""
@@ -318,8 +325,8 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 				csvMoney(amount * quantity), boolJaNein(paid),
 			})
 		}
-		if rr.Err() != nil {
-			writeError(w, http.StatusInternalServerError, "Export fehlgeschlagen")
+		if err := rr.Err(); err != nil {
+			serverError(w, r, "Export fehlgeschlagen", err)
 			return
 		}
 
@@ -328,10 +335,17 @@ func (h *Handler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeCSVDownload(w, r, name, header, rows, h.now())
-	// Bulk exports of personal and payment data belong in the trail (who took
-	// which list when), like the Art. 15 export and backup creation.
-	h.auditExport(r, "csv", "CSV-Export "+name+" ("+strconv.Itoa(len(rows))+" Zeilen)")
+	h.sendCSV(w, r, name, header, rows)
+}
+
+// auditDownload records a download after its data was written. One that broke off is
+// recorded too, and named as such: a part of the data can have reached the client.
+func (h *Handler) auditDownload(r *http.Request, entity, summary string, werr error) {
+	if werr != nil {
+		auth.SetRequestError(r.Context(), werr)
+		summary += ", Übertragung unvollständig"
+	}
+	h.auditExport(r, entity, summary)
 }
 
 // auditExport records that data left the server. The client may already have
@@ -343,11 +357,13 @@ func (h *Handler) auditExport(r *http.Request, entity, summary string) {
 	h.audit(r.WithContext(ctx), "export", entity, 0, summary)
 }
 
-// writeCSVDownload sends header and rows as a ;-separated, BOM-prefixed CSV
+// sendCSV sends header and rows as a ;-separated, BOM-prefixed CSV
 // attachment named parkrr-<name>-<date>.csv. Every data cell is guarded against
 // formula injection; the file is built in memory so a writer error becomes a
-// clean 500 instead of a truncated 200 (finding OPS-05).
-func writeCSVDownload(w http.ResponseWriter, r *http.Request, name string, header []string, rows [][]string, now time.Time) {
+// clean 500 instead of a truncated 200 (finding OPS-05). Bulk exports of personal and
+// payment data belong in the trail (who took which list when), like the Art. 15 export
+// and backup creation.
+func (h *Handler) sendCSV(w http.ResponseWriter, r *http.Request, name string, header []string, rows [][]string) {
 	for i := range rows {
 		for j := range rows[i] {
 			rows[i][j] = csvSafe(rows[i][j])
@@ -374,8 +390,9 @@ func writeCSVDownload(w http.ResponseWriter, r *http.Request, name string, heade
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Disposition",
-		`attachment; filename="parkrr-`+name+`-`+now.Format("2006-01-02")+`.csv"`)
-	_, _ = w.Write(buf.Bytes())
+		`attachment; filename="parkrr-`+name+`-`+h.now().Format("2006-01-02")+`.csv"`)
+	_, err := w.Write(buf.Bytes())
+	h.auditDownload(r, "csv", "CSV-Export "+name+" ("+strconv.Itoa(len(rows))+" Zeilen)", err)
 }
 
 func boolJaNein(b bool) string {

@@ -30,14 +30,14 @@ const errArchived = "vehicle is archived – reactivate it first to make changes
 // missing (scanErr set) or 409 when the vehicle is archived (read-only), and
 // returns false in either case. Callers still fetch whatever other columns they
 // need alongside `archived` in the same query.
-func ensureVehicleWritable(w http.ResponseWriter, archived bool, scanErr error) bool {
+func ensureVehicleWritable(w http.ResponseWriter, r *http.Request, archived bool, scanErr error) bool {
 	if scanErr != nil {
 		// Only a genuinely absent row is a 404; any other scan failure (e.g. the
 		// database being unreachable) is a server error, not a "not found".
 		if errors.Is(scanErr, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "vehicle not found")
 		} else {
-			writeError(w, http.StatusInternalServerError, "query failed")
+			serverError(w, r, "query failed", scanErr)
 		}
 		return false
 	}
@@ -72,6 +72,10 @@ func (h *Handler) autoArchiveIfClosed(r *http.Request, id int64) {
 	}
 }
 
+// rateChangesJSON reads the price adjustments of vehicle v as models.RateChange.
+const rateChangesJSON = `(SELECT jsonb_agg(jsonb_build_object('from', to_char(rc.effective_from, 'YYYY-MM-DD"T"00:00:00"Z"'), 'amount', rc.rate)
+	                ORDER BY rc.effective_from) FROM vehicle_rate_changes rc WHERE rc.vehicle_id = v.id)`
+
 // vehicleSelect is the shared column list + joins for reading vehicles,
 // including a live photo count. Append WHERE/ORDER as needed.
 const vehicleSelect = `SELECT v.id, v.person_id, v.category_id, v.label, v.license_plate,
@@ -81,8 +85,7 @@ const vehicleSelect = `SELECT v.id, v.person_id, v.category_id, v.label, v.licen
 	        p.first_name, p.last_name,
 	        (SELECT count(*) FROM vehicle_photos vp WHERE vp.vehicle_id = v.id),
 	        v.spot_id, sp.hall_id, hl.name, v.paid_through,
-	        (SELECT jsonb_agg(jsonb_build_object('from', to_char(rc.effective_from, 'YYYY-MM-DD"T"00:00:00"Z"'), 'amount', rc.rate)
-	                ORDER BY rc.effective_from) FROM vehicle_rate_changes rc WHERE rc.vehicle_id = v.id),
+	        ` + rateChangesJSON + `,
 	        (SELECT jsonb_agg(jsonb_build_object('id', vp.id,
 	                'from', to_char(vp.start_date, 'YYYY-MM-DD"T"00:00:00"Z"'),
 	                'until', CASE WHEN vp.ended THEN to_char(vp.until, 'YYYY-MM-DD"T"00:00:00"Z"') ELSE '9999-12-31T00:00:00Z' END,
@@ -433,7 +436,8 @@ func (h *Handler) vehicleOwnerReferenced(ctx context.Context, q rowQuerier, vehi
 		     OR EXISTS(SELECT 1 FROM invoice_source WHERE kind='vehicle' AND ref_id=$1)
 		     OR EXISTS(SELECT 1 FROM payment_allocations WHERE kind='vehicle' AND ref_id=$1)
 		     OR EXISTS(SELECT 1 FROM handover_protocols WHERE vehicle_id=$1)
-		     OR EXISTS(SELECT 1 FROM attachments WHERE vehicle_id=$1)`,
+		     OR EXISTS(SELECT 1 FROM attachments WHERE vehicle_id=$1)
+		     OR EXISTS(SELECT 1 FROM deposits WHERE vehicle_id=$1)`,
 		vehicleID).Scan(&referenced)
 	return referenced, err
 }
@@ -468,9 +472,13 @@ func (h *Handler) CreateVehicle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if !pv.endIfClosed(nil, businessDay(h.now())) {
+		writeError(w, http.StatusBadRequest, "Enddatum darf nicht vor Mietbeginn liegen")
+		return
+	}
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not create vehicle")
+		serverError(w, r, "could not create vehicle", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
@@ -482,17 +490,17 @@ func (h *Handler) CreateVehicle(w http.ResponseWriter, r *http.Request) {
 		case isForeignKeyViolation(err):
 			writeError(w, http.StatusBadRequest, "person or category does not exist")
 		default:
-			writeError(w, http.StatusInternalServerError, "could not create vehicle")
+			serverError(w, r, "could not create vehicle", err)
 		}
 		return
 	}
 	if err := h.auditCreatedTx(r.Context(), tx, r, "vehicle", id, "created vehicle "+vehicleLabel(pv.req.Label, pv.req.LicensePlate),
 		vehicleCreatedSnapshot(pv)); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not create vehicle")
+		serverError(w, r, "could not create vehicle", err)
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not create vehicle")
+		serverError(w, r, "could not create vehicle", err)
 		return
 	}
 	h.writeVehicle(w, r.Context(), id, http.StatusCreated)
@@ -545,6 +553,38 @@ func (h *Handler) insertVehicleTx(r *http.Request, tx pgx.Tx, pv *parsedVehicle)
 	return id, nil
 }
 
+// endIfClosed gives a closed vehicle without an end date one, or its rent would run on
+// forever: the end already known, else today, like changeVehicleStatusTx. A cancelled booking
+// ends no earlier than it starts; for a collected vehicle it reports false then.
+func (pv *parsedVehicle) endIfClosed(known *time.Time, today time.Time) bool {
+	collected, cancelled := pv.req.Status == models.StatusCollected, pv.req.Status == models.StatusCancelled
+	if pv.endDate != nil || !collected && !cancelled {
+		return true
+	}
+	end := today
+	if known != nil {
+		end = *known
+	}
+	if end.Before(pv.startDate) {
+		if collected {
+			return false
+		}
+		end = pv.startDate
+	}
+	pv.endDate = &end
+	return true
+}
+
+// releasePausedSpotTx gives up the spot that "Kurz weg" kept for a vehicle now closed. The
+// pause itself stays: it decides which days are free of rent.
+func releasePausedSpotTx(ctx context.Context, tx pgx.Tx, vehicleID int64) error {
+	_, err := tx.Exec(ctx, `UPDATE vehicle_pauses vp SET prev_spot_id = NULL, updated_at = now()
+		  FROM vehicles v
+		 WHERE v.id = $1 AND vp.vehicle_id = v.id AND vp.prev_spot_id IS NOT NULL
+		   AND v.status IN ('collected', 'cancelled')`, vehicleID)
+	return err
+}
+
 // UpdateVehicle edits a vehicle.
 func (h *Handler) UpdateVehicle(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
@@ -559,7 +599,7 @@ func (h *Handler) UpdateVehicle(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update vehicle")
+		serverError(w, r, "could not update vehicle", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
@@ -588,7 +628,11 @@ func (h *Handler) UpdateVehicle(w http.ResponseWriter, r *http.Request) {
 		Scan(&oldStatus, &oldRate, &oldPeriod, &oldStart, &oldPersonID, &archived,
 			&oldLabel, &oldPlate, &oldNotes, &oldCategoryID, &oldCostOverride,
 			&oldEnd, &oldResFrom, &oldResUntil, &oldNeedsPower, &oldSymbol)
-	if !ensureVehicleWritable(w, archived, scanErr) {
+	if !ensureVehicleWritable(w, r, archived, scanErr) {
+		return
+	}
+	if !pv.endIfClosed(oldEnd, businessDay(h.now())) {
+		writeError(w, http.StatusBadRequest, "Enddatum darf nicht vor Mietbeginn liegen")
 		return
 	}
 	// Fallback is the existing rate, so an omitted rate keeps the locked price.
@@ -605,7 +649,7 @@ func (h *Handler) UpdateVehicle(w http.ResponseWriter, r *http.Request) {
 	// (collect/re-store), but must not RETRACT below an invoiced period.
 	oldEffectiveRate, effectiveErr := storedEffectiveRate(r.Context(), tx, oldCategoryID, oldPeriod, oldRate, oldCostOverride)
 	if effectiveErr != nil {
-		writeError(w, http.StatusInternalServerError, "could not resolve existing vehicle rate")
+		serverError(w, r, "could not resolve existing vehicle rate", effectiveErr)
 		return
 	}
 	// An omitted price also preserves legacy bookings when their category or
@@ -619,14 +663,14 @@ func (h *Handler) UpdateVehicle(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "category does not exist")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not resolve vehicle rate")
+		serverError(w, r, "could not resolve vehicle rate", effectiveErr)
 		return
 	}
 	billingChanged := newEffectiveRate != oldEffectiveRate || pv.req.BillingPeriod != oldPeriod ||
 		!pv.startDate.Equal(oldStart) || pv.req.PersonID != oldPersonID
 	if billingChanged {
 		if locked, ierr := h.refFinanciallyLocked(r.Context(), tx, "vehicle", id); ierr != nil {
-			writeError(w, http.StatusInternalServerError, "could not check invoices")
+			serverError(w, r, "could not check invoices", ierr)
 			return
 		} else if locked {
 			writeError(w, http.StatusConflict, "Gefährt ist fakturiert – Preis/Zeitraum nicht änderbar (Storno über die Rechnung)")
@@ -635,15 +679,15 @@ func (h *Handler) UpdateVehicle(w http.ResponseWriter, r *http.Request) {
 	}
 	if pv.req.PersonID != oldPersonID {
 		if referenced, rerr := h.vehicleOwnerReferenced(r.Context(), tx, id); rerr != nil {
-			writeError(w, http.StatusInternalServerError, "could not check vehicle references")
+			serverError(w, r, "could not check vehicle references", rerr)
 			return
 		} else if referenced {
-			writeError(w, http.StatusConflict, "Fahrzeug mit Buchungen, Pauschale, Übergabeprotokoll oder Anhängen kann nicht direkt einer anderen Person zugeordnet werden")
+			writeError(w, http.StatusConflict, "Fahrzeug mit Buchungen, Pauschale, Kaution, Übergabeprotokoll oder Anhängen kann nicht direkt einer anderen Person zugeordnet werden")
 			return
 		}
 	}
 	if retract, ierr := h.endDateRetractsBelowInvoiced(r.Context(), tx, "vehicle", id, pv.endDate); ierr != nil {
-		writeError(w, http.StatusInternalServerError, "could not check invoices")
+		serverError(w, r, "could not check invoices", ierr)
 		return
 	} else if retract {
 		writeError(w, http.StatusConflict, "Enddatum liegt vor einer fakturierten Periode – Storno über die Rechnung")
@@ -663,7 +707,7 @@ func (h *Handler) UpdateVehicle(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "person or category does not exist")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not update vehicle")
+		serverError(w, r, "could not update vehicle", err)
 		return
 	}
 	if ct.RowsAffected() == 0 {
@@ -672,9 +716,13 @@ func (h *Handler) UpdateVehicle(w http.ResponseWriter, r *http.Request) {
 	}
 	if oldStatus != pv.req.Status {
 		if err := h.recordStatusTx(r, tx, id, oldStatus, pv.req.Status, "über Bearbeitung geändert"); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not update vehicle")
+			serverError(w, r, "could not update vehicle", err)
 			return
 		}
+	}
+	if err := releasePausedSpotTx(r.Context(), tx, id); err != nil {
+		serverError(w, r, "could not update vehicle", err)
+		return
 	}
 	// status/rate/period/start/person were read above for the writability checks,
 	// so the before/after of the billing-relevant fields costs no extra query.
@@ -691,14 +739,14 @@ func (h *Handler) UpdateVehicle(w http.ResponseWriter, r *http.Request) {
 				"start_date": pv.req.StartDate, "person_id": pv.req.PersonID,
 				"label": pv.req.Label, "license_plate": pv.req.LicensePlate, "notes": pv.req.Notes,
 				"category_id": pv.req.CategoryID, "cost_override": costOverride,
-				"end_date": strPtr(pv.req.EndDate), "reserved_from": strPtr(pv.req.ReservedFrom),
+				"end_date": auditDate(pv.endDate), "reserved_from": strPtr(pv.req.ReservedFrom),
 				"reserved_until": strPtr(pv.req.ReservedUntil), "needs_power": pv.req.NeedsPower,
 				"planner_symbol": pv.req.PlannerSymbol})); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update vehicle")
+		serverError(w, r, "could not update vehicle", err)
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update vehicle")
+		serverError(w, r, "could not update vehicle", err)
 		return
 	}
 	// An edit can change status/paid-relevant state too — keep archival behavior
@@ -769,7 +817,7 @@ func (h *Handler) UpdateVehiclePlanner(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"needs_power": power, "planner_symbol": symbol}))
 	})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusInternalServerError, "could not update vehicle")
+		serverError(w, r, "could not update vehicle", err)
 		return
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -777,7 +825,7 @@ func (h *Handler) UpdateVehiclePlanner(w http.ResponseWriter, r *http.Request) {
 		// read-only one (409) — same contract as UpdateVehicle.
 		var archived bool
 		scanErr := h.Pool.QueryRow(r.Context(), `SELECT archived FROM vehicles WHERE id=$1`, id).Scan(&archived)
-		if !ensureVehicleWritable(w, archived, scanErr) {
+		if !ensureVehicleWritable(w, r, archived, scanErr) {
 			return
 		}
 		writeError(w, http.StatusNotFound, "vehicle not found")
@@ -854,7 +902,7 @@ func (h *Handler) DeleteVehicle(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete vehicle")
+		serverError(w, r, "could not delete vehicle", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
@@ -863,7 +911,7 @@ func (h *Handler) DeleteVehicle(w http.ResponseWriter, r *http.Request) {
 	}
 	// The confirmation named an owner; delete only while that is still true.
 	if changed, err := vehicleOwnerChanged(r.Context(), tx, id, in.ExpectPersonID); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete vehicle")
+		serverError(w, r, "could not delete vehicle", err)
 		return
 	} else if changed {
 		writeError(w, http.StatusConflict, vehicleDeleteOwnerChanged)
@@ -887,7 +935,7 @@ func (h *Handler) DeleteVehicle(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "vehicle not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not delete vehicle")
+		serverError(w, r, "could not delete vehicle", err)
 		return
 	}
 	name := delLabel
@@ -897,11 +945,11 @@ func (h *Handler) DeleteVehicle(w http.ResponseWriter, r *http.Request) {
 	if err := h.auditDeletedTx(r.Context(), tx, r, "vehicle", id, "deleted vehicle "+name, map[string]any{
 		"label": delLabel, "license_plate": delPlate, "status": delStatus, "person_id": delPerson,
 	}); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete vehicle")
+		serverError(w, r, "could not delete vehicle", err)
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete vehicle")
+		serverError(w, r, "could not delete vehicle", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
@@ -1104,6 +1152,9 @@ func (h *Handler) changeVehicleStatusTx(r *http.Request, tx pgx.Tx, id int64, re
 	if ct.RowsAffected() == 0 {
 		return &vehicleStatusError{status: http.StatusNotFound, msg: "vehicle not found"}
 	}
+	if err := releasePausedSpotTx(ctx, tx, id); err != nil {
+		return &vehicleStatusError{msg: "could not change status", cause: err}
+	}
 	if err := h.recordStatusTx(r, tx, id, oldStatus, req.Status, trim(req.Note)); err != nil {
 		return &vehicleStatusError{msg: "could not record status history", cause: err}
 	}
@@ -1132,7 +1183,7 @@ func (h *Handler) VehicleHistory(w http.ResponseWriter, r *http.Request) {
 		`SELECT id, vehicle_id, old_status, new_status, note, changed_by, created_at
 		 FROM vehicle_status_history WHERE vehicle_id=$1 ORDER BY created_at DESC`, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	defer rows.Close()
@@ -1141,13 +1192,13 @@ func (h *Handler) VehicleHistory(w http.ResponseWriter, r *http.Request) {
 		var s models.StatusChange
 		if err := rows.Scan(&s.ID, &s.VehicleID, &s.OldStatus, &s.NewStatus,
 			&s.Note, &s.ChangedBy, &s.CreatedAt); err != nil {
-			writeError(w, http.StatusInternalServerError, "scan failed")
+			serverError(w, r, "scan failed", err)
 			return
 		}
 		out = append(out, s)
 	}
 	if err := rows.Err(); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -1186,7 +1237,7 @@ func (h *Handler) MarkPaid(w http.ResponseWriter, r *http.Request) {
 	scanErr := h.Pool.QueryRow(r.Context(),
 		`SELECT archived, paid, person_id, paid_through FROM vehicles WHERE id=$1`, id).
 		Scan(&archived, &curPaid, &personID, &curThrough)
-	if !ensureVehicleWritable(w, archived, scanErr) {
+	if !ensureVehicleWritable(w, r, archived, scanErr) {
 		return
 	}
 	// P2.3: read the owed amount and record the auto-payment while still open,
@@ -1316,7 +1367,7 @@ func (h *Handler) MarkPaid(w http.ResponseWriter, r *http.Request) {
 		if writeSettlementConflict(w, err) {
 			return
 		}
-		writeError(w, http.StatusInternalServerError, failMsg)
+		serverError(w, r, failMsg, err)
 		return
 	}
 	h.autoArchiveIfClosed(r, id)
@@ -1350,7 +1401,7 @@ func (h *Handler) ReactivateVehicle(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "vehicle not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not reactivate vehicle")
+		serverError(w, r, "could not reactivate vehicle", err)
 		return
 	}
 
@@ -1484,7 +1535,7 @@ func (h *Handler) DuplicateVehicle(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "vehicle not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not duplicate vehicle")
+		serverError(w, r, "could not duplicate vehicle", err)
 		return
 	}
 
@@ -1548,6 +1599,7 @@ func (h *Handler) writeVehicleResponse(w http.ResponseWriter, ctx context.Contex
 		return
 	}
 	if err != nil {
+		auth.SetRequestError(ctx, err)
 		writeError(w, http.StatusInternalServerError, "could not load vehicle")
 		return
 	}
@@ -1557,12 +1609,14 @@ func (h *Handler) writeVehicleResponse(w http.ResponseWriter, ctx context.Contex
 	// as uncovered (wrong paid-slider/amounts), so fail loudly instead.
 	agByPerson, err := h.loadAllAgreements(ctx, v.PersonID)
 	if err != nil {
+		auth.SetRequestError(ctx, err)
 		writeError(w, http.StatusInternalServerError, "could not load vehicle")
 		return
 	}
 	vs := []models.Vehicle{v}
 	setFlatRateCoverage(vs, agByPerson, now)
 	if err := h.setVehicleInvoiceStatus(ctx, vs); err != nil {
+		auth.SetRequestError(ctx, err)
 		writeError(w, http.StatusInternalServerError, "could not load vehicle")
 		return
 	}

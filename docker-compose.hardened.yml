@@ -42,6 +42,10 @@ services:
     # silently breaks scheduled backups.
     user: "10001:10001"
     mem_limit: 256m
+    # Tells Go about the limit, so it frees memory in time instead of being killed at
+    # 256 MiB. The rest is for pg_dump and pg_restore. Raise both together.
+    environment:
+      GOMEMLIMIT: 200MiB
     pids_limit: 128
     cpus: 1.0
 

@@ -193,7 +193,8 @@ func (h *Handler) ReapplyErasures(ctx context.Context) (ErasureReplay, error) {
 func (h *Handler) HoldRestoredMail(ctx context.Context) (int64, error) {
 	ct, err := h.Pool.Exec(ctx,
 		`UPDATE mail_outbox
-		    SET status = 'failed',
+		    SET status = 'failed', needs_review = true,
+		        claimed_at = NULL, -- when and where it went after the backup is unknown
 		        last_error = 'Aus einer Sicherung wiederhergestellt, Zustellung unklar. Bitte prüfen und bei Bedarf erneut senden.'
 		  WHERE status IN ('queued', 'sending')`)
 	if err != nil {

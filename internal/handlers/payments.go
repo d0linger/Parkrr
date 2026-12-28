@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -418,6 +419,15 @@ func (h *Handler) openOwedItemsFrom(r *http.Request, q dbQuerier, personID int64
 	return items, nil
 }
 
+// dueItems drops the charges dated ahead. They do not count towards the balance yet
+// (chargeDueSQL), so credit and the automatic allocation leave them; paying one ahead is a choice.
+func (h *Handler) dueItems(items []owedItem) []owedItem {
+	until := models.DayAfter(h.now())
+	return slices.DeleteFunc(slices.Clone(items), func(it owedItem) bool {
+		return it.Kind == "charge" && !it.Date.Before(until)
+	})
+}
+
 // boundCharge is one open Zusatzkosten charge bound to a vehicle: a vehicle's
 // slider also settles the charges bound to it (they follow the Gefährt via
 // chargeSettled), so their open amount folds into the same auto-payment — the
@@ -721,7 +731,7 @@ func (h *Handler) settlePaymentTx(ctx context.Context, tx pgx.Tx, paymentID int6
 			}
 		}
 	} else if req.Allocate {
-		targets = items
+		targets = h.dueItems(items)
 		strict = true // auto: stop at the first item the amount can't cover
 	}
 
@@ -836,7 +846,7 @@ func idempotencyFor(w http.ResponseWriter, r *http.Request, payload any) (create
 	}
 	fp, err := requestFingerprint(payload)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not validate request")
+		serverError(w, r, "could not validate request", err)
 		return out, false
 	}
 	out.fingerprint, out.actor = fp, createdByFrom(r.Context())
@@ -863,12 +873,15 @@ func idempotentRowID(ctx context.Context, q rowQuerier, lookup string, idem crea
 
 // writeIdempotencyError answers a failed Idempotency-Key check: 409 for a key
 // reused with a different request, 500 otherwise.
-func writeIdempotencyError(w http.ResponseWriter, err error) {
+func writeIdempotencyError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, errIdempotencyConflict) {
 		writeError(w, http.StatusConflict, "Idempotency-Key was already used for another request")
 		return
 	}
-	writeError(w, http.StatusInternalServerError, "could not check request")
+	if err == nil {
+		err = errors.New("the first request's row is gone")
+	}
+	serverError(w, r, "could not check request", err)
 }
 
 // writeIdempotentReplay answers a retried create with the first result.
@@ -982,7 +995,7 @@ func (h *Handler) CreatePayment(w http.ResponseWriter, r *http.Request) {
 		var err error
 		fingerprint, err = paymentFingerprint(id, req, paidOn)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "could not validate payment request")
+			serverError(w, r, "could not validate payment request", err)
 			return
 		}
 	}
@@ -994,7 +1007,7 @@ func (h *Handler) CreatePayment(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "could not check payment request")
+			serverError(w, r, "could not check payment request", err)
 			return
 		}
 		if found {
@@ -1110,7 +1123,7 @@ func (h *Handler) CreatePayment(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "person does not exist")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not record payment")
+		serverError(w, r, "could not record payment", txErr)
 		return
 	}
 	// Archive now-closed vehicles after the money is durably committed.
@@ -1341,7 +1354,7 @@ func (h *Handler) DeletePayment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if txErr != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete payment")
+		serverError(w, r, "could not delete payment", txErr)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "reversed"})
@@ -1418,7 +1431,7 @@ func (h *Handler) OpenItems(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := h.openOwedItems(r, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	type openItem struct {
@@ -1426,10 +1439,17 @@ func (h *Handler) OpenItems(w http.ResponseWriter, r *http.Request) {
 		ID    int64   `json:"id"`
 		Label string  `json:"label"`
 		Owed  float64 `json:"owed"`
+		// DueFrom is set for a charge dated ahead: only an explicit choice pays it.
+		DueFrom string `json:"due_from,omitempty"`
 	}
 	out := make([]openItem, 0, len(items))
+	until := models.DayAfter(h.now())
 	for _, it := range items {
-		out = append(out, openItem{Kind: it.Kind, ID: it.ID, Label: it.Label, Owed: it.LineTotal})
+		item := openItem{Kind: it.Kind, ID: it.ID, Label: it.Label, Owed: it.LineTotal}
+		if it.Kind == "charge" && !it.Date.Before(until) {
+			item.DueFrom = it.Date.Format("2006-01-02")
+		}
+		out = append(out, item)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -1452,9 +1472,10 @@ func (h *Handler) ApplyCredit(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	items, err := h.openOwedItems(r, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
+	items = h.dueItems(items)
 	var invoiceOpen float64
 	if err := h.Pool.QueryRow(ctx, `SELECT COALESCE(sum(total-paid_amount),0) FROM invoices
 		WHERE person_id=$1 AND NOT canceled AND cancels_id IS NULL AND total-paid_amount>0.005`, id).Scan(&invoiceOpen); err != nil {
@@ -1467,7 +1488,7 @@ func (h *Handler) ApplyCredit(w http.ResponseWriter, r *http.Request) {
 	}
 	accrued, err := h.personAccruedTotal(r, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	var openTotal, paymentsTotal float64
@@ -1476,14 +1497,14 @@ func (h *Handler) ApplyCredit(w http.ResponseWriter, r *http.Request) {
 	}
 	// Don't swallow: paymentsTotal drives the Guthaben drawdown budget below.
 	if err := h.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(amount),0) FROM payments WHERE person_id=$1 AND NOT reversed`, id).Scan(&paymentsTotal); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	var latestPayment int64
 	// A missing latest payment (no rows) is not an error — it means no Guthaben to
 	// apply; only a real query error should surface.
 	if err := h.Pool.QueryRow(ctx, `SELECT id FROM payments WHERE person_id=$1 AND NOT reversed ORDER BY paid_on DESC, id DESC LIMIT 1`, id).Scan(&latestPayment); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 
@@ -1507,10 +1528,16 @@ func (h *Handler) ApplyCredit(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
+		usable, closed, blocked, err := openCreditTx(ctx, tx, creditIDs)
+		if err != nil {
+			return err
+		}
+		blockedUse := false
 		items, err = h.openOwedItemsFrom(r, tx, id)
 		if err != nil {
 			return err
 		}
+		items = h.dueItems(items)
 		accrued, err = h.personAccruedTotalFrom(r, tx, id)
 		if err != nil {
 			return err
@@ -1543,13 +1570,14 @@ func (h *Handler) ApplyCredit(w http.ResponseWriter, r *http.Request) {
 			perr := tx.QueryRow(ctx, `
 				SELECT p.id FROM payments p
 				 WHERE p.person_id = $1 AND NOT p.reversed AND p.settles_kind IS NULL
+				   AND p.id = ANY($3)
 				   AND p.amount
 				       - COALESCE((SELECT SUM(amount) FROM payment_allocations WHERE payment_id = p.id), 0)
 				       - COALESCE((SELECT SUM(amount) FROM invoice_payments   WHERE payment_id = p.id), 0)
 				       >= $2 - 0.005
-				 ORDER BY p.paid_on, p.id
+				 ORDER BY p.id = ANY($4), p.paid_on, p.id
 				 LIMIT 1
-				 FOR UPDATE OF p`, id, it.LineTotal).Scan(&payID)
+				 FOR UPDATE OF p`, id, it.LineTotal, creditIDs, closed).Scan(&payID)
 			if errors.Is(perr, pgx.ErrNoRows) {
 				continue // no single payment covers this item — split credit stays unsettled
 			}
@@ -1572,8 +1600,9 @@ func (h *Handler) ApplyCredit(w http.ResponseWriter, r *http.Request) {
 			if remaining+0.005 < it.LineTotal {
 				continue // lost the remaining budget to a concurrent settlement
 			}
-			if err := protectPaymentChangesTx(ctx, tx, []int64{payID}); err != nil {
-				return err
+			if slices.Contains(closed, payID) {
+				blockedUse = true // only a receipt of a closed tax year would cover it
+				continue
 			}
 			ok, veh, serr := settleItemTx(ctx, tx, payID, it, businessDay(h.now()))
 			if serr != nil {
@@ -1588,11 +1617,23 @@ func (h *Handler) ApplyCredit(w http.ResponseWriter, r *http.Request) {
 			budget -= it.LineTotal
 			settled++
 		}
-		invoiceCount, err := h.applyInvoiceCreditTx(r, tx, id, creditIDs)
+		invoiceCount, err := h.applyInvoiceCreditTx(r, tx, id, usable)
 		if err != nil {
 			return err
 		}
 		settled += invoiceCount
+		if settled == 0 && blocked != nil {
+			// Say why nothing happened, but only if the closed year is the reason.
+			if !blockedUse {
+				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM invoices WHERE person_id=$1
+					AND NOT canceled AND cancels_id IS NULL AND total-paid_amount>0.005)`, id).Scan(&blockedUse); err != nil {
+					return err
+				}
+			}
+			if blockedUse {
+				return blocked
+			}
+		}
 		if settled > 0 {
 			// The drawdown may now span several payments, so audit the PERSON whose
 			// Guthaben was applied rather than a single payment id.
@@ -1606,7 +1647,7 @@ func (h *Handler) ApplyCredit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if txErr != nil {
-		writeError(w, http.StatusInternalServerError, "could not apply credit")
+		serverError(w, r, "could not apply credit", txErr)
 		return
 	}
 	for _, vid := range archive {

@@ -32,8 +32,8 @@ func TestSaveCredentialLosesToConcurrentFactorReset(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	if saved, err := service.saveCredential(ctx, userID, token, cred("live"), "key"); err != nil || !saved {
-		t.Fatalf("live session: saved=%v err=%v", saved, err)
+	if id, err := service.saveCredential(ctx, userID, token, cred("live"), "key"); err != nil || id == 0 {
+		t.Fatalf("live session: id=%d err=%v", id, err)
 	}
 
 	reset, err := pool.Begin(ctx)
@@ -50,8 +50,8 @@ func TestSaveCredentialLosesToConcurrentFactorReset(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		saved, err := service.saveCredential(ctx, userID, token, cred("raced"), "key")
-		done <- result{saved, err}
+		id, err := service.saveCredential(ctx, userID, token, cred("raced"), "key")
+		done <- result{id != 0, err}
 	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -125,9 +125,9 @@ type saveResult struct {
 func startSave(ctx context.Context, s *WebAuthnService, userID int64, token, tag string) chan saveResult {
 	done := make(chan saveResult, 1)
 	go func() {
-		saved, err := s.saveCredential(ctx, userID, token,
+		id, err := s.saveCredential(ctx, userID, token,
 			&webauthn.Credential{ID: []byte(fmt.Sprintf("%s-%d", tag, time.Now().UnixNano())), PublicKey: []byte{1}}, "key")
-		done <- saveResult{saved, err}
+		done <- saveResult{id != 0, err}
 	}()
 	return done
 }

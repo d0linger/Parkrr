@@ -85,7 +85,7 @@ func (h *Handler) ListAudit(w http.ResponseWriter, r *http.Request) {
 
 	rows, err := h.Pool.Query(r.Context(), query, args...)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	defer rows.Close()
@@ -94,13 +94,13 @@ func (h *Handler) ListAudit(w http.ResponseWriter, r *http.Request) {
 		var a models.AuditEntry
 		if err := rows.Scan(&a.ID, &a.UserID, &a.Username, &a.Action, &a.Entity,
 			&a.EntityID, &a.Summary, &a.Changes, &a.CreatedAt); err != nil {
-			writeError(w, http.StatusInternalServerError, "scan failed")
+			serverError(w, r, "scan failed", err)
 			return
 		}
 		out = append(out, a)
 	}
 	if err := rows.Err(); err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)

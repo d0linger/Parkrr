@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"fmt"
 	"math"
 	"net/http"
 	"strconv"
@@ -97,19 +98,19 @@ func (h *Handler) InvoicePDF(w http.ResponseWriter, r *http.Request) {
 	}
 	iv, found, err := h.fetchInvoice(r.Context(), id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	if !found {
 		writeError(w, http.StatusNotFound, "invoice not found")
 		return
 	}
-	writeInvoicePDF(w, iv)
+	writeInvoicePDF(w, r, iv)
 }
 
-// writeInvoicePDF renders the invoice to an A4 PDF and writes it to w. Shared by
-// the authenticated InvoicePDF endpoint and the public portal PDF endpoint.
-func writeInvoicePDF(w http.ResponseWriter, iv invoice) {
+// invoicePDFBytes renders the invoice to an A4 PDF: the document the download, the
+// portal and the mail attachment share.
+func invoicePDFBytes(iv invoice) ([]byte, error) {
 	const (
 		left    = 20.0
 		right   = 20.0
@@ -118,10 +119,25 @@ func writeInvoicePDF(w http.ResponseWriter, iv invoice) {
 	)
 	pdf, tr := newPDF() // eingebettete Unicode-Schrift; tr ist damit die Identität (Hundert 14) // cp1252: umlauts, §, €, – …
 	pdf.SetMargins(left, 18, right)
-	pdf.SetAutoPageBreak(true, 18)
-	pdf.AddPage()
-
 	seller, buyer := iv.Seller, iv.Buyer
+	// The footer note stands at the bottom of every page (small, grey), and the text of
+	// the invoice breaks above it.
+	bottom := 18.0
+	if footer := strings.TrimSpace(snapStr(seller, "footer")); footer != "" {
+		pdf.SetFont(pdfFontName, "", 7.5)
+		lines := float64(len(pdf.SplitText(tr(footer), usableW)))
+		height := min(150, max(24, 9+3.6*lines))
+		lineH := min(3.6, (height-9)/lines) // more lines than fit are set smaller
+		bottom = height + 3
+		pdf.SetFooterFunc(func() {
+			pdf.SetY(-height)
+			pdf.SetFont(pdfFontName, "", 7.5*lineH/3.6)
+			pdf.SetTextColor(140, 140, 140)
+			pdf.MultiCell(usableW, lineH, tr(footer), "", "C", false)
+		})
+	}
+	pdf.SetAutoPageBreak(true, bottom)
+	pdf.AddPage()
 
 	// Sender one-liner (small, grey) above the recipient block.
 	sender := snapStr(seller, "name")
@@ -264,6 +280,9 @@ func writeInvoicePDF(w http.ResponseWriter, iv invoice) {
 		if payload, problem := epcPayload(snapStr(seller, "name"), iban, bic, qrAmount, iv.Number); problem == "" {
 			if qrBytes, err := qrPNG(payload, 240); err == nil {
 				pdf.RegisterImageOptionsReader("payqr", fpdf.ImageOptions{ImageType: "PNG"}, bytes.NewReader(qrBytes))
+				if pdf.GetY()+30 > 297-bottom { // an image does not break the page by itself
+					pdf.AddPage()
+				}
 				y := pdf.GetY() + 2
 				pdf.ImageOptions("payqr", left, y, 26, 26, false, fpdf.ImageOptions{ImageType: "PNG"}, 0, "")
 				pdf.SetXY(left+30, y+3)
@@ -284,17 +303,19 @@ func writeInvoicePDF(w http.ResponseWriter, iv invoice) {
 		pdf.MultiCell(usableW, 4.6, tr(iv.Note), "", "L", false)
 	}
 
-	// Footer note from billing settings (bottom of page, small grey).
-	if footer := strings.TrimSpace(snapStr(seller, "footer")); footer != "" {
-		pdf.SetY(-24)
-		pdf.SetFont(pdfFontName, "", 7.5)
-		pdf.SetTextColor(140, 140, 140)
-		pdf.MultiCell(usableW, 3.6, tr(footer), "", "C", false)
-	}
-
 	var buf bytes.Buffer
 	if err := pdf.Output(&buf); err != nil {
-		writeError(w, http.StatusInternalServerError, "PDF konnte nicht erstellt werden")
+		return nil, fmt.Errorf("PDF konnte nicht erzeugt werden: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+// writeInvoicePDF writes the invoice document to w. Shared by the authenticated
+// InvoicePDF endpoint and the public portal PDF endpoint.
+func writeInvoicePDF(w http.ResponseWriter, r *http.Request, iv invoice) {
+	data, err := invoicePDFBytes(iv)
+	if err != nil {
+		serverError(w, r, "PDF konnte nicht erstellt werden", err)
 		return
 	}
 	// Sanitize the filename (invoice numbers are alnum/dash, but be defensive).
@@ -305,12 +326,12 @@ func writeInvoicePDF(w http.ResponseWriter, iv invoice) {
 		return r
 	}, "Rechnung-"+iv.Number+".pdf")
 	w.Header().Set("Content-Type", "application/pdf")
-	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.Header().Set("Content-Disposition", `inline; filename="`+fname+`"`)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	// Invoices are sensitive and reachable via a magic-link token — never let a
 	// shared/CDN cache retain them.
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
+	_, _ = w.Write(data)
 }

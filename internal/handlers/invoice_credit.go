@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -31,8 +32,28 @@ func creditPaymentIDsTx(ctx context.Context, tx pgx.Tx, personID int64) ([]int64
 	return ids, rows.Err()
 }
 
+// openCreditTx splits locked credit receipts by their tax years: usable ones, and those of
+// a closed year, which must stay as they are but must not hold up the others. blocked is
+// the refusal for a caller that finds nothing else to use.
+func openCreditTx(ctx context.Context, tx pgx.Tx, paymentIDs []int64) (usable, closed []int64, blocked error, err error) {
+	for _, id := range paymentIDs {
+		perr := protectPaymentChangesTx(ctx, tx, []int64{id})
+		var conflict *settlementConflictError
+		switch {
+		case perr == nil:
+			usable = append(usable, id)
+		case errors.As(perr, &conflict):
+			closed, blocked = append(closed, id), perr
+		default:
+			return nil, nil, nil, perr
+		}
+	}
+	return usable, closed, blocked, nil
+}
+
 // applyInvoiceCreditTx allocates existing money, never inserts a new receipt.
 // A partial invoice can use several payments; allocation IDs remain auditable.
+// The caller has locked the payments and checked their tax years (openCreditTx).
 func (h *Handler) applyInvoiceCreditTx(r *http.Request, tx pgx.Tx, personID int64, paymentIDs []int64) (int, error) {
 	if len(paymentIDs) == 0 {
 		return 0, nil
@@ -78,9 +99,6 @@ func (h *Handler) applyInvoiceCreditTx(r *http.Request, tx pgx.Tx, personID int6
 			amount := round2(min(available, iv.amount))
 			if amount < 0.005 {
 				continue
-			}
-			if err := protectPaymentChangesTx(ctx, tx, []int64{paymentID}); err != nil {
-				return 0, err
 			}
 			var allocationID int64
 			if err := tx.QueryRow(ctx, `INSERT INTO invoice_payments(invoice_id,payment_id,amount)

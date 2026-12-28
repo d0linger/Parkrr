@@ -140,10 +140,12 @@ export function mountHallEditor(page, ctx) {
         N().forEach((n, i) => { if (i === skip) return; const d = Math.hypot(n.x - w.x, n.y - w.y); if (d < bd) { bd = d; best = i; } });
         return best;
     }
-    function moveNode(i, x, y) {
+    // A floor corner that sits on the node belongs to it and moves along. A drag asks once,
+    // when it starts: it would otherwise pick up every corner it passes.
+    const cornersOn = (i) => { const n = N()[i]; return m.floor.flatMap((p, k) => (Math.hypot(p[0] - n.x, p[1] - n.y) < 0.02 ? [k] : [])); };
+    function moveNode(i, x, y, corners = cornersOn(i)) {
         const n = N()[i];
-        // A floor corner that sits on the node belongs to it and moves along.
-        m.floor.forEach((p) => { if (Math.hypot(p[0] - n.x, p[1] - n.y) < 0.02) { p[0] = x; p[1] = y; } });
+        corners.forEach((k) => { const p = m.floor[k]; if (p) { p[0] = x; p[1] = y; } });
         n.x = x; n.y = y;
     }
     function removeNode(i) {
@@ -625,7 +627,8 @@ export function mountHallEditor(page, ctx) {
             }
             if (h.node != null) {
                 sel = { type: 'node', i: h.node };
-                return { move(e2, w2) { const p = snapP(w2, e2), s = e2.altKey ? { dx: 0, dy: 0 } : smart({ x0: p.x, x1: p.x, cx: p.x, y0: p.y, y1: p.y, cy: p.y }, null, h.node); moveNode(h.node, r2(p.x + s.dx), r2(p.y + s.dy)); redraw(); }, end() { mergeNode(h.node); done(); }, cancel };
+                const own = cornersOn(h.node);
+                return { move(e2, w2) { const p = snapP(w2, e2), s = e2.altKey ? { dx: 0, dy: 0 } : smart({ x0: p.x, x1: p.x, cx: p.x, y0: p.y, y1: p.y, cy: p.y }, null, h.node); moveNode(h.node, r2(p.x + s.dx), r2(p.y + s.dy), own); redraw(); }, end() { mergeNode(h.node); done(); }, cancel };
             }
             if (h.op != null) {
                 sel = { type: 'op', edge: h.edge, op: h.op };
@@ -634,8 +637,8 @@ export function mountHallEditor(page, ctx) {
             }
             if (h.edge != null) {
                 sel = { type: 'edge', i: h.edge };
-                const e = E()[h.edge], a0 = { ...N()[e.a] }, b0 = { ...N()[e.b] };
-                return { move(e2, w2) { const dx = snapV(w2.x - w.x, e2), dy = snapV(w2.y - w.y, e2); moveNode(e.a, r2(a0.x + dx), r2(a0.y + dy)); moveNode(e.b, r2(b0.x + dx), r2(b0.y + dy)); redraw(); }, end: done, cancel };
+                const e = E()[h.edge], a0 = { ...N()[e.a] }, b0 = { ...N()[e.b] }, ca = cornersOn(e.a), cb = cornersOn(e.b);
+                return { move(e2, w2) { const dx = snapV(w2.x - w.x, e2), dy = snapV(w2.y - w.y, e2); moveNode(e.a, r2(a0.x + dx), r2(a0.y + dy), ca); moveNode(e.b, r2(b0.x + dx), r2(b0.y + dy), cb); redraw(); }, end: done, cancel };
             }
             if (ev.shiftKey) {
                 return {

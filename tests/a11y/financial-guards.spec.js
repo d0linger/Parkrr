@@ -81,6 +81,28 @@ test('R03 agreement period conflict restores the paid radio and preserves its pa
   expect(writes(requests)).toEqual([{ path: '/agreements/7/period-paid', method: 'POST' }]);
 });
 
+test('a period settled by a paid invoice reads as paid and offers no slider', async ({ page }) => {
+  const periods = { paid: false, paid_periods: [], paid_fixed: {}, invoice_paid_periods: ['2026-08'],
+    period_costs: { '2026-08': 30, '2026-09': 30 }, amount: 30, accrued: 60, period: 'monthly', start_date: '2026-08-01' };
+  const requests = await mockUI(page, { role: 'admin', overrides: {
+    ...overrides, '/vehicles': [],
+    '/persons/1/stats': { ...overrides['/persons/1/stats'],
+      agreements: [{ id: 7, person_id: 1, vehicle_ids: [], ...periods }],
+      recurring_charges: [{ id: 8, person_id: 1, description: 'Versicherung', ...periods }] },
+  } });
+  await page.goto(origin + '/#/persons/1');
+  for (const title of ['Zahlungen verwalten (2)', 'Zahlung je Zeitraum (2)']) {
+    const details = page.locator('details').filter({ has: page.locator('summary').getByText(title, { exact: true }) }).last();
+    await details.locator('summary').click();
+    const invoiced = details.locator('.period-row').filter({ hasText: 'August 2026' });
+    await expect(invoiced.getByText('bezahlt · Rechnung', { exact: true })).toBeVisible();
+    await expect(invoiced.getByRole('radio')).toHaveCount(0);
+    const open = details.locator('.period-row').filter({ hasText: 'September 2026' });
+    await expect(open.getByRole('radio', { name: 'offen', exact: true })).toHaveAttribute('aria-checked', 'true');
+  }
+  expect(writes(requests)).toEqual([]);
+});
+
 test('R03 recurring master conflict restores the paid state without changing its amount', async ({ page }) => {
   const payloads = [];
   const recurring = { id: 8, person_id: 1, description: 'Versicherung Historientest', amount: 30,

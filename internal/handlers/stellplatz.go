@@ -50,7 +50,7 @@ func (h *Handler) ListGarages(w http.ResponseWriter, r *http.Request) {
 		   FROM garages g
 		  ORDER BY g.sort_order, lower(g.name)`)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	defer rows.Close()
@@ -58,13 +58,13 @@ func (h *Handler) ListGarages(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var g models.Garage
 		if err := rows.Scan(&g.ID, &g.Name, &g.SortOrder, &g.CreatedAt, &g.UpdatedAt, &g.HallCount); err != nil {
-			writeError(w, http.StatusInternalServerError, "scan failed")
+			serverError(w, r, "scan failed", err)
 			return
 		}
 		out = append(out, g)
 	}
-	if rows.Err() != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+	if err := rows.Err(); err != nil {
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -102,7 +102,7 @@ func (h *Handler) CreateGarage(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "a garage with that name already exists")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not create garage")
+		serverError(w, r, "could not create garage", err)
 		return
 	}
 	h.auditCreated(r, "garage", g.ID, "created garage "+g.Name,
@@ -148,7 +148,7 @@ func (h *Handler) UpdateGarage(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "a garage with that name already exists")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not update garage")
+		serverError(w, r, "could not update garage", err)
 		return
 	}
 	h.auditChange(r, "update", "garage", id, "updated garage "+req.Name, diffFields(prev, req))
@@ -198,7 +198,7 @@ func (h *Handler) DeleteGarage(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "garage not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not delete garage")
+		serverError(w, r, "could not delete garage", err)
 		return
 	}
 	h.auditDeleted(r, "garage", id, "deleted garage "+delName, map[string]any{"name": delName})
@@ -226,7 +226,7 @@ func (h *Handler) ListHalls(w http.ResponseWriter, r *http.Request) {
 		  WHERE h.garage_id = $1
 		  ORDER BY h.sort_order, lower(h.name)`, garageID, mayEditLayout(r))
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	defer rows.Close()
@@ -235,13 +235,13 @@ func (h *Handler) ListHalls(w http.ResponseWriter, r *http.Request) {
 		var hl models.Hall
 		if err := rows.Scan(&hl.ID, &hl.GarageID, &hl.Name, &hl.Geometry, &hl.SortOrder,
 			&hl.CreatedAt, &hl.UpdatedAt, &hl.Rev, &hl.SpotCount); err != nil {
-			writeError(w, http.StatusInternalServerError, "scan failed")
+			serverError(w, r, "scan failed", err)
 			return
 		}
 		out = append(out, hl)
 	}
-	if rows.Err() != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+	if err := rows.Err(); err != nil {
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -297,7 +297,7 @@ func (h *Handler) CreateHall(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "garage not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not create hall")
+		serverError(w, r, "could not create hall", err)
 		return
 	}
 	h.auditCreated(r, "hall", hl.ID, "created hall "+hl.Name,
@@ -386,7 +386,7 @@ func (h *Handler) UpdateHall(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "a hall with that name already exists in this garage")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not update hall")
+		serverError(w, r, "could not update hall", err)
 		return
 	}
 	// A layout save cannot change the name. The name read as "before" may be older
@@ -562,13 +562,13 @@ func (h *Handler) UpdateHallSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	patch, err := json.Marshal(req.Settings)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update hall")
+		serverError(w, r, "could not update hall", err)
 		return
 	}
 	ctx := r.Context()
 	tx, err := h.Pool.Begin(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update hall")
+		serverError(w, r, "could not update hall", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
@@ -588,7 +588,7 @@ func (h *Handler) UpdateHallSettings(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "hall not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not update hall")
+		serverError(w, r, "could not update hall", err)
 		return
 	}
 	if rev != *req.Rev {
@@ -605,7 +605,7 @@ func (h *Handler) UpdateHallSettings(w http.ResponseWriter, r *http.Request) {
 		                                       '{settings}', $1::jsonb || $2::jsonb),
 		        rev=rev+1, updated_at=now()
 		  WHERE id=$3 RETURNING geometry->'settings', geometry`, prevSettings, patch, id).Scan(&newSettings, &merged); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update hall")
+		serverError(w, r, "could not update hall", err)
 		return
 	}
 	// The cap of a layout save holds for the merged layout too. It is measured as a
@@ -613,7 +613,7 @@ func (h *Handler) UpdateHallSettings(w http.ResponseWriter, r *http.Request) {
 	// Returning here rolls the write back: no new revision, no trail entry.
 	var compact bytes.Buffer
 	if err := json.Compact(&compact, merged); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update hall")
+		serverError(w, r, "could not update hall", err)
 		return
 	}
 	if compact.Len() > maxGeometryLen {
@@ -629,11 +629,11 @@ func (h *Handler) UpdateHallSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.auditChangeTx(ctx, tx, r, "update", "hall", id, "updated spacing of hall "+name,
 		diffFields(pick(before), pick(after))); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update hall")
+		serverError(w, r, "could not update hall", err)
 		return
 	}
 	if err := tx.Commit(ctx); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update hall")
+		serverError(w, r, "could not update hall", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "rev": rev + 1})
@@ -678,7 +678,7 @@ func (h *Handler) RenameHall(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "a hall with that name already exists in this garage")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not rename hall")
+		serverError(w, r, "could not rename hall", err)
 		return
 	}
 	type hallName struct {
@@ -709,7 +709,7 @@ func (h *Handler) DeleteHall(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "hall not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not delete hall")
+		serverError(w, r, "could not delete hall", err)
 		return
 	}
 	h.auditDeleted(r, "hall", id, "deleted hall "+delName, map[string]any{"name": delName})
@@ -810,7 +810,7 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tx, err := h.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
@@ -826,7 +826,7 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "hall not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	// Who holds an open draft, since when and on which revision is the editors'
@@ -846,7 +846,7 @@ func (h *Handler) GetHallPlan(w http.ResponseWriter, r *http.Request) {
 	}
 	spots, err := spotsOfHall(ctx, tx, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -900,13 +900,13 @@ func (h *Handler) CreateSpot(w http.ResponseWriter, r *http.Request) {
 	// hall) sees this spot or runs after it, never next to it.
 	tx, err := h.Pool.Begin(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not create spot")
+		serverError(w, r, "could not create spot", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	rev, found, err := lockHallPlacements(ctx, tx, hallID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not create spot")
+		serverError(w, r, "could not create spot", err)
 		return
 	}
 	if !found {
@@ -931,11 +931,11 @@ func (h *Handler) CreateSpot(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "hall not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not create spot")
+		serverError(w, r, "could not create spot", err)
 		return
 	}
 	if err := tx.Commit(ctx); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not create spot")
+		serverError(w, r, "could not create spot", err)
 		return
 	}
 	h.auditCreated(r, "spot", s.ID, "created spot "+s.Label,
@@ -995,7 +995,7 @@ func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 		// between the comparison and the write.
 		var err error
 		if tx, err = h.Pool.Begin(ctx); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not update spot")
+			serverError(w, r, "could not update spot", err)
 			return
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
@@ -1005,7 +1005,7 @@ func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "could not update spot")
+			serverError(w, r, "could not update spot", err)
 			return
 		}
 		if layoutMoved(w, req.HallRev, locked.ToRev) {
@@ -1016,14 +1016,14 @@ func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if c, err := occupantConflict(ctx, tx, id, req.VehicleID, req.ExpectEmpty); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not update spot")
+			serverError(w, r, "could not update spot", err)
 			return
 		} else if c != nil {
 			c.write(w)
 			return
 		}
 		if footBefore, err = storedSpotFootprint(ctx, tx, id); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not update spot")
+			serverError(w, r, "could not update spot", err)
 			return
 		}
 		hallOf = locked.FromHall
@@ -1046,19 +1046,19 @@ func (h *Handler) UpdateSpot(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "a spot with that label already exists in this hall")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not update spot")
+		serverError(w, r, "could not update spot", err)
 		return
 	}
 	if tx != nil {
 		if clear, err := spotStaysClear(ctx, tx, hallOf, id, footBefore); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not update spot")
+			serverError(w, r, "could not update spot", err)
 			return
 		} else if !clear {
 			errSpotCovers.write(w)
 			return
 		}
 		if err := tx.Commit(ctx); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not update spot")
+			serverError(w, r, "could not update spot", err)
 			return
 		}
 	}
@@ -1137,7 +1137,7 @@ func (h *Handler) deleteSpotIfUnchanged(w http.ResponseWriter, r *http.Request, 
 	ctx := r.Context()
 	tx, err := h.Pool.Begin(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete spot")
+		serverError(w, r, "could not delete spot", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
@@ -1147,7 +1147,7 @@ func (h *Handler) deleteSpotIfUnchanged(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete spot")
+		serverError(w, r, "could not delete spot", err)
 		return
 	}
 	err = h.removeSpotTx(ctx, tx, r, id, locked, expect)
@@ -1157,11 +1157,11 @@ func (h *Handler) deleteSpotIfUnchanged(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete spot")
+		serverError(w, r, "could not delete spot", err)
 		return
 	}
 	if err := tx.Commit(ctx); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete spot")
+		serverError(w, r, "could not delete spot", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
@@ -1280,7 +1280,7 @@ func (h *Handler) DeleteSpot(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "spot not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not delete spot")
+		serverError(w, r, "could not delete spot", err)
 		return
 	}
 	h.auditDeleted(r, "spot", id, "deleted spot "+delLabel,
@@ -1363,7 +1363,7 @@ func (h *Handler) AssignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tx, err := h.Pool.Begin(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		serverError(w, r, "could not assign vehicle", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
@@ -1375,7 +1375,7 @@ func (h *Handler) AssignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		serverError(w, r, "could not assign vehicle", err)
 		return
 	}
 	if layoutMoved(w, req.HallRev, locked.ToRev) {
@@ -1389,7 +1389,7 @@ func (h *Handler) AssignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 	rows, err := tx.Query(ctx,
 		`SELECT id, spot_id FROM vehicles WHERE id=$1 OR spot_id=$2 ORDER BY id FOR UPDATE`, req.VehicleID, spotID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		serverError(w, r, "could not assign vehicle", err)
 		return
 	}
 	var found, taken bool
@@ -1401,7 +1401,7 @@ func (h *Handler) AssignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 		var on *int64
 		if err := rows.Scan(&id, &on); err != nil {
 			rows.Close()
-			writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+			serverError(w, r, "could not assign vehicle", err)
 			return
 		}
 		found = found || id == req.VehicleID
@@ -1413,8 +1413,8 @@ func (h *Handler) AssignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	rows.Close()
-	if rows.Err() != nil {
-		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+	if err := rows.Err(); err != nil {
+		serverError(w, r, "could not assign vehicle", err)
 		return
 	}
 	if !found {
@@ -1427,7 +1427,7 @@ func (h *Handler) AssignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ExpectUnplaced || req.ExpectSize != nil {
 		if c, err := assignVehicleConflict(ctx, tx, req); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+			serverError(w, r, "could not assign vehicle", err)
 			return
 		} else if c != nil {
 			c.write(w)
@@ -1438,7 +1438,7 @@ func (h *Handler) AssignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 	// without one of its own, must not reach into another spot.
 	footBefore, err := storedSpotFootprint(ctx, tx, spotID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		serverError(w, r, "could not assign vehicle", err)
 		return
 	}
 	if geom != nil || label != nil {
@@ -1457,7 +1457,7 @@ func (h *Handler) AssignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusConflict, "a spot with that label already exists in this hall")
 				return
 			}
-			writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+			serverError(w, r, "could not assign vehicle", err)
 			return
 		}
 		// The entry UpdateSpot writes for the same edit.
@@ -1465,7 +1465,7 @@ func (h *Handler) AssignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 		if err := h.auditChangeTx(ctx, tx, r, "update", "spot", spotID, "updated spot "+newLabel, diffFields(
 			map[string]any{"label": locked.Label, "geometry": geomBefore},
 			map[string]any{"label": newLabel, "geometry": geomAfter})); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+			serverError(w, r, "could not assign vehicle", err)
 			return
 		}
 	}
@@ -1474,11 +1474,11 @@ func (h *Handler) AssignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "this spot is already occupied")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		serverError(w, r, "could not assign vehicle", err)
 		return
 	}
 	if clear, err := spotStaysClear(ctx, tx, locked.FromHall, spotID, footBefore); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		serverError(w, r, "could not assign vehicle", err)
 		return
 	} else if !clear {
 		errSpotCovers.write(w)
@@ -1486,16 +1486,16 @@ func (h *Handler) AssignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 	}
 	var version time.Time
 	if err := tx.QueryRow(ctx, `UPDATE spots SET updated_at=now() WHERE id=$1 RETURNING updated_at`, spotID).Scan(&version); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		serverError(w, r, "could not assign vehicle", err)
 		return
 	}
 	if err := h.auditChangeTx(ctx, tx, r, "update", "spot", spotID, "assigned vehicle to spot",
 		diffFields(map[string]any{"vehicle_id": prevOccupant}, map[string]any{"vehicle_id": req.VehicleID})); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		serverError(w, r, "could not assign vehicle", err)
 		return
 	}
 	if err := tx.Commit(ctx); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not assign vehicle")
+		serverError(w, r, "could not assign vehicle", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": version})
@@ -1565,7 +1565,7 @@ func (h *Handler) UnassignSpotVehicle(w http.ResponseWriter, r *http.Request) {
 		return err
 	})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not unassign vehicle")
+		serverError(w, r, "could not unassign vehicle", err)
 		return
 	}
 	h.auditChange(r, "update", "spot", spotID, "freed spot",
@@ -1633,7 +1633,7 @@ func (h *Handler) ListUnassignedVehicles(w http.ResponseWriter, r *http.Request)
 		  ORDER BY lower(COALESCE(NULLIF(v.label,''), NULLIF(v.license_plate,''), cat.name, 'Gefährt'))`,
 		models.StatusStored, models.StatusReserved)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	defer rows.Close()
@@ -1643,13 +1643,13 @@ func (h *Handler) ListUnassignedVehicles(w http.ResponseWriter, r *http.Request)
 		if err := rows.Scan(&uv.ID, &uv.Label, &uv.Plate, &uv.Type, &uv.PersonID, &uv.PersonName,
 			&uv.LengthM, &uv.WidthM, &uv.HeightM, &uv.WeightT, &uv.NeedsPower, &uv.EndDate, &uv.PlannerSymbol,
 			&uv.PrevSpotID, &uv.PrevHallID, &uv.PrevSpotLabel, &uv.PrevFromCopy); err != nil {
-			writeError(w, http.StatusInternalServerError, "scan failed")
+			serverError(w, r, "scan failed", err)
 			return
 		}
 		out = append(out, uv)
 	}
-	if rows.Err() != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+	if err := rows.Err(); err != nil {
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -1927,7 +1927,7 @@ func (h *Handler) SetVehicleDimensions(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "vehicle not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not update dimensions")
+		serverError(w, r, "could not update dimensions", err)
 		return
 	}
 	if spotAudit != nil {

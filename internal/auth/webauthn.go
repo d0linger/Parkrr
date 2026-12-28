@@ -125,26 +125,26 @@ func (s *WebAuthnService) BeginRegistration(ctx context.Context, u *models.User)
 }
 
 // FinishRegistration verifies the attestation response and stores the credential.
-func (s *WebAuthnService) FinishRegistration(ctx context.Context, u *models.User, sd webauthn.SessionData, r *http.Request, name string) error {
+func (s *WebAuthnService) FinishRegistration(ctx context.Context, u *models.User, sd webauthn.SessionData, r *http.Request, name string) (id int64, err error) {
 	creds, err := s.loadCredentials(ctx, u.ID)
 	if err != nil {
-		return internalErr(err)
+		return 0, internalErr(err)
 	}
 	wu := &webAuthnUser{id: u.ID, name: u.Username, creds: creds}
 	// Only the library step is a verification of attacker-supplied input; the
 	// surrounding load/save are backend operations.
 	cred, err := s.wa.FinishRegistration(wu, sd, r)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	saved, err := s.saveCredential(ctx, u.ID, currentToken(r), cred, name)
+	id, err = s.saveCredential(ctx, u.ID, currentToken(r), cred, name)
 	if err != nil {
-		return internalErr(err)
+		return 0, internalErr(err)
 	}
-	if !saved {
-		return ErrRegistrationSessionGone
+	if id == 0 {
+		return 0, ErrRegistrationSessionGone
 	}
-	return nil
+	return id, nil
 }
 
 // ErrRegistrationSessionGone reports a verified registration whose session was
@@ -189,7 +189,8 @@ func (s *WebAuthnService) discoverableUser(ctx context.Context, rawUserHandle []
 // FinishLogin verifies the assertion and returns the id of the user it belongs
 // to and the credential id that signed it. The sign counter is advanced to
 // detect cloned authenticators.
-func (s *WebAuthnService) FinishLogin(ctx context.Context, sd webauthn.SessionData, r *http.Request) (uid int64, credentialID []byte, cloneWarning bool, err error) {
+func (s *WebAuthnService) FinishLogin(ctx context.Context, sd webauthn.SessionData, r *http.Request) (login PasskeyLogin, err error) {
+	var uid int64
 	// handlerErr captures backend failures from the user-lookup callback so they
 	// can be distinguished from a genuine assertion-verification failure below.
 	var handlerErr error
@@ -207,12 +208,20 @@ func (s *WebAuthnService) FinishLogin(ctx context.Context, sd webauthn.SessionDa
 		if handlerErr != nil {
 			// A backend failure, not a forged assertion — don't let it count
 			// against the rate limit.
-			return 0, nil, false, internalErr(handlerErr)
+			return PasskeyLogin{}, internalErr(handlerErr)
 		}
-		return 0, nil, false, err
+		return PasskeyLogin{}, err
 	}
-	uid, cloneWarning, err = s.finishVerifiedLogin(ctx, uid, cred)
-	return uid, cred.ID, cloneWarning, err
+	return s.finishVerifiedLogin(ctx, uid, cred)
+}
+
+// PasskeyLogin is a verified assertion: who signed, and with which passkey. PasskeyID is its
+// row, set only with a clone warning, for the entry in the audit log.
+type PasskeyLogin struct {
+	UserID, PasskeyID int64
+	Username          string
+	CredentialID      []byte
+	CloneWarning      bool
 }
 
 // ErrPasskeySuspended reports a credential rejected by the configured clone policy.
@@ -221,13 +230,18 @@ var ErrPasskeySuspended = errors.New("auth: passkey suspended after clone warnin
 // finishVerifiedLogin applies credential policy only after cryptographic verification.
 func (s *WebAuthnService) finishVerifiedLogin(
 	ctx context.Context, uid int64, cred *webauthn.Credential,
-) (int64, bool, error) {
+) (PasskeyLogin, error) {
 	// go-webauthn sets CloneWarning when the presented sign counter did not advance
 	// past the stored value — a strong signal the authenticator was cloned. The
 	// assertion itself verified, but suspension must reject this login as well as
 	// remove the credential. The caller writes the security audit event.
-	cloneWarning := cred.Authenticator.CloneWarning
-	if cloneWarning {
+	login := PasskeyLogin{UserID: uid, CredentialID: cred.ID, CloneWarning: cred.Authenticator.CloneWarning}
+	if login.CloneWarning {
+		// Read before the credential goes. The entry matters more than its details.
+		if err := s.pool.QueryRow(ctx, `SELECT c.id, u.username FROM webauthn_credentials c JOIN users u ON u.id = c.user_id
+			 WHERE c.credential_id=$1`, cred.ID).Scan(&login.PasskeyID, &login.Username); err != nil {
+			slog.Warn("could not name the passkey of a clone warning", "user_id", uid, "err", err)
+		}
 		slog.Warn("passkey clone warning: authenticator sign counter did not advance", "user_id", uid)
 		if s.suspendOnClone {
 			if _, derr := s.pool.Exec(ctx,
@@ -235,11 +249,11 @@ func (s *WebAuthnService) finishVerifiedLogin(
 				// Fail closed: the operator asked to suspend a cloned credential, so
 				// if we cannot, deny this login rather than leave the credential usable.
 				slog.Error("failed to suspend cloned passkey credential", "user_id", uid, "err", derr)
-				return 0, true, internalErr(derr)
+				return PasskeyLogin{CloneWarning: true}, internalErr(derr)
 			}
 			slog.Warn("suspended passkey credential after clone warning; re-enrollment required", "user_id", uid)
 			// The credential is gone; skip the counter write.
-			return uid, true, ErrPasskeySuspended
+			return login, ErrPasskeySuspended
 		}
 	}
 	// The login already succeeded; a failed counter write must not fail it, but
@@ -247,7 +261,7 @@ func (s *WebAuthnService) finishVerifiedLogin(
 	if err := s.updateSignCount(ctx, cred.ID, cred.Authenticator.SignCount); err != nil {
 		slog.Warn("failed to update passkey sign count", "user_id", uid, "err", err)
 	}
-	return uid, cloneWarning, nil
+	return login, nil
 }
 
 // --- credential store ---
@@ -301,7 +315,7 @@ func (s *WebAuthnService) loadCredentials(ctx context.Context, userID int64) ([]
 // user row. Locking that row here (FOR SHARE) orders the two: a reset that
 // committed first has removed the session and nothing is stored (false); a later
 // reset waits for this insert and then deletes the new credential with the rest.
-func (s *WebAuthnService) saveCredential(ctx context.Context, userID int64, sessionToken string, c *webauthn.Credential, name string) (bool, error) {
+func (s *WebAuthnService) saveCredential(ctx context.Context, userID int64, sessionToken string, c *webauthn.Credential, name string) (id int64, err error) {
 	transports := make([]string, 0, len(c.Transport))
 	for _, tr := range c.Transport {
 		transports = append(transports, string(tr))
@@ -309,8 +323,7 @@ func (s *WebAuthnService) saveCredential(ctx context.Context, userID int64, sess
 	if strings.TrimSpace(name) == "" {
 		name = "Passkey"
 	}
-	saved := false
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		var disabled bool
 		err := tx.QueryRow(ctx, `SELECT disabled FROM users WHERE id = $1 FOR SHARE`, userID).Scan(&disabled)
 		if errors.Is(err, pgx.ErrNoRows) || (err == nil && disabled) {
@@ -340,20 +353,19 @@ func (s *WebAuthnService) saveCredential(ctx context.Context, userID int64, sess
 		if err := tx.QueryRow(ctx, `SELECT $1::timestamptz > statement_timestamp()`, expires).Scan(&live); err != nil || !live {
 			return err
 		}
-		if _, err := tx.Exec(ctx,
+		return tx.QueryRow(ctx,
 			`INSERT INTO webauthn_credentials
 			   (user_id, credential_id, public_key, attestation_type, aaguid, sign_count,
 			    transports, backup_eligible, backup_state, name)
-			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
 			userID, c.ID, c.PublicKey, c.AttestationType, c.Authenticator.AAGUID,
 			int64(c.Authenticator.SignCount), strings.Join(transports, ","),
-			c.Flags.BackupEligible, c.Flags.BackupState, strings.TrimSpace(name)); err != nil {
-			return err
-		}
-		saved = true
-		return nil
+			c.Flags.BackupEligible, c.Flags.BackupState, strings.TrimSpace(name)).Scan(&id)
 	})
-	return saved && err == nil, err
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 func (s *WebAuthnService) updateSignCount(ctx context.Context, credID []byte, count uint32) error {

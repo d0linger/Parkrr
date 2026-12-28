@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"embed"
+	"strings"
 	"sync"
 
 	"github.com/go-pdf/fpdf"
@@ -28,8 +29,8 @@ const pdfFontName = "DejaVu"
 // newPDF baut ein A4-Portrait-PDF mit der eingebetteten Unicode-Schrift und
 // liefert dazu die Textübersetzung für Zellinhalte.
 //
-// Mit der UTF-8-Schrift ist die Übersetzung die IDENTITÄT — zurückgegeben wird
-// sie trotzdem, damit die Erzeuger ihre tr(...)-Aufrufe behalten: scheitert das
+// Mit der UTF-8-Schrift bleibt der Text, wie er ist, außer Emoji (pdfRunes). Die
+// Übersetzung gibt es auch, damit die Erzeuger ihre tr(...)-Aufrufe behalten: scheitert das
 // Laden der Schrift je (ein kaputtes Build wäre die einzige Ursache), fällt der
 // Aufbau auf Helvetica samt cp1252-Übersetzer zurück, und die Dokumente bleiben
 // lesbar statt leer.
@@ -60,5 +61,16 @@ func newPDF() (*fpdf.Fpdf, func(string) string) {
 	}
 	pdf.AddUTF8FontFromBytes(pdfFontName, "", reg)
 	pdf.AddUTF8FontFromBytes(pdfFontName, "B", bold)
-	return pdf, func(s string) string { return s }
+	return pdf, pdfRunes
+}
+
+// pdfRunes replaces characters beyond the basic plane, such as emoji. The font has none, and
+// fpdf writes no document at all if one is in the text.
+func pdfRunes(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r > 0xFFFF {
+			return '\uFFFD'
+		}
+		return r
+	}, s)
 }

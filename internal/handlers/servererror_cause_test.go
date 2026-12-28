@@ -22,9 +22,9 @@ import (
 // darüberliegenden Fehlertest und vergleicht die Namen.
 var (
 	reServerErrCall = regexp.MustCompile(`serverError\(w, r, [^,]+, (\w+)\)`)
-	// "if x != nil {" und "if x := f(); x != nil {" — in beiden Formen ist der
+	// "if x != nil {", "if x := f(); x != nil {" und "if a, x := f(); x != nil {" — überall ist der
 	// Name vor dem "!= nil" der geprüfte Fehler.
-	reNilCheck = regexp.MustCompile(`\bif\s+(?:(\w+)\s*:?=[^;]*;\s*)?(\w+)\s*!=\s*nil\s*\{`)
+	reNilCheck = regexp.MustCompile(`\bif\s+(?:\w+(?:\s*,\s*\w+)*\s*:?=[^;]*;\s*)?(\w+)\s*!=\s*nil\s*\{`)
 )
 
 func TestServerErrorLogsTheCheckedError(t *testing.T) {
@@ -42,7 +42,7 @@ func TestServerErrorLogsTheCheckedError(t *testing.T) {
 			var checked string
 			for j := i; j >= 0 && j > i-5; j-- {
 				if c := reNilCheck.FindStringSubmatch(lines[j]); c != nil {
-					checked = c[2]
+					checked = c[1]
 					break
 				}
 			}

@@ -2,6 +2,7 @@ package mail
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/textproto"
@@ -56,8 +57,9 @@ func TestSMTPStopsOnCancellation(t *testing.T) {
 	}
 }
 
-func TestSMTPAcceptedMessageSurvivesRelayDisconnect(t *testing.T) {
-	conn, _, result := startLocalDelivery(t, "none")
+// takeMessage plays the relay up to the end of the message, without answering it.
+func takeMessage(t *testing.T, conn net.Conn) *textproto.Conn {
+	t.Helper()
 	relay := textproto.NewConn(conn)
 	if err := relay.PrintfLine("220 localhost ESMTP"); err != nil {
 		t.Fatal(err)
@@ -78,6 +80,33 @@ func TestSMTPAcceptedMessageSurvivesRelayDisconnect(t *testing.T) {
 	if _, err := io.Copy(io.Discard, relay.DotReader()); err != nil {
 		t.Fatal(err)
 	}
+	return relay
+}
+
+// Without an answer to the finished message nobody knows whether it was accepted. A refusal
+// is an answer.
+func TestSMTPTellsUnclearDeliveryFromRefusal(t *testing.T) {
+	for _, c := range []struct {
+		answer  string
+		unclear bool
+	}{{"", true}, {"451 try again later", false}, {"554 rejected", false}} {
+		conn, _, result := startLocalDelivery(t, "none")
+		relay := takeMessage(t, conn)
+		if c.answer != "" {
+			if err := relay.PrintfLine("%s", c.answer); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = relay.Close()
+		if err := <-result; err == nil || errors.Is(err, ErrUncertain) != c.unclear {
+			t.Errorf("answer %q: %v, want unclear=%v", c.answer, err, c.unclear)
+		}
+	}
+}
+
+func TestSMTPAcceptedMessageSurvivesRelayDisconnect(t *testing.T) {
+	conn, _, result := startLocalDelivery(t, "none")
+	relay := takeMessage(t, conn)
 	if err := relay.PrintfLine("250 accepted"); err != nil {
 		t.Fatal(err)
 	}

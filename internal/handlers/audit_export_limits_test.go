@@ -13,6 +13,7 @@ import (
 // fakeAuditRows liefert n Zeilen und zählt, wie viele davon gelesen wurden.
 type fakeAuditRows struct {
 	n, read int
+	err     error
 }
 
 func (f *fakeAuditRows) Next() bool {
@@ -31,7 +32,7 @@ func (f *fakeAuditRows) Scan(dest ...any) error {
 	return nil
 }
 
-func (f *fakeAuditRows) Err() error { return nil }
+func (f *fakeAuditRows) Err() error { return f.err }
 
 type brokenWriter struct{ writes int }
 
@@ -51,6 +52,25 @@ func TestAuditExportStopsOnFirstWriteError(t *testing.T) {
 	}
 	if rows.read > 10 {
 		t.Errorf("the loop kept scanning after the client was gone: %d of %d rows read", rows.read, rows.n)
+	}
+}
+
+// While nothing has gone out, a failure is still an error answer; later the file just ends.
+func TestAuditExportFailureBeforeTheFirstByteIsAnError(t *testing.T) {
+	h := New(nil)
+	for _, c := range []struct {
+		rows, status int
+		sent         int64
+	}{{3, http.StatusInternalServerError, -1}, {2000, http.StatusOK, 2000}} {
+		rec := httptest.NewRecorder()
+		sent, complete := h.sendAuditExport(rec, httptest.NewRequest(http.MethodGet, "/api/audit/export", nil),
+			&fakeAuditRows{n: c.rows, err: errors.New("connection lost")})
+		if rec.Code != c.status || sent != c.sent || complete {
+			t.Errorf("%d rows: status %d, sent %d, complete %v", c.rows, rec.Code, sent, complete)
+		}
+		if attached := rec.Header().Get("Content-Disposition") != ""; attached != (c.status == http.StatusOK) {
+			t.Errorf("%d rows: sent as a file: %v", c.rows, attached)
+		}
 	}
 }
 

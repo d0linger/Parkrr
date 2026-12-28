@@ -110,11 +110,12 @@ func minutesToClock(m int) string { return fmt.Sprintf("%02d:%02d", m/60, m%60) 
 
 // pickupSlots liefert die freien Zeitpunkte von heute (ab der nächsten vollen
 // Stunde) bis days Tage voraus. Belegt zählt jeder offene oder angenommene
-// Abholwunsch mit genau diesem Datum und dieser Uhrzeit.
-func (h *Handler) pickupSlots(ctx context.Context, q dbQuerier, days int) ([]pickupSlot, error) {
+// Abholwunsch mit genau diesem Datum und dieser Uhrzeit. active sagt, ob es überhaupt
+// Zeitfenster gibt, nach demselben Stand wie die Zeitpunkte.
+func (h *Handler) pickupSlots(ctx context.Context, q dbQuerier, days int) (slots []pickupSlot, active bool, err error) {
 	wins, err := h.loadPickupWindows(ctx, q)
 	if err != nil || len(wins) == 0 {
-		return []pickupSlot{}, err
+		return []pickupSlot{}, false, err
 	}
 	now := h.now()
 	today := startOfDayUTC(now)
@@ -126,17 +127,20 @@ func (h *Handler) pickupSlots(ctx context.Context, q dbQuerier, days int) ([]pic
 		    AND payload ? 'time' AND (payload->>'date') BETWEEN $1 AND $2`,
 		today.Format(dateLayout), last.Format(dateLayout))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	for rows.Next() {
 		var d, t string
 		if err := rows.Scan(&d, &t); err != nil {
 			rows.Close()
-			return nil, err
+			return nil, false, err
 		}
 		taken[d+" "+t]++
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
 	nowMin := now.Hour()*60 + now.Minute()
 	out := []pickupSlot{}
 	for d := today; !d.After(last); d = d.AddDate(0, 0, 1) {
@@ -162,28 +166,29 @@ func (h *Handler) pickupSlots(ctx context.Context, q dbQuerier, days int) ([]pic
 		}
 		return out[i].Time < out[j].Time
 	})
-	return out, nil
+	return out, true, nil
 }
 
 // PortalPickupSlots: GET /api/portal/pickup-slots (Portal-Token) — freie Zeitpunkte
-// der nächsten 28 Tage; leer, wenn der Betreiber keine Fenster festgelegt hat.
+// der nächsten 28 Tage. active sagt, ob es überhaupt Fenster gibt: ohne sie wünscht
+// sich der Kunde ein Datum, mit ihnen kann auch alles belegt sein.
 func (h *Handler) PortalPickupSlots(w http.ResponseWriter, r *http.Request) {
 	if _, ok := h.portalPerson(r); !ok {
 		writeError(w, http.StatusNotFound, "Link ungültig oder abgelaufen")
 		return
 	}
-	slots, err := h.pickupSlots(r.Context(), h.Pool, 28)
+	slots, active, err := h.pickupSlots(r.Context(), h.Pool, 28)
 	if err != nil {
 		serverError(w, r, "query failed", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, slots)
+	writeJSON(w, http.StatusOK, map[string]any{"active": active, "slots": slots})
 }
 
 // slotStillFree prüft in der Einreichungstransaktion, ob der gewählte Zeitpunkt in
 // einem Fenster liegt und noch Platz hat.
 func (h *Handler) slotStillFree(ctx context.Context, tx pgx.Tx, date, clock string) (bool, error) {
-	slots, err := h.pickupSlots(ctx, tx, 60)
+	slots, _, err := h.pickupSlots(ctx, tx, 60)
 	if err != nil {
 		return false, err
 	}

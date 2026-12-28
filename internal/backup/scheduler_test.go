@@ -51,11 +51,12 @@ func TestNurDieZwischendateiDesLaufendenVorgangsBleibt(t *testing.T) {
 	}
 	alt := write("parkrr-20260801-030000.dump.enc.part")
 	mittel := write("parkrr-20260810-030000.dump.enc.part")
-	aktuell := write("parkrr-20260820-030000.dump.enc.part")
 	// Ein fertiges Archiv darf der Sweep NIE anfassen: es ist der letzte gute Stand.
 	fertig := write("parkrr-20260819-030000.dump.enc")
 
-	sweepStaleParts(dir, aktuell)
+	halb, _ := leftovers(dir)
+	aktuell := write("parkrr-20260820-030000.dump.enc.part")
+	removeLeftovers(halb)
 
 	for _, weg := range []string{alt, mittel} {
 		if _, err := os.Stat(weg); !os.IsNotExist(err) {
@@ -80,11 +81,8 @@ func TestFrischeResteFruehererLaeufeVerschwindenTrotzdem(t *testing.T) {
 	if err := os.WriteFile(frisch, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	aktuell := filepath.Join(dir, "parkrr-20260820-030000.dump.enc.part")
-	if err := os.WriteFile(aktuell, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	sweepStaleParts(dir, aktuell)
+	halb, _ := leftovers(dir)
+	removeLeftovers(halb)
 	if _, err := os.Stat(frisch); !os.IsNotExist(err) {
 		t.Errorf("der Rest des vorigen Laufs ist eine Minute alt und blieb liegen (err=%v) — "+
 			"genau so füllte sich das Volume", err)

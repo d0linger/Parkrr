@@ -11,6 +11,100 @@ der Implementierung („neue Spalte in export.go").
 
 ## [Unreleased]
 
+### Prüfung aller Bereiche: Geld, Import, Halle und Betrieb · 27. Dezember 2026
+
+**Geld und Belege**
+
+- Kontoauszug: Abbuchungen innerhalb einer Sammelbuchung gelten nicht mehr als
+  Zahlungseingang. Zahlungen, denen die Bank nur einen Platzhalter als Kennung mitgibt,
+  kommen alle an; bisher ging ab der zweiten jede ohne Hinweis verloren.
+- Einstellverträge nennen den heute gültigen Preis, auch nach einer Wertsicherung. Hat sich
+  der Preis geändert, liest der Kunde einen noch offenen Vertrag vor dem Annehmen neu.
+  Angenommene Verträge bleiben, wie sie sind.
+- Der Import liest „1.200“ bei Preisen als zwölfhundert und nimmt auch die Spalte
+  „tarif_eur“ aus dem eigenen Export. Unklare Beträge lehnt er ab, statt zu raten.
+- Negative Beträge stehen in CSV-Exporten als Zahl. Bisher machte die Tabellenkalkulation
+  Text daraus und ließ sie in Summen weg.
+- Durch eine bezahlte Rechnung erledigte Perioden einer Pauschale stehen als bezahlt da.
+  Bisher zeigte die App „offen“ mit einem Regler, der nur eine Fehlermeldung brachte.
+- Guthaben aus einem abgeschlossenen Steuerjahr hält neueres Guthaben nicht mehr auf.
+- Zahlungserinnerungen, auch die automatischen, nennen den Betrag, der beim Senden offen ist. Ist die Rechnung
+  inzwischen bezahlt, geht keine hinaus.
+- Zusatzkosten mit einem Datum in der Zukunft zählen erst ab diesem Tag zum Saldo. Bereits
+  verrechnete oder bezahlte zählen wie bisher sofort. „Guthaben anrechnen“ und die
+  automatische Zuordnung einer Zahlung lassen sie bis dahin offen; von Hand auswählen lassen
+  sie sich.
+- Die Übersicht vergleicht das Vorjahr nach Kalendertagen, auch rund um Schaltjahre.
+- Scheidet eine Anlage am 1. Juli aus, zählt für das Jahr die ganze Abschreibung statt der
+  halben.
+- Verrechnete laufende Zusatzkosten lassen sich keinem anderen Gefährt mehr zuordnen, und
+  ein neues Ende verändert keine bereits teilweise bezahlte Periode mehr.
+- Die Fußzeile steht auf jeder Seite einer Rechnung und überdruckt nichts mehr; die Liste
+  der offenen Posten wiederholt ihren Kopf auf jeder Seite. Ein Emoji im Text verhindert
+  kein PDF mehr, an seiner Stelle steht ein Ersatzzeichen.
+- Mitteilungen über einen neuen Preis nennen das Euro-Zeichen nur einmal.
+
+**Gefährte, Personen und Halle**
+
+- Wird ein Gefährt im Formular auf „abgeholt“ oder „storniert“ gestellt, bekommt es ein
+  Ende, falls keines eingetragen ist. Sein für „Kurz weg“ reservierter Platz wird frei, auch
+  bei schon früher abgeholten.
+- Beim Import braucht ein abgeholtes Gefährt sein Ende. Gehört eine E-Mail-Adresse mehreren
+  Personen, muss auch der Name stimmen; bisher konnte das Gefährt bei der falschen Person
+  landen.
+- Ein Gefährt mit einer Kaution lässt sich keiner anderen Person mehr zuordnen, ein Tarif
+  mit Serviceaufgaben nicht mehr löschen. Bisher gingen die Aufgaben still mit verloren.
+- Unter den auslaufenden Verträgen und „Endet bald“ stehen keine abgeholten oder
+  stornierten Gefährte mehr, im Kalender keine stornierten. Wird ein Gefährt während „Kurz
+  weg“ abgeholt, entfällt seine Rückkehr. „Endet bald“ zählt ganze Tage.
+- „Alle automatisch einstellen“ rechnet viel schneller: Wo die Seite bisher 5 bis 14
+  Sekunden stillstand, ist es weniger als eine. Nur sehr große Hallen mit rund hundert
+  Gefährten brauchen noch einige Sekunden.
+- Im Grundriss-Editor nimmt ein gezogener Wandpunkt keine Bodenecken mehr mit, an denen er
+  nur vorbeikommt. Ein ersetztes Symbol erscheint sofort, auch im offenen Plan.
+- Suchfelder in Formularen, in der Halle und im Register finden Umlaute und „ß“ auch ohne
+  sie. „Saisonwechsel“ bietet auch Gefährte ohne Kennzeichen und Bezeichnung an.
+- Der Hallendienst sieht beim Öffnen von „Personen“ keine Fehlermeldung mehr und nichts,
+  was mit Beträgen zu tun hat.
+- Im Kundenportal steht, wenn alle Abholtermine belegt sind. Bisher bot es dann ein
+  Wunschdatum an, das der Server ablehnte. Ein abgeschicktes Formular ist danach leer, und
+  einen Termin wählt der Kunde immer selbst.
+
+**Konten, Datenschutz und Betrieb**
+
+- Konten, die Ausgaben oder Belege erfasst haben, lassen sich löschen; die Einträge bleiben
+  unverändert. Ein gleichzeitig gesperrtes Konto wird durch Speichern im Formular nicht
+  mehr entsperrt.
+- Bricht die Verbindung zum Mailserver ab, nachdem eine Mail vollständig übertragen ist,
+  wiederholt Parkrr sie nicht mehr von selbst. Sie steht als „Zustellung unklar“ in der
+  Warteschlange, damit nichts doppelt ankommt. Bei einer Mahnung geht für diese Rechnung
+  erst dann eine weitere hinaus, wenn Sie „Ist angekommen“ oder „Erneut senden“ wählen.
+  Ebenso bei Mahnungen, die in einer zurückgespielten Sicherung noch nicht zugestellt
+  waren: Bestätigt zählen sie ab diesem Tag, die Adresse bleibt unbekannt.
+- Das Anonymisieren leert auch Betreff und Adressen in der Mail-Warteschlange, für früher
+  anonymisierte Personen einmalig beim Update.
+- Das Änderungsprotokoll zeigt die alten Werte einer Person, das Ein- und Ausschalten der
+  Zwei-Faktor-Anmeldung, die Nummer eines Passkeys und wer Steuerunterlagen
+  heruntergeladen hat.
+- Eine liegen gebliebene Sicherungsdatei wird vor der nächsten Sicherung entfernt, nicht
+  erst danach. Bisher konnte sie auf einem kleinen Datenträger jede weitere verhindern.
+- Steuerpaket und „Jetzt sichern“ melden auch dann ein Ergebnis, wenn sie länger als 30
+  Sekunden brauchen.
+- `parkrr restore` bricht bei unbekannten Zusätzen ab, bevor es etwas ändert. Bisher wurde
+  ein vertippter Schalter übergangen.
+- Ein fertiges Backup, das nur nicht geprüft werden konnte, bleibt liegen, bis das nächste
+  fertig ist. Reicht der Platz nicht für beide, wird es gelöscht und die Sicherung gleich
+  noch einmal versucht. Das geplante S3-Backup hat jetzt seine eigene Zeit.
+- Bricht der Download einer CSV-Liste, eines Belegs oder der Steuerunterlagen ab, steht er
+  als unvollständig im Änderungsprotokoll.
+- Speichern wird auch versucht, wenn der Browser sich für offline hält. Sperrt der Browser
+  den lokalen Speicher, bleibt die Seite nicht mehr leer.
+- Serverfehler stehen mit ihrer Ursache im Container-Log.
+- Für Betreiber: Die Compose-Dateien reichen jetzt auch `PARKRR_ADMIN_PASSWORD_FORCE`,
+  `PARKRR_BREACH_CHECK_FAIL_CLOSED` und `PARKRR_WEBAUTHN_SUSPEND_ON_CLONE` durch und
+  begrenzen die Container-Logs auf 5 × 10 MB. Wer eine eigene Compose-Datei oder einen
+  Portainer-Stack verwendet, trägt diese Zeilen selbst nach.
+
 ### Steuerjahr abschließen, Start und 2FA · 26. Dezember 2026
 
 - Die Steuerseite nennt im Voraus bezahlte Perioden, deren Zahlung noch nicht gebucht ist

@@ -175,7 +175,7 @@ func (h *Handler) ListAgreements(w http.ResponseWriter, r *http.Request) {
 	}
 	list, err := h.loadAgreements(r.Context(), id, h.now())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
@@ -610,7 +610,7 @@ func (h *Handler) UpdateAgreement(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "agreement not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	h.persistAgreement(w, r, id, pid, max(maxAgreementVehicles, bound))
@@ -944,7 +944,7 @@ func (h *Handler) DeleteAgreement(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tx, err := h.Pool.Begin(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete agreement")
+		serverError(w, r, "could not delete agreement", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
@@ -963,7 +963,7 @@ func (h *Handler) DeleteAgreement(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "agreement not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not check agreement")
+		serverError(w, r, "could not check agreement", err)
 		return
 	}
 	if settlementLocked {
@@ -971,7 +971,7 @@ func (h *Handler) DeleteAgreement(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if inv, err := h.refFinanciallyLocked(ctx, tx, "agreement", id); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not check invoices")
+		serverError(w, r, "could not check invoices", err)
 		return
 	} else if inv {
 		writeError(w, http.StatusConflict, "Pauschale ist fakturiert – nicht löschbar (Storno über die Rechnung)")
@@ -981,7 +981,7 @@ func (h *Handler) DeleteAgreement(w http.ResponseWriter, r *http.Request) {
 		if writeSettlementConflict(w, err) {
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not delete agreement")
+		serverError(w, r, "could not delete agreement", err)
 		return
 	}
 	// Optionally delete the covered vehicles too; otherwise they are only unbound
@@ -994,7 +994,7 @@ func (h *Handler) DeleteAgreement(w http.ResponseWriter, r *http.Request) {
 			    AND id NOT IN (SELECT vehicle_id FROM flat_rate_period_vehicles WHERE period_id <> $1)
 			  ORDER BY id FOR UPDATE`, id)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "could not delete vehicles")
+			serverError(w, r, "could not delete vehicles", err)
 			return
 		}
 		type deletedVehicle struct {
@@ -1006,14 +1006,14 @@ func (h *Handler) DeleteAgreement(w http.ResponseWriter, r *http.Request) {
 			var v deletedVehicle
 			if err := rows.Scan(&v.id, &v.label, &v.plate, &v.status, &v.personID); err != nil {
 				rows.Close()
-				writeError(w, http.StatusInternalServerError, "could not delete vehicles")
+				serverError(w, r, "could not delete vehicles", err)
 				return
 			}
 			vehicles = append(vehicles, v)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not delete vehicles")
+			serverError(w, r, "could not delete vehicles", err)
 			return
 		}
 		ids := make([]int64, 0, len(vehicles))
@@ -1034,7 +1034,7 @@ func (h *Handler) DeleteAgreement(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusConflict, "Fahrzeug hat geschützte Belege oder Übergabeprotokolle und kann nicht gelöscht werden.")
 				return
 			}
-			writeError(w, http.StatusInternalServerError, "could not delete vehicles")
+			serverError(w, r, "could not delete vehicles", err)
 			return
 		}
 		for _, v := range vehicles {
@@ -1042,13 +1042,13 @@ func (h *Handler) DeleteAgreement(w http.ResponseWriter, r *http.Request) {
 			if err := h.auditDeletedTx(ctx, tx, r, "vehicle", v.id, "deleted vehicle "+name, map[string]any{
 				"label": v.label, "license_plate": v.plate, "status": v.status, "person_id": v.personID,
 			}); err != nil {
-				writeError(w, http.StatusInternalServerError, "could not delete vehicles")
+				serverError(w, r, "could not delete vehicles", err)
 				return
 			}
 		}
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM flat_rate_periods WHERE id=$1`, id); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete agreement")
+		serverError(w, r, "could not delete agreement", err)
 		return
 	}
 	msg := "Pauschale gelöscht für " + personLabelTx(ctx, tx, pid)
@@ -1057,11 +1057,11 @@ func (h *Handler) DeleteAgreement(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.auditDeletedTx(ctx, tx, r, "flatrate", id, msg,
 		map[string]any{"person_id": pid, "vehicles_deleted": deleteVehicles}); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete agreement")
+		serverError(w, r, "could not delete agreement", err)
 		return
 	}
 	if err := tx.Commit(ctx); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not delete agreement")
+		serverError(w, r, "could not delete agreement", err)
 		return
 	}
 	// Coverage changed: kept vehicles may now be archive-eligible (or, no longer
@@ -1110,7 +1110,7 @@ func (h *Handler) SetAgreementPaid(w http.ResponseWriter, r *http.Request) {
 	createdBy := createdByFrom(ctx)
 	tx, err := h.Pool.Begin(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update agreement")
+		serverError(w, r, "could not update agreement", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
@@ -1118,7 +1118,7 @@ func (h *Handler) SetAgreementPaid(w http.ResponseWriter, r *http.Request) {
 	// CreateInvoice's per-person lock BEFORE the invoice check below, so an invoice
 	// can't claim a period between the check and the settlement (BIL-05).
 	if ok, lerr := lockAgreementPersonTx(ctx, tx, id); lerr != nil {
-		writeError(w, http.StatusInternalServerError, "could not update agreement")
+		serverError(w, r, "could not update agreement", lerr)
 		return
 	} else if !ok {
 		writeError(w, http.StatusNotFound, "agreement not found")
@@ -1133,7 +1133,7 @@ func (h *Handler) SetAgreementPaid(w http.ResponseWriter, r *http.Request) {
 	if err := tx.QueryRow(ctx,
 		`SELECT EXISTS(SELECT 1 FROM invoice_source s JOIN invoices i ON i.id=s.invoice_id
 		   WHERE s.kind='agreement' AND s.ref_id=$1 AND NOT i.canceled)`, id).Scan(&invoiced); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update agreement")
+		serverError(w, r, "could not update agreement", err)
 		return
 	}
 	if invoiced {
@@ -1154,7 +1154,7 @@ func (h *Handler) SetAgreementPaid(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "agreement not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not update agreement")
+		serverError(w, r, "could not update agreement", err)
 		return
 	}
 	ag.ID = id
@@ -1183,14 +1183,14 @@ func (h *Handler) SetAgreementPaid(w http.ResponseWriter, r *http.Request) {
 		`UPDATE flat_rate_periods
 		    SET paid=$1, settlement_locked=settlement_locked OR $1, updated_at=now()
 		  WHERE id=$2`, req.Paid, id); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update agreement")
+		serverError(w, r, "could not update agreement", err)
 		return
 	}
 
 	// Only flag-only state can reach this reset: existing receipt history was
 	// checked above, before the master flag or any child state was changed.
 	if _, err := tx.Exec(ctx, `DELETE FROM flat_rate_period_payments WHERE period_id=$1`, id); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update agreement")
+		serverError(w, r, "could not update agreement", err)
 		return
 	}
 
@@ -1205,7 +1205,7 @@ func (h *Handler) SetAgreementPaid(w http.ResponseWriter, r *http.Request) {
 				if writeSettlementConflict(w, err) {
 					return
 				}
-				writeError(w, http.StatusInternalServerError, "could not update agreement")
+				serverError(w, r, "could not update agreement", err)
 				return
 			}
 		}
@@ -1215,7 +1215,7 @@ func (h *Handler) SetAgreementPaid(w http.ResponseWriter, r *http.Request) {
 			if writeSettlementConflict(w, err) {
 				return
 			}
-			writeError(w, http.StatusInternalServerError, "could not update agreement")
+			serverError(w, r, "could not update agreement", err)
 			return
 		}
 	}
@@ -1234,11 +1234,11 @@ func (h *Handler) SetAgreementPaid(w http.ResponseWriter, r *http.Request) {
 	if err := h.auditChangeTx(ctx, tx, r, "update", "flatrate", id,
 		"Pauschale "+personLabelTx(ctx, tx, pid)+" "+state,
 		diffFields(map[string]any{"paid": prevPaid}, map[string]any{"paid": req.Paid})); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update agreement")
+		serverError(w, r, "could not update agreement", err)
 		return
 	}
 	if err := tx.Commit(ctx); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update agreement")
+		serverError(w, r, "could not update agreement", err)
 		return
 	}
 	// Settling the last open period may finish the agreement -> archive vehicles.
@@ -1392,14 +1392,14 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 	}
 	tx, err := h.Pool.Begin(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update payment")
+		serverError(w, r, "could not update payment", err)
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
 
 	// CreateInvoice's per-person lock before the fakturier check below (BIL-05).
 	if ok, lerr := lockAgreementPersonTx(r.Context(), tx, id); lerr != nil {
-		writeError(w, http.StatusInternalServerError, "could not update payment")
+		serverError(w, r, "could not update payment", lerr)
 		return
 	} else if !ok {
 		writeError(w, http.StatusNotFound, "agreement not found")
@@ -1418,7 +1418,7 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusNotFound, "agreement not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "could not update payment")
+		serverError(w, r, "could not update payment", err)
 		return
 	}
 
@@ -1458,7 +1458,7 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 		if err := tx.QueryRow(r.Context(),
 			`SELECT EXISTS(SELECT 1 FROM invoice_source s JOIN invoices i ON i.id=s.invoice_id
 			   WHERE s.kind='agreement' AND s.ref_id=$1 AND s.period_key=$2 AND NOT i.canceled)`, id, key).Scan(&locked); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not update payment")
+			serverError(w, r, "could not update payment", err)
 			return
 		}
 		if locked {
@@ -1470,7 +1470,7 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 	if req.Paid {
 		if _, err := tx.Exec(r.Context(),
 			`UPDATE flat_rate_periods SET settlement_locked=true WHERE id=$1`, id); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not update payment")
+			serverError(w, r, "could not update payment", err)
 			return
 		}
 		// Book the real Zahlungseingang mirroring this off-book settlement (Fix 1): a
@@ -1482,14 +1482,14 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 				if writeSettlementConflict(w, err) {
 					return
 				}
-				writeError(w, http.StatusInternalServerError, "could not update payment")
+				serverError(w, r, "could not update payment", err)
 				return
 			}
 		} else if err := acceptPrepaidMarkTx(r.Context(), tx, "agreement", id, key, now); err != nil {
 			if writeSettlementConflict(w, err) {
 				return
 			}
-			writeError(w, http.StatusInternalServerError, "could not update payment")
+			serverError(w, r, "could not update payment", err)
 			return
 		}
 		// amount NULL = whole period (prepaid); a value = fixed partial. Upsert so
@@ -1498,7 +1498,7 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 		if _, err := tx.Exec(r.Context(),
 			`INSERT INTO flat_rate_period_payments (period_id, period_key, amount) VALUES ($1,$2,$3)
 			 ON CONFLICT (period_id, period_key) DO UPDATE SET amount = EXCLUDED.amount, created_at = now()`, id, key, req.Amount); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not update payment")
+			serverError(w, r, "could not update payment", err)
 			return
 		}
 	} else {
@@ -1509,7 +1509,7 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 			if writeSettlementConflict(w, err) {
 				return
 			}
-			writeError(w, http.StatusInternalServerError, "could not update payment")
+			serverError(w, r, "could not update payment", err)
 			return
 		}
 		if a.Paid {
@@ -1517,18 +1517,18 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 				`INSERT INTO flat_rate_period_payments (period_id, period_key)
 				 SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING`,
 				id, a.ElapsedPeriodKeys(now)); err != nil {
-				writeError(w, http.StatusInternalServerError, "could not update payment")
+				serverError(w, r, "could not update payment", err)
 				return
 			}
 			if _, err := tx.Exec(r.Context(),
 				`UPDATE flat_rate_periods SET paid=false, updated_at=now() WHERE id=$1`, id); err != nil {
-				writeError(w, http.StatusInternalServerError, "could not update payment")
+				serverError(w, r, "could not update payment", err)
 				return
 			}
 		}
 		if _, err := tx.Exec(r.Context(),
 			`DELETE FROM flat_rate_period_payments WHERE period_id=$1 AND period_key=$2`, id, key); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not update payment")
+			serverError(w, r, "could not update payment", err)
 			return
 		}
 	}
@@ -1542,11 +1542,11 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 			"marked_on":         now.Format(dateLayout),
 			"settlement_locked": settlementLocked || req.Paid,
 		})); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update payment")
+		serverError(w, r, "could not update payment", err)
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update payment")
+		serverError(w, r, "could not update payment", err)
 		return
 	}
 	// Settling the last open period may finish the agreement -> archive vehicles.
@@ -1557,7 +1557,7 @@ func (h *Handler) SetAgreementPeriodPaid(w http.ResponseWriter, r *http.Request)
 func (h *Handler) writeAgreements(w http.ResponseWriter, r *http.Request, personID int64) {
 	list, err := h.loadAgreements(r.Context(), personID, h.now())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "query failed")
+		serverError(w, r, "query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, list)

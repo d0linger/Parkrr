@@ -4,7 +4,9 @@ import (
 	"context"
 	"regexp"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -91,7 +93,29 @@ func TestGenerateBackupCodesTxHonoursCallerRollback(t *testing.T) {
 	if err := tx2.Commit(ctx); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	if !m.ConsumeBackupCode(ctx, uid, codes[0]) {
-		t.Error("ein zurueckgegebener Code galt nach dem Commit nicht")
+	if ok, err := m.ConsumeBackupCode(ctx, uid, codes[0]); !ok || err != nil {
+		t.Errorf("ein zurueckgegebener Code galt nach dem Commit nicht (%v)", err)
+	}
+	if ok, err := m.ConsumeBackupCode(ctx, uid, codes[0]); ok || err != nil {
+		t.Errorf("ein Code galt zweimal (%v)", err)
+	}
+
+	// One connection is enough: none may be held while a second is asked for.
+	cfg := pool.Config()
+	cfg.MaxConns = 1
+	single, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer single.Close()
+	m.pool = single
+	short, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if ok, err := m.ConsumeBackupCode(short, uid, codes[1]); !ok || err != nil {
+		t.Errorf("mit einer Verbindung: %v %v", ok, err)
+	}
+	cancel()
+	if ok, err := m.ConsumeBackupCode(short, uid, codes[2]); ok || err == nil {
+		t.Error("a check that could not run must say so, not call the code wrong")
 	}
 }

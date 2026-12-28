@@ -106,9 +106,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Die deutsche ue-Schreibweise fällt weiterhin NICHT ("Doebler" findet kein
     // "Döbler"): dafür müssten ue/oe/ae ebenfalls fallen, und dann fielen auch "Bauer"
     // und "Baur" zusammen. Postgres' unaccent hält es genauso.
-    const norm = (s) => String(s ?? '')
+    // Erst klein, dann falten: das große "ẞ" wird nur so zu "ss".
+    const norm = (s) => String(s ?? '').toLowerCase()
         .normalize('NFD').replace(/\p{Diacritic}/gu, '')
-        .replace(/ß/g, 'ss').toLowerCase();
+        .replace(/ß/g, 'ss');
 
     // ---------- icons ----------
     // Consistent stroke icons (inline SVG, themable via currentColor) instead
@@ -181,8 +182,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             'validation.min': 'Mindestens {n} Zeichen',
             'validation.numberMin': 'Muss mindestens {n} sein',
             'validation.number': 'Bitte eine gültige Zahl eingeben',
-            'offline.banner': 'Offline – Änderungen werden erst nach erneuter Verbindung möglich.',
-            'offline.action': 'Keine Internetverbindung – bitte später erneut versuchen.',
+            'offline.banner': 'Keine Internetverbindung – Änderungen gelingen nur, wenn der Server trotzdem erreichbar ist.',
             'offline.server': 'Server nicht erreichbar – Änderungen sind erst nach erneuter Verbindung möglich.',
             // Bewusst ohne „nicht gespeichert“: geht nur die ANTWORT verloren, ist die
             // Änderung angekommen. Der Satz behauptet nur, was sicher ist.
@@ -235,7 +235,6 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         sessionToken,
         handle,
         nextSequence: () => ++reqSeq,
-        offlineMessage: t('offline.action'),
         unreachableMessage: t('offline.unreachable'),
         onUnreachable: () => setServerDown(true),
         onReached: () => setServerDown(false),
@@ -455,8 +454,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
 
     // ---------- theme ----------
     function initTheme() {
-        const saved = localStorage.getItem('parkrr-theme');
-        if (saved) document.documentElement.dataset.theme = saved;
+        try { const saved = localStorage.getItem('parkrr-theme'); if (saved) document.documentElement.dataset.theme = saved; } catch (e) { /* storage blocked */ }
         syncThemeColor();
         // Ohne explizite Wahl folgt die App dem System, also muss die Titelleiste
         // mitwandern, wenn das System umschaltet.
@@ -468,7 +466,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (cur) next = cur === 'dark' ? 'light' : 'dark';
         else next = matchMedia('(prefers-color-scheme: dark)').matches ? 'light' : 'dark';
         document.documentElement.dataset.theme = next;
-        localStorage.setItem('parkrr-theme', next);
+        try { localStorage.setItem('parkrr-theme', next); } catch (e) { /* storage blocked */ }
         syncThemeColor();
     }
     // theme-color steuert die Titelleiste der installierten App. Der Meta-Tag war ein
@@ -1724,6 +1722,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         search.addEventListener('input', () => {
             clearTimeout(searchTimer);
             searchTimer = setTimeout(() => {
+                if (!search.isConnected) return; // die Liste ist schon neu aufgebaut oder verlassen
                 qRaw = search.value; q = norm(qRaw); pageNum = 1; refresh();
             }, 200);
         });
@@ -2195,8 +2194,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         page.append(nav);
         let rows = [];
         const draw = () => {
-            const q = filter.value.trim().toLocaleLowerCase('de');
-            const shown = q ? rows.filter((r) => (r.title + ' ' + r.sub).toLocaleLowerCase('de').includes(q)) : rows;
+            const q = norm(filter.value.trim());
+            const shown = q ? rows.filter((r) => norm(r.title + ' ' + r.sub).includes(q)) : rows;
             count.textContent = shown.length === rows.length ? String(rows.length) : shown.length + ' von ' + rows.length;
             list.replaceChildren(...shown.map((r) => el('li', {}, el('a', { class: 'reg-row' + (r.id === id ? ' is-current' : '') + (r.mini ? ' has-mini' : ''), href: r.href,
                 'aria-current': r.id === id ? 'page' : null },
@@ -2948,24 +2947,26 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         await refreshLookups();
         // Open balance per person, batched in one request so each row can show its
         // settlement status (and a status-coloured rail) without an N+1 of stats.
+        // Ohne Einblick in Beträge fragt die Seite nicht danach und bietet auch nichts dazu an.
+        const money = seesMoney();
         let oweMap = {};
-        let oweOk = true;
-        try { oweMap = (await api.get('/persons/outstanding')) || {}; }
+        let oweOk = money;
+        try { if (money) oweMap = (await api.get('/persons/outstanding')) || {}; }
         catch (e) { oweOk = false; toast('Salden konnten nicht geladen werden', 'error'); }
         // Overdue invoices → worst days-overdue per person, for a Fälligkeits-Badge.
         const overdueByPerson = {};
-        try { ((await api.get('/invoices/overdue')) || []).forEach((o) => { overdueByPerson[o.person_id] = Math.max(overdueByPerson[o.person_id] || 0, o.days_overdue); }); }
+        try { if (money) ((await api.get('/invoices/overdue')) || []).forEach((o) => { overdueByPerson[o.person_id] = Math.max(overdueByPerson[o.person_id] || 0, o.days_overdue); }); }
         catch (e) { /* dashboard already surfaces overdue; ignore here */ }
         const personListState = listState.get('persons') || {};
         personListState.controlState = personListState.controlState || {};
-        personListState.controlState.owedOnly = query.get('owed') === '1';
-        personListState.controlState.overdueOnly = query.get('overdue') === '1';
+        personListState.controlState.owedOnly = money && query.get('owed') === '1';
+        personListState.controlState.overdueOnly = money && query.get('overdue') === '1';
         listState.set('persons', personListState);
         mountList(page, {
             stateKey: 'persons', // fester Schluessel, unabhaengig vom Anzeigetitel
             title: 'Personen', emptyIcon: 'users', emptyText: 'Noch keine Personen.', sourcePath: '/persons',
             density: true,
-            views: { base: 'persons', system: [
+            views: { base: 'persons', system: !money ? [] : [
                 { name: 'Mit offenem Saldo', q: 'owed=1' },
                 { name: 'Überfällige Rechnung', q: 'overdue=1' },
             ] },
@@ -2983,7 +2984,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                     'Nur offen');
                 const overdueBtn = el('button', { class: 'btn btn-sm ' + (cs.overdueOnly ? 'btn-primary' : 'btn-ghost'), type: 'button', 'aria-pressed': String(!!cs.overdueOnly),
                     onclick: () => updateRouteQuery({ overdue: cs.overdueOnly ? null : 1 }) }, 'Überfällig');
-                const out = [btn, overdueBtn];
+                const out = money ? [btn, overdueBtn] : [];
                 // CSV bulk import (editor+): opens a dialog to download an example
                 // file or pick a CSV. Round-trips the "Personen" export.
                 if (canManage()) {
@@ -3004,9 +3005,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             sorts: [
                 { label: 'Name A–Z', cmp: (a, b) => personName(a).localeCompare(personName(b)) },
                 { label: 'Name Z–A', cmp: (a, b) => personName(b).localeCompare(personName(a)) },
-                { label: 'Offen zuerst', cmp: (a, b) => (Number(oweMap[b.id]) || 0) - (Number(oweMap[a.id]) || 0) },
+                money && { label: 'Offen zuerst', cmp: (a, b) => (Number(oweMap[b.id]) || 0) - (Number(oweMap[a.id]) || 0) },
                 { label: 'Neueste zuerst', cmp: (a, b) => b.id - a.id },
-            ],
+            ].filter(Boolean),
             render: (p) => {
                 // "known" = the person has billing activity, i.e. appears in the
                 // outstanding map (has a Gefährt / Pauschale / Zusatzkosten). A person
@@ -3878,7 +3879,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         let items = [];
         try { items = (await api.get('/persons/' + personId + '/open-items')) || []; } catch (e) { /* keep empty */ }
         // Selection state: default = automatic (oldest first), everything ticked.
-        const sel = { auto: true, checked: new Set(items.map((i) => i.kind + ':' + i.id)) };
+        // A charge dated ahead (due_from) is not owed yet: only ticking it pays it.
+        const due = items.filter((i) => !i.due_from);
+        const sel = { auto: true, checked: new Set(due.map((i) => i.kind + ':' + i.id)) };
         // Keep one key for the lifetime of this modal: a network retry can safely
         // return the first result instead of recording the money twice.
         const paymentKey = idempotencyKey();
@@ -3903,7 +3906,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                     let selTotal = 0;
                     items.forEach((it) => { if (sel.checked.has(it.kind + ':' + it.id)) selTotal += Number(it.owed) || 0; });
                     list.style.display = sel.auto ? 'none' : '';
-                    const covered = sel.auto ? Math.min(amt, items.reduce((s, i) => s + (Number(i.owed) || 0), 0)) : Math.min(amt, selTotal);
+                    const covered = sel.auto ? Math.min(amt, due.reduce((s, i) => s + (Number(i.owed) || 0), 0)) : Math.min(amt, selTotal);
                     const credit = Math.max(0, amt - covered);
                     foot.innerHTML = '';
                     foot.append(el('span', {}, sel.auto ? 'Automatisch – älteste zuerst' : ('Zugeordnet ' + eur(covered))));
@@ -3919,10 +3922,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 } else {
                     items.forEach((it) => {
                         const key = it.kind + ':' + it.id;
-                        const cb = el('input', { type: 'checkbox' }); cb.checked = true;
+                        const cb = el('input', { type: 'checkbox' }); cb.checked = !it.due_from;
                         cb.addEventListener('change', () => { if (cb.checked) sel.checked.add(key); else sel.checked.delete(key); refresh(); });
                         list.append(el('label', { class: 'alloc-item' }, cb,
-                            el('span', { class: 'ai-m' }, esc(it.label)),
+                            el('span', { class: 'ai-m' }, esc(it.label) + (it.due_from ? ' (ab ' + fmtDate(it.due_from) + ')' : '')),
                             el('span', { class: 'ai-a' }, eur(it.owed))));
                     });
                     box.append(list);
@@ -4056,7 +4059,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             // Zustellung in den Hallenplaner wechselte, bekam ihn spaeter grundlos
             // zerlegt — samt der noch nicht gespeicherten Geometrie im Autosave-Fenster.
             if (location.hash === at) render();
-        } catch (e) { toast(e.message || 'Senden fehlgeschlagen', 'error'); }
+        } catch (e) {
+            toast(e.message || 'Senden fehlgeschlagen', 'error');
+            // Auch hier: bei unklarer Zustellung verweist die Meldung auf „Versand“, und die Karte steht erst nach dem Laden da.
+            if (location.hash === at) render();
+        }
     }
     async function createInvoiceFor(personId, btn, onCreated = null) {
         if (!await confirmDialog('Rechnung erstellen?', 'Erstellt eine fortlaufend nummerierte Rechnung aus allen offenen Einzelposten (Gefährte + Einmal-Zusatzkosten). Rechnungen sind unveränderlich.', 'Erstellen', { tone: 'neutral' })) return;
@@ -4275,20 +4282,38 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Eine Zeile der Mail-Warteschlange: was, an wen, in welchem Zustand.
     const OUTBOX_STATUS = { queued: ['wartet', 'badge-reserved'], sending: ['wird gesendet', 'badge-reserved'], sent: ['zugestellt', 'badge-stored'], failed: ['fehlgeschlagen', 'badge-cancelled'] };
     function outboxRow(m) {
-        const [label, cls] = OUTBOX_STATUS[m.status] || [m.status, ''];
-        const what = m.kind === 'invoice' ? 'Rechnung als PDF' : (m.level === 1 ? 'Zahlungserinnerung' : m.level === 2 ? '1. Mahnung' : '2. Mahnung') + ' (automatisch)';
-        const when = m.sent_at ? 'zugestellt ' + fmtDateTime(m.sent_at) : m.status === 'queued' && m.attempts ? 'nächster Versuch ' + fmtDateTime(m.next_attempt_at) : 'eingereiht ' + fmtDateTime(m.created_at);
+        const [label, cls] = m.needs_review ? [m.status === 'sent' ? 'nicht verbucht' : 'Zustellung unklar', 'badge-reserved'] : OUTBOX_STATUS[m.status] || [m.status, ''];
+        const what = m.kind === 'invoice' ? 'Rechnung als PDF' : m.kind === 'price_change' ? 'Preisanpassung' : m.kind === 'contract_end' ? 'Erinnerung an das Vertragsende' : (m.level === 1 ? 'Zahlungserinnerung' : m.level === 2 ? '1. Mahnung' : '2. Mahnung');
+        const unknown = m.status === 'sent' && !m.recipient; // aus einer Sicherung, von Hand bestätigt
+        const when = unknown ? 'als angekommen vermerkt ' + fmtDateTime(m.sent_at) : m.sent_at ? 'zugestellt ' + fmtDateTime(m.sent_at) : m.status === 'queued' && m.attempts ? 'nächster Versuch ' + fmtDateTime(m.next_attempt_at) : 'eingereiht ' + fmtDateTime(m.created_at);
         const row = el('div', { class: 'outbox-row' },
             el('div', {}, el('strong', {}, what), ' ', el('span', { class: 'badge ' + cls }, label),
-                el('div', { class: 'card-meta' }, 'an ' + esc(m.recipient) + ' · ' + when + (m.attempts > 1 ? ' · ' + m.attempts + ' Versuche' : ''))),
+                el('div', { class: 'card-meta' }, (unknown ? 'Adresse unbekannt' : 'an ' + esc(m.recipient)) + ' · ' + when + (m.attempts > 1 ? ' · ' + m.attempts + ' Versuche' : ''))),
             m.last_error ? el('div', { class: 'card-meta outbox-error' }, esc(m.last_error)) : null);
-        if (m.status === 'failed' && canBill() && m.recipient !== 'anonymisiert') {
-            row.append(el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: async (e) => {
-                const btn = e.currentTarget;
-                btn.disabled = true;
-                try { await api.post('/mail-outbox/' + m.id + '/retry', {}); toast('Erneut eingereiht', 'success'); render(); }
-                catch (err) { toast(err.message || 'Nicht möglich', 'error'); btn.disabled = false; }
-            } }, 'Erneut senden'));
+        // Die Zeile selbst mitziehen: im Fenster „E-Mail-Versand“ zeichnet render() nur die Seite dahinter neu.
+        const act = (label, path, done, next) => row.append(el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: async (e) => {
+            const btn = e.currentTarget;
+            btn.disabled = true;
+            const follow = (now) => {
+                const fresh = outboxRow(now);
+                row.replaceWith(fresh);
+                fresh.tabIndex = -1; fresh.focus();
+                render();
+            };
+            try {
+                const res = await api.post('/mail-outbox/' + m.id + path, { next_attempt_at: m.next_attempt_at }); // dieser Versuch, kein späterer
+                toast(done, 'success');
+                follow({ ...m, last_error: '', needs_review: false, ...next(res || {}) });
+            } catch (err) {
+                toast(err.message || 'Nicht möglich', 'error');
+                // 409: Inzwischen hat jemand anderes entschieden. Dann den jetzigen Stand zeigen.
+                const now = err.status === 409 && (await api.get('/mail-outbox').catch(() => null) || []).find((x) => x.id === m.id);
+                if (now && row.isConnected) follow(now); else btn.disabled = false;
+            }
+        } }, label));
+        if (canBill() && m.recipient !== 'anonymisiert') {
+            if (m.needs_review) act('Ist angekommen', '/delivered', 'Als zugestellt vermerkt', (res) => ({ status: 'sent', sent_at: res.sent_at, recipient: res.recipient }));
+            if (m.status === 'failed') act('Erneut senden', '/retry', 'Erneut eingereiht', () => ({ status: 'queued', attempts: 0 }));
         }
         return row;
     }
@@ -5032,8 +5057,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // im Protokoll, Fotos mitkopiert); bereits wieder eingestellte fehlen in der Liste.
     async function seasonRolloverDialog(vehicles) {
         const t = today();
-        const yearAgo = new Date(Date.now() - 365 * 86400000).toISOString().slice(0, 10);
-        const key = (v) => String(v.person_id) + '|' + (norm(v.license_plate || '') || norm(v.label || ''));
+        const yearAgo = addDaysYmd(t, -365);
+        // Ohne Kennzeichen und Bezeichnung zählt der Tarif: Sonst gälten alle namenlosen einer Person als eines.
+        const key = (v) => String(v.person_id) + '|' + (norm(v.license_plate || '') || norm(v.label || '') || 'tarif ' + v.category_id);
         const restored = new Set(vehicles.filter((v) => v.status !== 'cancelled' && !(v.status === 'collected')).map(key));
         const candidates = vehicles.filter((v) => v.status === 'collected' && v.end_date && v.end_date.slice(0, 10) >= yearAgo && !restored.has(key(v)));
         if (!candidates.length) { toast('Keine abgeholten Gefährte der letzten zwölf Monate, die noch nicht wieder eingestellt sind'); return; }
@@ -5141,7 +5167,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                                     await refreshLookups();
                                     toast('Person angelegt', 'success');
                                     navigate('persons/' + res.person_id);
-                                    setTimeout(() => vehicleForm(null, res.person_id, { person_name: e.name, category_id: e.category_id || undefined, start_date: e.wanted_from ? e.wanted_from.slice(0, 10) : undefined }), 400);
+                                    setTimeout(() => location.hash === '#/persons/' + res.person_id && vehicleForm(null, res.person_id, { person_name: e.name, category_id: e.category_id || undefined, start_date: e.wanted_from ? e.wanted_from.slice(0, 10) : undefined }), 400);
                                 } catch (err) { toast(err.message, 'error'); }
                             } }, 'Übernehmen') : null,
                             e.person_id ? el('a', { class: 'btn btn-ghost btn-sm', href: '#/persons/' + e.person_id }, 'Person') : null,
@@ -5469,8 +5495,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             sorts: [
                 { label: 'Neueste zuerst', cmp: (a, b) => new Date(b.start_date) - new Date(a.start_date) },
                 { label: 'Bezeichnung', cmp: (a, b) => norm(a.label || a.license_plate).localeCompare(norm(b.label || b.license_plate)) },
-                { label: 'Kosten absteigend', cmp: (a, b) => b.accrued_cost - a.accrued_cost },
-            ],
+                seesMoney() && { label: 'Kosten absteigend', cmp: (a, b) => b.accrued_cost - a.accrued_cost },
+            ].filter(Boolean),
             controls: (refresh, cs) => {
                 // Nur VORbelegen, nicht zuruecksetzen: der Filterzustand ueberlebt ein
                 // render() (siehe mountList), und ihn hier blind zu leeren machte genau
@@ -5549,8 +5575,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 (!cs.status || v.status === cs.status) && (!cs.person || String(v.person_id) === cs.person) &&
                 (!cs.activeOnly || (!v.archived && (v.status === 'stored' || v.status === 'reserved'))) &&
                 (!cs.unplacedOnly || (!v.archived && !v.spot_id)) &&
-                (!cs.endingDays || (v.end_date && new Date(v.end_date) >= new Date(today() + 'T00:00:00') &&
-                    new Date(v.end_date) <= new Date(Date.now() + cs.endingDays * 86400000))) &&
+                (!cs.endingDays || (v.status !== 'collected' && v.status !== 'cancelled' && v.end_date && v.end_date.slice(0, 10) >= today() && v.end_date.slice(0, 10) <= addDaysYmd(today(), cs.endingDays))) &&
                 (!cs.missing || vehicleMissing(v, cs)),
             // Was der Filter ausblendet, faellt aus der Auswahl. bulkSel lebte als
             // Modulzustand neben der Liste und wurde nie abgeglichen: wer auf Seite 1
@@ -5751,7 +5776,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                     if (editId) {
                         if (!nm && !fileIn.files[0]) { toast('Name oder Datei ändern', 'error'); return; }
                         const fd = new FormData(); if (nm) fd.append('name', nm); if (fileIn.files[0]) fd.append('file', fileIn.files[0]);
-                        try { await api.upload('/planner-icons/' + editId, fd, 'PUT'); toast('Icon aktualisiert', 'success'); editId = null; await render(); }
+                        try { await api.upload('/planner-icons/' + editId, fd, 'PUT'); toast('Icon aktualisiert', 'success'); if (fileIn.files[0]) { iconReplaced.set(String(editId), Date.now()); if (reloadsInPlace()) routeReload.fn(); } editId = null; await render(); }
                         catch (err) { failed(err, 'Speichern fehlgeschlagen'); }
                     } else {
                         if (!nm || !fileIn.files[0]) { toast('Name und Datei nötig', 'error'); return; }
@@ -5780,7 +5805,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             // Gelöscht wird erst mit dem Ende des Hinweises, oft nach dem Schließen: Ein offener Plan
             // liest sich dann neu und bietet das Symbol nicht mehr an.
             icons.forEach((ic) => grid.append(el('div', { class: 'iconcell' + (editId === ic.id ? ' editing' : '') },
-                el('img', { src: '/api/planner-icons/' + ic.id + '?t=' + (ic.byte_size || 0), alt: ic.name }),
+                el('img', { src: ownIconURL(ic.id), alt: ic.name }),
                 el('span', { title: ic.name }, ic.name),
                 el('button', { class: 'btn btn-ghost btn-sm iconedit', title: 'Umbenennen / Bild ersetzen', 'aria-label': ic.name + ' umbenennen oder Bild ersetzen', onclick: () => { editId = ic.id; editName = ic.name; render(); } }, icon('edit', 14)),
                 el('button', { class: 'btn btn-ghost btn-sm icondel', title: 'Löschen', onclick: (e) => deleteWithUndo('Icon löschen?', `„${ic.name}" wird entfernt. Fahrzeuge, die es nutzen, fallen aufs Kategorie-Symbol zurück.`, '/planner-icons/' + ic.id, () => { if (editId === ic.id) editId = null; render(); if (reloadsInPlace()) routeReload.fn(); }, e.currentTarget.closest('.iconcell')) }, icon('close', 14)))));
@@ -6235,7 +6260,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                     amt != null ? el('span', { class: 'period-amt' }, ' · ' + eur(amt)) : null,
                     running ? el('span', { class: 'period-amt', title: '„bezahlt": ganze Periode im Voraus – oder Teilbetrag wählen' }, ' · läuft') : null,
                     fx != null ? el('span', { class: 'period-amt', title: 'Teilbetrag bezahlt – Rest offen' }, ' · Teil ' + eur(fx)) : null),
-                agreementPeriodSlider(a, p.key, running, amt)));
+                periodPayControl(a, p.key, () => agreementPeriodSlider(a, p.key, running, amt))));
         }
         det.append(box);
         return det;
@@ -6254,6 +6279,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         }));
     }
     const periodFixed = (a, key) => (a.paid_fixed && a.paid_fixed[key] != null) ? a.paid_fixed[key] : null;
+    // Von einer bezahlten Rechnung gedeckt: bezahlt, aber nur über die Rechnung zu ändern.
+    // Ein Regler würde hier „offen“ zeigen und beim Antippen abgewiesen (409).
+    const periodPayControl = (a, key, slider) => (a.invoice_paid_periods || []).includes(key)
+        ? el('span', { class: 'badge badge-active', title: 'Über eine bezahlte Rechnung beglichen' }, 'bezahlt · Rechnung')
+        : slider();
     const periodPaid = (a, key) => !!a.paid || (a.paid_periods || []).includes(key) || periodFixed(a, key) != null;
     // Nebenkosten: `paid` ist abgeleitet (alle ABGESCHLOSSENEN Perioden bezahlt) und
     // gilt nie für die laufende Periode — pro Periode zählen nur die eigenen Schlüssel.
@@ -6375,7 +6405,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                         amt != null ? el('span', { class: 'period-amt' }, ' · ' + eur(amt)) : null,
                         running ? el('span', { class: 'period-amt', title: '„bezahlt": ganze Periode im Voraus – oder Teilbetrag wählen' }, ' · läuft') : null,
                         fx != null ? el('span', { class: 'period-amt', title: 'Teilbetrag bezahlt – Rest offen' }, ' · Teil ' + eur(fx)) : null),
-                    recurringPeriodSlider(rc, p.key, running, amt)));
+                    periodPayControl(rc, p.key, () => recurringPeriodSlider(rc, p.key, running, amt))));
             }
             det.append(box);
             wrap.append(det);
@@ -6822,16 +6852,21 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const toggle = el('button', { class: 'combo-btn combo-toggle', type: 'button', tabindex: '-1', 'aria-label': listLabel + ' anzeigen' }, icon('chevron', 16));
         wrap.append(input, el('span', { class: 'combo-btns' }, clear, toggle), list);
 
-        const fold = (s) => String(s ?? '').toLocaleLowerCase('de').normalize('NFD').replace(/\p{Diacritic}/gu, '');
         let typed = false, shown = [], active = -1;
         const isOpen = () => !list.hidden;
         const syncClear = () => { clear.hidden = !input.value; };
         // Treffer im Namen hervorheben, ohne innerHTML.
         const highlight = (text, query) => {
-            if (!query) return [text];
-            const at = fold(text).indexOf(fold(query));
+            const wanted = norm(query);
+            if (!wanted) return [text];
+            // from[k]: aus welchem Zeichen des Textes das k-te gesuchte stammt; ein „ß“ wird zu zweien.
+            const chars = [...text], from = [];
+            let folded = '';
+            chars.forEach((c, i) => { const n = norm(c); for (let k = 0; k < n.length; k++) from.push(i); folded += n; });
+            const at = folded.indexOf(wanted);
             if (at < 0) return [text];
-            return [text.slice(0, at), el('mark', {}, text.slice(at, at + query.length)), text.slice(at + query.length)];
+            const a = from[at], b = from[at + wanted.length - 1] + 1;
+            return [chars.slice(0, a).join(''), el('mark', {}, chars.slice(a, b).join('')), chars.slice(b).join('')];
         };
         const setActive = (i) => {
             active = i;
@@ -6842,7 +6877,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         };
         const render = () => {
             const query = typed ? input.value.trim() : '';
-            shown = options().filter((o) => !query || fold(o.label + ' ' + (o.meta || '')).includes(fold(query)));
+            shown = options().filter((o) => !query || norm(o.label + ' ' + (o.meta || '')).includes(norm(query)));
             list.replaceChildren();
             shown.forEach((o, i) => {
                 const selected = o.label === input.value;
@@ -7165,7 +7200,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const [v, photos, history, handovers, rateChanges, contract] = await Promise.all([
             api.get('/vehicles/' + id).catch((err) => { if (err.status === 404) return null; throw err; }), api.get('/vehicles/' + id + '/photos'), api.get('/vehicles/' + id + '/history'),
             api.get('/vehicles/' + id + '/handovers').catch(() => null),
-            api.get('/vehicles/' + id + '/rate-changes').catch(() => []),
+            seesMoney() ? api.get('/vehicles/' + id + '/rate-changes').catch(() => []) : [],
             api.get('/contract-template').catch(() => null),
         ]);
         if (!v) { page.innerHTML = ''; page.append(emptyState('car', 'Gefährt nicht gefunden.')); return; }
@@ -7567,7 +7602,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             api.get('/handover-templates').catch(() => []),
             api.get('/vehicles/' + vehicleId + '/handovers').catch(() => []),
             ownerId ? api.get('/persons/' + ownerId + '/access-media').catch(() => []) : Promise.resolve([]),
-            ownerId ? api.get('/persons/' + ownerId + '/deposits').catch(() => null) : Promise.resolve(null),
+            ownerId && seesMoney() ? api.get('/persons/' + ownerId + '/deposits').catch(() => null) : Promise.resolve(null),
         ]);
         // Das Laden hat gedauert. Ist die Ansicht inzwischen eine andere oder steht schon
         // ein anderes Formular offen, wird dieses nicht mehr darübergelegt.
@@ -9350,7 +9385,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     const AUDIT_ACTIONS = { create: 'Erstellt', update: 'Geändert', delete: 'Gelöscht', login: 'Login', logout: 'Logout', revoke: 'Widerrufen', backup: 'Backup', backup_failed: 'Backup fehlgeschlagen', restore: 'Wiederherstellung', remind: 'Mahnung', import: 'Import', security: 'Sicherheit', export: 'Export' };
     // Muss die im Backend verwendeten entity-Werte abdecken, sonst lässt sich ein
     // Ereignis zwar protokollieren, aber im Filter nicht mehr auswählen.
-    const AUDIT_ENTITIES = { person: 'Person', vehicle: 'Gefährt', category: 'Tarif', service_type: 'Dienst', charge: 'Zusatzkosten', payment: 'Zahlung', invoice: 'Rechnung', billing: 'Rechnungs-Einstellungen', user: 'Benutzer', photo: 'Foto', passkey: 'Passkey', flatrate: 'Pauschale', recurring_charge: 'Wiederkehrende Kosten', spot: 'Stellplatz', hall: 'Halle', garage: 'Garage', handover: 'Übergabe', handover_template: 'Übergabevorlage', 'portal-link': 'Self-Service-Link', planner_icon: 'Planer-Symbol', wall_template: 'Wandvorlage', backup_settings: 'Backup-Einstellungen', system: 'System', audit_log: 'Audit-Log', service_task: 'Serviceaufgabe', service_task_log: 'Service erledigt', access_medium: 'Zugangsmittel', access_loan: 'Schlüsselausgabe', deposit: 'Kaution', bank_transaction: 'Kontobuchung', contract_template: 'Vertragsvorlage', contract_acceptance: 'Vertragsannahme', cpi: 'VPI', csv: 'CSV-Export', backup: 'Sicherung' };
+    const AUDIT_ENTITIES = { mail_outbox: 'Mail', person: 'Person', vehicle: 'Gefährt', category: 'Tarif', service_type: 'Dienst', charge: 'Zusatzkosten', payment: 'Zahlung', invoice: 'Rechnung', billing: 'Rechnungs-Einstellungen', user: 'Benutzer', photo: 'Foto', passkey: 'Passkey', flatrate: 'Pauschale', recurring_charge: 'Wiederkehrende Kosten', spot: 'Stellplatz', hall: 'Halle', garage: 'Garage', handover: 'Übergabe', handover_template: 'Übergabevorlage', 'portal-link': 'Self-Service-Link', planner_icon: 'Planer-Symbol', wall_template: 'Wandvorlage', backup_settings: 'Backup-Einstellungen', system: 'System', audit_log: 'Audit-Log', service_task: 'Serviceaufgabe', service_task_log: 'Service erledigt', access_medium: 'Zugangsmittel', access_loan: 'Schlüsselausgabe', deposit: 'Kaution', bank_transaction: 'Kontobuchung', contract_template: 'Vertragsvorlage', contract_acceptance: 'Vertragsannahme', cpi: 'VPI', csv: 'CSV-Export', tax_export: 'Steuerunterlagen', backup: 'Sicherung' };
 
     function fmtAuditVal(x) {
         if (x === null || x === undefined || x === '') return '∅';
@@ -9384,7 +9419,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         try { [entries, queue] = await Promise.all([api.get('/mail-log'), api.get('/mail-outbox').catch(() => [])]); } catch (e) { toast(e.message, 'error'); return; }
         contentModal('E-Mail-Versand', (body, close) => {
             // Warteschlange (Ausbau 36): was noch wartet oder fehlgeschlagen ist, zuerst.
-            const open = (queue || []).filter((m) => m.status !== 'sent');
+            const open = (queue || []).filter((m) => m.status !== 'sent' || m.needs_review);
             if (open.length) {
                 body.append(el('h4', { style: 'margin:.2rem 0 .4rem' }, 'Warteschlange'));
                 open.forEach((m) => body.append(el('div', { class: 'card' }, outboxRow(m))));
@@ -10017,7 +10052,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         };
         vehicles.forEach((v) => {
             const who = v.label || v.category_name || 'Gefährt';
-            if (v.status !== 'cancelled') add(v.end_date, 'pickup', 'Abholung: ', who, '#/vehicles/' + v.id);
+            if (v.status === 'cancelled') return;
+            add(v.end_date, 'pickup', 'Abholung: ', who, '#/vehicles/' + v.id);
             add(v.reserved_from, 'reserve', 'Reservierung: ', who, '#/vehicles/' + v.id);
         });
         (overdue || []).forEach((iv) => add(iv.due_on, 'due', 'Fällig: ', 'Rechnung ' + iv.number, '#/invoices/' + iv.id));
@@ -10137,8 +10173,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     async function garageForm(g) {
         await formModal({ title: g ? 'Garage umbenennen' : 'Neue Garage', submitLabel: 'Speichern',
             fields: [{ name: 'name', label: 'Name', required: true, value: g ? g.name : '' }],
-            save: async (d) => { if (g) await api.put('/garages/' + g.id, { name: d.name.trim() }); else await api.post('/garages', { name: d.name.trim() }); } });
-        render();
+            save: async (d) => { if (g) await api.put('/garages/' + g.id, { name: d.name.trim() }); else await api.post('/garages', { name: d.name.trim() }); render(); } });
     }
     function delGarage(g, node) {
         // deleteWithUndo (Hundert UX-52): eine Garage nimmt alle Hallen und Plätze
@@ -10186,8 +10221,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             save: async (d) => {
                 if (hl) await api.put('/halls/' + hl.id + '/name', { name: d.name.trim() });
                 else await api.post('/garages/' + garageID + '/halls', { name: d.name.trim(), geometry: { floor: [[0, 0], [14, 0], [14, 9], [0, 9]], Wm: 14, Hm: 9, tor: 3, load: 5, shape: 'rect', excl: [] } });
+                render();
             } });
-        render();
     }
     // Eine neue Halle mit demselben Grundriss, samt Flächen und Plätzen, ohne die Gefährte.
     async function copyHall(garageID, hl) {
@@ -10208,9 +10243,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
 
     // ---- Halle: Hallenansicht und Grundriss-Editor (eigene Module) ----
     // Draufsicht-Symbol eines Gefährts: eigenes Icon, gewähltes Symbol oder der Typ.
+    const iconReplaced = new Map(); // Nummer des eigenen Icons -> wann hier ersetzt
+    const ownIconURL = (id) => '/api/planner-icons/' + id + (iconReplaced.has(String(id)) ? '?t=' + iconReplaced.get(String(id)) : '');
     const hallVehIcon = (s) => {
         const sym = s.symbol || s.planner_symbol || '';
-        if (sym.indexOf('custom:') === 0) return '/api/planner-icons/' + sym.slice(7);
+        if (sym.indexOf('custom:') === 0) return ownIconURL(sym.slice(7));
         const slug = CATICON[CATICON[sym] ? sym : catKey(s.type)];
         return slug ? CATICON_BASE + slug + '.png' : null;
     };
@@ -10227,7 +10264,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // erst an, nachdem eine neuere Route übernommen hat, wird sofort aufgeräumt statt
     // es an die neue Seite zu hängen.
     const hallApp = (seq) => ({
-        el, api, toast, toastAction, toastTurn, confirmDialog, askedNow, sessionMark, formModal: (form) => formModal({ ...form, ofPage: true }), navigate, canManage, canHall, catFoot, fmtDate, today,
+        el, api, norm, toast, toastAction, toastTurn, confirmDialog, askedNow, sessionMark, formModal: (form) => formModal({ ...form, ofPage: true }), navigate, canManage, canHall, catFoot, fmtDate, today,
         userId: state.user ? state.user.id : null, failText, timeLimit, vehIcon: hallVehIcon, symbols: SYMBOLS, symbolOptions, withSymbol, handoverForm, mayPause, pauseSheet, iconsDialog: plannerIconsDialog,
         setCleanup: (fn) => { if (seq !== renderSeq) { fn(); return; } const prev = routeLayoutCleanup; routeLayoutCleanup = () => { if (prev) prev(); fn(); }; },
         onReload: (fn) => { if (seq === renderSeq) routeReload = { fn, at: location.hash }; },
@@ -11206,7 +11243,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     const CMDK_NAV = [
         { label: 'Übersicht', sub: 'Dashboard', url: '#/dashboard', kw: 'start home uebersicht zahlen kennzahlen' },
         { label: 'Personen', sub: 'Stammdaten', url: '#/persons', kw: 'kunde halter mieter adresse kontakt' },
-        { label: 'Warteliste', sub: 'Interessenten ohne freien Platz', url: '#/waitlist', kw: 'warteliste interessent anfrage voll warten' },
+        { edit: true, label: 'Warteliste', sub: 'Interessenten ohne freien Platz', url: '#/waitlist', kw: 'warteliste interessent anfrage voll warten' },
         { label: 'Serviceaufgaben', sub: 'Laden, Reifendruck, lüften', url: '#/service', kw: 'service aufgabe batterie laden reifen lueften wartung faellig' },
         { label: 'Schlüsselbuch', sub: 'Schlüssel, Handsender, Karten', url: '#/keys', kw: 'schluessel handsender fernbedienung karte zugang tor code' },
         { money: true, label: 'Kontoauszug', sub: 'camt.053 einlesen, Zahlungen zuordnen', url: '#/bank', kw: 'konto bank camt auszug ueberweisung zahlung zuordnen import' },
@@ -11285,7 +11322,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const go = (it) => { close(); if (it.run) it.run(); else navigate(String(it.url).replace(/^#\/?/, '')); };
 
         const navHits = (q) => CMDK_NAV.concat(isAdmin() ? CMDK_NAV_ADMIN : [])
-            .filter((c) => !c.money || seesMoney())
+            .filter((c) => (!c.money || seesMoney()) && (!c.edit || canManage()))
             .filter((c) => norm(c.label + ' ' + c.sub + ' ' + c.kw).includes(q))
             .map((c) => ({ kind: 'nav', label: c.label, sub: c.sub, url: c.url }));
         // Aktionen zuerst: "neu" oder "anlegen" soll sofort zum Dialog führen. Ohne
@@ -11450,7 +11487,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             requests: 'Anliegen', req_contact: 'Kontaktdaten ändern', req_pickup: 'Abholung anmelden',
             req_email: 'Neue E-Mail', req_phone: 'Neue Telefonnummer', req_address: 'Neue Adresse',
             req_date: 'Wunschtermin', req_note: 'Anmerkung (optional)', req_send: 'Absenden',
-            req_slot: 'Termin', req_extend: 'Einlagerung verlängern', req_vehicle: 'Gefährt', req_until: 'Verlängern bis', req_no_slots: 'Zurzeit sind keine Abholtermine frei. Bitte melden Sie sich beim Betreiber.',
+            req_slot: 'Termin', req_slot_pick: 'Bitte wählen', req_extend: 'Einlagerung verlängern', req_vehicle: 'Gefährt', req_until: 'Verlängern bis', req_no_slots: 'Zurzeit sind keine Abholtermine frei. Bitte melden Sie sich beim Betreiber.',
             req_sent: 'Übermittelt — der Betreiber meldet sich.', req_err: 'Senden fehlgeschlagen.',
             req_hint: 'Änderungen werden vom Betreiber geprüft und übernommen.', sign_out: 'Portal verlassen',
             // Dieselben Worte wie in der Betreiberansicht (STATUS_LABEL): der Kunde las
@@ -11474,7 +11511,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             requests: 'Requests', req_contact: 'Update contact details', req_pickup: 'Request pickup',
             req_email: 'New e-mail', req_phone: 'New phone number', req_address: 'New address',
             req_date: 'Preferred date', req_note: 'Note (optional)', req_send: 'Send',
-            req_slot: 'Time slot', req_extend: 'Extend storage', req_vehicle: 'Vehicle', req_until: 'Extend until', req_no_slots: 'No pickup slots are available right now. Please contact the operator.',
+            req_slot: 'Time slot', req_slot_pick: 'Please choose', req_extend: 'Extend storage', req_vehicle: 'Vehicle', req_until: 'Extend until', req_no_slots: 'No pickup slots are available right now. Please contact the operator.',
             req_sent: 'Submitted — the operator will get back to you.', req_err: 'Sending failed.',
             req_hint: 'Changes are reviewed and applied by the operator.', sign_out: 'Leave portal',
             status: { reserved: 'reserved', stored: 'stored', collected: 'collected', cancelled: 'cancelled' },
@@ -11703,12 +11740,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 el('p', { class: 'muted', style: 'font-size:var(--text-sm)' }, P9.req_hint));
             const send = async (body, msgEl, btn) => {
                 if (btn.disabled) return;
-                btn.disabled = true;
+                // Auch die Felder: was jemand während des Sendens ändert, ginge beim Leeren verloren.
+                const fields = [...btn.form.elements].filter((f) => !f.disabled);
+                fields.forEach((f) => { f.disabled = true; });
                 try {
                     await portalFetch(token, '/requests', 'json', { method: 'POST', body: JSON.stringify(body) });
+                    btn.form.reset(); // ein zweiter Klick schickte sonst dasselbe noch einmal
                     msgEl.textContent = P9.req_sent; msgEl.className = 'muted';
                 } catch (e) { msgEl.textContent = (e && e.message) || P9.req_err; msgEl.className = 'portal-err'; }
-                btn.disabled = false;
+                fields.forEach((f) => { f.disabled = false; });
             };
             // Kontaktdaten
             const cEmail = el('input', { type: 'email', placeholder: P9.req_email, 'aria-label': P9.req_email });
@@ -11737,11 +11777,17 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             const pSlotLabel = el('label', { hidden: true }, P9.req_slot, pSlot);
             const pickup = el('form', { class: 'portal-form' }, pDateLabel, pSlotLabel, el('label', {}, P9.req_note, pNote), pBtn);
             let slotsActive = false;
-            portalFetch(token, '/pickup-slots', 'json').then((slots) => {
-                if (!Array.isArray(slots) || !slots.length) return;
-                slotsActive = true; pDateLabel.hidden = true; pDate.required = false; pSlotLabel.hidden = false; pSlot.hidden = false;
-                slots.forEach((sl) => pSlot.append(el('option', { value: sl.date + ' ' + sl.time },
-                    new Date(sl.date + 'T00:00:00').toLocaleDateString(lang === 'de' ? 'de-AT' : 'en-GB', { weekday: 'short', day: '2-digit', month: '2-digit' }) + ' ' + sl.time)));
+            portalFetch(token, '/pickup-slots', 'json').then(({ active, slots }) => {
+                if (!active) return;
+                slotsActive = true; pDateLabel.hidden = true; pDate.required = false;
+                if (!slots.length) { pickup.replaceChildren(el('p', { class: 'muted' }, P9.req_no_slots)); return; }
+                pSlotLabel.hidden = false; pSlot.hidden = false; pSlot.required = true;
+                pSlot.append(el('option', { value: '' }, P9.req_slot_pick)); // sonst stünde nach dem Senden ein fremder Termin da
+                slots.forEach((sl) => {
+                    const day = new Date(sl.date + 'T00:00:00');
+                    pSlot.append(el('option', { value: sl.date + ' ' + sl.time }, day.toLocaleDateString(lang, { weekday: 'short' }) + ', '
+                        + day.toLocaleDateString(locale, { day: '2-digit', month: '2-digit' }) + ' ' + sl.time));
+                });
             }).catch(() => { /* ohne Fenster bleibt das Datum */ });
             pickup.addEventListener('submit', e => {
                 e.preventDefault();
@@ -11753,7 +11799,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             const active = (sum.vehicles || []).filter((v) => v.id && (v.status === 'stored' || v.status === 'reserved'));
             let extendBox = null;
             if (active.length) {
-                const xVeh = el('select', { 'aria-label': P9.req_vehicle }, ...active.map((v) => el('option', { value: v.id }, v.label + (v.end_date ? ' (' + fmtDate(v.end_date, lang === 'de' ? 'de-AT' : 'en-GB') + ')' : ''))));
+                const xVeh = el('select', { 'aria-label': P9.req_vehicle }, ...active.map((v) => el('option', { value: v.id }, v.label + (v.end_date ? ' (' + fmtDate(v.end_date, locale) + ')' : ''))));
                 const xUntil = el('input', { type: 'date', required: true, 'aria-label': P9.req_until });
                 const xNote = el('input', { type: 'text', placeholder: P9.req_note, 'aria-label': P9.req_note });
                 const xMsg = el('p', { class: 'muted', role: 'status' });

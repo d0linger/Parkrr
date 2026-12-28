@@ -68,8 +68,12 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	// hinter einem Done-Marker, damit der Vollscan über sämtliche Vereinbarungen
 	// nicht bei JEDEM Start erneut anfällt (Hundert 08).
 	startWorker(func() {
-		switch err := h.RunPeriodPaymentBackfillOnce(context.Background()); {
+		ctx, cancel := worker.UntilStop(stop)
+		defer cancel()
+		switch err := h.RunPeriodPaymentBackfillOnce(ctx); {
 		case err == nil:
+		case ctx.Err() != nil:
+			slog.Info("period-payment backfill interrupted; the next start repeats it")
 		case errors.Is(err, handlers.ErrTaskBusy):
 			slog.Info("period-payment backfill runs on another instance")
 		default:
@@ -207,6 +211,7 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	route("GET /api/invoices/{id}/mailings", money(hf(h.InvoiceMailings)))
 	route("GET /api/mail-outbox", editor(hf(h.ListOutbox)))
 	route("POST /api/mail-outbox/{id}/retry", editor(hf(h.RetryOutbox)))
+	route("POST /api/mail-outbox/{id}/delivered", editor(hf(h.ConfirmOutbox)))
 	route("GET /api/mail-automation", admin(hf(h.GetMailAutomation)))
 	route("PUT /api/mail-automation", admin(hf(h.SaveMailAutomation)))
 	route("PUT /api/persons/{id}/dunning", editor(hf(h.SetPersonDunning)))
@@ -526,6 +531,7 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 		if path == "sw.js" {
 			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 			w.Header().Set("Service-Worker-Allowed", "/")
+			w.Header().Set("Cache-Control", "no-cache") // or a proxy could hold back an update
 			_, _ = w.Write(swJS)
 			return
 		}

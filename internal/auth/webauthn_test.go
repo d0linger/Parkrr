@@ -43,9 +43,9 @@ func TestFinishVerifiedLoginClonePolicy(t *testing.T) {
 			svc := &WebAuthnService{pool: pool, suspendOnClone: suspend}
 			cred := &webauthn.Credential{ID: credentialID}
 			cred.Authenticator.CloneWarning = true
-			uid, warning, err := svc.finishVerifiedLogin(context.Background(), id, cred)
-			if uid != id || !warning {
-				t.Fatalf("lost actor or warning: %d %v", uid, warning)
+			login, err := svc.finishVerifiedLogin(context.Background(), id, cred)
+			if login.UserID != id || login.Username == "" || login.PasskeyID == 0 || !login.CloneWarning {
+				t.Fatalf("lost actor, passkey or warning: %+v", login)
 			}
 			if suspend && !errors.Is(err, ErrPasskeySuspended) {
 				t.Fatalf("suspension must reject login: %v", err)

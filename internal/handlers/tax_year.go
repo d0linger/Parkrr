@@ -374,8 +374,7 @@ func (h *Handler) TaxYearCSV(w http.ResponseWriter, r *http.Request) {
 			strconv.Itoa(p.PaidOn.Year()), strconv.Itoa(p.RuleYear), strconv.FormatInt(p.ID, 10),
 			strconv.FormatInt(p.PersonID, 10), strconv.FormatInt(p.PropertyID, 10)})
 	}
-	writeCSVDownload(w, r, "einnahmen-"+strconv.Itoa(year), header, rows, h.now())
-	h.auditExport(r, "csv", "CSV-Export einnahmen-"+strconv.Itoa(year)+" ("+strconv.Itoa(len(rows))+" Zeilen)")
+	h.sendCSV(w, r, "einnahmen-"+strconv.Itoa(year), header, rows)
 }
 
 // taxKindText names what a payment settled, e.g. "Einstellplatz-Miete" or
@@ -474,7 +473,9 @@ func (h *Handler) TaxYearPDF(w http.ResponseWriter, r *http.Request) {
 	section("E1b-Vorschau")
 	for _, p := range rep.PropertySummaries {
 		if len(rep.PropertySummaries) > 1 {
-			line(p.Name, 0, true, "")
+			pdf.SetFont(pdfFontName, "B", 9.5)
+			pdf.SetTextColor(20, 20, 20)
+			pdf.CellFormat(cL+cR, 6.5, tr(fitText(pdf, p.Name, cL+cR)), "", 1, "L", false, 0, "")
 		}
 		for _, e := range rep.E1B {
 			if e.PropertyID == p.ID {
@@ -505,16 +506,22 @@ func (h *Handler) TaxYearPDF(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/pdf")
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Disposition", `attachment; filename="parkrr-einnahmen-`+ys+`.pdf"`)
-	if err := pdf.Output(w); err != nil {
+	err = pdf.Output(w)
+	if err != nil {
 		// Header und Rumpf sind schon raus; nur protokollieren (wie OutstandingReportPDF).
-		auth.SetRequestError(r.Context(), err)
 		slog.Error("einnahmen-pdf: Ausgabe fehlgeschlagen", "err", err)
 	}
+	h.auditDownload(r, "tax_export", "Einnahmenaufstellung "+ys+" als PDF heruntergeladen", err)
 }
+
+const taxPackageDeadline = 5 * time.Minute
 
 // TaxYearPackage exports one self-contained adviser package: summary PDF, CSVs
 // and every immutable receipt attached to an expense of the selected year.
 func (h *Handler) TaxYearPackage(w http.ResponseWriter, r *http.Request) {
+	// Collecting a year of receipts and sending them can take longer than the server's
+	// general WriteTimeout (30 s), which would cut the archive off.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(taxPackageDeadline))
 	year := parseYearParam(r, h.now().Year()-1)
 	snapshot, err := buildTaxExportSnapshot(
 		r.Context(),
@@ -536,8 +543,7 @@ func (h *Handler) TaxYearPackage(w http.ResponseWriter, r *http.Request) {
 			slog.Error("tax export spool cleanup failed", "err", err)
 		}
 	}()
-	rep, history := snapshot.Report, snapshot.History
-	pdfBytes, err := buildTaxPackagePDF(rep, taxRuleParam(r), h.now())
+	pdfBytes, err := buildTaxPackagePDF(snapshot.Report, taxRuleParam(r), h.now())
 	if err != nil {
 		serverError(w, r, "Exportpaket konnte nicht erstellt werden", err)
 		return
@@ -545,6 +551,14 @@ func (h *Handler) TaxYearPackage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Disposition", `attachment; filename="parkrr-steuerjahr-`+strconv.Itoa(year)+`.zip"`)
+	err = writeTaxPackage(r, w, snapshot, pdfBytes, h.now())
+	h.auditDownload(r, "tax_export", "Steuerpaket "+strconv.Itoa(year)+" heruntergeladen", err)
+}
+
+// writeTaxPackage writes the archive of TaxYearPackage. After an error it stays without its
+// directory, so that a cut-off archive does not open as if it were complete.
+func writeTaxPackage(r *http.Request, w io.Writer, snapshot *taxExportSnapshot, pdfBytes []byte, now time.Time) error {
+	rep, history, year := snapshot.Report, snapshot.History, snapshot.Report.Year
 	zw := zip.NewWriter(w)
 	writeBytes := func(name string, data []byte) error {
 		entry, e := zw.Create(name)
@@ -555,42 +569,28 @@ func (h *Handler) TaxYearPackage(w http.ResponseWriter, r *http.Request) {
 		return e
 	}
 	if err := writeBytes("steuerjahr-"+strconv.Itoa(year)+".pdf", pdfBytes); err != nil {
-		auth.SetRequestError(r.Context(), err)
-		_ = zw.Close()
-		return
+		return err
 	}
 	if err := writeTaxPackageCSVs(zw, rep, taxRuleParam(r)); err != nil {
-		auth.SetRequestError(r.Context(), err)
-		_ = zw.Close()
-		return
+		return err
 	}
 	if err := writeBytes("zuordnungen.csv", history.Links.Bytes()); err != nil {
-		auth.SetRequestError(r.Context(), err)
-		_ = zw.Close()
-		return
+		return err
 	}
 	if err := writeBytes("zahlungsverlauf.csv", history.Payments.Bytes()); err != nil {
-		auth.SetRequestError(r.Context(), err)
-		_ = zw.Close()
-		return
+		return err
 	}
 	if err := writeBytes("zahlungsaudit.csv", history.Audit.Bytes()); err != nil {
-		auth.SetRequestError(r.Context(), err)
-		_ = zw.Close()
-		return
+		return err
 	}
 	for _, receipt := range snapshot.Receipts {
 		entry, err := zw.Create(receipt.Path)
 		if err != nil {
-			auth.SetRequestError(r.Context(), err)
-			_ = zw.Close()
-			return
+			return err
 		}
 		reader := taxExportContextReader{ctx: r.Context(), src: io.NewSectionReader(snapshot.spool, receipt.offset, receipt.size)}
 		if _, err := io.Copy(entry, reader); err != nil {
-			auth.SetRequestError(r.Context(), err)
-			_ = zw.Close()
-			return
+			return err
 		}
 	}
 	metadata, err := json.MarshalIndent(map[string]any{
@@ -609,24 +609,18 @@ func (h *Handler) TaxYearPackage(w http.ResponseWriter, r *http.Request) {
 		},
 	}, "", "  ")
 	if err != nil {
-		auth.SetRequestError(r.Context(), err)
-		_ = zw.Close()
-		return
+		return err
 	}
 	if err := writeBytes("manifest.json", metadata); err != nil {
-		auth.SetRequestError(r.Context(), err)
-		_ = zw.Close()
-		return
+		return err
 	}
 	manifest := fmt.Sprintf("Parkrr Steuerjahr %d · Exportformat 3\nZahlungen: %d\nAusgabenbuchungen: %d\nBelege: %d\nErstellt: %s\n\nE1b-Zuordnungen sind eine unvollständige Vorschau, keine abgabefertige Erklärung. Keine Steuerberatung.\nZuordnungen sind Verknüpfungen, keine zusätzlichen Einnahmen; Beträge nicht zu einnahmen.csv addieren.\nDie optionale Jahreswechsel-Regel ist eine unbestätigte Simulation für Einnahmen, nicht für Ausgaben.\n",
-		year, rep.Count, len(rep.Expenses), len(snapshot.Receipts), h.now().Format("02.01.2006 15:04"))
+		year, rep.Count, len(rep.Expenses), len(snapshot.Receipts), now.Format("02.01.2006 15:04"))
 	manifest += taxPaymentHistoryReadme
 	if err := writeBytes("LESE_MICH.txt", []byte(manifest)); err != nil {
-		auth.SetRequestError(r.Context(), err)
+		return err
 	}
-	if err := zw.Close(); err != nil {
-		auth.SetRequestError(r.Context(), err)
-	}
+	return zw.Close()
 }
 
 // buildTaxPackagePDF renders the compact adviser summary included in the tax package.
