@@ -138,7 +138,7 @@ func (h *Handler) PersonDeleteCheck(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), deleteCheckTimeout)
 	defer cancel()
 	r = r.WithContext(ctx)
-	err := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
+	err := h.retryTx(r.Context(), func(tx pgx.Tx) error {
 		// deletePersonTx fills the list under its own locks, so it describes the
 		// state the trial deletion ran against.
 		var e error
@@ -159,6 +159,9 @@ func (h *Handler) PersonDeleteCheck(w http.ResponseWriter, r *http.Request) {
 	default:
 		msg, blocked := personDeleteBlock(err, openLoans)
 		if !blocked {
+			if writeBusy(w, err) {
+				return
+			}
 			serverError(w, r, "could not check person deletion", err)
 			return
 		}

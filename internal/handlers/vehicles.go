@@ -1469,13 +1469,28 @@ func (h *Handler) DuplicateVehicle(w http.ResponseWriter, r *http.Request) {
 		start = s
 	}
 
-	ctx := r.Context()
-	tx, err := h.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
-	if err != nil {
+	var newID int64
+	err := h.retryTxAt(r.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) (err error) {
+		newID, err = h.duplicateVehicleTx(r, tx, id, start, req)
+		return err
+	})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		writeError(w, http.StatusNotFound, "vehicle not found")
+	case writeBusy(w, err):
+	case err != nil:
 		serverError(w, r, "could not duplicate vehicle", err)
-		return
+	default:
+		h.writeVehicle(w, r.Context(), newID, http.StatusCreated)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+}
+
+// duplicateVehicleTx writes the copy and returns its id; pgx.ErrNoRows means there is no such
+// vehicle. Everything is read from one snapshot (repeatable read), so that a parallel change
+// cannot mix its data with the old price. When that change is one the copy has to wait for,
+// PostgreSQL calls the copy off, and the caller starts again on the new stand.
+func (h *Handler) duplicateVehicleTx(r *http.Request, tx pgx.Tx, id int64, start time.Time, req duplicateRequest) (int64, error) {
+	ctx := r.Context()
 	var categoryID int64
 	var period string
 	var sourceRate float64
@@ -1490,20 +1505,14 @@ func (h *Handler) DuplicateVehicle(w http.ResponseWriter, r *http.Request) {
 		                   ORDER BY rc.effective_from DESC LIMIT 1)
 		   FROM vehicles v WHERE v.id=$1`, id, start).
 		Scan(&categoryID, &period, &sourceRate, &sourceOverride, &applicableRate); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "vehicle not found")
-			return
-		}
-		serverError(w, r, "could not read vehicle price", err)
-		return
+		return 0, fmt.Errorf("read price: %w", err)
 	}
 	// Re-storage deliberately copies the agreed price, including individual and
 	// free prices. A legacy fallback must become a fixed price on the NEW copy,
 	// not another booking whose amount follows future tariff changes.
 	rate, err := storedEffectiveRate(ctx, tx, categoryID, period, sourceRate, sourceOverride)
 	if err != nil {
-		serverError(w, r, "could not resolve vehicle price", err)
-		return
+		return 0, fmt.Errorf("resolve price: %w", err)
 	}
 	if applicableRate != nil {
 		rate = *applicableRate
@@ -1514,8 +1523,7 @@ func (h *Handler) DuplicateVehicle(w http.ResponseWriter, r *http.Request) {
 		// Der heutige Tarif statt des Vorjahrespreises; wie beim Anlegen festgeschrieben.
 		def, derr := categoryDefaultRate(ctx, tx, categoryID, period)
 		if derr != nil {
-			serverError(w, r, "could not resolve tariff", derr)
-			return
+			return 0, fmt.Errorf("resolve tariff: %w", derr)
 		}
 		rate = def
 		costOverride = markZeroRate(rate, nil)
@@ -1537,12 +1545,7 @@ func (h *Handler) DuplicateVehicle(w http.ResponseWriter, r *http.Request) {
 		 FROM vehicles WHERE id = $1
 		 RETURNING id`, id, start, rate, costOverride, status, reservedFrom).Scan(&newID)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "vehicle not found")
-			return
-		}
-		serverError(w, r, "could not duplicate vehicle", err)
-		return
+		return 0, fmt.Errorf("insert copy: %w", err)
 	}
 
 	if !req.CurrentTariff {
@@ -1551,8 +1554,7 @@ func (h *Handler) DuplicateVehicle(w http.ResponseWriter, r *http.Request) {
 			 SELECT $1, effective_from, rate, previous_rate, index_month, reason, created_by
 			 FROM vehicle_rate_changes WHERE vehicle_id=$2 AND effective_from > $3 ORDER BY effective_from`,
 			newID, id, start); err != nil {
-			serverError(w, r, "could not copy planned price changes", err)
-			return
+			return 0, fmt.Errorf("copy planned price changes: %w", err)
 		}
 	}
 	// Copy the photos so the new period reuses the existing images. Nur die Galerie:
@@ -1561,23 +1563,16 @@ func (h *Handler) DuplicateVehicle(w http.ResponseWriter, r *http.Request) {
 		`INSERT INTO vehicle_photos (vehicle_id, filename, content_type, byte_size, data, sort_order)
 		 SELECT $1, filename, content_type, byte_size, data, sort_order
 		 FROM vehicle_photos WHERE vehicle_id = $2 AND handover_id IS NULL ORDER BY sort_order, id`, newID, id); err != nil {
-		serverError(w, r, "could not copy vehicle photos", err)
-		return
+		return 0, fmt.Errorf("copy photos: %w", err)
 	}
 	if err := h.recordStatusTx(r, tx, newID, "", status, "erneut eingestellt"); err != nil {
-		serverError(w, r, "could not copy vehicle history", err)
-		return
+		return 0, fmt.Errorf("copy history: %w", err)
 	}
 	if err := h.auditCreatedTx(ctx, tx, r, "vehicle", newID, "re-stored vehicle from #"+strconv.FormatInt(id, 10),
 		map[string]any{"restored_from_vehicle_id": id, "status": status, "rate": rate, "current_tariff": req.CurrentTariff}); err != nil {
-		serverError(w, r, "could not record vehicle copy", err)
-		return
+		return 0, fmt.Errorf("record copy: %w", err)
 	}
-	if err := tx.Commit(ctx); err != nil {
-		serverError(w, r, "could not duplicate vehicle", err)
-		return
-	}
-	h.writeVehicle(w, r.Context(), newID, http.StatusCreated)
+	return newID, nil
 }
 
 // GetVehicle returns one vehicle with the same projection as the list.
