@@ -336,6 +336,23 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // Sonst ist es auch die Antwort auf diese Anfrage: zurück zur Anmeldung, oder die Ansicht fehlt.
         throw error || await refused(status, data, path, ++reqSeq);
     }
+    // Ein Link auf den Server (CSV, PDF, Sicherung …) geht am Schlüssel vorbei: Der Browser holt ihn selbst, unter
+    // dem Konto, das er gerade hat, und unter dessen Namen stünde er im Protokoll. Darum trägt er beim Klick das
+    // Konto dieser Seite, und der Server lehnt ein anderes ab (auth.AccountParam). Hat der Browser eine andere
+    // Sitzung als die Seite, klärt sie es vorher wie bei jeder Anfrage; bei einem anderen Konto steht dann da, warum
+    // nichts kommt. Ein Klick rechts trägt es nur ein, für „Link speichern unter“.
+    async function claimLink(e) {
+        const a = e.target.closest?.('a[href^="/api/"]');
+        if (!a || !session || (e.type === 'auxclick' && e.button !== 1)) return;
+        const url = new URL(a.href);
+        url.searchParams.set('account', session.id);
+        a.setAttribute('href', url.pathname + url.search);
+        if (e.type === 'contextmenu' || (state.user && getCookie('parkrr_csrf') === session.token)) return;
+        e.preventDefault();
+        try { await sessionToken(url.pathname.slice(4), false); }
+        catch (err) { if (!err.said) toast(failText(err), 'error'); return; }
+        a.click();
+    }
     // Wie AbortSignal.timeout, das Safari erst seit Version 16 kennt.
     function timeLimit(ms) {
         if (AbortSignal.timeout) return AbortSignal.timeout(ms);
@@ -11854,6 +11871,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const portalToken = consumePortalToken();
         if (portalToken) { await renderPortal(portalToken); document.documentElement.classList.remove('preboot'); syncThemeColor(); return; }
         bindStatic();
+        for (const type of ['click', 'auxclick', 'contextmenu']) document.addEventListener(type, claimLink, true);
         setupInstallPrompt();
         setupOfflineIndicator();
         // Was der Server kann: Darauf wartet jede Seite, auch die zum Anmelden (logout), so lange es dauert.

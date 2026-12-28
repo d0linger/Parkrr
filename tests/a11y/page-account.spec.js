@@ -1014,6 +1014,37 @@ test('Eine Datensicherung wird nicht unter dem anderen Konto gezogen', async ({ 
   expect(server.sent).toEqual([['anna', 'POST', '/backup']]);
 });
 
+// Ein Link trägt keinen Schlüssel: Der Browser holt ihn unter dem Konto, das er gerade hat. Darum nennt er das der
+// Seite, und bei einem anderen geht er gar nicht erst hinaus.
+test('Ein Download läuft nur unter dem Konto der Seite, auf der sein Link steht', async ({ page }) => {
+  const asked = [];
+  page.on('download', download => asked.push(download.url().replace(origin, '')));
+  const server = await serve(page);
+  await open(page, 'dashboard');
+  const link = page.locator('a[href^="/api/export/invoices"]'), OWN = '/api/export/invoices?account=1';
+  const downloaded = async () => { const download = page.waitForEvent('download'); await link.click(); await download; };
+  await downloaded();
+  await server.signIn(berta);
+  await link.click();
+  await expect(page.locator('#toast')).toHaveText(SAID + ', bitte die Seite neu laden');
+  await expect(banner(page)).toHaveText(SAID + '. Neu laden');
+  expect(asked).toEqual([OWN]);
+  await server.signIn(anna); // dasselbe Konto, neue Sitzung
+  await downloaded();
+  expect(asked).toEqual([OWN, OWN]);
+  await server.signIn(null);
+  await link.click();
+  await expect(page.locator('#login-view')).toBeVisible();
+  expect(asked).toEqual([OWN, OWN]);
+});
+// „Link speichern unter“ kommt ohne Klick aus: Der Rechtsklick davor trägt das Konto ein, und der Server prüft es.
+test('Ein Rechtsklick auf einen Download trägt das Konto der Seite ein', async ({ page }) => {
+  await serve(page);
+  await open(page, 'dashboard');
+  await page.locator('a[href="/api/export/invoices"]').click({ button: 'right' });
+  await expect(page.locator('a[href="/api/export/invoices?account=1"]')).toHaveCount(1);
+});
+
 // Eine Webseite, die an Stelle des Servers antwortet, ist keine Sicherung, und ein Gateway nennt keinen Grund.
 // Nennt der Server einen, steht er da.
 const withS3 = { '/backup/status': { ...overrides['/backup/status'], s3: true, s3_bucket: 'demo', s3_files: [] } };

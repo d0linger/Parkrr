@@ -35,6 +35,8 @@ const (
 	CSRFHeader = "X-CSRF-Token"
 	// AccountHeader names, on every answer to a signed-in request, the account it is for.
 	AccountHeader = "X-Parkrr-Account"
+	// AccountParam names, in the address of a link, the account of the page it stands on.
+	AccountParam = "account"
 )
 
 // ctxKey is a private type for context keys to avoid collisions.
@@ -709,6 +711,13 @@ func (m *Manager) RequireAuth(next http.Handler) http.Handler {
 		// Every answer says whose it is, a refusal too. A sign-in in another tab can replace the
 		// cookie after the page looked at it; a page drops what is not for its own account.
 		w.Header().Set(AccountHeader, strconv.FormatInt(u.ID, 10))
+		// A link carries no header, so the page names its account in the address: a download is
+		// neither served nor recorded under whoever else signed in since.
+		if whose := r.URL.Query()[AccountParam]; len(whose) > 0 && whose[0] != strconv.FormatInt(u.ID, 10) {
+			writeJSONError(w, http.StatusPreconditionFailed,
+				"In diesem Browser ist inzwischen ein anderes Konto angemeldet. Bitte die Seite neu laden und es dann noch einmal versuchen.")
+			return
+		}
 		if m.require2FA {
 			enrolled := u.TOTPEnabled || u.HasPasskey
 			if !enrolled && !twoFAExempt(r.URL.Path) {

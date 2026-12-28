@@ -163,6 +163,42 @@ func TestRequireAuth(t *testing.T) {
 	}
 }
 
+// A download is a link, which the browser follows under whoever is signed in by then. One that
+// names another account is refused before anything is served, recorded or prolonged.
+func TestRequireAuthLinkOfAnotherAccount(t *testing.T) {
+	m, pool := testAuthManager(t)
+	m.sliding = true
+	uid := mkAuthUser(t, pool, "editor", false)
+	cookies := sessionCookies(t, m, uid)
+	if _, err := pool.Exec(t.Context(), `UPDATE sessions SET expires_at = now() + interval '1 minute' WHERE user_id = $1`, uid); err != nil {
+		t.Fatal(err)
+	}
+	own := strconv.FormatInt(uid, 10)
+	for _, tc := range []struct {
+		query string
+		want  int
+	}{
+		{"?account=" + strconv.FormatInt(uid+1, 10), http.StatusPreconditionFailed},
+		{"?account=", http.StatusPreconditionFailed},
+		{"?year=2026&account=" + own, http.StatusOK},
+		{"", http.StatusOK},
+	} {
+		reached := false
+		h := m.RequireAuth(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, withCookies(httptest.NewRequest(http.MethodGet, "/api/export/invoices"+tc.query, nil), cookies))
+		if rec.Code != tc.want || reached != (tc.want == http.StatusOK) {
+			t.Errorf("%q: status %d (want %d), handler reached: %v", tc.query, rec.Code, tc.want, reached)
+		}
+		if got := rec.Header().Get(AccountHeader); got != own {
+			t.Errorf("%q: for account %q, want %s", tc.query, got, own)
+		}
+		if tc.want != http.StatusOK && len(rec.Result().Cookies()) != 0 {
+			t.Errorf("%q: a refused link prolonged the session", tc.query)
+		}
+	}
+}
+
 // Only a lookup that worked can say that nobody is signed in. The app leaves the page on
 // 401, so a database that is away for a moment must answer something else.
 func TestRequireAuthFailedLookupIsNoSignOut(t *testing.T) {
