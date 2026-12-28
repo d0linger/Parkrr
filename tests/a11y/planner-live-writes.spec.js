@@ -57,7 +57,7 @@ test('the hall view writes on the stand they show, and a reload shows it', async
     // Der bisherige Platz: das Gefährt stand schon einmal hier, der Platz ist jetzt leer.
     const old = await call('POST', '/halls/' + hall.id + '/spots', { label: 'Alt-' + tag, geometry: { x: 13, y: 8, w: 5, h: 2, rot: 0 } });
     await call('PUT', '/spots/' + old.id + '/vehicle', { vehicle_id: back.id });
-    await call('DELETE', '/spots/' + old.id + '/vehicle');
+    for (const status of ['collected', 'stored']) await call('POST', '/vehicles/' + back.id + '/status', { status });
 
     const openHall = async () => { await page.goto('/#/hall/' + hall.id); await expect(page.locator('.hv')).toBeVisible(); await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false'); };
     const arm = async (v) => {

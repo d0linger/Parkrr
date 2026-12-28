@@ -135,6 +135,28 @@ test('closing the page sends nothing that was taken back', async ({ page }) => {
   await page.waitForTimeout(400);
   expect(w.sent).toEqual([]);
 });
+test('an entry that is being deleted takes its box in the multiple selection with it', async ({ page }) => {
+  const w = await fleet(page, true);
+  await ask(page, NAME);
+  await page.getByRole('button', { name: /Mehrfachauswahl/ }).click(); await settled(page);
+  await expect(page.locator('.bulk-cb:visible')).toHaveCount(2);
+  expect(w.sent).toEqual([]);
+});
+test('what is being deleted already is not asked for a second time', async ({ page }) => {
+  await mockUI(page, { role: 'admin', overrides: { ...person, '/persons/1/delete-check': { deletable: true, vehicles: [] } } });
+  await page.goto(origin + '/#/person/1'); await settled(page);
+  const press = async () => {
+    await page.getByRole('button', { name: 'Bearbeiten', exact: true }).first().click();
+    await page.locator('#modal').getByRole('button', { name: 'Person löschen' }).click();
+  };
+  await press();
+  await page.locator('#confirm-ok').click();
+  await expect(page.locator('#toast')).toContainText('Person wird gelöscht');
+  await press();
+  await expect(page.locator('#modal .person-danger')).toBeVisible();
+  await page.waitForTimeout(400);
+  await expect(page.locator('#confirm[open]')).toHaveCount(0);
+});
 test('a payment that is reversed stays in the list, marked as such', async ({ page }) => {
   const p = { id: 7, person_id: 1, amount: 50, method: 'bar', paid_on: '2026-12-01', items: [], reversed: false };
   await mockUI(page, { role: 'admin', overrides: { ...person, '/persons/1/payments': route => json([p])(route),
@@ -145,6 +167,9 @@ test('a payment that is reversed stays in the list, marked as such', async ({ pa
   await page.locator('button[aria-label="Zahlung stornieren"]').first().evaluate(b => /** @type {HTMLElement} */ (b).click());
   await page.locator('#confirm-ok').click();
   await expect(row).toHaveAttribute('hidden', '');
+  // Bis die neue Liste da ist, steht nicht noch einmal die alte Zeile da.
+  await page.evaluate(() => { window.shown = []; new MutationObserver(() => { const n = document.querySelector('[data-entry="/payments/7"]'); if (n && !n.hidden) window.shown.push(n.classList.contains('is-reversed')); }).observe(document.querySelector('#page'), { subtree: true, childList: true, attributes: true, attributeFilter: ['hidden'] }); });
   await expect(row).toContainText('storniert', { timeout: 8000 });
   await expect(row).not.toHaveAttribute('hidden', '');
+  expect(await page.evaluate(() => window.shown)).not.toContain(false);
 });

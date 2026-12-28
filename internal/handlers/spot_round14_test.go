@@ -13,8 +13,8 @@ import (
 )
 
 // Spot writes carry the occupant the client saw, a footprint edit the spot
-// version it saw; a layout save moves its spots in the same transaction, a link
-// cuts the spot in the same transaction; generated labels stay editable.
+// version it saw; a link cuts the spot in the same transaction; generated labels
+// stay editable.
 
 func idStr(v int64) string { return strconv.FormatInt(v, 10) }
 

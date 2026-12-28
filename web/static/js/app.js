@@ -848,8 +848,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Ansicht neu, auch wenn es nicht ging.
     async function deleteWithUndo(title, message, path, onDone, { confirm = 'Löschen', valid = null, body = undefined } = {}) {
         const within = sessionMark(); // Sie gehört zu der Sitzung, in der gefragt wurde.
-        if (!await confirmDialog(title, message, confirm, { valid })) return;
-        if (leaving.has(path)) return; // läuft schon, von einer anderen Stelle aus
+        // Von einer anderen Stelle aus läuft es schon, etwa von der Liste aus.
+        const twice = () => { if (leaving.has(path)) toast('Das wird schon ' + (/stornieren\?$/.test(title) ? 'storniert' : 'gelöscht')); return leaving.has(path); };
+        if (twice() || !await confirmDialog(title, message, confirm, { valid }) || twice()) return;
         // "Person löschen?" -> "Person wird gelöscht …": der Hinweis sagt, WAS gerade geht.
         const what = /^(.+) (löschen|stornieren)\?$/.exec(title);
         const kept = !!what && what[2] === 'stornieren', verb = kept ? 'storniert' : 'gelöscht';
@@ -865,7 +866,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             let deleted = false;
             try { await api.del(path, body, within, closing); deleted = true; toast(kept ? 'Storniert' : 'Gelöscht', 'success'); }
             catch (e) { sayUndone(e, name); }
-            if (!deleted || kept) setLeaving(path, false); // Storniertes bleibt in der Liste
+            if (!deleted) setLeaving(path, false);
+            else if (kept) leaving.delete(path); // Storniertes steht mit der neuen Liste wieder da, als storniert
             if (onDone) onDone(deleted);
         };
         // ended: Die Sitzung endet vorher (leaveToasts). Dann bleibt der Eintrag, und zurück kommt,
@@ -5051,7 +5053,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const bar = el('div', { class: 'bulk-bar', hidden: !bulkMode });
         const count = el('b', {}, '0');
         const run = async (status, label) => {
-            const ids = Array.from(bulkSel);
+            const ids = Array.from(bulkSel).filter((id) => !leaving.has('/vehicles/' + id)); // was gerade gelöscht wird, steht nicht mehr da
             if (!ids.length) { toast('Nichts ausgewählt', 'error'); return; }
             if (!await confirmDialog(label + '?', ids.length + ' Gefährt(e) werden ' + (status === 'collected' ? 'als abgeholt (heute) markiert' : 'storniert') + '. Jeder Wechsel folgt denselben Regeln wie der Einzelweg.', label, { tone: status === 'collected' ? 'neutral' : 'danger' })) return;
             // Der Einzelweg schickt IMMER ein Datum. Ohne eines nimmt der Server den
@@ -5096,8 +5098,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         cb.addEventListener('change', () => { if (cb.checked) bulkSel.add(v.id); else bulkSel.delete(v.id); if (bar && bar._sync) bar._sync(); });
         // Klicks auf die Checkbox dürfen nicht zur Detailseite springen.
         cb.addEventListener('click', (e) => e.stopPropagation());
-        const wrap = el('div', { class: 'bulk-wrap' }, cb, card);
-        return wrap;
+        return el('div', { class: 'bulk-wrap', ...entryOf('/vehicles/' + v.id) }, cb, card);
     }
 
     // Saisonwechsel (Ausbau 21): abgeholte Gefährte der letzten zwölf Monate in einem
@@ -9812,7 +9813,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         } else {
             twoFA.append(tfHead(el('span', { class: 'badge badge-cat tf-status' }, 'Inaktiv')));
             twoFA.append(el('p', { class: 'tf-desc' }, 'Schütze dein Konto mit einer Authenticator-App: beim Anmelden ist dann zusätzlich ein 6-stelliger Code nötig.'));
-            twoFA.append(el('button', { class: 'btn btn-primary btn-block', onclick: setup2FA }, '2FA einrichten'));
+            twoFA.append(el('button', { class: 'btn btn-primary btn-block', onclick: (e) => { const btn = e.currentTarget; btn.disabled = true; setup2FA().finally(() => { btn.disabled = false; }); } }, '2FA einrichten'));
         }
         colA.append(twoFA);
 

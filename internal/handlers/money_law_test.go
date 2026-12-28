@@ -498,7 +498,7 @@ func TestIndexationRejectsTransferredVehicle(t *testing.T) {
 		h.ApplyIndexation(rec, req)
 		result <- rec
 	}()
-	waitForLockWait(ctx, t, h, "%SELECT person_id FROM vehicles WHERE id=$1%FOR SHARE%")
+	waitForLockWait(ctx, t, h, "%FROM vehicles%FOR SHARE%")
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}

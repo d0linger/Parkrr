@@ -529,10 +529,15 @@ func (h *Handler) ApplyIndexation(w http.ResponseWriter, r *http.Request) {
 	}
 	// The owners the notices go to. They are taken before any vehicle, as a deletion or an
 	// anonymisation takes them: the other way round the two end in a deadlock.
-	owners := []int64{}
+	// The vehicles in id order too, as whoever takes several does: the plan lists them by label.
+	owners, vehicles := []int64{}, []int64{}
 	for _, c := range plan.Categories {
+		if !want[c.CategoryID] || !c.Due {
+			continue
+		}
 		for _, v := range c.Vehicles {
-			if notify && want[c.CategoryID] && c.Due {
+			vehicles = append(vehicles, v.VehicleID)
+			if notify {
 				owners = append(owners, v.PersonID)
 			}
 		}
@@ -544,6 +549,9 @@ func (h *Handler) ApplyIndexation(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		if _, err := tx.Exec(r.Context(), `SELECT 1 FROM persons WHERE id = ANY($1) ORDER BY id FOR SHARE`, owners); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(r.Context(), `SELECT 1 FROM vehicles WHERE id = ANY($1) ORDER BY id FOR SHARE`, vehicles); err != nil {
 			return err
 		}
 		for _, c := range plan.Categories {
