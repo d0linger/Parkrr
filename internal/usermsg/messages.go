@@ -1,6 +1,8 @@
 package usermsg
 
 // messages holds every other text by its English one.
+//
+// #nosec G101 -- sentences about passwords and tokens, none of either
 var messages = map[string]string{
 	"Idempotency-Key was already used for another payment":                  "Unter dieser Anfrage wurde schon eine andere Zahlung gebucht. Bitte die Seite neu laden.",
 	"Idempotency-Key was already used for another request":                  "Unter dieser Anfrage wurde schon etwas anderes gebucht. Bitte die Seite neu laden.",
@@ -54,6 +56,7 @@ var messages = map[string]string{
 	"checksum uploaded backup":                                              "Die Prüfsumme der Sicherung konnte nicht berechnet werden",
 	"content type must be application/json":                                 notRead,
 	"costs are out of range":                                                "Ein Preis liegt außerhalb des erlaubten Bereichs",
+	"could not accept contract":                                             "Die Vertragsannahme konnte nicht gespeichert werden",
 	"could not anonymize person":                                            "Die Person konnte nicht anonymisiert werden",
 	"could not apply":                                                       "Die Preisanpassung konnte nicht übernommen werden",
 	"could not apply credit":                                                "Das Guthaben konnte nicht verrechnet werden",
@@ -82,6 +85,7 @@ var messages = map[string]string{
 	"could not check remaining admins":                                      "Die verbleibenden Administratoren konnten nicht geprüft werden",
 	"could not check rental period":                                         "Der Mietzeitraum konnte nicht geprüft werden",
 	"could not check request":                                               "Die Anfrage konnte nicht geprüft werden",
+	"could not check the backup":                                            "Die Sicherung konnte nicht geprüft werden",
 	"could not check vehicle deletion":                                      "Ob sich das Gefährt löschen lässt, konnte nicht geprüft werden",
 	"could not check vehicle references":                                    "Die Buchungen des Gefährts konnten nicht geprüft werden",
 	"could not confirm":                                                     "Die Entscheidung konnte nicht gespeichert werden",
@@ -239,6 +243,8 @@ var messages = map[string]string{
 	"days must be 0..365":                                                   "Tage: Bitte eine Zahl von 0 bis 365 eingeben",
 	"dimension out of range":                                                "Ein Maß liegt außerhalb des erlaubten Bereichs",
 	"duplicate check failed":                                                "Die Suche nach Doppelten ist fehlgeschlagen",
+	"duplicate spot id in batch":                                            notRead,
+	"duplicate vehicle id in batch":                                         notRead,
 	"end_date must be after start_date":                                     "Das Ende muss nach dem Beginn liegen",
 	"end_date must not be before start_date":                                "Das Ende darf nicht vor dem Beginn liegen",
 	"exclude must be an id":                                                 notRead,
@@ -270,6 +276,7 @@ var messages = map[string]string{
 	"invalid restore request":                                               "Bitte die Sicherung und den Schlüssel angeben",
 	"invalid role":                                                          "Diese Rolle gibt es nicht",
 	"invalid shift":                                                         notRead,
+	"invalid spot id":                                                       notRead,
 	"invalid status":                                                        "Diesen Status gibt es nicht",
 	"invoice not found":                                                     "Diese Rechnung gibt es nicht mehr",
 	"malformed multipart upload":                                            "Der Upload kam nicht vollständig an. Bitte noch einmal versuchen.",
@@ -281,7 +288,9 @@ var messages = map[string]string{
 	"no scheduled backup directory configured":                              "Für automatische Sicherungen ist kein Verzeichnis eingerichtet",
 	"no scheduled target configured (set PARKRR_BACKUP_DIR and/or S3)":      "Für automatische Sicherungen ist kein Ziel eingerichtet (PARKRR_BACKUP_DIR oder S3 setzen)",
 	"no signature":                                                          "Dieses Protokoll hat keine Unterschrift",
+	"no such address":                                                       "Der Server kennt diese Anfrage nicht. Bitte die Seite neu laden.",
 	"no such place":                                                         "Diesen Platz gibt es nicht mehr",
+	"no such restore":                                                       "Der Stand dieser Wiederherstellung ist nicht mehr abrufbar",
 	"not authenticated":                                                     "Bitte neu anmelden",
 	"not found":                                                             "Den Eintrag gibt es nicht mehr",
 	"nothing to change":                                                     "Es ist nichts zu ändern",
@@ -290,7 +299,7 @@ var messages = map[string]string{
 	"only one backup file is allowed":                                       "Bitte nur eine Sicherungsdatei wählen",
 	"op is invalid":                                                         notRead,
 	"op names an epoch the hall never had":                                  notRead,
-	"overlaps an existing agreement for one or more of the same vehicles": "Für mindestens eines dieser Gefährte gibt es in diesem Zeitraum schon eine Pauschale",
+	"overlaps an existing agreement for one or more of the same vehicles": "Diese Pauschale überschneidet sich mit einer anderen dieser Person. Eine Pauschale ohne Gefährte gilt für alle.",
 	"owner not found":                            "Die Person oder das Gefährt gibt es nicht mehr",
 	"passkey login expired, please retry":        "Die Anmeldung mit Passkey ist abgelaufen. Bitte noch einmal versuchen.",
 	"passkey login failed":                       "Die Anmeldung mit Passkey ist fehlgeschlagen",
@@ -362,6 +371,7 @@ var messages = map[string]string{
 	"this spot is already occupied":                             "Dieser Platz ist schon belegt",
 	"this vehicle already stands on a spot":                     "Dieses Gefährt steht schon auf einem Platz",
 	"too many ids":                                              "Bitte weniger auf einmal wählen",
+	"too many spots in one batch":                               "Bitte weniger Plätze auf einmal ändern",
 	"too many spots in one layout save":                         "Der Grundriss hat zu viele Plätze, um ihn auf einmal zu speichern",
 	"too many vehicles specified":                               "Bitte weniger Gefährte auf einmal wählen",
 	"two-factor code required":                                  "Bitte den Zwei-Faktor-Code eingeben",

@@ -362,7 +362,7 @@ export function mountHallView(page, ctx) {
     // Why something was not done. what: what it is about, named once the view was left and another page is open.
     // undo: the press that it was, if it may go well the next time: its notice is back then, with the reason.
     const refused = (what, text, undo) => { if (undo) undo.again = what + ': ' + text; else toast((alive ? '' : what + ': ') + text, 'error'); };
-    // For its own failures the server has English words only, and a gateway none.
+    // A gateway has no words for its failures, and what the server says of its own leaves open what was stored.
     const failText = (err) => (err && err.status && unclear(err) ? silence(err) : app.failText(err, 'Das hat nicht geklappt'));
     // One write, then the truth from the server. `fn` returns a promise. what, undo: as in refused(). of: on whom.
     async function act(what, of, fn, okText, undo) {

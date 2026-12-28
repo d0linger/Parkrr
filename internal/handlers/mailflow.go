@@ -649,7 +649,7 @@ func (h *Handler) RemindInvoices(w http.ResponseWriter, r *http.Request) {
 		} else {
 			res.Error = body.Error
 			if res.Error == "" {
-				res.Error = http.StatusText(rec.Code)
+				res.Error = "Der Server hat keinen Grund genannt"
 			}
 		}
 		out = append(out, res)

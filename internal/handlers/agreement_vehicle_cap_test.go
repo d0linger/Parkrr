@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"testing"
+
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 // TestAgreementVehicleCapCountsResult: maxAgreementVehicles gilt für die fertige
@@ -48,7 +50,7 @@ func TestAgreementVehicleCapCountsResult(t *testing.T) {
 	}
 	expectRejected := func(step string, rec *httptest.ResponseRecorder) {
 		t.Helper()
-		if rec.Code != http.StatusBadRequest || !bytes.Contains(rec.Body.Bytes(), []byte("too many vehicles specified")) {
+		if rec.Code != http.StatusBadRequest || !bytes.Contains(rec.Body.Bytes(), []byte(usermsg.German("too many vehicles specified"))) {
 			t.Fatalf("%s: want 400 too many vehicles, got %d %s", step, rec.Code, rec.Body.String())
 		}
 	}

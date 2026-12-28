@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 // Ausbau 32: Kautionskonto je Person. Erhalten ist kein Erlös; einbehalten wird zur
@@ -349,7 +351,7 @@ func TestPortalContractPDFChecksAccessBeforeVehicleID(t *testing.T) {
 	if w := call(""); w.Code != http.StatusNotFound {
 		t.Fatalf("ohne Link: %d %s, want 404", w.Code, w.Body.String())
 	}
-	if w := call(token); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "vehicle_id is too long") {
+	if w := call(token); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), usermsg.German("vehicle_id is too long")) {
 		t.Fatalf("überlange vehicle_id mit Link: %d %s, want 400", w.Code, w.Body.String())
 	}
 }

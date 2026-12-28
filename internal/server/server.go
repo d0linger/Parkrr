@@ -538,7 +538,7 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 		}
 		// Unknown API paths must not fall through to the SPA shell.
 		if strings.HasPrefix(path, "api/") {
-			writeJSONStatus(w, http.StatusNotFound, map[string]string{"error": usermsg.German("not found")})
+			writeJSONStatus(w, http.StatusNotFound, map[string]string{"error": usermsg.German("no such address")})
 			return
 		}
 		// Serve real static files if they exist.

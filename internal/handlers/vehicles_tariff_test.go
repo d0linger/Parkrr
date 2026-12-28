@@ -30,9 +30,9 @@ func TestTariffDuplicateUsesOneConsistentSourceSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	// The copy has read its price before its INSERT waits for the category FK.
+	// The copy has read its price before its INSERT waits for the person FK.
 	// A simultaneous source edit must not mix newer master data with that price.
-	if _, err := tx.Exec(ctx, `SELECT id FROM categories WHERE id=$1 FOR UPDATE`, category.ID); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT id FROM persons WHERE id=$1 FOR UPDATE`, pid); err != nil {
 		t.Fatal(err)
 	}
 	req := tariffJSON(t, http.MethodPost, "/vehicles/duplicate", map[string]any{"start_date": "2099-01-01"}).WithContext(ctx)

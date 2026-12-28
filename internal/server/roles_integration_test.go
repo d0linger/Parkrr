@@ -14,6 +14,7 @@ import (
 	"github.com/preining/parkrr/internal/auth"
 	"github.com/preining/parkrr/internal/backup"
 	"github.com/preining/parkrr/internal/mail"
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 // Rollen (Ausbau 35): jede registrierte API-Route, jede Rolle — erlaubt oder 403.
@@ -166,7 +167,7 @@ func TestRolesAcrossAllRoutes(t *testing.T) {
 			router.ServeHTTP(rec, req)
 			body := rec.Body.String()
 			denied := rec.Code == http.StatusForbidden &&
-				(strings.Contains(body, "insufficient permissions") || strings.Contains(body, "admin privileges required"))
+				(strings.Contains(body, usermsg.German("insufficient permissions")) || strings.Contains(body, usermsg.German("admin privileges required")))
 			if rec.Code == http.StatusUnauthorized {
 				bad = append(bad, fmt.Sprintf("%-14s %s: 401 (Sitzung nicht angenommen?)", role, pattern))
 				continue

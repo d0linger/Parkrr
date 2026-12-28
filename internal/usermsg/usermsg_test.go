@@ -26,7 +26,7 @@ var (
 var senders = map[string]bool{
 	"writeError": true, "serverError": true, "writeJSONError": true, "writeMultipartError": true,
 	"writeStatusError": true, "writeConflict": true, "writeDraftConflict": true, "changedConflict": true,
-	"German": true, "New": true, "errImage": true, "fail": true,
+	"German": true, "New": true, "errImage": true, "fail": true, "bad": true,
 }
 
 // unseen are the English texts that stay on the server: errors that only a log or the calling

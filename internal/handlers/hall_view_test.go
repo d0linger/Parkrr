@@ -15,6 +15,7 @@ import (
 
 	"github.com/preining/parkrr/internal/auth"
 	"github.com/preining/parkrr/internal/models"
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 // Umbenennen fasst den Grundriss nicht an: der alte Weg schickte die Geometrie mit
@@ -862,11 +863,11 @@ func TestMoveSpotLockOrder(t *testing.T) {
 	hall := testHall(t, h, garage, "Sperre Rest", `{}`)
 	spot := testSpot(t, h, hall, "S", `{"x":1,"y":1,"w":5,"h":2,"rot":0}`)
 	if w := callJSONRaw(h, h.MoveSpot, http.MethodPost, "/api/spots/x/move", strconv.FormatInt(spot, 10),
-		`{"hall_id":`+strconv.FormatInt(hall+1000000, 10)+`,"geometry":{"x":1,"y":1}}`); w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "hall not found") {
+		`{"hall_id":`+strconv.FormatInt(hall+1000000, 10)+`,"geometry":{"x":1,"y":1}}`); w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), usermsg.German("hall not found")) {
 		t.Fatalf("unknown target hall: %d %s", w.Code, w.Body.String())
 	}
 	if w := callJSONRaw(h, h.MoveSpot, http.MethodPost, "/api/spots/x/move", strconv.FormatInt(spot+1000000, 10),
-		`{"geometry":{"x":1,"y":1}}`); w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "spot not found") {
+		`{"geometry":{"x":1,"y":1}}`); w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), usermsg.German("spot not found")) {
 		t.Fatalf("unknown spot: %d %s", w.Code, w.Body.String())
 	}
 }
@@ -1434,12 +1435,12 @@ func TestDeleteSpotPreconditions(t *testing.T) {
 	setVehicle(0)
 	kept("delete of a spot nobody stands on any more", del(seen+"&vehicle_id="+b), http.StatusConflict, `"code":"changed"`)
 	// Eine unlesbare Vorbedingung ist keine fehlende.
-	kept("unreadable version", del("?expect_version=gestern"), http.StatusBadRequest, "invalid precondition")
-	kept("unreadable vehicle", del(seen+"&vehicle_id=x"), http.StatusBadRequest, "invalid precondition")
+	kept("unreadable version", del("?expect_version=gestern"), http.StatusBadRequest, usermsg.German("invalid precondition"))
+	kept("unreadable vehicle", del(seen+"&vehicle_id=x"), http.StatusBadRequest, usermsg.German("invalid precondition"))
 	// Ein genannter, aber leerer Schlüssel auch nicht: sonst löschte er unbedingt.
 	for _, query := range []string{"?expect_version=", "?vehicle_id=", "?expect_empty=", "?expect_version", "?expect_empty=0",
 		seen + "&vehicle_id=", "?expect_version=&vehicle_id=" + b} {
-		kept("blank precondition "+query, del(query), http.StatusBadRequest, "invalid precondition")
+		kept("blank precondition "+query, del(query), http.StatusBadRequest, usermsg.German("invalid precondition"))
 	}
 	// Unverändert: weg damit, das Gefährt ist frei, das Protokoll nennt den Platz.
 	setVehicle(vidB)
@@ -1545,8 +1546,8 @@ func TestApplyHallDraftChecksSpotsSeen(t *testing.T) {
 	}
 	// Kein Plan: ein doppelt genannter Platz, eine unlesbare Version.
 	one := `{"id":` + strconv.FormatInt(a, 10) + `,"version":"2001-01-01T00:00:00Z"}`
-	refused("a spot named twice", apply(0, at, `,"spots_seen":[`+one+`,`+one+`]`), http.StatusBadRequest, "spots_seen")
-	refused("an unreadable version", apply(0, at, `,"spots_seen":[{"id":1,"version":"gestern"}]`), http.StatusBadRequest, "invalid request body")
+	refused("a spot named twice", apply(0, at, `,"spots_seen":[`+one+`,`+one+`]`), http.StatusBadRequest, usermsg.German("spots_seen is invalid or too large"))
+	refused("an unreadable version", apply(0, at, `,"spots_seen":[{"id":1,"version":"gestern"}]`), http.StatusBadRequest, usermsg.German("invalid request body"))
 	// Unverändert seit der Prüfung: veröffentlicht.
 	if w := apply(0, at, `,"spots_seen":`+seen()); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"rev":1`) {
 		t.Fatalf("apply with the spots as seen: %d %s", w.Code, w.Body.String())

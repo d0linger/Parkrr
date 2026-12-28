@@ -20,11 +20,11 @@ func (c *Controller) ServeStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	id := strings.TrimPrefix(r.URL.Path, "/api/restore/status/")
 	if r.Method != http.MethodGet || len(id) != 32 {
-		writeStatusError(w, http.StatusNotFound, "not found")
+		writeStatusError(w, http.StatusNotFound, "no such restore")
 		return
 	}
 	if _, err := hex.DecodeString(id); err != nil {
-		writeStatusError(w, http.StatusNotFound, "not found")
+		writeStatusError(w, http.StatusNotFound, "no such restore")
 		return
 	}
 	now := time.Now()
@@ -37,7 +37,7 @@ func (c *Controller) ServeStatus(w http.ResponseWriter, r *http.Request) {
 	job, err := c.Get(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			writeStatusError(w, http.StatusNotFound, "not found")
+			writeStatusError(w, http.StatusNotFound, "no such restore")
 			return
 		}
 		writeStatusError(w, http.StatusServiceUnavailable, "status unavailable")

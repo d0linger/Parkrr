@@ -351,7 +351,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         e.preventDefault();
         try { await sessionToken(url.pathname.slice(4), false); }
         catch (err) { if (!err.said) toast(failText(err), 'error'); return; }
-        a.click();
+        // Derselbe Klick noch einmal: Was in einem neuen Tab aufgehen sollte, tut es weiter.
+        const aside = e.type === 'auxclick';
+        a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: e.ctrlKey || aside, metaKey: e.metaKey || aside, shiftKey: e.shiftKey }));
     }
     // Wie AbortSignal.timeout, das Safari erst seit Version 16 kennt.
     function timeLimit(ms) {
@@ -423,7 +425,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     }
     const lacksFactor = (status, data) => status === 403 && !!data && data.error === '2fa_authentication_required';
     const sessionOver = (e) => e.status === 401 || lacksFactor(e.status, e.data);
-    // Warum etwas nicht ausgeführt ist, für einen Hinweis. Zum Ende der Sitzung hat der Server nur englische Worte.
+    // Warum etwas nicht ausgeführt ist, für einen Hinweis. Zum Ende der Sitzung sagt der Server nur, dass eine Anmeldung fehlt.
     const failText = (e, otherwise) => (sessionOver(e) && !e.signedOut ? 'Nicht ausgeführt, weil die Sitzung vorher endete' : e.message || otherwise);
     // Was eine Ablehnung für die ganze Seite heißt. Zurück kommt der Fehler für den Aufrufer.
     async function refused(status, data, path, seq) {
@@ -11505,7 +11507,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             req_email: 'Neue E-Mail', req_phone: 'Neue Telefonnummer', req_address: 'Neue Adresse',
             req_date: 'Wunschtermin', req_note: 'Anmerkung (optional)', req_send: 'Absenden',
             req_slot: 'Termin', req_slot_pick: 'Bitte wählen', req_extend: 'Einlagerung verlängern', req_vehicle: 'Gefährt', req_until: 'Verlängern bis', req_no_slots: 'Zurzeit sind keine Abholtermine frei. Bitte melden Sie sich beim Betreiber.',
-            req_sent: 'Übermittelt — der Betreiber meldet sich.', req_err: 'Senden fehlgeschlagen.',
+            req_sent: 'Übermittelt — der Betreiber meldet sich.', req_err: 'Senden fehlgeschlagen.', contract_err: 'Der Vertrag konnte nicht geladen oder angenommen werden.',
             req_hint: 'Änderungen werden vom Betreiber geprüft und übernommen.', sign_out: 'Portal verlassen',
             // Dieselben Worte wie in der Betreiberansicht (STATUS_LABEL): der Kunde las
             // "eingestellt", wo am Telefon von "eingelagert" die Rede ist — derselbe
@@ -11529,7 +11531,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             req_email: 'New e-mail', req_phone: 'New phone number', req_address: 'New address',
             req_date: 'Preferred date', req_note: 'Note (optional)', req_send: 'Send',
             req_slot: 'Time slot', req_slot_pick: 'Please choose', req_extend: 'Extend storage', req_vehicle: 'Vehicle', req_until: 'Extend until', req_no_slots: 'No pickup slots are available right now. Please contact the operator.',
-            req_sent: 'Submitted — the operator will get back to you.', req_err: 'Sending failed.',
+            req_sent: 'Submitted — the operator will get back to you.', req_err: 'Sending failed.', contract_err: 'The contract could not be loaded or accepted.',
             req_hint: 'Changes are reviewed and applied by the operator.', sign_out: 'Leave portal',
             status: { reserved: 'reserved', stored: 'stored', collected: 'collected', cancelled: 'cancelled' },
             inv_status: { offen: 'open', teilbezahlt: 'partly paid', bezahlt: 'paid', storniert: 'cancelled', storno: 'credit note' },
@@ -11587,6 +11589,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const skipEl = $('.skip-link');
         if (skipEl) skipEl.textContent = PORTAL_STR[lang].skip;
         const P9 = PORTAL_STR[lang];
+        // Der Server spricht Deutsch: Im englischen Portal steht davor, was nicht ging.
+        const portalFail = (e, what) => (lang === 'de' ? (e && e.message) || what : what + (e && e.message ? ' (' + e.message + ')' : ''));
         // Zahlen und Datum bleiben oesterreichisch, auch auf Englisch: der Betrag
         // hier MUSS zu der Rechnung passen, die der Kunde auf derselben Seite
         // herunterlaedt, und zu dem SEPA-QR, mit dem er zahlt. euroFormat ist
@@ -11680,13 +11684,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                         win.location = url;
                         preview = response.headers.get('X-Contract-Preview') || '';
                         accept.disabled = !preview; if (preview) accept.removeAttribute('title');
-                    } catch (e) { win.close(); toast(e.message || P9.pdf_err, 'error'); }
+                    } catch (e) { win.close(); toast(portalFail(e, P9.contract_err), 'error'); }
                     finally { read.disabled = false; }
                 } }, P9.contract_read);
                 accept.addEventListener('click', async () => {
                     accept.disabled = true;
                     try { await portalFetch(token, '/contract/accept', 'json', { method: 'POST', body: JSON.stringify({ vehicle_id: v.id, version: sum.contract.version, preview }) }); toast(P9.contract_done, 'success'); renderPortal(token); }
-                    catch (e) { accept.disabled = e.status === 409; toast(e.message, 'error'); if (e.status === 409) renderPortal(token); }
+                    catch (e) { accept.disabled = e.status === 409; toast(portalFail(e, P9.contract_err), 'error'); if (e.status === 409) renderPortal(token); }
                 });
                 ccard.append(el('div', { class: 'portal-row' }, el('span', {}, esc(v.label), ' ', state),
                     done ? null : el('span', { class: 'portal-contract-actions' }, read, accept)));
@@ -11764,7 +11768,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                     await portalFetch(token, '/requests', 'json', { method: 'POST', body: JSON.stringify(body) });
                     btn.form.reset(); // ein zweiter Klick schickte sonst dasselbe noch einmal
                     msgEl.textContent = P9.req_sent; msgEl.className = 'muted';
-                } catch (e) { msgEl.textContent = (e && e.message) || P9.req_err; msgEl.className = 'portal-err'; }
+                } catch (e) { msgEl.textContent = portalFail(e, P9.req_err); msgEl.className = 'portal-err'; }
                 fields.forEach((f) => { f.disabled = false; });
             };
             // Kontaktdaten

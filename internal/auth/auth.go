@@ -540,6 +540,18 @@ func endSentSession(ctx context.Context, db interface {
 // server's WriteTimeout, so a page that still waits gets the answer.
 const logoutLimit = 25 * time.Second
 
+// logoutTx runs one step of a sign-out. The limit of the pool's connections is for pages
+// somebody waits for; a sign-out has that of ctx (RequireLogout).
+func (m *Manager) logoutTx(ctx context.Context, step func(pgx.Tx) error) error {
+	return pgx.BeginFunc(ctx, m.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('statement_timeout', $1, true)`,
+			strconv.FormatInt(logoutLimit.Milliseconds(), 10)); err != nil {
+			return fmt.Errorf("sign-out time limit: %w", err)
+		}
+		return step(tx)
+	})
+}
+
 // DestroySession removes the current session and clears its cookies. If that session is
 // gone already, the cookies stay: they open nothing any more, and by the time this answer
 // arrives the browser may have those of a new sign-in or a new password in another tab,
@@ -549,14 +561,7 @@ func (m *Manager) DestroySession(ctx context.Context, w http.ResponseWriter, r *
 		return nil
 	}
 	ended := false
-	err := pgx.BeginFunc(ctx, m.pool, func(tx pgx.Tx) error {
-		// The limit of the pool's connections is for pages somebody waits for. A sign-out has
-		// that of ctx (RequireLogout).
-		if _, err := tx.Exec(ctx, `SELECT set_config('statement_timeout', $1, true)`,
-			strconv.FormatInt(logoutLimit.Milliseconds(), 10)); err != nil {
-			return fmt.Errorf("revoke session: %w", err)
-		}
-		var err error
+	err := m.logoutTx(ctx, func(tx pgx.Tx) (err error) {
 		ended, err = endSentSession(ctx, tx, r)
 		return err
 	})
@@ -671,9 +676,11 @@ func (m *Manager) RequireLogout(next http.Handler) http.Handler {
 		defer cancel()
 		r = r.WithContext(ctx)
 		var u models.User
-		err = m.pool.QueryRow(r.Context(),
-			`SELECT u.id, u.username FROM sessions s JOIN users u ON u.id = s.user_id
-			 WHERE s.token = $1`, hashToken(c.Value)).Scan(&u.ID, &u.Username)
+		err = m.logoutTx(ctx, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx,
+				`SELECT u.id, u.username FROM sessions s JOIN users u ON u.id = s.user_id
+				 WHERE s.token = $1`, hashToken(c.Value)).Scan(&u.ID, &u.Username)
+		})
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			SetRequestError(r.Context(), fmt.Errorf("resolve logout session: %w", err))
 			writeJSONError(w, http.StatusInternalServerError, "could not confirm logout")
@@ -716,7 +723,7 @@ func (m *Manager) RequireAuth(next http.Handler) http.Handler {
 		// neither served nor recorded under whoever else signed in since.
 		if whose := r.URL.Query()[AccountParam]; len(whose) > 0 && whose[0] != strconv.FormatInt(u.ID, 10) {
 			writeJSONError(w, http.StatusPreconditionFailed,
-				"In diesem Browser ist inzwischen ein anderes Konto angemeldet. Bitte die Seite neu laden und es dann noch einmal versuchen.")
+				"Dieser Link gehört zu einem anderen Konto als dem, das hier angemeldet ist. Bitte Parkrr neu öffnen und es dort noch einmal versuchen.")
 			return
 		}
 		if m.require2FA {
