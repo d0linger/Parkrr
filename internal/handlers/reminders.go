@@ -12,6 +12,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/preining/parkrr/internal/mail"
 )
 
@@ -262,23 +264,35 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 	subject := reminderSubject(level, iv.Number)
 	body := h.reminderBody(iv, trim(first+" "+last), level)
 
+	// Noted in the mail queue before it goes out, and gone again with the entry below. If
+	// anything breaks in between, the note stays and holds the next reminder until someone
+	// says whether this one arrived (needs_review).
+	var noted int64
+	if err := h.withOutboxWrite(r.Context(), func(wctx context.Context, wtx pgx.Tx) error {
+		return wtx.QueryRow(wctx,
+			`INSERT INTO mail_outbox (kind, ref_id, person_id, level, recipient, subject, body, status, attempts, claimed_at)
+			 VALUES ('reminder',$1,$2,$3,$4,$5,$6,'sending',1,now()) RETURNING id`,
+			iv.ID, iv.PersonID, level, email, subject, body).Scan(&noted)
+	}); err != nil {
+		if isUniqueViolation(err) {
+			writeError(w, http.StatusConflict, "Für diese Rechnung ist bereits eine automatische Mahnung unterwegs")
+			return
+		}
+		serverError(w, r, "could not record reminder", err)
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(deliveryCtx, 20*time.Second)
 	defer cancel()
 	if err := h.Mail.Send(mail.ForPerson(ctx, iv.PersonID), []string{email}, subject, body); err != nil {
 		slog.Error("remind invoice email failed", "invoice_id", iv.ID, "err", err)
 		if errors.Is(err, mail.ErrUncertain) {
-			// Kept in the mail queue, so no run sends the same level again before someone
-			// has said whether it arrived.
-			if _, err := tx.Exec(recCtx,
-				`INSERT INTO mail_outbox (kind, ref_id, person_id, level, recipient, subject, body, status, attempts, claimed_at, last_error, needs_review)
-				 VALUES ('reminder',$1,$2,$3,$4,$5,$6,'failed',1,now(),$7,true)`,
-				iv.ID, iv.PersonID, level, email, subject, body, outboxUnclear); err != nil {
-				slog.Error("remind invoice: could not record the unclear delivery", "invoice_id", iv.ID, "err", err)
-			} else if err := tx.Commit(recCtx); err != nil {
-				slog.Error("remind invoice: could not record the unclear delivery", "invoice_id", iv.ID, "err", err)
-			}
+			h.finishOutbox(r.Context(), noted, "failed", outboxUnclear)
 			writeError(w, http.StatusBadGateway, "Zustellung unklar: Der Mailserver hat nach dem Absenden nicht geantwortet. Bitte prüfen, ob die Mail angekommen ist, und an der Rechnung unter „Versand“ entscheiden.")
 			return
+		}
+		if err := h.updateOutbox(r.Context(), `DELETE FROM mail_outbox WHERE id=$1`, noted); err != nil {
+			slog.Error("remind invoice: could not remove the note of a mail that was not sent", "invoice_id", iv.ID, "err", err)
 		}
 		writeError(w, http.StatusBadGateway, "E-Mail konnte nicht gesendet werden")
 		return
@@ -301,6 +315,9 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 			iv.ID, level, email); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(recCtx, `DELETE FROM mail_outbox WHERE id=$1`, noted); err != nil {
+			return err
+		}
 		if err := h.auditChangeTx(recCtx, tx, r, "remind", "invoice", iv.ID,
 			fmt.Sprintf("%s für Rechnung %s versendet", reminderLevelName(level), iv.Number), nil); err != nil {
 			return err
@@ -312,8 +329,11 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 		// Absage genau das und warnt vor dem zweiten Klick, statt "Senden
 		// fehlgeschlagen" zu behaupten und den Betreiber zur Wiederholung einzuladen.
 		slog.Error("remind invoice: could not record reminder", "invoice_id", iv.ID, "level", level, "err", recErr)
+		_ = tx.Rollback(recCtx)
+		h.finishOutbox(r.Context(), noted, "sent", outboxUncounted)
 		serverError(w, r, reminderLevelName(level)+" wurde versendet, konnte aber nicht festgehalten werden. "+
-			"Bitte NICHT erneut senden — der Kunde bekäme dieselbe Stufe ein zweites Mal.", recErr)
+			"Bitte NICHT erneut senden — der Kunde bekäme dieselbe Stufe ein zweites Mal. "+
+			"Mit „Ist angekommen“ an der Rechnung unter „Versand“ holen Sie den Eintrag nach.", recErr)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sent": true, "to": email, "level": level})

@@ -80,6 +80,9 @@ func (h *Handler) KickOutbox() {
 
 const outboxUnclear = "Versand wurde unterbrochen, Zustellung unklar. Bitte prüfen und bei Bedarf erneut senden."
 
+// outboxUncounted: the relay took the mail, but what follows from it could not be stored.
+const outboxUncounted = "Zugestellt, aber nicht vollständig verbucht"
+
 // ProcessOutbox verschickt fällige Mails und meldet, wie viele es angefasst hat.
 // Mehrere Prozesse dürfen gleichzeitig laufen: FOR UPDATE SKIP LOCKED verteilt die Zeilen.
 func (h *Handler) ProcessOutbox(ctx context.Context) int {
@@ -432,7 +435,7 @@ func (h *Handler) markSent(ctx context.Context, row outboxRow, after func(contex
 	})
 	if err != nil {
 		slog.Error("outbox: zugestellt, aber Buchung fehlgeschlagen", "id", row.ID, "kind", row.Kind, "err", err)
-		h.finishOutbox(ctx, row.ID, "sent", "Zugestellt, aber nicht vollständig verbucht")
+		h.finishOutbox(ctx, row.ID, "sent", outboxUncounted)
 	}
 }
 
@@ -441,8 +444,9 @@ func (h *Handler) finishOutbox(ctx context.Context, id int64, status, msg string
 		`UPDATE mail_outbox SET status=$2, last_error=$3,
 		        attachment=CASE WHEN $2 IN ('failed', 'sent') THEN NULL ELSE attachment END,
 		        sent_at=CASE WHEN $2='sent' THEN COALESCE(sent_at, now()) ELSE sent_at END,
-		        needs_review=($2='sent' AND kind='reminder')
-		  WHERE id=$1 AND status='sending'`, id, status, msg); err != nil {
+		        needs_review=($4 AND kind='reminder')
+		  WHERE id=$1 AND status='sending'`, id, status, msg,
+		msg == outboxUnclear || msg == outboxUncounted); err != nil {
 		slog.Warn("outbox: Abschluss nicht schreibbar", "id", id, "err", err)
 	}
 }

@@ -51,9 +51,14 @@ test('Rechnung: eine Mahnung mit unklarer Zustellung lässt sich als angekommen 
   let confirmed = 0;
   const reminder = { id: 8, kind: 'reminder', level: 1, recipient: 'demo0@example.invalid', status: 'failed', attempts: 1, needs_review: true,
     last_error: 'Versand wurde unterbrochen, Zustellung unklar.', created_at: '2026-10-10T09:00:00Z', next_attempt_at: '2026-10-10T09:00:00Z' };
-  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...mailOn,
+  await mockUI(page, { role: 'admin', overrides: { ...overrides, ...mailOn,
     '/invoices/1/mailings': route => json([confirmed ? { ...reminder, status: 'sent', needs_review: false, last_error: '', sent_at: '2026-10-10T09:00:10Z' } : reminder])(route),
-    '/mail-outbox/8/delivered': route => { confirmed++; return json({ confirmed: true })(route); } } });
+    '/mail-log': [], '/mail-outbox': [reminder],
+    '/mail-outbox/8/delivered': route => {
+      expect(route.request().postDataJSON()).toEqual({ next_attempt_at: reminder.next_attempt_at });
+      confirmed++;
+      return json({ sent_at: '2026-10-10T09:00:10Z' })(route);
+    } } });
   await open(page, 'invoices/1');
   const versand = page.locator('.invoice-mailings');
   await expect(versand.locator('.badge')).toHaveText('Zustellung unklar');
@@ -62,6 +67,18 @@ test('Rechnung: eine Mahnung mit unklarer Zustellung lässt sich als angekommen 
   await versand.getByRole('button', { name: 'Ist angekommen' }).click();
   await expect(versand.locator('.badge')).toHaveText('zugestellt');
   await expect(versand.getByRole('button')).toHaveCount(0);
+  expect(confirmed).toBe(1);
+
+  // In the window of all mails the row itself has to follow, only the page behind it is drawn anew.
+  confirmed = 0;
+  await open(page, 'audit');
+  await page.getByRole('button', { name: /E-Mail-Versand/ }).click();
+  const row = page.locator('#modal .outbox-row');
+  await expect(row.locator('.badge')).toHaveText('Zustellung unklar');
+  await row.getByRole('button', { name: 'Ist angekommen' }).click();
+  await expect(row.locator('.badge')).toHaveText('zugestellt');
+  await expect(row.getByRole('button')).toHaveCount(0);
+  await expect(row).toBeFocused();
   expect(confirmed).toBe(1);
 });
 

@@ -291,7 +291,9 @@ func TestUnclearReminderHoldsTheNextOne(t *testing.T) {
 	call := func(handler http.HandlerFunc, id int64) int {
 		t.Helper()
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		// What ConfirmOutbox needs: the attempt as the page shows it. The others read no body.
+		attempt := scalar[time.Time](t, h, `SELECT COALESCE((SELECT next_attempt_at FROM mail_outbox WHERE id=$1), now())`, id)
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"next_attempt_at":"`+attempt.Format(time.RFC3339Nano)+`"}`))
 		req.SetPathValue("id", strconv.FormatInt(id, 10))
 		handler(rec, req)
 		return rec.Code
@@ -315,9 +317,21 @@ func TestUnclearReminderHoldsTheNextOne(t *testing.T) {
 		return scalar[int64](t, h, `SELECT max(id) FROM mail_outbox WHERE kind='reminder' AND ref_id=$1`, iv.ID)
 	}
 
-	if code := call(h.RemindInvoice, iv.ID); code != http.StatusBadGateway {
-		t.Fatalf("no answer after a reminder by hand: %d", code)
+	// Refused by the relay: nothing went out, nothing is held.
+	fake.err = errors.New("550 no such mailbox")
+	if code := call(h.RemindInvoice, iv.ID); code != http.StatusBadGateway || mails() != "0 0 0" {
+		t.Fatalf("refused reminder by hand: %d, %s", code, mails())
 	}
+	// No answer. The note exists before the mail goes out, so it survives a crash as well.
+	fake.err = mail.ErrUncertain
+	noted := ""
+	fake.before = func() {
+		noted = scalar[string](t, h, `SELECT status FROM mail_outbox WHERE kind='reminder' AND ref_id=$1`, iv.ID)
+	}
+	if code := call(h.RemindInvoice, iv.ID); code != http.StatusBadGateway || noted != "sending" {
+		t.Fatalf("no answer after a reminder by hand: %d, noted as %q", code, noted)
+	}
+	fake.before = nil
 	id := held("sent by hand", "1 1 0")
 	// One queued just before that one failed does not go out either.
 	late, err := enqueueMail(ctx, h.Pool, outboxRow{Kind: "reminder", RefID: &iv.ID, PersonID: &pid, Level: 1, Recipient: "halt@example.com", Subject: "s", Body: "b"})
@@ -359,6 +373,32 @@ func TestUnclearReminderHoldsTheNextOne(t *testing.T) {
 		t.Fatal("an undecided reminder disappeared from the queue after 30 days")
 	}
 
+	// Sent by hand, but the entry fails.
+	if _, err := h.Pool.Exec(ctx, `DELETE FROM mail_outbox WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Pool.Exec(ctx, `ALTER TABLE invoice_reminders ADD CONSTRAINT fixture_halt CHECK (sent_to <> 'halt@example.com') NOT VALID`); err != nil {
+		t.Fatal(err)
+	}
+	dropFixture := func() {
+		_, _ = h.Pool.Exec(context.Background(), `ALTER TABLE invoice_reminders DROP CONSTRAINT IF EXISTS fixture_halt`)
+	}
+	t.Cleanup(dropFixture)
+	fake.err = nil
+	if code := call(h.RemindInvoice, iv.ID); code != http.StatusInternalServerError {
+		t.Fatalf("reminder that could not be recorded: %d", code)
+	}
+	id = held("not recorded", "1 1 0")
+	dropFixture()
+
+	// The answer holds only for the attempt it was given for.
+	stale := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"next_attempt_at":"2026-01-01T00:00:00Z"}`))
+	req.SetPathValue("id", strconv.FormatInt(id, 10))
+	if h.ConfirmOutbox(stale, req); stale.Code != http.StatusConflict {
+		t.Fatalf("confirming another attempt: %d", stale.Code)
+	}
+
 	// It arrived: counted once, on the day it was sent, and the next level is due again.
 	if code := call(h.ConfirmOutbox, id); code != http.StatusOK || mails() != "1 0 1" {
 		t.Fatalf("confirm: %d, %s", code, mails())
@@ -379,6 +419,53 @@ func TestUnclearReminderHoldsTheNextOne(t *testing.T) {
 	key := advisoryKey("parkrr.remind.invoice." + strconv.FormatInt(iv.ID, 10))
 	if n := scalar[int](t, h, `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND (classid::bigint << 32 | objid::bigint) = $1`, key); n != 0 {
 		t.Fatal("the refused reminder keeps the invoice locked")
+	}
+}
+
+// An erasure that has begun wins over a confirmation: the address must not get into the
+// reminder history after it was cleared there.
+func TestConfirmWaitsForErasure(t *testing.T) {
+	h := testHandler(t)
+	ctx := t.Context()
+	pid, iv := mailInvoiceFixture(t, h, "loeschen@example.com")
+	var id int64
+	var attempt time.Time
+	if err := h.Pool.QueryRow(ctx, `INSERT INTO mail_outbox (kind, ref_id, person_id, level, recipient, subject, body, status, needs_review)
+		VALUES ('reminder',$1,$2,1,'loeschen@example.com','s','b','failed',true) RETURNING id, next_attempt_at`, iv.ID, pid).Scan(&id, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := h.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(ctx, `UPDATE persons SET updated_at=now() WHERE id=$1`, pid); err != nil {
+		t.Fatal(err)
+	}
+	code := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"next_attempt_at":"`+attempt.Format(time.RFC3339Nano)+`"}`))
+		req.SetPathValue("id", strconv.FormatInt(id, 10))
+		h.ConfirmOutbox(rec, req)
+		code <- rec.Code
+	}()
+	select {
+	case c := <-code:
+		t.Fatalf("the confirmation did not wait: %d", c)
+	case <-time.After(400 * time.Millisecond):
+	}
+	if _, _, err := anonymizePersonTx(ctx, tx, pid); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if c := <-code; c != http.StatusConflict {
+		t.Fatalf("confirmation after the erasure: %d", c)
+	}
+	if n := scalar[int](t, h, `SELECT count(*) FROM invoice_reminders WHERE invoice_id=$1`, iv.ID); n != 0 {
+		t.Fatal("the confirmation wrote into the cleared history")
 	}
 }
 

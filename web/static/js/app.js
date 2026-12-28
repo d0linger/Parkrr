@@ -4278,22 +4278,30 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Eine Zeile der Mail-Warteschlange: was, an wen, in welchem Zustand.
     const OUTBOX_STATUS = { queued: ['wartet', 'badge-reserved'], sending: ['wird gesendet', 'badge-reserved'], sent: ['zugestellt', 'badge-stored'], failed: ['fehlgeschlagen', 'badge-cancelled'] };
     function outboxRow(m) {
-        const [label, cls] = m.needs_review ? ['Zustellung unklar', 'badge-reserved'] : OUTBOX_STATUS[m.status] || [m.status, ''];
+        const [label, cls] = m.needs_review ? [m.status === 'sent' ? 'nicht verbucht' : 'Zustellung unklar', 'badge-reserved'] : OUTBOX_STATUS[m.status] || [m.status, ''];
         const what = m.kind === 'invoice' ? 'Rechnung als PDF' : m.kind === 'price_change' ? 'Preisanpassung' : m.kind === 'contract_end' ? 'Erinnerung an das Vertragsende' : (m.level === 1 ? 'Zahlungserinnerung' : m.level === 2 ? '1. Mahnung' : '2. Mahnung') + ' (automatisch)';
         const when = m.sent_at ? 'zugestellt ' + fmtDateTime(m.sent_at) : m.status === 'queued' && m.attempts ? 'nächster Versuch ' + fmtDateTime(m.next_attempt_at) : 'eingereiht ' + fmtDateTime(m.created_at);
         const row = el('div', { class: 'outbox-row' },
             el('div', {}, el('strong', {}, what), ' ', el('span', { class: 'badge ' + cls }, label),
                 el('div', { class: 'card-meta' }, 'an ' + esc(m.recipient) + ' · ' + when + (m.attempts > 1 ? ' · ' + m.attempts + ' Versuche' : ''))),
             m.last_error ? el('div', { class: 'card-meta outbox-error' }, esc(m.last_error)) : null);
-        const act = (label, path, done) => row.append(el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: async (e) => {
+        // Die Zeile selbst mitziehen: im Fenster „E-Mail-Versand“ zeichnet render() nur die Seite dahinter neu.
+        const act = (label, path, done, next, data = {}) => row.append(el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: async (e) => {
             const btn = e.currentTarget;
             btn.disabled = true;
-            try { await api.post('/mail-outbox/' + m.id + path, {}); toast(done, 'success'); render(); }
+            try {
+                const res = await api.post('/mail-outbox/' + m.id + path, data);
+                toast(done, 'success');
+                const fresh = outboxRow({ ...m, last_error: '', needs_review: false, ...next(res || {}) });
+                row.replaceWith(fresh);
+                fresh.tabIndex = -1; fresh.focus();
+                render();
+            }
             catch (err) { toast(err.message || 'Nicht möglich', 'error'); btn.disabled = false; }
         } }, label));
         if (canBill() && m.recipient !== 'anonymisiert') {
-            if (m.needs_review) act('Ist angekommen', '/delivered', 'Als zugestellt vermerkt');
-            if (m.status === 'failed') act('Erneut senden', '/retry', 'Erneut eingereiht');
+            if (m.needs_review) act('Ist angekommen', '/delivered', 'Als zugestellt vermerkt', (res) => ({ status: 'sent', sent_at: res.sent_at }), { next_attempt_at: m.next_attempt_at });
+            if (m.status === 'failed') act('Erneut senden', '/retry', 'Erneut eingereiht', () => ({ status: 'queued', attempts: 0 }));
         }
         return row;
     }

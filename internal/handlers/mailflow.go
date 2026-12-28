@@ -285,10 +285,20 @@ func (h *Handler) RetryOutbox(w http.ResponseWriter, r *http.Request) {
 // ConfirmOutbox: POST /api/mail-outbox/{id}/delivered — eine Mail mit unklarer Zustellung
 // ist angekommen. Eine Mahnung zählt damit als verschickt, und die nächste Stufe läuft
 // weiter; ohne diese Antwort ginge es nur mit einem zweiten Versand weiter.
+//
+// next_attempt_at nennt den Versuch, den der Aufrufer vor sich hat: Jedes „Erneut senden“
+// setzt den Zeitpunkt neu, und die Antwort soll nicht für einen anderen Versuch gelten.
 func (h *Handler) ConfirmOutbox(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	var in struct {
+		Attempt time.Time `json:"next_attempt_at"`
+	}
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	tx, err := h.Pool.Begin(r.Context())
@@ -297,13 +307,21 @@ func (h *Handler) ConfirmOutbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
+	// The person first, like every sender (holdRecipient): an erasure under way finishes
+	// before this writes the address into the reminder history, or waits for it.
+	if _, err := tx.Exec(r.Context(),
+		`SELECT 1 FROM persons WHERE id=(SELECT person_id FROM mail_outbox WHERE id=$1) FOR SHARE`, id); err != nil {
+		serverError(w, r, "could not confirm", err)
+		return
+	}
 	var kind, status, recipient string
 	var ref *int64
 	var level int
-	var sentAt time.Time
+	var before *time.Time
+	var sentAt, attempt time.Time
 	var open bool
-	err = tx.QueryRow(r.Context(), `SELECT kind, status, ref_id, level, recipient, COALESCE(sent_at, claimed_at, created_at), needs_review
-		  FROM mail_outbox WHERE id=$1 FOR UPDATE`, id).Scan(&kind, &status, &ref, &level, &recipient, &sentAt, &open)
+	err = tx.QueryRow(r.Context(), `SELECT kind, status, ref_id, level, recipient, sent_at, COALESCE(sent_at, claimed_at, created_at), next_attempt_at, needs_review
+		  FROM mail_outbox WHERE id=$1 FOR UPDATE`, id).Scan(&kind, &status, &ref, &level, &recipient, &before, &sentAt, &attempt, &open)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
@@ -312,8 +330,8 @@ func (h *Handler) ConfirmOutbox(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "could not confirm", err)
 		return
 	}
-	if !open {
-		writeError(w, http.StatusConflict, "Die Mail wurde inzwischen verändert")
+	if !open || !attempt.Equal(in.Attempt) {
+		writeError(w, http.StatusConflict, "Die Mail wurde inzwischen verändert. Bitte neu laden.")
 		return
 	}
 	if _, err := tx.Exec(r.Context(),
@@ -331,8 +349,8 @@ func (h *Handler) ConfirmOutbox(w http.ResponseWriter, r *http.Request) {
 		action, entity, entityID, summary = "remind", "invoice", *ref, reminderLevelName(level)+" von Hand als zugestellt bestätigt"
 	}
 	err = h.auditChangeTx(r.Context(), tx, r, action, entity, entityID, summary,
-		diffFields(map[string]any{"status": status, "needs_review": true, "sent_at": nil},
-			map[string]any{"status": "sent", "needs_review": false, "sent_at": sentAt}))
+		diffFields(map[string]any{"status": status, "needs_review": true, "sent_at": before},
+			map[string]any{"status": "sent", "needs_review": false, "sent_at": &sentAt}))
 	if err == nil {
 		err = tx.Commit(r.Context())
 	}
@@ -340,7 +358,7 @@ func (h *Handler) ConfirmOutbox(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "could not confirm", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"confirmed": true})
+	writeJSON(w, http.StatusOK, map[string]any{"sent_at": sentAt})
 }
 
 // ---------- Mail-Automatik ----------

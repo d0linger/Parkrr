@@ -202,6 +202,9 @@ var auditIgnoredPerFunc = map[string]map[string]bool{
 	// ConfirmOutbox clears the error text of the mail queue. It can quote the address, which
 	// an anonymization could not remove from the audit log again.
 	"ConfirmOutbox": {"last_error": true},
+	// RemindInvoice notes the mail in the queue while it is on its way (finishOutbox). That
+	// state is not a change of the invoice; the audit entry names the reminder itself.
+	"RemindInvoice": {"status": true, "last_error": true, "attachment": true, "sent_at": true, "needs_review": true},
 	// DeletePayment reverses a payment and clears `paid` on the vehicles/charges that
 	// payment had stamped. That is the mechanical cascade of un-booking it, not an edit
 	// of those records — the payment's own entry is the trail. Everywhere else `paid` is

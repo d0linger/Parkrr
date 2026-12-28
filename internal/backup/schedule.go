@@ -370,7 +370,7 @@ func RunVolume(ctx context.Context, pool *pgxpool.Pool, dbURL, key, dir string, 
 	if err != nil {
 		return fail(err)
 	}
-	complete := strings.TrimSuffix(p, ".dump.enc") + unverifiedMark + ".dump.enc.part"
+	complete := unverifiedName(part)
 	err = DumpEncrypted(ctx, dbURL, key, f)
 	if err == nil {
 		err = f.Sync()
@@ -774,14 +774,25 @@ func leftovers(dir string) (halfWritten, unverified []string) {
 			unverified = append(unverified, f)
 		} else {
 			halfWritten = append(halfWritten, f)
+			// Its writer may have lost the lock and still finish the file under this name.
+			unverified = append(unverified, unverifiedName(f))
 		}
 	}
 	return halfWritten, unverified
 }
 
+// unverifiedName ist der Name, den eine halb geschriebene Datei bekommt, sobald sie fertig ist.
+func unverifiedName(part string) string {
+	return strings.TrimSuffix(part, ".dump.enc.part") + unverifiedMark + ".dump.enc.part"
+}
+
 func removeLeftovers(files []string) {
 	for _, f := range files {
-		if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
+		err := os.Remove(f)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
 			slog.Warn("backup: could not remove a leftover file", "path", f, "err", err)
 			continue
 		}

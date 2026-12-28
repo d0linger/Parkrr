@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -156,8 +157,12 @@ func TestOnlyEarlierLeftoversAreRemoved(t *testing.T) {
 	half := writeFile(t, dir, "parkrr-2026-08-01-030000.dump.enc.part")
 	earlier := writeFile(t, dir, "parkrr-2026-08-02-030000.unverified.dump.enc.part")
 	halfWritten, unverified := leftovers(dir)
-	if len(halfWritten) != 1 || halfWritten[0] != half || len(unverified) != 1 || unverified[0] != earlier {
+	if len(halfWritten) != 1 || halfWritten[0] != half || !slices.Contains(unverified, earlier) {
 		t.Fatalf("half written %v, unverified %v", halfWritten, unverified)
+	}
+	// The writer of the half-written one finishes it although it lost the lock.
+	if err := os.Rename(half, unverifiedName(half)); err != nil {
+		t.Fatal(err)
 	}
 	later := writeFile(t, dir, "parkrr-2026-08-03-030000.unverified.dump.enc.part")
 	removeLeftovers(unverified)
