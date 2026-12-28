@@ -26,6 +26,7 @@ import (
 	"github.com/preining/parkrr/internal/auth"
 	"github.com/preining/parkrr/internal/mail"
 	"github.com/preining/parkrr/internal/restorectl"
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 // Handler holds shared dependencies for all HTTP handlers.
@@ -178,8 +179,9 @@ func (h *Handler) now() time.Time {
 	return time.Now()
 }
 
+// writeError answers with msg in German (usermsg), so callers name the failure in English.
 func writeError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
+	writeJSON(w, status, map[string]string{"error": usermsg.German(msg)})
 }
 
 // writeMultipartError beantwortet einen ParseMultipartForm-Fehler: 413 nur, wenn

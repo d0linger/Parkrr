@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 type portalLinkReadFunc func([]byte) (int, error)
@@ -273,7 +275,7 @@ func TestAnonymizeRevokesPortalTokens(t *testing.T) {
 	if cw.Code != http.StatusConflict {
 		t.Errorf("create portal link for anonymized person: got %d, want 409", cw.Code)
 	}
-	if !strings.Contains(cw.Body.String(), "anonymized") {
+	if !strings.Contains(cw.Body.String(), usermsg.German("person is anonymized (DSGVO Art. 17)")) {
 		t.Errorf("expected anonymized error message, got: %s", cw.Body.String())
 	}
 

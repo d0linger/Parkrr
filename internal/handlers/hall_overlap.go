@@ -12,6 +12,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 // Physical overlap of placements, checked on the server when the Hallenansicht
@@ -126,7 +128,7 @@ func lockHallPlacements(ctx context.Context, tx pgx.Tx, hallID int64) (rev int, 
 
 // holdTariffs keeps the default sizes of the tariffs there are as they are until the caller
 // commits. A vehicle or a spot without a size of its own takes them, so whatever compares a size
-// or looks for an overlap rests on them. All of them, in id order and before any vehicle, as the
+// or looks for an overlap rests on them. So does whatever takes a price from them. All of them, in id order and before any vehicle, as the
 // indexation locks them; whoever changes a tariff never waits for a hall. SHARE: writers in
 // other halls do not wait for each other. A tariff added after this is not held, nor can it be:
 // the vehicle that was given it may be locked by then. Its size changed in that moment counts
@@ -183,7 +185,7 @@ func (c *spotConflict) naming(field string, id int64) *spotConflict {
 
 // write answers the conflict: {"error", "code"?, "rev"?, <field>?}.
 func (c *spotConflict) write(w http.ResponseWriter) {
-	body := map[string]any{"error": c.msg}
+	body := map[string]any{"error": usermsg.German(c.msg)}
 	if c.code != "" {
 		body["code"] = c.code
 	}

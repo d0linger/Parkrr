@@ -13,6 +13,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 func TestDeletePaymentTransactionConflictResponse(t *testing.T) {
@@ -44,7 +46,7 @@ func TestDeletePaymentTransactionConflictResponse(t *testing.T) {
 			name:       "other transaction error",
 			err:        errors.New("connection unavailable"),
 			wantStatus: http.StatusInternalServerError,
-			wantError:  "could not delete payment",
+			wantError:  usermsg.German("could not delete payment"),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

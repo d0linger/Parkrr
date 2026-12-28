@@ -18,6 +18,7 @@ import (
 	"github.com/preining/parkrr/internal/backup"
 	"github.com/preining/parkrr/internal/database"
 	"github.com/preining/parkrr/internal/restorectl"
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 const backupResponseDeadline = 30 * time.Minute
@@ -442,7 +443,7 @@ func (h *Handler) BackupValidate(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	info, err := backup.ValidateFile(ctx, path, key)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		refuseArchive(w, err)
 		return
 	}
 	checksum, _, err := backup.ChecksumFile(path)
@@ -518,7 +519,7 @@ func (h *Handler) BackupRestore(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	info, err := backup.ValidateFile(ctx, path, key)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		refuseArchive(w, err)
 		return
 	}
 	checksum, _, err := backup.ChecksumFile(path)
@@ -573,6 +574,16 @@ func (h *Handler) restoreStepUpOK(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	return true
+}
+
+// refuseArchive answers for an archive that does not open. Why exactly is for the log.
+func refuseArchive(w http.ResponseWriter, err error) {
+	slog.Warn("backup: archive check failed", "err", err)
+	msg := usermsg.German(err.Error())
+	if msg == err.Error() {
+		msg = usermsg.German("could not check the backup")
+	}
+	writeError(w, http.StatusBadRequest, msg)
 }
 
 func readSmallUploadPart(part *multipart.Part) (string, error) {
@@ -804,7 +815,7 @@ func (h *Handler) BackupValidateS3(w http.ResponseWriter, r *http.Request) {
 	defer os.Remove(path)
 	info, err := backup.ValidateFile(ctx, path, in.Key)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		refuseArchive(w, err)
 		return
 	}
 	checksum, _, err := backup.ChecksumFile(path)
@@ -866,7 +877,7 @@ func (h *Handler) BackupRestoreS3(w http.ResponseWriter, r *http.Request) {
 	}()
 	info, err := backup.ValidateFile(ctx, path, in.Key)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		refuseArchive(w, err)
 		return
 	}
 	checksum, _, err := backup.ChecksumFile(path)

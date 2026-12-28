@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 // A pause that gives up its spot gives the spot a new version; the layout save
@@ -163,7 +165,7 @@ func TestLayoutSaveSpotLimit(t *testing.T) {
 	}
 	// The batch keeps its own cap and message.
 	w = batchCall(h, hall, `{"spots":[`+entries(maxBatchSpots+1)+`]}`)
-	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "too many spots in one batch") {
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), usermsg.German("too many spots in one batch")) {
 		t.Fatalf("batch past its cap: %d %s", w.Code, w.Body.String())
 	}
 }

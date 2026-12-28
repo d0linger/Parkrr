@@ -24,6 +24,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/preining/parkrr/internal/models"
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 const (
@@ -35,6 +36,8 @@ const (
 	CSRFHeader = "X-CSRF-Token"
 	// AccountHeader names, on every answer to a signed-in request, the account it is for.
 	AccountHeader = "X-Parkrr-Account"
+	// AccountParam names, in the address of a link, the account of the page it stands on.
+	AccountParam = "account"
 )
 
 // ctxKey is a private type for context keys to avoid collisions.
@@ -533,12 +536,36 @@ func endSentSession(ctx context.Context, db interface {
 	return ct.RowsAffected() == 1, nil
 }
 
+// logoutLimit bounds a sign-out, which goes on without the page. It is longer than the limit
+// of the pool's connections and shorter than the 20 seconds in which a server that stops
+// lets its requests and its workers finish.
+const logoutLimit = 15 * time.Second
+
+// logoutTx runs one step of a sign-out. The limit of the pool's connections is for pages
+// somebody waits for; a sign-out has that of ctx (RequireLogout).
+func (m *Manager) logoutTx(ctx context.Context, step func(pgx.Tx) error) error {
+	return pgx.BeginFunc(ctx, m.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('statement_timeout', $1, true)`,
+			strconv.FormatInt(logoutLimit.Milliseconds(), 10)); err != nil {
+			return fmt.Errorf("sign-out time limit: %w", err)
+		}
+		return step(tx)
+	})
+}
+
 // DestroySession removes the current session and clears its cookies. If that session is
 // gone already, the cookies stay: they open nothing any more, and by the time this answer
 // arrives the browser may have those of a new sign-in or a new password in another tab,
 // which it would clear instead.
 func (m *Manager) DestroySession(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
-	ended, err := endSentSession(ctx, m.pool, r)
+	if currentToken(r) == "" {
+		return nil
+	}
+	ended := false
+	err := m.logoutTx(ctx, func(tx pgx.Tx) (err error) {
+		ended, err = endSentSession(ctx, tx, r)
+		return err
+	})
 	if err != nil {
 		return err // Keep the cookie so a retry can revoke the same server-side session.
 	}
@@ -632,6 +659,9 @@ func UserFrom(ctx context.Context) (*models.User, bool) {
 // RequireLogout protects only the logout handler. A cookie still requires signed
 // CSRF proof, but an expired/disabled session must remain revocable. The minimal
 // user context is for auditing only; it must not authorize any other operation.
+//
+// A sign-out that has begun is carried through. The page gives up after eight seconds, and
+// that must not call it off: whoever signed out would stay signed in on the server.
 func (m *Manager) RequireLogout(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := r.Cookie(SessionCookie)
@@ -643,10 +673,15 @@ func (m *Manager) RequireLogout(next http.Handler) http.Handler {
 			writeJSONError(w, http.StatusForbidden, "invalid CSRF token")
 			return
 		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), logoutLimit)
+		defer cancel()
+		r = r.WithContext(ctx)
 		var u models.User
-		err = m.pool.QueryRow(r.Context(),
-			`SELECT u.id, u.username FROM sessions s JOIN users u ON u.id = s.user_id
-			 WHERE s.token = $1`, hashToken(c.Value)).Scan(&u.ID, &u.Username)
+		err = m.logoutTx(ctx, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx,
+				`SELECT u.id, u.username FROM sessions s JOIN users u ON u.id = s.user_id
+				 WHERE s.token = $1`, hashToken(c.Value)).Scan(&u.ID, &u.Username)
+		})
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			SetRequestError(r.Context(), fmt.Errorf("resolve logout session: %w", err))
 			writeJSONError(w, http.StatusInternalServerError, "could not confirm logout")
@@ -670,7 +705,7 @@ func (m *Manager) RequireAuth(next http.Handler) http.Handler {
 		if errors.Is(err, errNoSession) {
 			// The code tells the app that this is certain. A 401 without it may come from a
 			// gateway, or from an older version, which also said so when its lookup failed.
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "not authenticated", "code": "no_session"})
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": usermsg.German("not authenticated"), "code": "no_session"})
 			return
 		}
 		if err != nil {
@@ -685,6 +720,13 @@ func (m *Manager) RequireAuth(next http.Handler) http.Handler {
 		// Every answer says whose it is, a refusal too. A sign-in in another tab can replace the
 		// cookie after the page looked at it; a page drops what is not for its own account.
 		w.Header().Set(AccountHeader, strconv.FormatInt(u.ID, 10))
+		// A link carries no header, so the page names its account in the address: a download is
+		// neither served nor recorded under whoever else signed in since.
+		if whose := r.URL.Query()[AccountParam]; len(whose) > 0 && whose[0] != strconv.FormatInt(u.ID, 10) {
+			writeJSONError(w, http.StatusPreconditionFailed,
+				"Dieser Link gehört zu einem anderen Konto als dem, das hier angemeldet ist. Bitte Parkrr neu öffnen und es dort noch einmal versuchen.")
+			return
+		}
 		if m.require2FA {
 			enrolled := u.TOTPEnabled || u.HasPasskey
 			if !enrolled && !twoFAExempt(r.URL.Path) {

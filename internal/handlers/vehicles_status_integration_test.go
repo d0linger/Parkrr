@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 func TestChangeVehicleStatusDateValidation(t *testing.T) {
@@ -15,9 +17,9 @@ func TestChangeVehicleStatusDateValidation(t *testing.T) {
 		date string
 		want string
 	}{
-		{name: "overlong", date: strings.Repeat("2", maxDateLen+1), want: "date is too long"},
-		{name: "padded overlong", date: "  " + strings.Repeat("2", maxDateLen+1) + "  ", want: "date is too long"},
-		{name: "invalid calendar date", date: "2026-02-30", want: "date must be YYYY-MM-DD"},
+		{name: "overlong", date: strings.Repeat("2", maxDateLen+1), want: usermsg.German("date is too long")},
+		{name: "padded overlong", date: "  " + strings.Repeat("2", maxDateLen+1) + "  ", want: usermsg.German("date is too long")},
+		{name: "invalid calendar date", date: "2026-02-30", want: usermsg.German("date must be YYYY-MM-DD")},
 		{name: "trimmed valid date", date: " 2026-01-15 "},
 	}
 	for _, status := range []string{"collected", "cancelled"} {

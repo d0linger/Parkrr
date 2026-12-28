@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/preining/parkrr/internal/models"
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 // Hallenansicht and layout editor: placing and moving a Gefährt as ONE
@@ -111,7 +112,7 @@ func spotLabelFor(label string, vehicleID int64) string {
 // writeConflict answers 409 with a machine code next to the message. The
 // Hallenansicht maps the code to its own text and reloads the plan.
 func writeConflict(w http.ResponseWriter, code, msg string) {
-	writeJSON(w, http.StatusConflict, map[string]any{"error": msg, "code": code})
+	writeJSON(w, http.StatusConflict, map[string]any{"error": usermsg.German(msg), "code": code})
 }
 
 // placeableStatus: a Gefährt that is stored or reserved may stand in the plan.
@@ -701,7 +702,7 @@ func (d storedDraft) refuses(w http.ResponseWriter, actorID int64, take bool, se
 // the editor can show whose it is and offer the takeover of exactly that one.
 // "at" is null when no draft is stored any more.
 func writeDraftConflict(w http.ResponseWriter, code, msg string, d storedDraft) {
-	body := map[string]any{"error": msg, "code": code, "by_name": "", "at": nil}
+	body := map[string]any{"error": usermsg.German(msg), "code": code, "by_name": "", "at": nil}
 	if d.Has {
 		body["by_name"] = d.ByName
 		if d.At != nil {
@@ -1047,7 +1048,7 @@ func (h *Handler) ApplyHallDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rev != req.Rev {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "the hall layout was changed in the meantime", "rev": rev})
+		writeJSON(w, http.StatusConflict, map[string]any{"error": usermsg.German("the hall layout was changed in the meantime"), "rev": rev})
 		return
 	}
 	if err := holdTariffs(ctx, tx); err != nil {

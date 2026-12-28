@@ -47,9 +47,12 @@ const HALL_GONE = 'Diese Halle gibt es nicht mehr';
 const OLDER = 'Auf dem Server läuft inzwischen eine andere Version, bitte die Seite neu laden';
 // A server of an older version refuses what it does not know (400). The plan just loaded tells.
 // So does its answer when it cannot read the request at all: what this page sends is well-formed.
+// The English texts are those of a server from before it spoke German.
+const NO_SYMBOL = 'Dieses Symbol gibt es nicht mehr';
+const UNREAD = ['Der Server konnte die Anfrage nicht lesen. Bitte die Seite neu laden.', 'invalid request body'];
 const refusedText = (err, older) => {
-    if (err && err.message === 'invalid planner_symbol') return 'Dieses Symbol gibt es nicht mehr';
-    if (err && err.status === 400 && (older || err.message === 'invalid request body')) return OLDER;
+    if (err && [NO_SYMBOL, 'invalid planner_symbol'].includes(err.message)) return NO_SYMBOL;
+    if (err && err.status === 400 && (older || UNREAD.includes(err.message))) return OLDER;
     return (err && err.message) || 'Das hat nicht geklappt';
 };
 const conflictText = (err) => (err && err.status === 409 && err.data && CONFLICT[err.data.code]) || null;
@@ -359,7 +362,7 @@ export function mountHallView(page, ctx) {
     // Why something was not done. what: what it is about, named once the view was left and another page is open.
     // undo: the press that it was, if it may go well the next time: its notice is back then, with the reason.
     const refused = (what, text, undo) => { if (undo) undo.again = what + ': ' + text; else toast((alive ? '' : what + ': ') + text, 'error'); };
-    // For its own failures the server has English words only, and a gateway none.
+    // A gateway has no words for its failures, and what the server says of its own leaves open what was stored.
     const failText = (err) => (err && err.status && unclear(err) ? silence(err) : app.failText(err, 'Das hat nicht geklappt'));
     // One write, then the truth from the server. `fn` returns a promise. what, undo: as in refused(). of: on whom.
     async function act(what, of, fn, okText, undo) {

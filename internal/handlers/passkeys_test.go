@@ -13,6 +13,7 @@ import (
 
 	"github.com/preining/parkrr/internal/auth"
 	"github.com/preining/parkrr/internal/models"
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 // TestPasskeyLoginThrottle verifies the usernameless passkey login throttle
@@ -92,8 +93,8 @@ func TestPasskeyRegisterBegin_NameLength(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("failed to unmarshal response: %v", err)
 	}
-	if resp["error"] != "name is too long" {
-		t.Errorf("got error %q, want %q", resp["error"], "name is too long")
+	if want := usermsg.German("name is too long"); resp["error"] != want {
+		t.Errorf("got error %q, want %q", resp["error"], want)
 	}
 }
 

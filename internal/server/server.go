@@ -24,6 +24,7 @@ import (
 	"github.com/preining/parkrr/internal/handlers"
 	"github.com/preining/parkrr/internal/mail"
 	"github.com/preining/parkrr/internal/models"
+	"github.com/preining/parkrr/internal/usermsg"
 	"github.com/preining/parkrr/internal/worker"
 	"github.com/preining/parkrr/web"
 )
@@ -537,9 +538,7 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 		}
 		// Unknown API paths must not fall through to the SPA shell.
 		if strings.HasPrefix(path, "api/") {
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(`{"error":"not found"}`))
+			writeJSONStatus(w, http.StatusNotFound, map[string]string{"error": usermsg.German("no such address")})
 			return
 		}
 		// Serve real static files if they exist.
@@ -624,9 +623,7 @@ func recoverPanics(next http.Handler) http.Handler {
 				slog.Error("panic recovered in handler", "err", rec,
 					"method", r.Method, "path", logPath(r.URL.Path), "stack", string(debug.Stack()))
 				if !rw.started {
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusInternalServerError)
-					_, _ = w.Write([]byte(`{"error":"internal server error"}`))
+					writeJSONStatus(w, http.StatusInternalServerError, map[string]string{"error": usermsg.German("internal server error")})
 				}
 			}
 		}()

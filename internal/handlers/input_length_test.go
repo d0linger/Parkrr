@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/preining/parkrr/internal/backup"
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 // TestInputLengthValidation pins the shared length caps from validation.go against
@@ -761,8 +762,8 @@ func TestInputLengthValidation(t *testing.T) {
 			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 				t.Fatalf("failed to unmarshal response: %v", err)
 			}
-			if !strings.Contains(resp["error"], tt.errMsg) {
-				t.Errorf("got error %q, want it to contain %q", resp["error"], tt.errMsg)
+			if want := usermsg.German(tt.errMsg); !strings.Contains(resp["error"], want) {
+				t.Errorf("got error %q, want it to contain %q", resp["error"], want)
 			}
 		})
 	}

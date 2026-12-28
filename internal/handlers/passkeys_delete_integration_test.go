@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/preining/parkrr/internal/auth"
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 func TestDeletePasskeyIntegration(t *testing.T) {
@@ -61,7 +62,7 @@ func TestDeletePasskeyIntegration(t *testing.T) {
 		{name: "trailing JSON with recent session", body: `{} {}`, want: http.StatusBadRequest, remaining: 3},
 		{name: "disabled account", disabled: true, want: http.StatusUnauthorized, remaining: 3},
 		{name: "unauthenticated request", noSession: true, want: http.StatusUnauthorized, remaining: 3},
-		{name: "missing CSRF", noCSRF: true, want: http.StatusForbidden, wantError: "invalid CSRF token", remaining: 3},
+		{name: "missing CSRF", noCSRF: true, want: http.StatusForbidden, wantError: usermsg.German("invalid CSRF token"), remaining: 3},
 		{name: "expired session", expired: true, want: http.StatusUnauthorized, remaining: 3},
 	}
 	for _, tc := range cases {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/preining/parkrr/internal/models"
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 // Gefährte per CSV importieren (Ausbau 9). Derselbe Ablauf wie beim Personen-Import:
@@ -180,6 +181,12 @@ func (h *Handler) ImportVehicles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// Jede Zeile ohne Preis liest ihren Tarif. Alle gleich hier und nach id, nicht in der
+	// Reihenfolge der Datei, wie die Wertsicherung.
+	if err := holdTariffs(ctx, tx); err != nil {
+		serverError(w, r, "Import fehlgeschlagen – nichts wurde übernommen", err)
+		return
+	}
 
 	// Nachschlagetabellen einmal laden: Personen nach E-Mail und Name, Tarife nach Name,
 	// Kennzeichen der aktiven Gefährte.
@@ -360,7 +367,7 @@ func (h *Handler) ImportVehicles(w http.ResponseWriter, r *http.Request) {
 		}
 		pv, err := h.validateVehicleRequest(ctx, req)
 		if err != nil {
-			fail(rowNo, err.Error())
+			fail(rowNo, usermsg.German(err.Error()))
 			continue
 		}
 		id, err := h.insertVehicleTx(r, tx, pv)

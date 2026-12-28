@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 // Die Platz-Schreibwege (anlegen, ändern, Batch) nennen den
@@ -132,10 +134,10 @@ func TestDeleteSpotChecksLayoutRevision(t *testing.T) {
 	}{
 		{"?hall_rev=0", `"code":"layout_changed"`, http.StatusConflict},
 		{"?hall_rev=0&expect_empty=1", `"code":"layout_changed"`, http.StatusConflict},
-		{"?hall_rev=", "invalid precondition", http.StatusBadRequest},
-		{"?hall_rev", "invalid precondition", http.StatusBadRequest},
-		{"?hall_rev=x", "invalid precondition", http.StatusBadRequest},
-		{"?hall_rev=1&expect_empty=", "invalid precondition", http.StatusBadRequest},
+		{"?hall_rev=", usermsg.German("invalid precondition"), http.StatusBadRequest},
+		{"?hall_rev", usermsg.German("invalid precondition"), http.StatusBadRequest},
+		{"?hall_rev=x", usermsg.German("invalid precondition"), http.StatusBadRequest},
+		{"?hall_rev=1&expect_empty=", usermsg.German("invalid precondition"), http.StatusBadRequest},
 	} {
 		w := del(c.query)
 		var n int

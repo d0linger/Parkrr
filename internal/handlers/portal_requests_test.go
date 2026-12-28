@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 func portalRequestReq(t *testing.T, h *Handler, token string, body map[string]any) *httptest.ResponseRecorder {
@@ -107,7 +109,7 @@ func TestPortalPickupRequestValidationAndCap(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 			t.Fatalf("Fehlerkoerper unlesbar: %v", err)
 		}
-		if body["error"] != "date is invalid or too long" {
+		if body["error"] != usermsg.German("date is invalid or too long") {
 			t.Errorf("zu langes Datum: %q, erwartet die Laengenabweisung", body["error"])
 		}
 	}

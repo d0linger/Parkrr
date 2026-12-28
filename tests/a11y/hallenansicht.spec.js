@@ -3796,7 +3796,7 @@ for (const [what, first, second] of [
 
 test('symbol per vehicle: one deleted meanwhile is refused in German and not offered any more', async ({ page }) => {
   const w = world(), st = ownIcons(w, OWN), symbol = page.locator('.hv-symbol select');
-  w.overrides['/vehicles/1/planner'] = (route) => { st.icons = []; return w.json(route, 400, { error: 'invalid planner_symbol' }); };
+  w.overrides['/vehicles/1/planner'] = (route) => { st.icons = []; return w.json(route, 400, { error: 'Dieses Symbol gibt es nicht mehr' }); };
   await open(page, w);
   await page.locator('.hv-row', { hasText: 'Demo Hobby' }).click();
   await symbol.selectOption({ label: 'Eigenes: Oldtimer' });
@@ -4466,7 +4466,7 @@ test('remove: the delete names the stand and the vehicle; a spot changed since s
 test('a server of an older version refuses what it does not know, and the page says so', async ({ page }) => {
   const w = world(), toast = page.locator('#toast'), sent = [];
   w.unplaced.push(extra(4, 'Demo MG'));
-  const refuse = (route) => { sent.push(route.request().postDataJSON()); return w.json(route, 400, { error: 'invalid request body' }); };
+  const refuse = (route) => { sent.push(route.request().postDataJSON()); return w.json(route, 400, { error: 'Der Server konnte die Anfrage nicht lesen. Bitte die Seite neu laden.' }); };
   const place = w.overrides['/halls/1/placements'];
   w.overrides['/halls/1/placements'] = (route) => (w.older ? refuse(route) : place(route));
   w.overrides['/halls/1/spots/geometry'] = w.overrides['/vehicles/1/planner'] = w.overrides['/vehicles/1/dimensions'] = refuse;

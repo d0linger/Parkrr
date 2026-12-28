@@ -435,7 +435,7 @@ func (h *Handler) PortalAcceptContract(w http.ResponseWriter, r *http.Request) {
 			 VALUES ($1, $2, $3, $4, 'portal', $5) RETURNING id`, pid, in.VehicleID, c.ID, now, attID).Scan(&accID)
 	})
 	if err != nil {
-		serverError(w, r, "could not save", err)
+		serverError(w, r, "could not accept contract", err)
 		return
 	}
 	if revoked {
