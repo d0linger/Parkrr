@@ -180,6 +180,12 @@ func (h *Handler) ImportVehicles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// Jede Zeile ohne Preis liest ihren Tarif. Alle gleich hier und nach id, nicht in der
+	// Reihenfolge der Datei, wie die Wertsicherung.
+	if err := holdTariffs(ctx, tx); err != nil {
+		serverError(w, r, "Import fehlgeschlagen – nichts wurde übernommen", err)
+		return
+	}
 
 	// Nachschlagetabellen einmal laden: Personen nach E-Mail und Name, Tarife nach Name,
 	// Kennzeichen der aktiven Gefährte.

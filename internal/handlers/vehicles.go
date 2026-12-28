@@ -603,6 +603,12 @@ func (h *Handler) UpdateVehicle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
+	// Before the vehicle, as the indexation does: a booking without a price of its own takes
+	// it from the tariff, and is locked by then.
+	if err := holdTariffs(r.Context(), tx); err != nil {
+		serverError(w, r, "could not update vehicle", err)
+		return
+	}
 	var oldStatus, oldPeriod string
 	if !lockFinancialSource(w, r, tx, "vehicle", id, pv.req.PersonID) {
 		return

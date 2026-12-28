@@ -695,6 +695,13 @@ func (h *Handler) saveAgreement(r *http.Request, id, personID int64, a models.Fl
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// New and edited vehicles read their tariffs. Before any vehicle and in id order, not in
+	// the order of the request, as the indexation does.
+	if len(news) > 0 || len(edits) > 0 {
+		if err := holdTariffs(ctx, tx); err != nil {
+			return err
+		}
+	}
 	// Serialize the overlap check and write for this person. The lock is held to
 	// commit, so two concurrent creates/updates cannot both validate a stale view.
 	if err := lockInvoicePersonTx(ctx, tx, personID); err != nil {
