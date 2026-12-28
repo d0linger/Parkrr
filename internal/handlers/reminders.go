@@ -188,7 +188,7 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if pending {
-		writeError(w, http.StatusConflict, "Für diese Rechnung ist bereits eine automatische Mahnung unterwegs")
+		writeError(w, http.StatusConflict, "Für diese Rechnung ist bereits eine Mahnung unterwegs")
 		return
 	}
 	if unclear {
@@ -275,7 +275,7 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 			iv.ID, iv.PersonID, level, email, subject, body).Scan(&noted)
 	}); err != nil {
 		if isUniqueViolation(err) {
-			writeError(w, http.StatusConflict, "Für diese Rechnung ist bereits eine automatische Mahnung unterwegs")
+			writeError(w, http.StatusConflict, "Für diese Rechnung ist bereits eine Mahnung unterwegs")
 			return
 		}
 		serverError(w, r, "could not record reminder", err)

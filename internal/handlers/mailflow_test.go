@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -466,6 +467,34 @@ func TestConfirmWaitsForErasure(t *testing.T) {
 	}
 	if n := scalar[int](t, h, `SELECT count(*) FROM invoice_reminders WHERE invoice_id=$1`, iv.ID); n != 0 {
 		t.Fatal("the confirmation wrote into the cleared history")
+	}
+}
+
+// The update marks what older versions only described in the error text.
+func TestMigrationMarksOldUnclearReminders(t *testing.T) {
+	h := testHandler(t)
+	ctx := t.Context()
+	pid, open := mailInvoiceFixture(t, h, "alt@example.com")
+	chargeFor(t, h, pid, 10)
+	counted := createInvoice(t, h, pid)
+	if _, err := h.Pool.Exec(ctx, `INSERT INTO invoice_reminders (invoice_id, level) VALUES ($1, 1)`, counted.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Pool.Exec(ctx, `INSERT INTO mail_outbox (kind, ref_id, person_id, level, recipient, subject, body, status, last_error) VALUES
+		('reminder',$1,$3,1,'a@example.com','erste','','failed',$4), ('reminder',$1,$3,1,'a@example.com','zweite','','failed',$4),
+		('reminder',$1,$3,1,'a@example.com','abgelehnt','','failed','550'), ('reminder',$2,$3,1,'a@example.com','gezählt','','failed',$4)`,
+		open.ID, counted.ID, pid, outboxUnclear); err != nil {
+		t.Fatal(err)
+	}
+	sql, err := os.ReadFile("../database/migrations/114_mail_needs_review.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Pool.Exec(ctx, string(sql)); err != nil {
+		t.Fatal(err)
+	}
+	if got := scalar[string](t, h, `SELECT COALESCE(string_agg(subject, ','), '') FROM mail_outbox WHERE person_id=$1 AND needs_review`, pid); got != "zweite" {
+		t.Fatalf("marked %q, want the latest unclear one that was never counted", got)
 	}
 }
 

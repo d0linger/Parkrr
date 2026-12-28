@@ -4059,7 +4059,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             // Zustellung in den Hallenplaner wechselte, bekam ihn spaeter grundlos
             // zerlegt — samt der noch nicht gespeicherten Geometrie im Autosave-Fenster.
             if (location.hash === at) render();
-        } catch (e) { toast(e.message || 'Senden fehlgeschlagen', 'error'); }
+        } catch (e) {
+            toast(e.message || 'Senden fehlgeschlagen', 'error');
+            // Auch hier: bei unklarer Zustellung verweist die Meldung auf „Versand“, und die Karte steht erst nach dem Laden da.
+            if (location.hash === at) render();
+        }
     }
     async function createInvoiceFor(personId, btn, onCreated = null) {
         if (!await confirmDialog('Rechnung erstellen?', 'Erstellt eine fortlaufend nummerierte Rechnung aus allen offenen Einzelposten (Gefährte + Einmal-Zusatzkosten). Rechnungen sind unveränderlich.', 'Erstellen', { tone: 'neutral' })) return;
@@ -4279,7 +4283,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     const OUTBOX_STATUS = { queued: ['wartet', 'badge-reserved'], sending: ['wird gesendet', 'badge-reserved'], sent: ['zugestellt', 'badge-stored'], failed: ['fehlgeschlagen', 'badge-cancelled'] };
     function outboxRow(m) {
         const [label, cls] = m.needs_review ? [m.status === 'sent' ? 'nicht verbucht' : 'Zustellung unklar', 'badge-reserved'] : OUTBOX_STATUS[m.status] || [m.status, ''];
-        const what = m.kind === 'invoice' ? 'Rechnung als PDF' : m.kind === 'price_change' ? 'Preisanpassung' : m.kind === 'contract_end' ? 'Erinnerung an das Vertragsende' : (m.level === 1 ? 'Zahlungserinnerung' : m.level === 2 ? '1. Mahnung' : '2. Mahnung') + ' (automatisch)';
+        const what = m.kind === 'invoice' ? 'Rechnung als PDF' : m.kind === 'price_change' ? 'Preisanpassung' : m.kind === 'contract_end' ? 'Erinnerung an das Vertragsende' : (m.level === 1 ? 'Zahlungserinnerung' : m.level === 2 ? '1. Mahnung' : '2. Mahnung');
         const when = m.sent_at ? 'zugestellt ' + fmtDateTime(m.sent_at) : m.status === 'queued' && m.attempts ? 'nächster Versuch ' + fmtDateTime(m.next_attempt_at) : 'eingereiht ' + fmtDateTime(m.created_at);
         const row = el('div', { class: 'outbox-row' },
             el('div', {}, el('strong', {}, what), ' ', el('span', { class: 'badge ' + cls }, label),

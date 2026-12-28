@@ -429,6 +429,15 @@ func TestRestoredQueuedMailIsHeld(t *testing.T) {
 	if status != "failed" || !strings.Contains(lastErr, "Sicherung") || !scalar[bool](t, h, `SELECT needs_review FROM mail_outbox WHERE id=$1`, id) {
 		t.Fatalf("restored queued mail not held: %s %q", status, lastErr)
 	}
+	// Confirmed as arrived, it lets go of its PDF like every delivered mail.
+	attempt := scalar[time.Time](t, h, `UPDATE mail_outbox SET attachment='pdf' WHERE id=$1 RETURNING next_attempt_at`, id)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"next_attempt_at":"`+attempt.Format(time.RFC3339Nano)+`"}`))
+	req.SetPathValue("id", strconv.FormatInt(id, 10))
+	h.ConfirmOutbox(rec, req)
+	if rec.Code != http.StatusOK || !scalar[bool](t, h, `SELECT status='sent' AND attachment IS NULL FROM mail_outbox WHERE id=$1`, id) {
+		t.Fatalf("confirm a restored mail: %d %s", rec.Code, rec.Body.String())
+	}
 }
 
 // The manual reminder re-reads the person under a lock and keeps the address out

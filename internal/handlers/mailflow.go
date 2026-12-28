@@ -335,7 +335,7 @@ func (h *Handler) ConfirmOutbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := tx.Exec(r.Context(),
-		`UPDATE mail_outbox SET status='sent', sent_at=$2, last_error='', needs_review=false WHERE id=$1`, id, sentAt); err != nil {
+		`UPDATE mail_outbox SET status='sent', sent_at=$2, last_error='', needs_review=false, attachment=NULL WHERE id=$1`, id, sentAt); err != nil {
 		serverError(w, r, "could not confirm", err)
 		return
 	}

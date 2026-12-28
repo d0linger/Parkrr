@@ -37,7 +37,7 @@ test('Rechnung: per Mail senden und Versandstand mit „Erneut senden“', async
   const versand = page.locator('.invoice-mailings');
   await expect(versand).toContainText('Rechnung als PDF');
   await expect(versand).toContainText('zugestellt');
-  await expect(versand).toContainText('Zahlungserinnerung (automatisch)');
+  await expect(versand).toContainText('Zahlungserinnerung');
   await expect(versand).toContainText('550 mailbox unavailable');
   expect((await new AxeBuilder({ page }).include('.invoice-mailings').analyze()).violations.map(v => v.id)).toEqual([]);
   await versand.getByRole('button', { name: 'Erneut senden' }).click();
@@ -80,6 +80,19 @@ test('Rechnung: eine Mahnung mit unklarer Zustellung lässt sich als angekommen 
   await expect(row.getByRole('button')).toHaveCount(0);
   await expect(row).toBeFocused();
   expect(confirmed).toBe(1);
+});
+
+test('Rechnung: bleibt eine Mahnung von Hand unklar, steht sie gleich unter „Versand“', async ({ page, browserErrors }) => {
+  let tried = false;
+  await mockUI(page, { role: 'editor', overrides: { ...overrides, ...mailOn,
+    '/invoices/1/mailings': route => json(tried ? [{ id: 9, kind: 'reminder', level: 1, recipient: 'demo0@example.invalid', status: 'failed', attempts: 1, needs_review: true, created_at: '2026-10-16T09:00:00Z', next_attempt_at: '2026-10-16T09:00:00Z' }] : [])(route),
+    '/invoices/1/remind': route => { tried = true; return json({ error: 'Zustellung unklar' }, 502)(route); } } });
+  await open(page, 'invoices/1');
+  await expect(page.locator('.invoice-mailings')).toBeHidden();
+  await page.getByRole('button', { name: /mahnen|erinner/i }).first().click();
+  await page.locator('#confirm').getByRole('button', { name: 'Senden' }).click();
+  await expect(page.locator('.invoice-mailings').getByRole('button', { name: 'Ist angekommen' })).toBeVisible();
+  browserErrors.splice(0, browserErrors.length, ...browserErrors.filter(e => !/502/.test(e))); // the answer itself
 });
 
 test('Rechnungsliste: Überfällige erinnern schickt in Paketen und nennt Fehler', async ({ page }) => {
