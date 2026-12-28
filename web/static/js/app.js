@@ -525,8 +525,18 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         if (toastCur && toastCur.action) hideToast();
         const left = new Map();
         for (const q of due) { const what = q.onExpire(true); left.set(what, (left.get(what) || 0) + 1); }
+        leaving.clear();
         if (left.size) leftUndone([...left].map(([what, n]) => (n > 1 ? what + ' (' + n + ' ×)' : what)).join(', '), !sessionLoggingOut);
     }
+    // Wer den Tab schließt oder neu lädt, hat die Löschung bestätigt und nicht zurückgenommen: Sie geht noch
+    // hinaus. Mehrere zugleich, denn nacheinander ist keine Zeit mehr; setzt eine die vorige voraus, kann der
+    // Server sie ablehnen, und der Eintrag bleibt. Kommt die Seite wieder (Zurück), ist der Hinweis fort.
+    window.addEventListener('pagehide', () => {
+        const due = [toastCur, ...toastQ].filter((q) => q && q.onExpire);
+        toastQ = toastQ.filter((q) => !q.onExpire);
+        if (toastCur && toastCur.onExpire) hideToast();
+        for (const q of due) q.onExpire(false, true);
+    });
     // signedOut: Hier wurde abgemeldet. Ob die Sitzung damit endet, sagt erst die Antwort des Servers.
     const leftUndone = (what, signedOut = false) => toast('Nicht ausgeführt, weil ' + (signedOut ? 'vorher abgemeldet wurde: ' : 'die Sitzung vorher endete: ') + what, 'warn');
     // Nur, wo es feststeht: Ohne Antwort oder nach einem Fehler des Servers kann es ausgeführt sein.
@@ -687,8 +697,15 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // ein Nein etwas tut. Mit askedNow gilt dasselbe für Dialoge, die selbst ausführen, was sich nicht
     // zurücknehmen lässt: Formulare mit roter Warnung (danger), die Sammel-Erinnerung und „Entwurf übernehmen?“.
     let leftPages = 0;
-    const openQuestions = new Set(); // je offener Rückfrage, womit sie abgelehnt wird; ebenso je Formular, das mit seiner Seite geht (ofPage)
+    const openQuestions = new Set(); // je offener Rückfrage, womit sie abgelehnt wird; ebenso je Formular, das mit seiner Seite geht (ofPage), und die Suche
     function leaveQuestions() { leftPages++; for (const decline of [...openQuestions]) decline(); }
+    // Auch ein Dialog, der erst noch etwas lädt, gehört zu der Seite, auf der er verlangt wurde. Gerufen, bevor
+    // geladen wird; das Ergebnis sagt danach, ob er noch aufgehen darf: nicht auf einer anderen Seite, nicht
+    // über der Anmeldung und nicht über einem Formular, das unterdessen aufging (#modal gibt es nur einmal).
+    function openingHere() {
+        const page = leftPages;
+        return () => !!state.user && page === leftPages && !$('#modal').open;
+    }
     // Gerufen, wenn sie gestellt wird. Das Ergebnis sagt nach einem Ja, ob es noch gilt.
     function askedNow(title) {
         const within = sessionMark();
@@ -817,40 +834,48 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     }
     const deleteBlocked = (title, who, reason, valid) =>
         confirmDialog(title, who + '\n\n' + reason, 'Verstanden', { tone: 'neutral', single: true, valid });
-    // path, body: was gelöscht wird. onDone(deleted) baut danach die Ansicht neu, auch wenn es nicht ging.
-    async function deleteWithUndo(title, message, path, onDone, node, { confirm = 'Löschen', valid = null, body = undefined } = {}) {
+    // Was gerade gelöscht wird, je Pfad: Der Eintrag ist gleich weg, überall, wo er steht, und auch in einer Liste,
+    // die unterdessen neu aufgebaut wird. Gelöschtes bleibt drin, denn eine Liste kann noch den Stand von vorher
+    // zeigen; die Nummer bekommt kein anderer Eintrag. Nach einer Anmeldung beginnt es von vorn (leaveToasts):
+    // Eine Wiederherstellung kann ihn zurückgebracht haben.
+    const leaving = new Set();
+    const entryOf = (path) => ({ 'data-entry': path, hidden: leaving.has(path) });
+    function setLeaving(path, gone) {
+        if (gone) leaving.add(path); else leaving.delete(path);
+        document.querySelectorAll('[data-entry="' + path + '"]').forEach((n) => { n.hidden = gone; });
+    }
+    // path, body: was gelöscht wird; die Einträge dazu tragen ihn (entryOf). onDone(deleted) baut danach die
+    // Ansicht neu, auch wenn es nicht ging.
+    async function deleteWithUndo(title, message, path, onDone, { confirm = 'Löschen', valid = null, body = undefined } = {}) {
         const within = sessionMark(); // Sie gehört zu der Sitzung, in der gefragt wurde.
         if (!await confirmDialog(title, message, confirm, { valid })) return;
-        let cancelled = false;
+        if (leaving.has(path)) return; // läuft schon, von einer anderen Stelle aus
         // "Person löschen?" -> "Person wird gelöscht …": der Hinweis sagt, WAS gerade geht.
         const what = /^(.+) (löschen|stornieren)\?$/.exec(title);
-        const verb = what && what[2] === 'stornieren' ? 'storniert' : 'gelöscht';
+        const kept = !!what && what[2] === 'stornieren', verb = kept ? 'storniert' : 'gelöscht';
         const pendingText = what ? what[1] + (/kosten$/i.test(what[1]) ? ' werden ' : ' wird ') + verb + ' …' : 'Wird gelöscht …';
         // Optimistic: the entry disappears immediately; the API call only runs
         // once the undo window has passed. Undo (or a failure) brings it back.
-        if (node) node.hidden = true;
+        setLeaving(path, true);
         // Gelöscht wird, wenn der Hinweis ABLÄUFT (onExpire) — nicht nach einem eigenen
         // Timer. Ein angehaltener oder länger stehender Hinweis verlängert damit auch das
         // Rückgängig-Fenster; "Rückgängig" kann nie nach dem Löschen noch sichtbar sein.
         const name = title.replace('?', '');
-        const commit = async () => {
-            if (cancelled) return;
+        const commit = async (closing) => {
             let deleted = false;
-            try { await api.del(path, body, within); deleted = true; toast(verb === 'storniert' ? 'Storniert' : 'Gelöscht', 'success'); }
-            catch (e) {
-                if (node) node.hidden = false;
-                sayUndone(e, name);
-            }
+            try { await api.del(path, body, within, closing); deleted = true; toast(kept ? 'Storniert' : 'Gelöscht', 'success'); }
+            catch (e) { sayUndone(e, name); }
+            if (!deleted || kept) setLeaving(path, false); // Storniertes bleibt in der Liste
             if (onDone) onDone(deleted);
         };
         // ended: Die Sitzung endet vorher (leaveToasts). Dann bleibt der Eintrag, und zurück kommt,
-        // was unterblieb.
-        const expire = (ended) => {
-            if (!ended) { commit(); return ''; }
-            if (node) node.hidden = false;
+        // was unterblieb. closing: Die Seite geht zu, und die Anfrage muss sie überdauern.
+        const expire = (ended, closing = false) => {
+            if (!ended) { commit(closing); return ''; }
+            setLeaving(path, false);
             return name;
         };
-        toastAction(pendingText, 'Rückgängig', () => { cancelled = true; if (node) node.hidden = false; toast('Abgebrochen'); }, 4500, null, expire);
+        toastAction(pendingText, 'Rückgängig', () => { setLeaving(path, false); toast('Abgebrochen'); }, 4500, null, expire);
         return true;
     }
 
@@ -3040,7 +3065,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 // Die ganze Karte oeffnet die Person: der Namenslink spannt sich per CSS
                 // ueber die Karte (.card-link). Der "›"-Knopf daneben war die fuenfte Form
                 // derselben Geste (Benutzer: Chevron, Tarife: Akkordeon, Garagen: Text).
-                return el('div', { class: 'card pcard card-link' + stateCls },
+                return el('div', { class: 'card pcard card-link' + stateCls, ...entryOf('/persons/' + p.id) },
                     el('div', { class: 'card-row' },
                         el('div', { class: 'person-identity', style: 'flex:1' },
                             el('h3', {}, el('a', { class: 'record-link', href: '#/persons/' + p.id }, personName(p)), ' ', p.has_flat_rate ? el('span', { class: 'badge badge-active', title: 'Pauschale' }, 'Pauschale') : null),
@@ -3137,7 +3162,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                         } }, icon('userx', 15), ' Anonymisieren (DSGVO)'),
                         el('button', { class: 'btn btn-danger btn-sm', type: 'button', onclick: async (e) => {
                             const btn = e.currentTarget;
-                            if (await delPerson(existing, null, { leave: true }) && btn.isConnected) dlg.close();
+                            if (await delPerson(existing, { leave: true }) && btn.isConnected) dlg.close();
                         } }, icon('trash', 15), ' Person löschen'))));
             },
             save: async (data) => {
@@ -3150,7 +3175,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // leave: von der Personenseite aus aufgerufen — nach dem tatsächlichen Löschen
     // zurück zur Liste, statt eine Seite neu aufzubauen, deren Person es nicht mehr
     // gibt. Ein abgelehntes Löschen (Rechnungen vorhanden) bleibt auf der Seite.
-    async function delPerson(p, node, { leave = false } = {}) {
+    async function delPerson(p, { leave = false } = {}) {
         const here = location.hash;
         const seq = renderSeq;
         const check = await deleteCheck('/persons/' + p.id);
@@ -3182,7 +3207,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             // weitergegangen ist, behält seine neue Ansicht samt Arbeit. Hier zählt die
             // Route, nicht die Ansicht von vorhin: wurde sie inzwischen neu aufgebaut, zeigte
             // sie den Eintrag sonst weiter, obwohl er gelöscht ist.
-            (deleted) => { if (location.hash !== here) return; if (leave && deleted) navigate('persons'); else render(); }, node,
+            (deleted) => { if (location.hash !== here) return; if (leave && deleted) navigate('persons'); else render(); },
             // Der Server löscht nur, solange genau die gezeigten Gefährte dazugehören.
             { valid: sameView, body: list ? { expect_vehicle_ids: list.map((v) => v.id) } : undefined });
     }
@@ -3378,12 +3403,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             try { items = await api.get(ownerPath + '/attachments'); } catch (e) { listEl.append(el('p', { class: 'muted' }, 'Anhänge konnten nicht geladen werden.')); return; }
             if (!items.length) { listEl.append(el('p', { class: 'muted' }, 'Keine Anhänge.')); return; }
             items.forEach((a) => {
-                const row = el('div', { class: 'att-row' },
+                const row = el('div', { class: 'att-row', ...entryOf('/attachments/' + a.id) },
                     el('span', { class: 'att-ic' }, icon(a.content_type === 'application/pdf' ? 'receipt' : 'camera', 15)),
                     el('a', { class: 'att-name', href: '/api/attachments/' + a.id, download: '' }, esc(a.filename || ('Anhang #' + a.id))),
                     el('span', { class: 'att-meta' }, Math.max(1, Math.round(a.byte_size / 1024)) + ' KB · ' + new Date(a.created_at).toLocaleDateString('de-DE')));
                 if (canManage()) row.append(el('button', { class: 'btn btn-ghost btn-sm', title: (a.filename || 'Anhang') + ' löschen', 'aria-label': (a.filename || 'Anhang') + ' löschen',
-                    onclick: (e) => deleteWithUndo('Anhang löschen?', `„${a.filename || 'Anhang'}" wird dauerhaft entfernt.`, '/attachments/' + a.id, () => reload(), e.currentTarget.closest('.att-row')) }, icon('trash', 14)));
+                    onclick: () => deleteWithUndo('Anhang löschen?', `„${a.filename || 'Anhang'}" wird dauerhaft entfernt.`, '/attachments/' + a.id, () => reload()) }, icon('trash', 14)));
                 listEl.append(row);
             });
         };
@@ -3873,9 +3898,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             el('div', { class: 'pay-amt' }, eur(p.amount)));
         // A reversed payment is kept for the record (BAO) — no further action on it.
         if (canBill() && !p.reversed && !p.managed_settlement) {
-            head.append(el('button', { class: 'btn btn-ghost btn-sm', 'aria-label': 'Zahlung stornieren', title: 'Zahlung stornieren', onclick: (e) => delPayment(p, e.currentTarget.closest('.card')) }, icon('trash', 15)));
+            head.append(el('button', { class: 'btn btn-ghost btn-sm', 'aria-label': 'Zahlung stornieren', title: 'Zahlung stornieren', onclick: () => delPayment(p) }, icon('trash', 15)));
         }
-        const card = el('div', { class: 'card pay-card' + (p.reversed ? ' is-reversed' : '') }, head);
+        const card = el('div', { class: 'card pay-card' + (p.reversed ? ' is-reversed' : ''), ...entryOf('/payments/' + p.id) }, head);
         // What the payment settled. One position → a compact line (no redundant
         // expand, amount already in the header); several → the collapsible breakdown.
         const items = p.items || [];
@@ -3887,13 +3912,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         }
         return card;
     }
-    function delPayment(p, node) {
+    function delPayment(p) {
         // BAO: the payment is not deleted but reversed (Storno) — the record is kept.
         deleteWithUndo('Zahlung stornieren?',
             eur(p.amount) + ' vom ' + fmtDate(p.paid_on) + ' wird als Erfassungsfehler korrigiert. Der Datensatz bleibt erhalten und zählt nicht mehr als Einnahme. Dies erfasst keine tatsächliche Rückzahlung.',
-            '/payments/' + p.id, () => render(), node, { confirm: 'Stornieren' });
+            '/payments/' + p.id, () => render(), { confirm: 'Stornieren' });
     }
     async function paymentForm(personId, stats) {
+        const here = openingHere();
         const open = Math.max(0, Number(stats && stats.balance) || 0);
         let items = [];
         try { items = (await api.get('/persons/' + personId + '/open-items')) || []; } catch (e) { /* keep empty */ }
@@ -3905,6 +3931,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // return the first result instead of recording the money twice.
         const paymentKey = idempotencyKey();
 
+        if (!here()) return;
         await formModal({
             title: 'Zahlung erfassen',
             fields: [
@@ -4390,8 +4417,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
 
     // Vorschau für den Rechnungslauf (Ausbau 26): was fakturiert würde, ohne Nummer.
     async function invoiceRunPreview() {
+        const here = openingHere();
         let data;
         try { data = await api.get('/invoices/preview'); } catch (e) { toast(e.message || 'Vorschau nicht möglich', 'error'); return; }
+        if (!here()) return;
         contentModal('Vorschau Rechnungslauf', (body, close) => {
             const persons = (data && data.persons) || [];
             if (!persons.length) { body.append(el('p', { class: 'muted' }, 'Zurzeit gibt es nichts zu fakturieren.')); return; }
@@ -5181,10 +5210,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                             el('div', { class: 'card-meta' }, 'eingetragen ' + fmtDate(e.created_at) + (e.note ? ' · ' + esc(e.note) : ''))),
                         el('div', { class: 'card-actions' },
                             e.status === 'offen' ? el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: async () => {
+                                const here = openingHere();
                                 try {
                                     const res = await api.post('/waitlist/' + e.id + '/convert', {});
                                     await refreshLookups();
                                     toast('Person angelegt', 'success');
+                                    if (!here()) return;
                                     navigate('persons/' + res.person_id);
                                     setTimeout(() => location.hash === '#/persons/' + res.person_id && vehicleForm(null, res.person_id, { person_name: e.name, category_id: e.category_id || undefined, start_date: e.wanted_from ? e.wanted_from.slice(0, 10) : undefined }), 400);
                                 } catch (err) { toast(err.message, 'error'); }
@@ -5210,10 +5241,12 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // ================= SERVICEAUFGABEN (Ausbau 25) =================
     const SERVICE_SCOPE = { vehicle: 'Ein Gefährt', category: 'Ein Tarif', all: 'Alle eingelagerten', power: 'Alle mit Ladebedarf' };
     async function serviceTaskForm(existing, preset) {
+        const here = openingHere();
         await refreshLookups();
         const vehicles = ((await api.get('/vehicles')) || []).filter((v) => !v.archived);
         const cats = state.categories.filter((c) => !c.archived), svcs = state.services.filter((x) => !x.archived);
         const t = existing || preset || {};
+        if (!here()) return;
         return formModal({
             title: existing ? 'Serviceaufgabe bearbeiten' : 'Neue Serviceaufgabe',
             fields: [
@@ -5314,12 +5347,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         return lists.flat();
     }
     async function accessMediumForm(existing) {
+        const here = openingHere();
         let halls;
         try { halls = await allHalls(); }
         catch (err) { toast(err.message || 'Hallen konnten nicht geladen werden.', 'error'); return; }
         if (existing?.hall_id && !halls.some((hall) => hall.id === existing.hall_id)) {
             halls.push({ id: existing.hall_id, name: existing.hall_name || ('Halle #' + existing.hall_id) });
         }
+        if (!here()) return;
         return formModal({
             title: existing ? 'Zugangsmittel bearbeiten' : 'Neues Zugangsmittel',
             fields: [
@@ -5338,9 +5373,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         });
     }
     async function issueAccessMedium(m) {
+        const here = openingHere();
         await refreshLookups();
         const persons = (state.persons || []).filter((x) => !x.anonymized)
             .sort((a, b) => personName(a).localeCompare(personName(b), 'de'));
+        if (!here()) return;
         return formModal({
             title: (ACCESS_KIND_LABEL[m.kind] || m.kind) + ' ' + m.label + ' ausgeben', submitLabel: 'Ausgeben',
             fields: [
@@ -5368,12 +5405,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         catch (err) { toast(err.message, 'error'); }
     }
     async function accessMediumHistory(m) {
+        const here = openingHere();
         const loans = (await api.get('/access-media/' + m.id + '/loans')) || [];
         const list = loans.length
             ? el('ul', { class: 'timeline' }, ...loans.map((l) => el('li', {},
                 el('div', {}, el('a', { href: '#/person/' + l.person_id }, l.person_name || 'Person')),
                 el('div', { class: 't-time' }, fmtDate(l.issued_on) + ' – ' + (l.returned_on ? fmtDate(l.returned_on) : 'heute') + (l.note ? ' · ' + l.note : '')))))
             : el('p', { class: 'muted' }, 'Noch nie ausgegeben.');
+        if (!here()) return;
         await formModal({ title: 'Verlauf · ' + (ACCESS_KIND_LABEL[m.kind] || m.kind) + ' ' + m.label, submitLabel: 'Schließen', fields: [],
             onRender: (body) => { body.append(list); $('#modal-cancel').style.display = 'none'; } });
     }
@@ -5430,8 +5469,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const list = el('div', { class: 'bank-list' });
         if (!data.items.length) list.append(emptyState('ledger', status === 'offen' ? 'Keine offenen Gutschriften. Lade einen Auszug im Format camt.053 hoch.' : 'Nichts in dieser Ansicht.'));
         const assignDialog = async (t) => {
+            const here = openingHere();
             await refreshLookups();
             const persons = (state.persons || []).filter((x) => !x.anonymized).sort((a, b) => personName(a).localeCompare(personName(b), 'de'));
+            if (!here()) return;
             return formModal({
                 title: 'Gutschrift zuordnen · ' + eur(t.amount), submitLabel: 'Zuordnen',
                 fields: [
@@ -5823,11 +5864,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             if (!icons.length) grid.append(el('div', { class: 'muted' }, none));
             // Gelöscht wird erst mit dem Ende des Hinweises, oft nach dem Schließen: Ein offener Plan
             // liest sich dann neu und bietet das Symbol nicht mehr an.
-            icons.forEach((ic) => grid.append(el('div', { class: 'iconcell' + (editId === ic.id ? ' editing' : '') },
+            icons.forEach((ic) => grid.append(el('div', { class: 'iconcell' + (editId === ic.id ? ' editing' : ''), ...entryOf('/planner-icons/' + ic.id) },
                 el('img', { src: ownIconURL(ic.id), alt: ic.name }),
                 el('span', { title: ic.name }, ic.name),
                 el('button', { class: 'btn btn-ghost btn-sm iconedit', title: 'Umbenennen / Bild ersetzen', 'aria-label': ic.name + ' umbenennen oder Bild ersetzen', onclick: () => { editId = ic.id; editName = ic.name; render(); } }, icon('edit', 14)),
-                el('button', { class: 'btn btn-ghost btn-sm icondel', title: 'Löschen', onclick: (e) => deleteWithUndo('Icon löschen?', `„${ic.name}" wird entfernt. Fahrzeuge, die es nutzen, fallen aufs Kategorie-Symbol zurück.`, '/planner-icons/' + ic.id, () => { if (editId === ic.id) editId = null; render(); if (reloadsInPlace()) routeReload.fn(); }, e.currentTarget.closest('.iconcell')) }, icon('close', 14)))));
+                el('button', { class: 'btn btn-ghost btn-sm icondel', title: 'Löschen', onclick: () => deleteWithUndo('Icon löschen?', `„${ic.name}" wird entfernt. Fahrzeuge, die es nutzen, fallen aufs Kategorie-Symbol zurück.`, '/planner-icons/' + ic.id, () => { if (editId === ic.id) editId = null; render(); if (reloadsInPlace()) routeReload.fn(); }) }, icon('close', 14)))));
         };
         dlg.append(body); document.body.append(dlg);
         const closed = new Promise((res) => dlg.addEventListener('close', () => { openQuestions.delete(leave); dlg.remove(); res(); }, { once: true }));
@@ -5932,11 +5973,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 // Detailseite, also Karte öffnen, scrollen, „+ Protokoll“.
                 canHall() && !v.archived && el('button', { class: 'btn btn-ghost btn-sm', title: 'Übergabeprotokoll für ' + title, 'aria-label': 'Übergabeprotokoll für ' + title, onclick: () => handoverForm(v.id, v) }, icon('key')),
                 canManage() && !v.archived && el('button', { class: 'btn btn-ghost btn-sm', title: title + ' bearbeiten', 'aria-label': title + ' bearbeiten', onclick: () => vehicleForm(v) }, icon('edit')),
-                canManage() && el('button', { class: 'btn btn-ghost btn-sm', title: title + ' löschen', 'aria-label': title + ' löschen', onclick: (e) => delVehicle(v, e.currentTarget.closest('.card')) }, icon('trash'))),
+                canManage() && el('button', { class: 'btn btn-ghost btn-sm', title: title + ' löschen', 'aria-label': title + ' löschen', onclick: () => delVehicle(v) }, icon('trash'))),
             // Standort as a compact pin icon under the edit/delete buttons — keeps the card
             // no taller than necessary; the hall name is in its tooltip/aria-label.
             canPlace(v) ? null : vehLocationChip(v, { compact: true }));
-        return el('div', { class: 'card' + (v.archived ? ' is-archived' : '') },
+        return el('div', { class: 'card' + (v.archived ? ' is-archived' : ''), ...entryOf('/vehicles/' + v.id) },
             el('div', { class: 'card-row' }, main, actions),
             vehicleControls(v));
     }
@@ -6392,7 +6433,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         }
         const open = bound ? !rc.settled : !rc.paid;
         const config = eur(rc.amount) + unit + ' · ' + fmtDate(rc.start_date) + (rc.end_date ? ' – ' + fmtDate(rc.end_date) : ' – offen');
-        const row = el('div', { class: 'card', style: 'margin-top:.5rem' });
+        const row = el('div', { class: 'card', style: 'margin-top:.5rem', ...entryOf('/recurring/' + rc.id) });
         row.append(el('div', { class: 'card-row' },
             el('div', { style: 'flex:1' },
                 el('div', { class: 'ag-status-row' }, el('span', { class: 'badge ' + stCls }, stLabel)),
@@ -6401,7 +6442,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 el('div', { class: 'card-meta' }, config)),
             canBill() ? el('div', { class: 'card-actions' },
                 el('button', { class: 'btn btn-ghost btn-sm', title: rc.description + ' bearbeiten', 'aria-label': rc.description + ' bearbeiten', onclick: () => recurringForm(personId, rc) }, icon('edit')),
-                el('button', { class: 'btn btn-ghost btn-sm', title: rc.description + ' löschen', 'aria-label': rc.description + ' löschen', onclick: (e) => delRecurring(rc, e.currentTarget.closest('.card')) }, icon('trash'))) : null));
+                el('button', { class: 'btn btn-ghost btn-sm', title: rc.description + ' löschen', 'aria-label': rc.description + ' löschen', onclick: () => delRecurring(rc) }, icon('trash'))) : null));
         // Bound charges follow the Gefährt/Pauschale — no own payment sliders.
         if (canBill() && !bound) row.append(recurringPayments(rc));
         return row;
@@ -6473,6 +6514,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         return segThumb(seg);
     }
     async function recurringForm(personId, existing) {
+        const here = openingHere();
         // Bindable vehicles: active + not archived, plus the charge's own bound one
         // so editing a charge on an archived vehicle keeps the binding.
         let vs = [];
@@ -6486,6 +6528,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         } else {
             vehOpts.push(...vs.filter((v) => !v.archived || v.id === existing?.vehicle_id).map((v) => ({ value: v.id, label: vehicleTitle(v) + (v.archived ? ' · archiviert' : '') })));
         }
+        if (!here()) return;
         await formModal({
             title: existing ? 'Wiederkehrende Kosten bearbeiten' : 'Neue wiederkehrende Kosten',
             submitLabel: 'Speichern',
@@ -6510,9 +6553,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             },
         });
     }
-    function delRecurring(rc, node) {
+    function delRecurring(rc) {
         deleteWithUndo('Wiederkehrende Kosten löschen?', `„${rc.description}“ wird entfernt.`,
-            '/recurring/' + rc.id, () => render(), node);
+            '/recurring/' + rc.id, () => render());
     }
     async function delAgreement(a) {
         const count = (a.vehicle_ids || []).length;
@@ -7128,6 +7171,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     }
 
     async function vehicleForm(existing, presetPerson, preset = null, personLabel = '') {
+        const here = openingHere();
         if (!state.persons.length) { toast('Zuerst eine Person anlegen', 'error'); return; }
         if (!state.categories.length) { toast('Zuerst einen Tarif anlegen', 'error'); return; }
         // The price is seeded from the Tarif but then locked onto the vehicle, so
@@ -7144,6 +7188,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 : (existing.effective_rate ?? existing.rate ?? catDefault(initCat, initPeriod)))
             : (preset?.rate ?? catDefault(initCat, initPeriod));
         const symbols = await symbolOptions().catch(() => withSymbol(SYMBOLS, existing?.planner_symbol));
+        if (!here()) return;
         await formModal({
             title: existing ? 'Gefährt bearbeiten' : 'Neues Gefährt',
             fields: [
@@ -7192,7 +7237,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             },
         });
     }
-    async function delVehicle(v, node) {
+    async function delVehicle(v) {
         // Bezeichnung allein reicht nicht, wenn zwei „Hymer“ nebeneinander stehen:
         // Kennzeichen und Person gehören in die Rückfrage.
         const more = [v.label ? v.license_plate : '', v.person_name].filter(Boolean).join(' · ');
@@ -7210,7 +7255,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             return;
         }
         deleteWithUndo('Gefährt löschen?', who + ' wird gelöscht.',
-            '/vehicles/' + v.id, () => { if (location.hash === here) render(); }, node, { valid: sameView, body: expect });
+            '/vehicles/' + v.id, () => { if (location.hash === here) render(); }, { valid: sameView, body: expect });
     }
 
     // ---------- VEHICLE DETAIL ----------
@@ -7380,10 +7425,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             };
             photos.forEach((p, i) => {
                 const img = el('img', { src: '/api/photos/' + p.id, alt: esc(p.filename), loading: 'lazy', onclick: () => lightbox(p.id) });
-                const thumb = el('div', { class: 'photo-thumb' + (i === 0 ? ' is-title' : '') }, img);
+                const thumb = el('div', { class: 'photo-thumb' + (i === 0 ? ' is-title' : ''), ...entryOf('/photos/' + p.id) }, img);
                 if (i === 0) thumb.append(el('span', { class: 'title-badge', title: 'Titelbild — erscheint im Garagenplaner' }, '★'));
                 if (canHall()) {
-                    thumb.append(el('button', { class: 'del', title: (p.filename || 'Foto') + ' löschen', 'aria-label': (p.filename || 'Foto') + ' löschen', onclick: () => delPhoto(p, thumb) }, icon('close', 12)));
+                    thumb.append(el('button', { class: 'del', title: (p.filename || 'Foto') + ' löschen', 'aria-label': (p.filename || 'Foto') + ' löschen', onclick: () => delPhoto(p) }, icon('close', 12)));
                     const ord = el('div', { class: 'photo-order' });
                     if (i > 0) ord.append(el('button', { class: 'ord', title: 'Nach vorn', 'aria-label': 'Foto nach vorn schieben', onclick: () => reorder(i, i - 1) }, '‹'));
                     if (i > 0) ord.append(el('button', { class: 'ord', title: 'Als Titelbild', 'aria-label': 'Als Titelbild festlegen', onclick: () => reorder(i, 0) }, '★'));
@@ -7406,7 +7451,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         else {
             handovers.forEach((ho) => {
                 const dirLbl = ho.direction === 'auslagerung' ? 'Auslagerung' : 'Einlagerung';
-                const row = el('div', { class: 'pay-row card' },
+                const row = el('div', { class: 'pay-row card', ...entryOf('/handovers/' + ho.id) },
                     el('div', { class: 'pay-main' },
                         el('div', { class: 'pay-method' }, dirLbl,
                             ho.has_signature ? el('span', { class: 'badge badge-active', style: 'margin-left:.4rem' }, 'signiert') : null),
@@ -7420,7 +7465,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                         // bekam ein Bearbeiter den Knopf angeboten, das Löschen wurde
                         // optimistisch angezeigt — und schlug 4,5 Sekunden später mit 403
                         // fehl, wonach die Zeile wieder auftauchte.
-                        isAdmin() ? el('button', { class: 'btn btn-ghost btn-sm', title: 'Protokoll löschen', 'aria-label': 'Protokoll löschen', onclick: (e) => delHandover(ho, e.currentTarget.closest('.pay-row')) }, icon('trash', 14)) : null));
+                        isAdmin() ? el('button', { class: 'btn btn-ghost btn-sm', title: 'Protokoll löschen', 'aria-label': 'Protokoll löschen', onclick: () => delHandover(ho) }, icon('trash', 14)) : null));
                 if (ho.notes) row.querySelector('.pay-main').append(el('div', { class: 'inv-bills' }, esc(ho.notes)));
                 // Ausbau 24: Schäden als Liste, Zustandsfotos als Streifen (Tipp = groß).
                 if ((ho.damages || []).length) row.querySelector('.pay-main').append(el('ul', { class: 'ho-dlist' },
@@ -7564,14 +7609,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             toast('Foto hochgeladen', 'success'); render();
         } catch (e) { toast(e.message, 'error'); if (progressEl) progressEl.hidden = true; }
     }
-    function delPhoto(p, node) {
-        deleteWithUndo('Foto löschen?', 'Das Foto wird dauerhaft entfernt — das Original lässt sich nicht wiederherstellen.', '/photos/' + p.id, () => render(), node);
+    function delPhoto(p) {
+        deleteWithUndo('Foto löschen?', 'Das Foto wird dauerhaft entfernt — das Original lässt sich nicht wiederherstellen.', '/photos/' + p.id, () => render());
     }
-    function delHandover(ho, node) {
+    function delHandover(ho) {
         // deleteWithUndo (Hundert UX-52): ein unterschriebener Beleg ist das Letzte,
         // das ein Fehlklick unwiederbringlich entfernen sollte.
         deleteWithUndo('Protokoll löschen?', 'Das Übergabeprotokoll wird dauerhaft entfernt.',
-            '/handovers/' + ho.id, () => render(), node);
+            '/handovers/' + ho.id, () => render());
     }
     // Übergabeprotokoll form: direction + condition notes + signer + a drawn signature.
     // Ausbau 24/34: Schäden als Liste, Zustandsfotos je Ansicht (bei der Abholung neben
@@ -8085,8 +8130,8 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             el('div', { class: 'charge-amt' }, eur(it.total)));
         if (canBill()) side.append(el('div', { class: 'card-actions' },
             el('button', { class: 'btn btn-ghost btn-sm', title: (it.description || 'Position') + ' bearbeiten', 'aria-label': (it.description || 'Position') + ' bearbeiten', onclick: () => chargeForm(it.person_id, it) }, icon('edit')),
-            el('button', { class: 'btn btn-ghost btn-sm', title: (it.description || 'Position') + ' löschen', 'aria-label': (it.description || 'Position') + ' löschen', onclick: (e) => delFinance(it, e.currentTarget.closest('.card')) }, icon('trash'))));
-        return el('div', { class: 'card charge-card ' + (paidEff ? 'is-paid' : 'is-open') },
+            el('button', { class: 'btn btn-ghost btn-sm', title: (it.description || 'Position') + ' löschen', 'aria-label': (it.description || 'Position') + ' löschen', onclick: () => delFinance(it) }, icon('trash'))));
+        return el('div', { class: 'card charge-card ' + (paidEff ? 'is-paid' : 'is-open'), ...entryOf('/charges/' + it.id) },
             el('div', { class: 'charge-row' },
                 el('span', { class: 'charge-ic', 'aria-hidden': 'true' }, icon('receipt', 20)),
                 el('div', { class: 'charge-main' },
@@ -8121,9 +8166,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         it._saving = false;
         render();
     }
-    function delFinance(it, node) {
+    function delFinance(it) {
         deleteWithUndo('Position löschen?', 'Der Eintrag wird entfernt.',
-            '/charges/' + it.id, () => render(), node);
+            '/charges/' + it.id, () => render());
     }
 
     // Turn a formModal <select name=field> into a Parkrr segmented pill (the tab
@@ -8195,6 +8240,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     }
 
     async function chargeForm(presetPerson, existing, personLabel = '') {
+        const here = openingHere();
         if (!state.persons.length) { toast('Zuerst eine Person anlegen', 'error'); return; }
         const services = state.services.filter((s) => !s.archived);
         const initPerson = existing?.person_id ?? presetPerson ?? '';
@@ -8216,6 +8262,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // Speichern nach verlorener Antwort keine zweite Position erzeugt. Nur für
         // POST — Bearbeiten (PUT) ist ohnehin wiederholbar.
         const createKey = { 'Idempotency-Key': idempotencyKey() };
+        if (!here()) return;
         await formModal({
             title: existing ? 'Zusatzkosten bearbeiten' : 'Neue Zusatzkosten',
             fields: [
@@ -8640,17 +8687,17 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 : el('button', { class: 'btn btn-ghost btn-sm', onclick: () => setCatArchived(c, true) }, icon('archive', 15), ' Archivieren')));
             inner.append(el('div', { class: 'tf-danger-label' }, icon('alert', 13), 'Gefahrenzone'));
             inner.append(el('div', { class: 'u-dz-actions' },
-                el('button', { class: 'btn btn-danger btn-sm', onclick: (e) => delCategory(c, e.currentTarget.closest('.card')) }, icon('trash', 15), ' Tarif löschen')));
+                el('button', { class: 'btn btn-danger btn-sm', onclick: () => delCategory(c) }, icon('trash', 15), ' Tarif löschen')));
         }
         const panel = el('div', { class: 'tf-panel', id: pid }, inner);
-        const card = el('div', { class: 'card cfg-card' + (c && c.archived ? ' cfg-arch' : '') }, head, panel);
+        const card = el('div', { class: 'card cfg-card' + (c && c.archived ? ' cfg-arch' : ''), ...(c ? entryOf('/categories/' + c.id) : {}) }, head, panel);
         // Unsaved blank card: mark it (single-instance) and let it be discarded.
         if (!c) { card.setAttribute('data-new-card', ''); saveRow.append(el('button', { type: 'button', class: 'btn btn-ghost', onclick: () => cfgDiscardDraft(card, 'tag', 'Noch keine Tarife.') }, 'Abbrechen')); }
         cfgDisclosure(card, head, panel, openNow);
         if (openNow) setTimeout(() => nameI.focus(), 50);
         return card;
     }
-    function delCategory(c, node) { deleteWithUndo('Tarif löschen?', `„${c.name}“ wird endgültig gelöscht. Das geht nur, wenn kein Gefährt den Tarif nutzt — sonst besser archivieren.`, '/categories/' + c.id, () => render(), node); }
+    function delCategory(c) { deleteWithUndo('Tarif löschen?', `„${c.name}“ wird endgültig gelöscht. Das geht nur, wenn kein Gefährt den Tarif nutzt — sonst besser archivieren.`, '/categories/' + c.id, () => render()); }
     async function setCatArchived(c, archived) {
         try { await api.post('/categories/' + c.id + '/archived', { archived }); toast(archived ? 'Tarif archiviert' : 'Tarif reaktiviert', 'success'); render(); }
         catch (e) { toast(e.message, 'error'); }
@@ -8687,10 +8734,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 : el('button', { class: 'btn btn-ghost btn-sm', onclick: () => setSvcArchived(s, true) }, icon('archive', 15), ' Archivieren')));
             inner.append(el('div', { class: 'tf-danger-label' }, icon('alert', 13), 'Gefahrenzone'));
             inner.append(el('div', { class: 'u-dz-actions' },
-                el('button', { class: 'btn btn-danger btn-sm', onclick: (e) => delService(s, e.currentTarget.closest('.card')) }, icon('trash', 15), ' Dienst löschen')));
+                el('button', { class: 'btn btn-danger btn-sm', onclick: () => delService(s) }, icon('trash', 15), ' Dienst löschen')));
         }
         const panel = el('div', { class: 'tf-panel', id: pid }, inner);
-        const card = el('div', { class: 'card cfg-card' + (s && s.archived ? ' cfg-arch' : '') }, head, panel);
+        const card = el('div', { class: 'card cfg-card' + (s && s.archived ? ' cfg-arch' : ''), ...(s ? entryOf('/services/' + s.id) : {}) }, head, panel);
         // Unsaved blank card: mark it (single-instance) and let it be discarded.
         if (!s) { card.setAttribute('data-new-card', ''); saveRow.append(el('button', { type: 'button', class: 'btn btn-ghost', onclick: () => cfgDiscardDraft(card, 'receipt', 'Noch keine Dienste.') }, 'Abbrechen')); }
         cfgDisclosure(card, head, panel, openNow);
@@ -8701,7 +8748,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         try { await api.post('/services/' + s.id + '/archived', { archived }); toast(archived ? 'Dienst archiviert' : 'Dienst reaktiviert', 'success'); render(); }
         catch (e) { toast(e.message, 'error'); }
     }
-    function delService(s, node) { deleteWithUndo('Dienst löschen?', `„${s.name}“ wird gelöscht. Schon gebuchte Posten behalten ihre Werte; nur neu buchen lässt sich der Dienst danach nicht mehr.`, '/services/' + s.id, () => render(), node); }
+    function delService(s) { deleteWithUndo('Dienst löschen?', `„${s.name}“ wird gelöscht. Schon gebuchte Posten behalten ihre Werte; nur neu buchen lässt sich der Dienst danach nicht mehr.`, '/services/' + s.id, () => render()); }
 
     // ================= USERS (admin) =================
     routes.users = async (page) => {
@@ -9259,6 +9306,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         } catch (e) { s3Failed(e, 'S3-Upload fehlgeschlagen'); btn.disabled = false; btn.textContent = o; }
     }
     async function restoreFromS3(name) {
+        const here = openingHere();
         let key = '';
         let validation = null;
         await formModal({
@@ -9270,7 +9318,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 validation = await api.post('/backup/validate-s3', { name, key });
             },
         });
-        if (!validation) return;
+        if (!validation || !here()) return;
 
         let job = null;
         await formModal({
@@ -9345,7 +9393,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // Ziels und erhält im Gegensatz zum Löschen die Urheberschaft auf Belegen.
         if (!isSelf) dz.append(el('button', { class: 'btn btn-ghost btn-sm', onclick: () => toggleUserDisabled(u) },
             icon('power', 15), u.disabled ? ' Zugang entsperren' : ' Zugang sperren'));
-        if (!isSelf) dz.append(el('button', { class: 'btn btn-danger btn-sm', onclick: (e) => delUser(u, e.currentTarget.closest('.card')) }, icon('trash', 15), ' Benutzer löschen'));
+        if (!isSelf) dz.append(el('button', { class: 'btn btn-danger btn-sm', onclick: () => delUser(u) }, icon('trash', 15), ' Benutzer löschen'));
         const hasDanger = u.totp_enabled || !isSelf;
 
         const panel = el('div', { class: 'tf-panel', id: pid },
@@ -9356,7 +9404,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 hasDanger ? el('div', { class: 'tf-danger-label' }, icon('alert', 13), 'Gefahrenzone') : null,
                 hasDanger ? dz : null));
 
-        const card = el('div', { class: 'card u-card' }, head, panel);
+        const card = el('div', { class: 'card u-card', ...entryOf('/users/' + u.id) }, head, panel);
         panel.inert = true; // collapsed panel: keep its controls out of the tab order
         head.addEventListener('click', () => {
             const open = head.getAttribute('aria-expanded') === 'true';
@@ -9398,7 +9446,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             },
         });
     }
-    function delUser(u, node) { deleteWithUndo('Benutzer löschen?', `„${u.username}“ wird gelöscht. Zugang, Sitzungen und Passkeys entfallen sofort; erstellte Rechnungen, Zahlungen und Protokolle bleiben erhalten, verlieren aber die Namenszuordnung.`, '/users/' + u.id, () => render(), node); }
+    function delUser(u) { deleteWithUndo('Benutzer löschen?', `„${u.username}“ wird gelöscht. Zugang, Sitzungen und Passkeys entfallen sofort; erstellte Rechnungen, Zahlungen und Protokolle bleiben erhalten, verlieren aber die Namenszuordnung.`, '/users/' + u.id, () => render()); }
 
     // ================= AUDIT (admin) =================
     const AUDIT_ACTIONS = { create: 'Erstellt', update: 'Geändert', delete: 'Gelöscht', login: 'Login', logout: 'Logout', revoke: 'Widerrufen', backup: 'Backup', backup_failed: 'Backup fehlgeschlagen', restore: 'Wiederherstellung', remind: 'Mahnung', import: 'Import', security: 'Sicherheit', export: 'Export' };
@@ -9434,8 +9482,10 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // E-Mail-Versandprotokoll (Hundert 86): "Hat der Kunde die Mahnung bekommen?"
     // hat eine Anlaufstelle — jeder Versuch, Erfolg wie Fehlschlag, mit Grund.
     async function showMailLog() {
+        const here = openingHere();
         let entries = [], queue = [];
         try { [entries, queue] = await Promise.all([api.get('/mail-log'), api.get('/mail-outbox').catch(() => [])]); } catch (e) { toast(e.message, 'error'); return; }
+        if (!here()) return;
         contentModal('E-Mail-Versand', (body, close) => {
             // Warteschlange (Ausbau 36): was noch wartet oder fehlgeschlagen ist, zuerst.
             const open = (queue || []).filter((m) => m.status !== 'sent' || m.needs_review);
@@ -9854,6 +9904,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         });
     }
     async function setup2FA() {
+        const here = openingHere();
         let info, codes = null, tried = false;
         // Eingeschaltet kann sie sein, ohne dass die Seite es weiß: in einem anderen Tab, oder die Antwort ging verloren.
         // Welcher Fehler dann kam, sagt darüber nichts: ein Gateway, das aufgab, ein zweiter Versuch ohne Netz.
@@ -9870,6 +9921,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // schon, ein neuer wäre dort ein zweiter Eintrag. Das Passwort verlangt der Server nur, wenn die Anmeldung
         // länger her ist, und erst dann ist das Feld da.
         let password;
+        if (!here()) return;
         await formModal({
             title: '2FA einrichten', submitLabel: 'Aktivieren',
             fields: [{ name: 'code', label: '6-stelligen Code aus der App eingeben', placeholder: '123456', required: true, minLength: 6 },
@@ -10144,14 +10196,14 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const list = el('div', { class: 'storage-list' });
         garages.forEach((g, gi) => {
             const halls = hallsOf[gi] || [];
-            const card = el('div', { class: 'card card-link' },
+            const card = el('div', { class: 'card card-link', ...entryOf('/garages/' + g.id) },
                 el('div', { class: 'card-row' },
                     el('div', { style: 'flex:1' },
                         el('h3', {}, el('a', { class: 'record-link', href: '#/garage/' + g.id }, g.name)),
                         el('div', { class: 'card-meta' }, (g.hall_count || 0) + (g.hall_count === 1 ? ' Halle' : ' Hallen'))),
                     el('div', { class: 'card-actions' },
                         canManage() && el('button', { class: 'btn btn-ghost btn-sm', title: 'Umbenennen', 'aria-label': g.name + ' umbenennen', onclick: () => garageForm(g) }, icon('edit')),
-                        canManage() && el('button', { class: 'btn btn-ghost btn-sm', title: 'Löschen', 'aria-label': g.name + ' löschen', onclick: (e) => delGarage(g, e.currentTarget.closest('.card')) }, icon('trash'))),
+                        canManage() && el('button', { class: 'btn btn-ghost btn-sm', title: 'Löschen', 'aria-label': g.name + ' löschen', onclick: () => delGarage(g) }, icon('trash'))),
                     cardChev()));
             if (halls.length) {
                 const minis = el('div', { class: 'hall-minis' });
@@ -10194,11 +10246,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             fields: [{ name: 'name', label: 'Name', required: true, value: g ? g.name : '' }],
             save: async (d) => { if (g) await api.put('/garages/' + g.id, { name: d.name.trim() }); else await api.post('/garages', { name: d.name.trim() }); render(); } });
     }
-    function delGarage(g, node) {
+    function delGarage(g) {
         // deleteWithUndo (Hundert UX-52): eine Garage nimmt alle Hallen und Plätze
         // mit — genau die Sorte Klick, für die das Rückgängig-Fenster existiert.
         deleteWithUndo('Garage löschen?', `„${g.name}" samt allen Hallen und Stellplätzen wird entfernt. Zugewiesene Gefährte werden freigegeben (nicht gelöscht).`,
-            '/garages/' + g.id, () => render(), node);
+            '/garages/' + g.id, () => render());
     }
 
     // ---- halls of a garage ----
@@ -10217,7 +10269,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         const list = el('div', { class: 'storage-list hall-list' });
         halls.forEach((hl) => {
             const geo = asObj(hl.geometry); const area = (geo.floor && geo.floor.length >= 3) ? polyArea(geo.floor) : 0;
-            list.append(el('div', { class: 'card card-link' },
+            list.append(el('div', { class: 'card card-link', ...entryOf('/halls/' + hl.id) },
                 el('div', { class: 'card-row' },
                     el('div', { style: 'flex:1' },
                         el('h3', {}, el('a', { class: 'record-link', href: '#/hall/' + hl.id }, hl.name)),
@@ -10228,7 +10280,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                             title: 'Etiketten mit QR-Code für alle Gefährte dieser Halle', 'aria-label': 'Etiketten für ' + hl.name + ' drucken' }, '🖶 Etiketten') : null,
                         canManage() && el('button', { class: 'btn btn-ghost btn-sm', title: 'Umbenennen', 'aria-label': hl.name + ' umbenennen', onclick: () => hallForm(id, hl) }, icon('edit')),
                         canManage() && el('button', { class: 'btn btn-ghost btn-sm', title: 'Grundriss in eine neue Halle übernehmen', 'aria-label': hl.name + ' duplizieren', onclick: () => copyHall(id, hl) }, 'Duplizieren'),
-                        canManage() && el('button', { class: 'btn btn-ghost btn-sm', title: 'Löschen', 'aria-label': hl.name + ' löschen', onclick: (e) => delHall(hl, e.currentTarget.closest('.card')) }, icon('trash'))),
+                        canManage() && el('button', { class: 'btn btn-ghost btn-sm', title: 'Löschen', 'aria-label': hl.name + ' löschen', onclick: () => delHall(hl) }, icon('trash'))),
                     cardChev()),
                 hallPlanFrame(hl, 'hall-card-plan')));
         });
@@ -10255,9 +10307,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             } });
         if (made) { toast('Grundriss übernommen, ohne Gefährte', 'success'); render(); }
     }
-    function delHall(hl, node) {
+    function delHall(hl) {
         deleteWithUndo('Halle löschen?', `„${hl.name}" samt Stellplätzen wird entfernt. Zugewiesene Gefährte werden freigegeben.`,
-            '/halls/' + hl.id, () => render(), node);
+            '/halls/' + hl.id, () => render());
     }
 
     // ---- Halle: Hallenansicht und Grundriss-Editor (eigene Module) ----
@@ -11285,8 +11337,9 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     // Aktionen der Palette (Ausbau 4). Jede öffnet nur einen vorhandenen Dialog; keine
     // eigene Fachlogik. Rollen wie bei den Knöpfen: Leser sehen nur die neutralen.
     const withLookups = (fn) => async () => {
+        const here = openingHere();
         if (!state.persons.length || !state.categories.length) { try { await refreshLookups(); } catch (e) { /* Formular meldet selbst, was fehlt */ } }
-        fn();
+        if (here()) fn();
     };
     const CMDK_ACTIONS = () => [
         canManage() && { label: 'Person anlegen', sub: 'Neue Stammdaten', kw: 'neu neue person kunde mieter anlegen erstellen', run: () => personForm() },
@@ -11329,12 +11382,13 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         // erneutes Öffnen Treffer zu einer Eingabe, die niemand mehr sieht.
         const close = () => {
             seq++; clearTimeout(timer);
-            overlay.remove();
+            openQuestions.delete(close); overlay.remove();
             document.removeEventListener('keydown', onKey, true);
             // Fokus zurück, wo er herkam. Ohne das landet er nach dem Schließen auf
             // <body>, und die Tastaturbedienung fängt oben auf der Seite wieder an.
             if (opener && opener.focus && document.contains(opener)) opener.focus();
         };
+        openQuestions.add(close); // Sie geht mit der Seite zu, auch wenn die Sitzung endet.
         overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) close(); });
         // EIN Weg zum Ziel für Klick und Enter. navigate() statt location.href, damit
         // ein Sprung auf die bereits offene Adresse trotzdem neu zeichnet.

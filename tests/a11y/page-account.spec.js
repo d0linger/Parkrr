@@ -1116,3 +1116,14 @@ for (const [width, height, count] of [[360, 740, 1], [320, 568, 2]]) test('Auf d
   expect(violations.map(x => x.id)).toEqual([]);
 });
 });
+
+test('Endet die Sitzung, während die Suche offen ist, geht sie zu und verdeckt die Anmeldung nicht', async ({ page }) => {
+  const server = await serve(page);
+  await open(page, 'persons');
+  await page.keyboard.press('Control+k');
+  await expect(page.locator('#cmdk')).toBeVisible();
+  await server.signIn(null);
+  await page.locator('.cmdk-input').fill('berger');
+  await expect(page.locator('#login-username')).toBeVisible();
+  await expect(page.locator('#cmdk')).toHaveCount(0);
+});

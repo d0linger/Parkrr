@@ -38,7 +38,7 @@ const transport = fs.readFileSync(path.join(__dirname, '../../web/static/js/api.
 // stored: what the page before left in the tab.
 function signIn({ cookie = 'first', me = [], limits = true, stored = new Map() } = {}) {
     const seen = { asked: 0, limits: [], timers: [], bounded: 0, sent: [], shown: [], reloads: 0, painted: 0, toasts: [], notices: [], undone: [], locked: [], login: [], down: 0, leave: null, reply: null, ask: async () => true };
-    const state = { user: null }, jar = { cookie }, login = { hidden: false };
+    const state = { user: null }, jar = { cookie }, login = { hidden: false }, entry = { hidden: false };
     let page;
     const createAPI = vm.runInNewContext(transport + '\ncreateAPI;', { navigator: { onLine: true }, fetch: async (url, options) => {
         // Without a method: the page asks whose session it is. Everything else is a request of the app.
@@ -65,13 +65,14 @@ function signIn({ cookie = 'first', me = [], limits = true, stored = new Map() }
         window: { addEventListener: (type, listener) => { assert.equal(type, 'pagehide'); seen.leave = listener; } },
         totalCounts: new Map(), listState: new Map(), registerQuery: {}, bulkSel: new Set(), bulkMode: false,
         chargeSel: new Set(), chargeBulkMode: false, dashYear: null, calMonth: null,
-        document: { querySelectorAll: () => [] },
+        // The one entry on the page, whichever is deleted.
+        entry, document: { querySelectorAll: selector => (selector.startsWith('[data-entry=') ? [entry] : []) },
         // locked: the page while a sign-out is under way, with who is signed in on it and how much has been sent by then.
         ...waiting, showLogin: (failed, instead) => (instead ? seen.locked.push([state.user, seen.sent.length]) : seen.login.push(failed)) };
     page = vm.runInNewContext(
         section('    let twoFARedirected =', '    // ---------- state ----------') +
         section('    const sayUndone', '\n') + '\n' + section('    let confirmTail = null;', '    function confirmNow(') +
-        signOutSection + section('    async function deleteWithUndo(', '    // ---------- form modal ----------') +
+        signOutSection + section('    const leaving = new Set();', '    // ---------- form modal ----------') +
         '\n({ signedIn, sessionToken, handle, logout, logoutPending, confirmDialog, deleteWithUndo, keepGivenUp, timeLimit, givenUp: () => givenUp, next: () => ++reqSeq, banner: () => (session ? session.other : null) });', sandbox);
     return { ...sandbox, ...page };
 }
@@ -344,10 +345,10 @@ test('a question that waits behind another one belongs to the session it was ask
 });
 
 test('a delete whose question was still open when the session changed does not start', async () => {
-    const page = signIn({ me: [user(1, 'anna')] }), entry = { hidden: false };
+    const page = signIn({ me: [user(1, 'anna')] }), { entry } = page;
     page.signedIn(user(1, 'anna'), 'first');
     page.seen.ask = async () => { page.jar.cookie = 'second'; return true; };
-    assert.equal(await page.deleteWithUndo('Gefährt löschen?', 'synthetic', '/vehicles/1', assert.fail, entry), undefined);
+    assert.equal(await page.deleteWithUndo('Gefährt löschen?', 'synthetic', '/vehicles/1', assert.fail), undefined);
     assert.deepEqual([entry.hidden, page.seen.notices, page.seen.sent, page.seen.undone], [false, [], [], ['Gefährt löschen']]);
 });
 
@@ -478,11 +479,11 @@ for (const [what, { confirmed = 'first', later = [], me = user(1, 'anna'), sent 
     'the new session lacks its second factor': { later: ['second'], me: [403, { error: '2fa_authentication_required' }], toasts: [FACTOR] },
     'the server does not say': { later: ['second'], me: [503, { error: 'synthetic' }], undone: false, toasts: [UNCLEAR] },
 })) test('a confirmed delete runs in the session it was confirmed in, or not at all: ' + what, async () => {
-    const page = signIn({ cookie: confirmed, me: [me] }), entry = { hidden: false };
+    const page = signIn({ cookie: confirmed, me: [me] }), { entry } = page;
     page.signedIn(user(1, 'anna'), 'first');
     let deleted;
     const over = new Promise(resolve => { deleted = resolve; });
-    await page.deleteWithUndo('Gefährt löschen?', 'synthetic', '/vehicles/1', deleted, entry);
+    await page.deleteWithUndo('Gefährt löschen?', 'synthetic', '/vehicles/1', deleted);
     assert.deepEqual([entry.hidden, page.seen.sent, page.seen.notices.length], [true, [], 1], 'it waits');
     for (const step of later) { if (step === 'ask') await page.sessionToken('/persons', false); else page.jar.cookie = step; }
     page.seen.notices[0].expire(false);
@@ -495,12 +496,12 @@ for (const [what, { confirmed = 'first', later = [], me = user(1, 'anna'), sent 
 // Once it is sent, signing out does not take it back, and only the server knows whether it was carried out.
 test('a delete already on its way when the page signs out is not called "not executed"', async () => {
     for (const [ends, says] of [[noAnswer, 'unreachable'], [() => answer(500, { error: 'synthetic' }), 'synthetic'], [() => answer(409, { error: 'in use' }), 'in use']]) {
-        const page = signIn(), entry = { hidden: false };
+        const page = signIn(), { entry } = page;
         page.signedIn(user(1, 'anna'), 'first');
         let deleted, release;
         const over = new Promise(resolve => { deleted = resolve; }), held = new Promise(resolve => { release = resolve; });
         page.seen.reply = async method => { if (method === 'DELETE') { await held; return ends(); } return answer(200, ENDED); };
-        await page.deleteWithUndo('Gefährt löschen?', 'synthetic', '/vehicles/1', deleted, entry);
+        await page.deleteWithUndo('Gefährt löschen?', 'synthetic', '/vehicles/1', deleted);
         page.seen.notices[0].expire(false);
         await new Promise(resolve => { setImmediate(resolve); });
         await page.logout();

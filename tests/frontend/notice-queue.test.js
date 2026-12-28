@@ -16,7 +16,7 @@ function notices() {
     let now = 1e6, ids = 0, over = false, entered = false;
     const box = { hidden: true, className: '', parts: [], set innerHTML(_) { this.parts = []; }, append(part) { this.parts.push(part); },
         addEventListener: (type, listener) => { on[type] = listener; }, matches: () => over && !box.hidden, contains: () => false };
-    const app = shipped.runInNewContext({ $: () => box, t: text => text, state: { user: { id: 1 } }, modalIsOpen: () => false, sessionLoggingOut: false,
+    const app = shipped.runInNewContext({ $: () => box, t: text => text, state: { user: { id: 1 } }, modalIsOpen: () => false, sessionLoggingOut: false, window: { addEventListener: (type, listener) => { on[type] = listener; } },
         document: { createTextNode: text => ({ text }), addEventListener: (type, listener) => { on[type] = listener; }, querySelector: () => null, activeElement: null },
         el: () => ({ addEventListener(type, listener) { this[type] = listener; } }),
         Date: { now: () => now }, setTimeout: (f, ms = 0) => { timers.set(++ids, { at: now + ms, f }); return ids; }, clearTimeout: id => timers.delete(id) });
@@ -35,7 +35,7 @@ function notices() {
         }
         now = end;
     };
-    return { app, run, now: () => now, shown: () => (box.hidden ? null : app.cur().text),
+    return { app, run, now: () => now, leave: () => on.pagehide(), shown: () => (box.hidden ? null : app.cur().text),
         mouse: async is => { over = is; await settle(); },
         key: async () => { on.keydown({ ctrlKey: true, key: 'z', preventDefault() {}, target: null }); await settle(); },
         click: async () => { const button = !box.hidden && box.parts.find(part => part.click); if (button) { button.click(); await settle(); } } };
@@ -200,4 +200,18 @@ test('no undo overtakes a later one that came to nothing, deletions keep their o
         assert.deepEqual(deleted, asked.filter(name => !off.includes(name)), `${seed}: deletions`);
     }
     assert.ok(retried > 300, 'steps came to nothing');
+});
+
+test('the page closes: every delete that still waits goes out at once and only then, what else is offered stays', async () => {
+    const n = notices(), said = [];
+    for (const name of ['first', 'second']) n.app.toastAction(name, 'Rückgängig', () => {}, 4500, null, (ended, closing) => { said.push([name, ended, closing]); });
+    n.app.toastAction('moved', 'Rückgängig', () => {});
+    await n.run(500);
+    assert.equal(n.shown(), 'first');
+    n.leave();
+    assert.deepEqual(said, [['first', false, true], ['second', false, true]]);
+    await n.run(500);
+    assert.equal(n.shown(), 'moved');
+    n.leave(); await n.run(20000);
+    assert.equal(said.length, 2, 'none a second time');
 });
