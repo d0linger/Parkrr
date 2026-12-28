@@ -339,15 +339,8 @@ func RunVolume(ctx context.Context, pool *pgxpool.Pool, dbURL, key, dir string, 
 	// Dump, nicht danach: auf einem vollen Volume scheitert schon das Schreiben, und der
 	// Platz käme sonst nie wieder frei. Ein fertiges, nur nicht geprüftes Archiv bleibt
 	// dagegen, bis sein Nachfolger fertig ist: scheitert dieser Lauf, kann es der jüngste
-	// brauchbare Stand sein. Nur wenn der Platz ausgeht, weicht es dem nächsten Versuch.
+	// brauchbare Stand sein. Nur wenn der Platz ausgeht, weicht es einem zweiten Versuch.
 	removeLeftovers(halfWritten)
-	fail := func(err error) (int64, bool, error) {
-		if outOfSpace(err) {
-			removeLeftovers(unverified)
-		}
-		recordVolumeSafe(ctx, pool, 0, false, false)
-		return 0, false, err
-	}
 	// Erst prüfen, dann sichtbar machen. Geschrieben wird nach *.part; erst nach
 	// bestandener Prüfung wird umbenannt. Vorher landete das Archiv sofort unter
 	// seinem endgültigen Namen — ein durchgefallenes blieb liegen, erschien in der
@@ -360,32 +353,37 @@ func RunVolume(ctx context.Context, pool *pgxpool.Pool, dbURL, key, dir string, 
 	// schrieben ineinander. O_EXCL macht eine Kollision zum Fehler statt zum Salat.
 	name, err := uniqueBackupName(time.Now())
 	if err != nil {
-		return fail(err)
+		recordVolumeSafe(ctx, pool, 0, false, false)
+		return 0, false, err
 	}
 	p := filepath.Join(dir, name)
 	part := p + ".part"
-	// dir is an operator-owned configuration value and the name is generated
-	// locally from a fixed format; no request-controlled path component is used.
-	f, err := os.OpenFile(part, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) // #nosec G304
-	if err != nil {
-		return fail(err)
-	}
 	complete := unverifiedName(part)
-	err = DumpEncrypted(ctx, dbURL, key, f)
-	if err == nil {
-		err = f.Sync()
+	if err := writeMakingRoom(unverified, func() error {
+		// dir is an operator-owned configuration value and the name is generated
+		// locally from a fixed format; no request-controlled path component is used.
+		f, err := os.OpenFile(part, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) // #nosec G304
+		if err != nil {
+			return err
+		}
+		err = DumpEncrypted(ctx, dbURL, key, f)
+		if err == nil {
+			err = f.Sync()
+		}
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil {
+			err = os.Rename(part, complete)
+		}
+		if err != nil {
+			_ = os.Remove(part)
+		}
+		return err
+	}); err != nil {
+		recordVolumeSafe(ctx, pool, 0, false, false)
+		return 0, false, err
 	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(part, complete)
-	}
-	if err != nil {
-		_ = os.Remove(part)
-		return fail(err)
-	}
-	removeLeftovers(unverified)
 	// Das ungeprüfte Archiv wird bei einer nicht bestandenen Prüfung BEWUSST NICHT
 	// gelöscht. Ein Prüffehler heißt nicht zwingend "Archiv kaputt": archiveTOC
 	// meldet auch "pg_restore nicht im PATH", "kein Platz für die temporäre Datei"
@@ -786,7 +784,7 @@ func unverifiedName(part string) string {
 	return strings.TrimSuffix(part, ".dump.enc.part") + unverifiedMark + ".dump.enc.part"
 }
 
-func removeLeftovers(files []string) {
+func removeLeftovers(files []string) (removed int) {
 	for _, f := range files {
 		err := os.Remove(f)
 		if errors.Is(err, os.ErrNotExist) {
@@ -797,7 +795,23 @@ func removeLeftovers(files []string) {
 			continue
 		}
 		slog.Info("backup: removed a leftover file of an earlier run", "path", f)
+		removed++
 	}
+	return removed
+}
+
+// writeMakingRoom schreibt das neue Archiv und räumt danach die ungeprüften früherer Läufe
+// weg. Reicht der Platz nicht für beide, gehen sie vorher, und es folgt genau ein zweiter
+// Versuch: sonst fiele dieses Backup aus.
+func writeMakingRoom(unverified []string, write func() error) error {
+	err := write()
+	if outOfSpace(err) && removeLeftovers(unverified) > 0 {
+		err = write()
+	}
+	if err == nil {
+		removeLeftovers(unverified)
+	}
+	return err
 }
 
 // outOfSpace erkennt ein volles Volume oder ein ausgeschöpftes Kontingent.

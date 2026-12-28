@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/preining/parkrr/internal/mail"
 )
@@ -393,11 +394,18 @@ func TestUnclearReminderHoldsTheNextOne(t *testing.T) {
 	dropFixture()
 
 	// The answer holds only for the attempt it was given for.
-	stale := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"next_attempt_at":"2026-01-01T00:00:00Z"}`))
-	req.SetPathValue("id", strconv.FormatInt(id, 10))
-	if h.ConfirmOutbox(stale, req); stale.Code != http.StatusConflict {
-		t.Fatalf("confirming another attempt: %d", stale.Code)
+	for name, handler := range map[string]http.HandlerFunc{"confirm": h.ConfirmOutbox, "resend": h.RetryOutbox} {
+		for _, body := range []string{`{"next_attempt_at":"2026-01-01T00:00:00Z"}`, `{}`} {
+			if _, err := h.Pool.Exec(ctx, `UPDATE mail_outbox SET status='failed' WHERE id=$1`, id); err != nil {
+				t.Fatal(err)
+			}
+			stale := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+			req.SetPathValue("id", strconv.FormatInt(id, 10))
+			if handler(stale, req); stale.Code != http.StatusConflict || mails() != "1 1 0" {
+				t.Fatalf("%s for another attempt %s: %d, %s", name, body, stale.Code, mails())
+			}
+		}
 	}
 
 	// It arrived: counted once, on the day it was sent, and the next level is due again.
@@ -420,6 +428,70 @@ func TestUnclearReminderHoldsTheNextOne(t *testing.T) {
 	key := advisoryKey("parkrr.remind.invoice." + strconv.FormatInt(iv.ID, 10))
 	if n := scalar[int](t, h, `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND (classid::bigint << 32 | objid::bigint) = $1`, key); n != 0 {
 		t.Fatal("the refused reminder keeps the invoice locked")
+	}
+}
+
+// A reminder by hand needs only the connection it holds: with a single one it would
+// otherwise wait for itself.
+func TestReminderByHandNeedsOneConnection(t *testing.T) {
+	h := testHandler(t)
+	_, iv := mailInvoiceFixture(t, h, "eine@example.com")
+	cfg := h.Pool.Config()
+	cfg.MaxConns, cfg.MinConns, cfg.MinIdleConns = 1, 0, 0
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	one := New(pool)
+	fake := &attachSender{}
+	one.Mail = fake
+	for _, c := range []struct {
+		err          error
+		code         int
+		notes, count int
+	}{{errors.New("550 refused"), http.StatusBadGateway, 0, 0}, {nil, http.StatusOK, 0, 1}, {mail.ErrUncertain, http.StatusBadGateway, 1, 1}} {
+		fake.err = c.err
+		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx)
+		req.SetPathValue("id", strconv.FormatInt(iv.ID, 10))
+		one.RemindInvoice(rec, req)
+		cancel()
+		notes := scalar[int](t, h, `SELECT count(*) FROM mail_outbox WHERE kind='reminder' AND ref_id=$1 AND needs_review`, iv.ID)
+		count := scalar[int](t, h, `SELECT count(*) FROM invoice_reminders WHERE invoice_id=$1`, iv.ID)
+		if rec.Code != c.code || notes != c.notes || count != c.count {
+			t.Fatalf("%v: %d %s, %d noted, %d counted", c.err, rec.Code, rec.Body.String(), notes, count)
+		}
+	}
+	if len(fake.sent) != 1 || fake.calls != 3 {
+		t.Fatalf("%d sent in %d calls", len(fake.sent), fake.calls)
+	}
+}
+
+// A reminder still waiting in a restored backup: nobody knows when and where it went. Once
+// confirmed it counts from that day, without claiming an address.
+func TestConfirmRestoredReminder(t *testing.T) {
+	h := testHandler(t)
+	ctx := t.Context()
+	pid, iv := mailInvoiceFixture(t, h, "vorher@example.com")
+	id, err := enqueueMail(ctx, h.Pool, outboxRow{Kind: "reminder", RefID: &iv.ID, PersonID: &pid, Level: 1, Recipient: "vorher@example.com", Subject: "s", Body: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempt := scalar[time.Time](t, h, `UPDATE mail_outbox SET created_at=now()-interval '30 days', claimed_at=now()-interval '29 days' WHERE id=$1 RETURNING next_attempt_at`, id)
+	if _, err := h.HoldRestoredMail(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"next_attempt_at":"`+attempt.Format(time.RFC3339Nano)+`"}`))
+	req.SetPathValue("id", strconv.FormatInt(id, 10))
+	h.ConfirmOutbox(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("confirm: %d %s", rec.Code, rec.Body.String())
+	}
+	if !scalar[bool](t, h, `SELECT sent_to='' AND sent_at > now()-interval '1 minute' FROM invoice_reminders WHERE invoice_id=$1`, iv.ID) {
+		t.Fatal("the confirmation booked the time or address of the backup")
 	}
 }
 
@@ -477,13 +549,18 @@ func TestMigrationMarksOldUnclearReminders(t *testing.T) {
 	pid, open := mailInvoiceFixture(t, h, "alt@example.com")
 	chargeFor(t, h, pid, 10)
 	counted := createInvoice(t, h, pid)
-	if _, err := h.Pool.Exec(ctx, `INSERT INTO invoice_reminders (invoice_id, level) VALUES ($1, 1)`, counted.ID); err != nil {
+	chargeFor(t, h, pid, 11)
+	last := createInvoice(t, h, pid)
+	if _, err := h.Pool.Exec(ctx, `INSERT INTO mail_outbox (kind, ref_id, person_id, level, recipient, subject, body, status, last_error, claimed_at) VALUES
+		('reminder',$1,$4,1,'a@example.com','erste','','failed',$5,now()-interval '3 days'), ('reminder',$1,$4,1,'a@example.com','zweite','','failed',$5,now()-interval '2 days'),
+		('reminder',$1,$4,1,'a@example.com','abgelehnt','','failed','550',now()), ('reminder',$2,$4,1,'a@example.com','gezählt','','failed',$5,now()-interval '2 days'),
+		('reminder',$3,$4,3,'a@example.com','letzte Stufe wiederholt','','failed',$5,now()-interval '1 day')`,
+		open.ID, counted.ID, last.ID, pid, outboxUnclear); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.Pool.Exec(ctx, `INSERT INTO mail_outbox (kind, ref_id, person_id, level, recipient, subject, body, status, last_error) VALUES
-		('reminder',$1,$3,1,'a@example.com','erste','','failed',$4), ('reminder',$1,$3,1,'a@example.com','zweite','','failed',$4),
-		('reminder',$1,$3,1,'a@example.com','abgelehnt','','failed','550'), ('reminder',$2,$3,1,'a@example.com','gezählt','','failed',$4)`,
-		open.ID, counted.ID, pid, outboxUnclear); err != nil {
+	// Counted after the unclear one, and three levels counted before an unclear repetition.
+	if _, err := h.Pool.Exec(ctx, `INSERT INTO invoice_reminders (invoice_id, level, sent_at) VALUES ($1, 1, now()-interval '1 day'),
+		($2, 1, now()-interval '40 days'), ($2, 2, now()-interval '30 days'), ($2, 3, now()-interval '20 days')`, counted.ID, last.ID); err != nil {
 		t.Fatal(err)
 	}
 	sql, err := os.ReadFile("../database/migrations/114_mail_needs_review.sql")
@@ -493,8 +570,8 @@ func TestMigrationMarksOldUnclearReminders(t *testing.T) {
 	if _, err := h.Pool.Exec(ctx, string(sql)); err != nil {
 		t.Fatal(err)
 	}
-	if got := scalar[string](t, h, `SELECT COALESCE(string_agg(subject, ','), '') FROM mail_outbox WHERE person_id=$1 AND needs_review`, pid); got != "zweite" {
-		t.Fatalf("marked %q, want the latest unclear one that was never counted", got)
+	if got := scalar[string](t, h, `SELECT COALESCE(string_agg(subject, ',' ORDER BY id), '') FROM mail_outbox WHERE person_id=$1 AND needs_review`, pid); got != "zweite,letzte Stufe wiederholt" {
+		t.Fatalf("marked %q, want the latest unclear one of each invoice with none counted since", got)
 	}
 }
 

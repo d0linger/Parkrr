@@ -4290,11 +4290,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 el('div', { class: 'card-meta' }, 'an ' + esc(m.recipient) + ' · ' + when + (m.attempts > 1 ? ' · ' + m.attempts + ' Versuche' : ''))),
             m.last_error ? el('div', { class: 'card-meta outbox-error' }, esc(m.last_error)) : null);
         // Die Zeile selbst mitziehen: im Fenster „E-Mail-Versand“ zeichnet render() nur die Seite dahinter neu.
-        const act = (label, path, done, next, data = {}) => row.append(el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: async (e) => {
+        const act = (label, path, done, next) => row.append(el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: async (e) => {
             const btn = e.currentTarget;
             btn.disabled = true;
             try {
-                const res = await api.post('/mail-outbox/' + m.id + path, data);
+                const res = await api.post('/mail-outbox/' + m.id + path, { next_attempt_at: m.next_attempt_at }); // dieser Versuch, kein späterer
                 toast(done, 'success');
                 const fresh = outboxRow({ ...m, last_error: '', needs_review: false, ...next(res || {}) });
                 row.replaceWith(fresh);
@@ -4304,7 +4304,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             catch (err) { toast(err.message || 'Nicht möglich', 'error'); btn.disabled = false; }
         } }, label));
         if (canBill() && m.recipient !== 'anonymisiert') {
-            if (m.needs_review) act('Ist angekommen', '/delivered', 'Als zugestellt vermerkt', (res) => ({ status: 'sent', sent_at: res.sent_at }), { next_attempt_at: m.next_attempt_at });
+            if (m.needs_review) act('Ist angekommen', '/delivered', 'Als zugestellt vermerkt', (res) => ({ status: 'sent', sent_at: res.sent_at }));
             if (m.status === 'failed') act('Erneut senden', '/retry', 'Erneut eingereiht', () => ({ status: 'queued', attempts: 0 }));
         }
         return row;

@@ -150,6 +150,33 @@ func TestOutOfSpaceKnowsVolumeAndQuota(t *testing.T) {
 	}
 }
 
+// With room for one archive only, the unverified one gives way and the run still succeeds.
+func TestWriteMakesRoomOnce(t *testing.T) {
+	for name, c := range map[string]struct {
+		leftover bool
+		errs     []error
+		calls    int
+		kept, ok bool
+	}{
+		"enough room":           {true, []error{nil}, 1, false, true},
+		"room for one":          {true, []error{syscall.ENOSPC, nil}, 2, false, true},
+		"too little either way": {true, []error{syscall.EDQUOT, syscall.ENOSPC}, 2, false, false},
+		"nothing to give up":    {false, []error{syscall.ENOSPC}, 1, false, false},
+		"another error":         {true, []error{syscall.EIO}, 1, true, false},
+	} {
+		dir, calls := t.TempDir(), 0
+		archive := filepath.Join(dir, "parkrr-2026-08-02-030000.unverified.dump.enc.part")
+		if c.leftover {
+			writeFile(t, dir, filepath.Base(archive))
+		}
+		err := writeMakingRoom([]string{archive}, func() error { calls++; return c.errs[calls-1] })
+		_, statErr := os.Stat(archive)
+		if calls != c.calls || (statErr == nil) != c.kept || (err == nil) != c.ok {
+			t.Errorf("%s: %d writes, archive kept=%v, err=%v", name, calls, statErr == nil, err)
+		}
+	}
+}
+
 // A file that appears after the start can belong to another replica that took over the
 // volume, so a run removes only what it found when it began.
 func TestOnlyEarlierLeftoversAreRemoved(t *testing.T) {

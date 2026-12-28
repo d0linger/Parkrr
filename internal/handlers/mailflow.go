@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -218,6 +219,14 @@ func (h *Handler) RetryOutbox(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
+	// Wie bei ConfirmOutbox: die Entscheidung gilt nur für den Versuch auf dem Bildschirm.
+	var in struct {
+		Attempt *time.Time `json:"next_attempt_at"`
+	}
+	if err := decodeJSON(r, &in); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
 	var kind, status, recipient string
 	var ref *int64
 	if err := h.Pool.QueryRow(r.Context(), `SELECT kind, status, ref_id, recipient FROM mail_outbox WHERE id=$1`, id).
@@ -264,7 +273,8 @@ func (h *Handler) RetryOutbox(w http.ResponseWriter, r *http.Request) {
 	ct, err := h.Pool.Exec(r.Context(),
 		`UPDATE mail_outbox SET status='queued', attempts=0, next_attempt_at=now(), last_error='', needs_review=false,
 		        attachment=COALESCE($2, attachment) WHERE id=$1 AND status='failed'
-		        AND recipient <> 'anonymisiert'`, id, attArg)
+		        AND recipient <> 'anonymisiert'
+		        AND (next_attempt_at=$3 OR ($3::timestamptz IS NULL AND NOT needs_review))`, id, attArg, in.Attempt)
 	if err != nil {
 		if isUniqueViolation(err) {
 			writeError(w, http.StatusConflict, "Für diese Rechnung ist bereits eine Mahnung unterwegs")
@@ -274,7 +284,7 @@ func (h *Handler) RetryOutbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ct.RowsAffected() == 0 {
-		writeError(w, http.StatusConflict, "Die Mail wurde inzwischen verändert")
+		writeError(w, http.StatusConflict, "Die Mail wurde inzwischen verändert. Bitte neu laden.")
 		return
 	}
 	h.audit(r, "retry", "mail_outbox", id, "Fehlgeschlagene Mail erneut eingereiht")
@@ -319,9 +329,9 @@ func (h *Handler) ConfirmOutbox(w http.ResponseWriter, r *http.Request) {
 	var level int
 	var before *time.Time
 	var sentAt, attempt time.Time
-	var open bool
-	err = tx.QueryRow(r.Context(), `SELECT kind, status, ref_id, level, recipient, sent_at, COALESCE(sent_at, claimed_at, created_at), next_attempt_at, needs_review
-		  FROM mail_outbox WHERE id=$1 FOR UPDATE`, id).Scan(&kind, &status, &ref, &level, &recipient, &before, &sentAt, &attempt, &open)
+	var open, unknown bool // unknown: restored while still waiting, so sent after the backup if at all
+	err = tx.QueryRow(r.Context(), `SELECT kind, status, ref_id, level, recipient, sent_at, COALESCE(sent_at, claimed_at, now()), sent_at IS NULL AND claimed_at IS NULL, next_attempt_at, needs_review
+		  FROM mail_outbox WHERE id=$1 FOR UPDATE`, id).Scan(&kind, &status, &ref, &level, &recipient, &before, &sentAt, &unknown, &attempt, &open)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
@@ -339,6 +349,10 @@ func (h *Handler) ConfirmOutbox(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "could not confirm", err)
 		return
 	}
+	note := ""
+	if unknown { // counted from today, and no address is claimed
+		recipient, note = "", " (aus einer Sicherung, Zeitpunkt und Adresse unbekannt)"
+	}
 	action, entity, entityID, summary := "update", "mail_outbox", id, "Mail von Hand als zugestellt bestätigt"
 	if kind == "reminder" && ref != nil {
 		if _, err := tx.Exec(r.Context(),
@@ -348,7 +362,7 @@ func (h *Handler) ConfirmOutbox(w http.ResponseWriter, r *http.Request) {
 		}
 		action, entity, entityID, summary = "remind", "invoice", *ref, reminderLevelName(level)+" von Hand als zugestellt bestätigt"
 	}
-	err = h.auditChangeTx(r.Context(), tx, r, action, entity, entityID, summary,
+	err = h.auditChangeTx(r.Context(), tx, r, action, entity, entityID, summary+note,
 		diffFields(map[string]any{"status": status, "needs_review": true, "sent_at": before},
 			map[string]any{"status": "sent", "needs_review": false, "sent_at": &sentAt}))
 	if err == nil {

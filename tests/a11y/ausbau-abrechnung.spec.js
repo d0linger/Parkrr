@@ -32,7 +32,7 @@ test('Rechnung: per Mail senden und Versandstand mit „Erneut senden“', async
     '/invoices/1/mailings': json([
       { id: 7, kind: 'invoice', recipient: 'demo0@example.invalid', status: 'sent', attempts: 1, created_at: '2026-10-16T09:00:00Z', sent_at: '2026-10-16T09:00:20Z', next_attempt_at: '2026-10-16T09:00:00Z' },
       { id: 6, kind: 'reminder', level: 1, recipient: 'demo0@example.invalid', status: 'failed', attempts: 6, last_error: 'Endgültig fehlgeschlagen nach 6 Versuchen: 550 mailbox unavailable', created_at: '2026-10-10T09:00:00Z', next_attempt_at: '2026-10-11T09:00:00Z' }]),
-    '/mail-outbox/6/retry': route => { calls.push('retry 6'); return json({ queued: true })(route); } } });
+    '/mail-outbox/6/retry': route => { calls.push('retry 6'); expect(Object.keys(route.request().postDataJSON())).toEqual(['next_attempt_at']); return json({ queued: true })(route); } } });
   await open(page, 'invoices/1');
   const versand = page.locator('.invoice-mailings');
   await expect(versand).toContainText('Rechnung als PDF');
