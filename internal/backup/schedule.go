@@ -704,6 +704,10 @@ func schedulerTick(parent context.Context, pool *pgxpool.Pool, dbURL, key, dir s
 		return
 	}
 	if s3.Enabled() && dir != "" {
+		// Eine eigene Frist: Ein langer Volume-Lauf darf dem S3-Backup keine Zeit nehmen.
+		s3ctx, cancelS3 := context.WithTimeout(parent, 30*time.Minute)
+		defer cancelS3()
+		ctx = s3ctx
 		// Der Volume-Lauf kann eine halbe Stunde gedauert haben. In der Zeit hat eine
 		// andere Replik das fällige S3-Backup womöglich schon erledigt; mit dem Stand
 		// vom Anfang des Ticks liefe es hier ein zweites Mal.

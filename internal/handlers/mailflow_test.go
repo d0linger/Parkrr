@@ -558,6 +558,9 @@ func confirmRestored(t *testing.T, status string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The backup also held an earlier mail of the same level whose delivery was unclear.
+	twin := scalar[int64](t, h, `INSERT INTO mail_outbox (kind, ref_id, person_id, level, recipient, subject, body, status, needs_review)
+		VALUES ('reminder',$1,$2,1,'vorher@example.com','s','b','failed',true) RETURNING id`, iv.ID, pid)
 	attempt := scalar[time.Time](t, h, `UPDATE mail_outbox SET created_at=now()-interval '30 days', claimed_at=now()-interval '29 days', status=$2 WHERE id=$1 RETURNING next_attempt_at`, id, status)
 	if _, err := h.HoldRestoredMail(ctx); err != nil {
 		t.Fatal(err)
@@ -570,8 +573,16 @@ func confirmRestored(t *testing.T, status string) {
 		t.Fatalf("confirm: %d %s", rec.Code, rec.Body.String())
 	}
 	if !scalar[bool](t, h, `SELECT r.sent_to='' AND r.sent_at > now()-interval '1 minute' AND m.recipient='' AND m.sent_at=r.sent_at
-		FROM invoice_reminders r JOIN mail_outbox m ON m.ref_id=r.invoice_id WHERE r.invoice_id=$1`, iv.ID) || strings.Contains(rec.Body.String(), "vorher@") {
+		FROM invoice_reminders r JOIN mail_outbox m ON m.ref_id=r.invoice_id WHERE m.id=$1`, id) || strings.Contains(rec.Body.String(), "vorher@") {
 		t.Fatal("the confirmation booked the time or address of the backup")
+	}
+	attempt = scalar[time.Time](t, h, `SELECT next_attempt_at FROM mail_outbox WHERE id=$1`, twin)
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"next_attempt_at":"`+attempt.Format(time.RFC3339Nano)+`"}`))
+	req.SetPathValue("id", strconv.FormatInt(twin, 10))
+	h.ConfirmOutbox(rec, req)
+	if n := scalar[int](t, h, `SELECT count(*) FROM invoice_reminders WHERE invoice_id=$1`, iv.ID); rec.Code != http.StatusOK || n != 1 {
+		t.Fatalf("second mail of the level: %d %s, counted %d times", rec.Code, rec.Body.String(), n)
 	}
 }
 

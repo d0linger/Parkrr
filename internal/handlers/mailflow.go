@@ -366,10 +366,17 @@ func (h *Handler) ConfirmOutbox(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "Für diese Rechnung läuft bereits eine Mahnung")
 			return
 		}
-		if _, err := tx.Exec(r.Context(),
-			`INSERT INTO invoice_reminders (invoice_id, level, sent_to, sent_at) VALUES ($1,$2,$3,$4)`, *ref, level, recipient, sentAt); err != nil {
+		// The next level follows from the number of entries. A backup can bring back two mails
+		// of one level; both may have arrived, but the level counts once. Only the last repeats.
+		booked, err := tx.Exec(r.Context(),
+			`INSERT INTO invoice_reminders (invoice_id, level, sent_to, sent_at) SELECT $1, $2::int, $3, $4
+			  WHERE $2::int >= 3 OR NOT EXISTS (SELECT 1 FROM invoice_reminders WHERE invoice_id=$1 AND level >= $2::int)`, *ref, level, recipient, sentAt)
+		if err != nil {
 			serverError(w, r, "could not confirm", err)
 			return
+		}
+		if booked.RowsAffected() == 0 {
+			note += " (diese Stufe zählte bereits)"
 		}
 		action, entity, entityID, summary = "remind", "invoice", *ref, reminderLevelName(level)+" von Hand als zugestellt bestätigt"
 	}
