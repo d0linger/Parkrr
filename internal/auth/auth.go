@@ -536,9 +536,10 @@ func endSentSession(ctx context.Context, db interface {
 	return ct.RowsAffected() == 1, nil
 }
 
-// logoutLimit bounds a sign-out, which goes on without the page. It is shorter than the
-// server's WriteTimeout, so a page that still waits gets the answer.
-const logoutLimit = 25 * time.Second
+// logoutLimit bounds a sign-out, which goes on without the page. It is longer than the limit
+// of the pool's connections and shorter than the 20 seconds in which a server that stops
+// lets its requests and its workers finish.
+const logoutLimit = 15 * time.Second
 
 // logoutTx runs one step of a sign-out. The limit of the pool's connections is for pages
 // somebody waits for; a sign-out has that of ctx (RequireLogout).

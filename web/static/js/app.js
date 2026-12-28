@@ -353,7 +353,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
         catch (err) { if (!err.said) toast(failText(err), 'error'); return; }
         // Derselbe Klick noch einmal: Was in einem neuen Tab aufgehen sollte, tut es weiter.
         const aside = e.type === 'auxclick';
-        a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: e.ctrlKey || aside, metaKey: e.metaKey || aside, shiftKey: e.shiftKey }));
+        a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: e.ctrlKey || aside, metaKey: e.metaKey || aside, shiftKey: e.shiftKey, altKey: e.altKey }));
     }
     // Wie AbortSignal.timeout, das Safari erst seit Version 16 kennt.
     function timeLimit(ms) {

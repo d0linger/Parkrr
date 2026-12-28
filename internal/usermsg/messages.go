@@ -238,7 +238,7 @@ var messages = map[string]string{
 	"customer export failed":                                                "Die Datenauskunft konnte nicht erstellt werden",
 	"customer names could not be loaded":                                    "Die Namen der Kunden konnten nicht geladen werden",
 	"dashboard years could not be loaded":                                   "Die Jahre der Übersicht konnten nicht geladen werden",
-	"date is invalid or too long":                                           "Datum: Bitte ein gültiges Datum eingeben",
+	"date is invalid or too long":                                           "Das Datum ist ungültig oder zu lang",
 	"date must not be in the past":                                          "Das Datum darf nicht in der Vergangenheit liegen",
 	"days must be 0..365":                                                   "Tage: Bitte eine Zahl von 0 bis 365 eingeben",
 	"dimension out of range":                                                "Ein Maß liegt außerhalb des erlaubten Bereichs",

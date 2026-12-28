@@ -18,8 +18,9 @@ der Implementierung („neue Spalte in export.go").
 - Exporte, PDFs und Sicherungen laufen nur unter dem Konto der Seite, auf der man sie
   anklickt. Hat sich im selben Browser inzwischen jemand anderes angemeldet, startet der
   Download nicht mehr unter dessen Namen, sondern die Seite sagt es.
-- Das Abmelden wird auch dann fertig, wenn die Datenbank langsam ist und die Seite nicht
-  mehr wartet. Bisher konnte die Sitzung in diesem Fall offen bleiben.
+- Das Abmelden läuft auf dem Server bis zu 15 Sekunden weiter, auch wenn die Seite nicht mehr
+  wartet. Bisher brach es bei langsamer Datenbank ab, und die Sitzung konnte offen bleiben.
+  Dauert es noch länger, bitte erneut abmelden.
 - Ein Gefährt oder eine Pauschale speichern oder Gefährte importieren, während jemand die
   Preise anpasst: Beides geht jetzt durch. Bisher konnte eines davon mit einem Fehler
   abbrechen.
