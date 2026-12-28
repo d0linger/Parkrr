@@ -132,7 +132,7 @@ func TestPlacementUndoBoundToItsRemoval(t *testing.T) {
 	}
 	remove := func(spot string) {
 		t.Helper()
-		if c := callJSONRaw(h, h.DeleteSpot, http.MethodDelete, "/api/spots/x", spot, "").Code; c != http.StatusOK && c != http.StatusNoContent {
+		if c := removeCall(h, mustID(t, hall), mustID(t, spot), "").Code; c != http.StatusOK {
 			t.Fatalf("remove %s: %d", spot, c)
 		}
 	}
@@ -176,7 +176,7 @@ func TestPlacementNamesTheSpotLeftBefore(t *testing.T) {
 		if (before == nil) != (got.LeftSpot == nil) || (before != nil && *got.LeftSpot != *before) {
 			t.Fatalf("%s: left_spot is not the one left before: %s", what, w.Body.String())
 		}
-		if c := callJSONRaw(h, h.DeleteSpot, http.MethodDelete, "/api/spots/x", idStr(got.ID), "").Code; c != http.StatusOK && c != http.StatusNoContent {
+		if c := removeCall(h, mustID(t, hall), got.ID, "").Code; c != http.StatusOK {
 			t.Fatalf("%s: remove: %d", what, c)
 		}
 		return got.ID
@@ -384,28 +384,6 @@ func TestApplyHallDraftComparesFootprints(t *testing.T) {
 	}
 	if w := apply(); w.Code != http.StatusOK {
 		t.Fatalf("apply with the footprint as seen: %d %s", w.Code, w.Body.String())
-	}
-}
-
-// The layout save checks the spots it moves explicitly where they end up: a
-// vehicle placed after the editor loaded the plan is not covered.
-func TestLayoutSaveMoveCheckedForOverlap(t *testing.T) {
-	h := testHandler(t)
-	garage, _ := testGarage(t, h)
-	hall := testHall(t, h, garage, "Layout", `{"Wm":30}`)
-	id := strconv.FormatInt(hall, 10)
-	a := idStr(testSpot(t, h, hall, "A", `{"x":1,"y":1,"w":5,"h":2,"rot":0}`))
-	testSpot(t, h, hall, "B", `{"x":10,"y":1,"w":5,"h":2,"rot":0}`) // placed after the editor loaded
-	w := callJSONRaw(h, h.UpdateHall, http.MethodPut, "/api/halls/x", id,
-		`{"name":"Layout","geometry":{"Wm":30},"rev":`+strconv.Itoa(hallRevOf(t, h, hall))+`,"spots":[{"id":`+a+`,"geometry":{"x":11,"y":1,"w":5,"h":2,"rot":0}}]}`)
-	wantConflict(t, "layout save over a new placement", w, "occupied")
-	if fw, _ := storedSpotSize(t, h, mustID(t, a)); fw != 5 {
-		t.Fatalf("spot A changed: w=%v", fw)
-	}
-	w = callJSONRaw(h, h.UpdateHall, http.MethodPut, "/api/halls/x", id,
-		`{"name":"Layout","geometry":{"Wm":30},"rev":`+strconv.Itoa(hallRevOf(t, h, hall))+`,"spots":[{"id":`+a+`,"geometry":{"x":2,"y":1,"w":5,"h":2,"rot":0}}]}`)
-	if w.Code != http.StatusOK {
-		t.Fatalf("layout save to a free position: %d %s", w.Code, w.Body.String())
 	}
 }
 

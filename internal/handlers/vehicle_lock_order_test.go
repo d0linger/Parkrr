@@ -186,15 +186,9 @@ func TestBulkVehicleWritesLockInIDOrder(t *testing.T) {
 }
 
 // The other side of a deadlock may still take vehicles in another order. PostgreSQL rolls the
-// batch back then, and it is carried out again. So is a layout save that moves spots.
+// batch back then, and it is carried out again.
 func TestBatchRepeatedAfterDeadlock(t *testing.T) {
 	h := testHandler(t)
-	for _, layout := range []bool{false, true} {
-		t.Run("layout="+strconv.FormatBool(layout), func(t *testing.T) { batchAfterDeadlock(t, h, layout) })
-	}
-}
-
-func batchAfterDeadlock(t *testing.T, h *Handler, layout bool) {
 	ctx := t.Context()
 	garage, _ := testGarage(t, h)
 	hallID := testHall(t, h, garage, "Deadlock", `{}`)
@@ -226,16 +220,9 @@ func batchAfterDeadlock(t *testing.T, h *Handler, layout bool) {
 	}
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		body := map[string]any{"spots": []map[string]any{
+		done <- batchPut(t, h, hallID, map[string]any{"spots": []map[string]any{
 			{"id": spots[0], "geometry": map[string]any{"x": 2, "y": 5, "w": 5, "h": 2}},
-			{"id": spots[1], "geometry": map[string]any{"x": 12, "y": 5, "w": 5, "h": 2}}}}
-		if !layout {
-			done <- batchPut(t, h, hallID, body)
-			return
-		}
-		body["rev"], body["geometry"] = 0, map[string]any{}
-		b, _ := json.Marshal(body)
-		done <- callJSONRaw(h, h.UpdateHall, http.MethodPut, "/", idStr(hallID), string(b))
+			{"id": spots[1], "geometry": map[string]any{"x": 12, "y": 5, "w": 5, "h": 2}}}})
 	}()
 	waitBlockedBy(t, h, backend)
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM vehicles WHERE id=$1 FOR UPDATE`, vehicles[0]); err != nil {
@@ -540,7 +527,7 @@ func TestWriteRefusedOnceTheHallChanged(t *testing.T) {
 			wantConflict(t, "moved since", write(before), "spots_changed")
 			wantConflict(t, "one unknown", write(see()[1:]), "spots_changed")
 			before = see()
-			if rec := callJSONRaw(h, h.DeleteSpot, http.MethodDelete, "/", idStr(spots[1]), ""); rec.Code != http.StatusOK {
+			if rec := removeCall(h, hallID, spots[1], ""); rec.Code != http.StatusOK {
 				t.Fatalf("delete: %d %s", rec.Code, rec.Body.String())
 			}
 			wantConflict(t, "removed since", write(before), "spots_changed")

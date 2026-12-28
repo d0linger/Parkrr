@@ -208,6 +208,11 @@ func batchCall(h *Handler, hall int64, body string) *httptest.ResponseRecorder {
 	return callJSONRaw(h, h.BatchUpdateSpotGeometry, http.MethodPut, "/api/halls/x/spots/geometry", strconv.FormatInt(hall, 10), body)
 }
 
+// removeCall takes one spot off the plan, as the hall view does. more: what it knows of it.
+func removeCall(h *Handler, hall, spot int64, more string) *httptest.ResponseRecorder {
+	return batchCall(h, hall, `{"remove":[{"id":`+idStr(spot)+more+`}]}`)
+}
+
 func TestBatchArrangeAllOrNothing(t *testing.T) {
 	h := testHandler(t)
 	f := newBatchFixture(t, h)

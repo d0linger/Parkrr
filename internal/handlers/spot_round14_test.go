@@ -53,16 +53,12 @@ func TestUpdateSpotChecksOccupant(t *testing.T) {
 	if spotX(t, h, taken) != 3 || spotX(t, h, free) != 12 {
 		t.Fatalf("after the current writes: x %v and %v", spotX(t, h, taken), spotX(t, h, free))
 	}
-	// Freeing the spot gives it a new version (its footprint may have followed the
-	// vehicle); a writer on the old stand is refused either way.
+	// Freed meanwhile: a writer who saw the vehicle there is refused.
 	v = planSpotVersion(t, h, hall, taken)
-	if c := callJSONRaw(h, h.UnassignSpotVehicle, http.MethodDelete, "/api/spots/x/vehicle", idStr(taken), "").Code; c != http.StatusOK {
-		t.Fatalf("unassign: %d", c)
+	if _, err := h.Pool.Exec(t.Context(), `UPDATE vehicles SET spot_id=NULL WHERE spot_id=$1`, taken); err != nil {
+		t.Fatal(err)
 	}
-	if planSpotVersion(t, h, hall, taken) == v {
-		t.Fatal("unassign kept the spot's version")
-	}
-	refused("the occupant left", update(taken, "T", 5, `,"expect_version":"`+v+`","expect_empty":true`), taken, 3)
+	refused("the occupant left", update(taken, "T", 5, `,"expect_version":"`+v+`","vehicle_id":`+idStr(vidA)), taken, 3)
 }
 
 func TestBatchMoveChecksOccupant(t *testing.T) {
@@ -266,75 +262,6 @@ func TestSetVehicleDimensionsRetriesVanishedSpot(t *testing.T) {
 	}
 }
 
-func TestLayoutSaveWithSpots(t *testing.T) {
-	h := testHandler(t)
-	ctx := context.Background()
-	f := newBatchFixture(t, h)
-	hall := idStr(f.hall)
-	geometry := func() string {
-		var g string
-		if err := h.Pool.QueryRow(ctx, `SELECT geometry::text FROM halls WHERE id=$1`, f.hall).Scan(&g); err != nil {
-			t.Fatal(err)
-		}
-		return g
-	}
-	save := func(body string) *httptest.ResponseRecorder {
-		return callJSONRaw(h, h.UpdateHall, http.MethodPut, "/api/halls/x", hall, body)
-	}
-	vTaken := planSpotVersion(t, h, f.hall, f.taken)
-	vFree := planSpotVersion(t, h, f.hall, f.free)
-	before, beforeGeom := f.state(t, h), geometry()
-	shifted := func(occTaken, versionFree string) string {
-		return `{"name":"Anordnen","geometry":{"Wm":41},"rev":0,"spots":[
-			{"id":` + idStr(f.taken) + `,"geometry":{"x":2,"y":1,"w":2,"h":5,"rot":0},"expect_version":"` + vTaken + `"` + occTaken + `},
-			{"id":` + idStr(f.free) + `,"geometry":{"x":11,"y":1,"w":2,"h":5,"rot":0},"expect_version":"` + versionFree + `","expect_empty":true}]}`
-	}
-	unchanged := func(what string) {
-		t.Helper()
-		if after := f.state(t, h); after != before || geometry() != beforeGeom || hallRev(t, h, f.hall) != 0 {
-			t.Fatalf("%s: something was saved (rev %d)\nbefore %s %s\nafter  %s %s", what, hallRev(t, h, f.hall), before, beforeGeom, after, geometry())
-		}
-	}
-	got := wantConflict(t, "a spot moved since", save(shifted(`,"vehicle_id":`+idStr(f.vidA), "2020-01-01T00:00:00Z")), "changed")
-	if n, _ := got["id"].(float64); int64(n) != f.free {
-		t.Fatalf("answer %v does not name spot %d", got, f.free)
-	}
-	unchanged("stale spot version")
-	wantConflict(t, "another occupant", save(shifted(`,"vehicle_id":`+idStr(f.vidB), vFree)), "changed")
-	unchanged("wrong occupant")
-	// A stale layout answers as a layout save always did: rev, no code.
-	w := save(strings.Replace(shifted(`,"vehicle_id":`+idStr(f.vidA), vFree), `"rev":0`, `"rev":5`, 1))
-	if w.Code != http.StatusConflict || strings.Contains(w.Body.String(), `"code"`) || !strings.Contains(w.Body.String(), `"rev":0`) {
-		t.Fatalf("stale layout: %d %s", w.Code, w.Body.String())
-	}
-	unchanged("stale layout")
-	if c := save(strings.Replace(shifted(`,"vehicle_id":`+idStr(f.vidA), vFree), `"rev":0,`, ``, 1)).Code; c != http.StatusBadRequest {
-		t.Fatalf("spots without rev: %d, want 400", c)
-	}
-	unchanged("spots without rev")
-	// Everything as seen: layout and spots saved together.
-	w = save(shifted(`,"vehicle_id":`+idStr(f.vidA), vFree))
-	var ok struct {
-		Rev      int               `json:"rev"`
-		Versions map[string]string `json:"versions"`
-	}
-	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &ok) != nil || ok.Rev != 1 || len(ok.Versions) != 2 {
-		t.Fatalf("layout save with spots: %d %s", w.Code, w.Body.String())
-	}
-	for _, s := range []int64{f.taken, f.free} {
-		if v := ok.Versions[idStr(s)]; v == "" || v != planSpotVersion(t, h, f.hall, s) {
-			t.Fatalf("versions[%d] = %q, plan has %q", s, v, planSpotVersion(t, h, f.hall, s))
-		}
-	}
-	if spotX(t, h, f.taken) != 2 || spotX(t, h, f.free) != 11 || !strings.Contains(geometry(), `"Wm": 41`) {
-		t.Fatalf("after the save: x %v and %v, geometry %s", spotX(t, h, f.taken), spotX(t, h, f.free), geometry())
-	}
-	// Without spots the save is as before.
-	if w := save(`{"name":"Anordnen","geometry":{"Wm":42},"rev":1}`); w.Code != http.StatusOK || strings.Contains(w.Body.String(), "versions") {
-		t.Fatalf("plain layout save: %d %s", w.Code, w.Body.String())
-	}
-}
-
 func TestAssignSpotVehicleWithGeometry(t *testing.T) {
 	h := testHandler(t)
 	ctx := context.Background()
@@ -358,21 +285,12 @@ func TestAssignSpotVehicleWithGeometry(t *testing.T) {
 	}
 	seen := planSpotVersion(t, h, hall, spot)
 	before := state()
-	wantConflict(t, "cut and link of a stale spot", link(vidA, `,"label":"Neu","hall_rev":0,"expect_version":"2020-01-01T00:00:00Z","expect_empty":true`), "changed")
+	wantConflict(t, "cut and link of a stale spot", link(vidA, `,"hall_rev":0,"expect_version":"2020-01-01T00:00:00Z","expect_empty":true`), "changed")
 	if state() != before {
 		t.Fatalf("refused link wrote %s", state())
 	}
-	if w := link(vidA, `,"label":"Z2","hall_rev":0,"expect_version":"`+seen+`","expect_empty":true`); w.Code != http.StatusConflict {
-		t.Fatalf("label of another spot: %d %s", w.Code, w.Body.String())
-	}
-	if state() != before {
-		t.Fatalf("link with a taken label wrote %s", state())
-	}
-	if c := link(vidA, `,"label":"   "`).Code; c != http.StatusBadRequest {
-		t.Fatalf("blank label: %d, want 400", c)
-	}
-	v := answerVersion(t, "cut and link", link(vidA, `,"label":"Neu","hall_rev":0,"expect_version":"`+seen+`","expect_empty":true`))
-	if s := state(); !strings.HasPrefix(s, "Neu:") || !strings.Contains(s, `"w": 2`) || !strings.HasSuffix(s, ":"+idStr(vidA)) {
+	v := answerVersion(t, "cut and link", link(vidA, `,"hall_rev":0,"expect_version":"`+seen+`","expect_empty":true`))
+	if s := state(); !strings.HasPrefix(s, "Z1:") || !strings.Contains(s, `"w": 2`) || !strings.HasSuffix(s, ":"+idStr(vidA)) {
 		t.Fatalf("after cut and link: %s", s)
 	}
 	if v != planSpotVersion(t, h, hall, spot) {
@@ -387,7 +305,7 @@ func TestAssignSpotVehicleWithGeometry(t *testing.T) {
 	if state() != before {
 		t.Fatalf("failed link kept its cut: %s", state())
 	}
-	// Without geometry and label as before: the spot keeps its geometry.
+	// Without geometry as before: the spot keeps its geometry.
 	if _, err := h.Pool.Exec(ctx, `UPDATE vehicles SET spot_id=NULL WHERE id=$1`, vidA); err != nil {
 		t.Fatal(err)
 	}

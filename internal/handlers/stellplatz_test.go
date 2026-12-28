@@ -225,22 +225,8 @@ func TestSpotAssignment(t *testing.T) {
 		t.Fatalf("assign v2→A2: %d", code)
 	}
 
-	// Unassign A1 frees v1.
-	frec := httptest.NewRecorder()
-	h.UnassignSpotVehicle(frec, idReq(http.MethodDelete, "/api/spots/x/vehicle", a1.ID, nil))
-	if frec.Code != http.StatusOK {
-		t.Fatalf("unassign A1: %d %s", frec.Code, frec.Body.String())
-	}
-	plan, _ = getPlan(t, h, hall.ID)
-	for _, s := range plan.Spots {
-		if s.ID == a1.ID && s.VehicleID != nil {
-			t.Fatalf("A1 should be free after unassign; got vehicle %d", *s.VehicleID)
-		}
-	}
-
 	// Deleting A2 frees v2 (SET NULL), which then reappears as unassigned.
-	drec := httptest.NewRecorder()
-	h.DeleteSpot(drec, idReq(http.MethodDelete, "/api/spots/x", a2.ID, nil))
+	drec := removeCall(h, hall.ID, a2.ID, "")
 	if drec.Code != http.StatusOK {
 		t.Fatalf("delete A2: %d %s", drec.Code, drec.Body.String())
 	}

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -184,11 +183,9 @@ func TestPausedVehicleKeepsItsSpot(t *testing.T) {
 		t.Fatalf("pause refers to %v, want spot %d", prev, spot)
 	}
 	// Auch das bedingte Löschen des leeren Platzes lässt ihn stehen.
-	seen := "?expect_version=" + url.QueryEscape(spotVersion(t, h, hall, spot))
-	del := func(query string) *httptest.ResponseRecorder {
-		return callJSONRaw(h, h.DeleteSpot, http.MethodDelete, "/api/spots/x"+query, strconv.FormatInt(spot, 10), "")
-	}
-	if w := del(seen + "&expect_empty=1"); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"changed"`) || !exists(spot) {
+	seen := `,"expect_version":"` + spotVersion(t, h, hall, spot) + `"`
+	del := func(more string) *httptest.ResponseRecorder { return removeCall(h, hall, spot, more) }
+	if w := del(seen + `,"expect_empty":true`); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"changed"`) || !exists(spot) {
 		t.Fatalf("conditional delete of a spot a pause refers to: %d %s", w.Code, w.Body.String())
 	}
 	beforeReturn := spotVersion(t, h, hall, spot)
@@ -202,13 +199,13 @@ func TestPausedVehicleKeepsItsSpot(t *testing.T) {
 	if spotVersion(t, h, hall, spot) == beforeReturn {
 		t.Fatal("the return from the pause left the spot's version unchanged")
 	}
-	seen = "?expect_version=" + url.QueryEscape(spotVersion(t, h, hall, spot))
+	seen = `,"expect_version":"` + spotVersion(t, h, hall, spot) + `"`
 
 	// A ist kurz weg und wird in zwei Schritten wieder auf denselben Platz
 	// gesetzt: Stand und Gefährt stimmen, das Undo nimmt den Platz trotzdem nicht weg.
 	p = release(vidA)
 	assign(spot, vidA)
-	if w := del(seen + "&vehicle_id=" + a); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"changed"`) || !exists(spot) {
+	if w := del(seen + `,"vehicle_id":` + a); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"changed"`) || !exists(spot) {
 		t.Fatalf("undo of a placement a pause refers to: %d %s", w.Code, w.Body.String())
 	}
 	if got := spotOf(vidA); got == nil || *got != spot {
@@ -272,19 +269,20 @@ func TestPausedVehicleKeepsItsSpot(t *testing.T) {
 	}
 	back(p)
 
-	// Ohne laufende Ruhezeit löscht das bedingte Löschen wie bisher, und das
-	// unbedingte fragt nicht nach ihr.
+	// Ohne laufende Ruhezeit geht der Platz weg, mit einer auch dann nicht, wenn die
+	// Anfrage nichts über ihn sagt.
 	spot = testSpot(t, h, hall, "R2", `{"x":1,"y":10,"w":5,"h":2,"rot":0}`)
 	assign(spot, vidB)
 	p = release(vidB)
 	back(p)
-	if w := del("?vehicle_id=" + b); w.Code != http.StatusOK || exists(spot) {
+	if w := del(`,"vehicle_id":` + b); w.Code != http.StatusOK || exists(spot) {
 		t.Fatalf("conditional delete after the pause ended: %d %s", w.Code, w.Body.String())
 	}
 	spot = testSpot(t, h, hall, "R3", `{"x":1,"y":20,"w":5,"h":2,"rot":0}`)
 	assign(spot, vidB)
 	release(vidB)
-	if w := del(""); w.Code != http.StatusOK || exists(spot) {
-		t.Fatalf("delete without preconditions: %d %s", w.Code, w.Body.String())
+	wantConflict(t, "removal of a kept spot without preconditions", del(""), "changed")
+	if !exists(spot) {
+		t.Fatal("the removal deleted a spot a paused vehicle returns to")
 	}
 }
