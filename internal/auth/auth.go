@@ -533,12 +533,30 @@ func endSentSession(ctx context.Context, db interface {
 	return ct.RowsAffected() == 1, nil
 }
 
+// logoutLimit bounds a sign-out, which goes on without the page. It is shorter than the
+// server's WriteTimeout, so a page that still waits gets the answer.
+const logoutLimit = 25 * time.Second
+
 // DestroySession removes the current session and clears its cookies. If that session is
 // gone already, the cookies stay: they open nothing any more, and by the time this answer
 // arrives the browser may have those of a new sign-in or a new password in another tab,
 // which it would clear instead.
 func (m *Manager) DestroySession(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
-	ended, err := endSentSession(ctx, m.pool, r)
+	if currentToken(r) == "" {
+		return nil
+	}
+	ended := false
+	err := pgx.BeginFunc(ctx, m.pool, func(tx pgx.Tx) error {
+		// The limit of the pool's connections is for pages somebody waits for. A sign-out has
+		// that of ctx (RequireLogout).
+		if _, err := tx.Exec(ctx, `SELECT set_config('statement_timeout', $1, true)`,
+			strconv.FormatInt(logoutLimit.Milliseconds(), 10)); err != nil {
+			return fmt.Errorf("revoke session: %w", err)
+		}
+		var err error
+		ended, err = endSentSession(ctx, tx, r)
+		return err
+	})
 	if err != nil {
 		return err // Keep the cookie so a retry can revoke the same server-side session.
 	}
@@ -632,6 +650,9 @@ func UserFrom(ctx context.Context) (*models.User, bool) {
 // RequireLogout protects only the logout handler. A cookie still requires signed
 // CSRF proof, but an expired/disabled session must remain revocable. The minimal
 // user context is for auditing only; it must not authorize any other operation.
+//
+// A sign-out that has begun is carried through. The page gives up after eight seconds, and
+// that must not call it off: whoever signed out would stay signed in on the server.
 func (m *Manager) RequireLogout(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := r.Cookie(SessionCookie)
@@ -643,6 +664,9 @@ func (m *Manager) RequireLogout(next http.Handler) http.Handler {
 			writeJSONError(w, http.StatusForbidden, "invalid CSRF token")
 			return
 		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), logoutLimit)
+		defer cancel()
+		r = r.WithContext(ctx)
 		var u models.User
 		err = m.pool.QueryRow(r.Context(),
 			`SELECT u.id, u.username FROM sessions s JOIN users u ON u.id = s.user_id

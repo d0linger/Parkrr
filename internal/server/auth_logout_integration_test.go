@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/preining/parkrr/internal/auth"
 	"github.com/preining/parkrr/internal/backup"
 	"github.com/preining/parkrr/internal/handlers"
@@ -253,11 +255,78 @@ func TestLogoutRouteIntegration(t *testing.T) {
 			t.Error("the account's session on another device or the new one is gone")
 		}
 	})
-	t.Run("lookup failure retains session and retry cookies", func(t *testing.T) {
-		_, cookies := newSession(t)
+	// The page gives up after eight seconds. What it asked for is carried through all the same,
+	// with its entry in the audit log, and another try hears that the session is over.
+	t.Run("the page is gone", func(t *testing.T) {
+		id, cookies := newSession(t)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		rec := serve(request(cookies).WithContext(ctx))
+		confirmed(t, serve(request(cookies).WithContext(ctx)), true)
+		if exists(t, cookies) {
+			t.Fatal("the session outlived the sign-out")
+		}
+		confirmed(t, serve(request(cookies)), false)
+		var audits int
+		if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM audit_log WHERE user_id=$1 AND action='logout'`, id).Scan(&audits); err != nil || audits != 1 {
+			t.Fatalf("audit entries: %d, %v", audits, err)
+		}
+	})
+	// Another transaction holds the session for longer than the limit of the pool's statements.
+	t.Run("the database takes longer than for a page", func(t *testing.T) {
+		_, cookies := newSession(t)
+		cfg := pool.Config()
+		cfg.ConnConfig.RuntimeParams["statement_timeout"] = "200"
+		short, err := pgxpool.NewWithConfig(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer short.Close()
+		hasty, err := auth.NewManager(short, auth.SessionConfig{MaxAge: 3600}, false, false, "logout-integration-test-secret")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := pool.Begin(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(context.Background()) }()
+		if _, err := tx.Exec(t.Context(), `SELECT 1 FROM sessions WHERE token=$1 FOR UPDATE`, auth.CurrentToken(request(cookies))); err != nil {
+			t.Fatal(err)
+		}
+		ah := &handlers.AuthHandler{Handler: h, Auth: hasty}
+		rec, done := httptest.NewRecorder(), make(chan struct{})
+		go func() {
+			defer close(done)
+			hasty.RequireLogout(http.HandlerFunc(ah.Logout)).ServeHTTP(rec, request(cookies))
+		}()
+		select {
+		case <-done:
+			t.Fatalf("answered while the session was held: %d %s", rec.Code, rec.Body.String())
+		case <-time.After(time.Second):
+		}
+		if err := tx.Rollback(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		confirmed(t, rec, true)
+		var limit string
+		if err := short.QueryRow(t.Context(), `SHOW statement_timeout`).Scan(&limit); err != nil || limit != "200ms" {
+			t.Fatalf("the pool's connection keeps another limit: %q, %v", limit, err)
+		}
+	})
+	t.Run("lookup failure retains session and retry cookies", func(t *testing.T) {
+		_, cookies := newSession(t)
+		closed, err := pgxpool.NewWithConfig(t.Context(), pool.Config())
+		if err != nil {
+			t.Fatal(err)
+		}
+		closed.Close()
+		away, err := auth.NewManager(closed, auth.SessionConfig{MaxAge: 3600}, false, false, "logout-integration-test-secret")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		away.RequireLogout(http.HandlerFunc((&handlers.AuthHandler{Handler: h, Auth: away}).Logout)).ServeHTTP(rec, request(cookies))
 		if rec.Code != http.StatusInternalServerError || len(rec.Result().Cookies()) != 0 || !exists(t, cookies) {
 			t.Fatal("failed lookup was treated as confirmed logout")
 		}
