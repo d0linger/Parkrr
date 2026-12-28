@@ -144,7 +144,24 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 	}
 	deliveryCtx, flushMailLog := mail.BufferLog(r.Context())
 	defer flushMailLog()
+	// settle ends the note in the mail queue on conn. If conn broke meanwhile, it does so on
+	// another connection, once this one is released.
+	var retry func(context.Context, execer) error
+	defer func() {
+		if retry == nil {
+			return
+		}
+		if err := h.withOutboxWrite(r.Context(), func(ctx context.Context, tx pgx.Tx) error { return retry(ctx, tx) }); err != nil {
+			slog.Error("remind invoice: could not update the note in the mail queue", "invoice_id", iv.ID, "err", err)
+		}
+	}()
 	defer conn.Release()
+	settle := func(ctx context.Context, write func(context.Context, execer) error) {
+		if err := write(ctx, conn); err != nil {
+			slog.Warn("remind invoice: the connection failed, trying another one", "invoice_id", iv.ID, "err", err)
+			retry = write
+		}
+	}
 	var gotLock bool
 	if err := conn.QueryRow(r.Context(),
 		`SELECT pg_try_advisory_lock($1)`, lockKey).Scan(&gotLock); err != nil {
@@ -223,8 +240,9 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 
 	// The mail is noted in the queue before it goes out, and the note is gone again with the
 	// entry below. If anything breaks in between, it stays and holds the next reminder until
-	// someone says whether this one arrived (needs_review). It has to be committed first, so
-	// the locks are taken again after it; whatever changed meanwhile is noted anew. All of it
+	// someone says whether this one arrived (needs_review). It is written under the locks,
+	// so an erasure finds it, and committed first, so they are taken again after it; whatever
+	// changed meanwhile is noted anew. All of it
 	// on conn: waiting for a second connection while holding one could block for good.
 	var tx pgx.Tx
 	defer func() {
@@ -240,9 +258,10 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 		if noted == 0 {
 			return
 		}
-		if _, err := conn.Exec(recCtx, `DELETE FROM mail_outbox WHERE id=$1`, noted); err != nil {
-			slog.Error("remind invoice: could not remove the note of a mail that was not sent", "invoice_id", iv.ID, "err", err)
-		}
+		settle(recCtx, func(ctx context.Context, q execer) error {
+			_, err := q.Exec(ctx, `DELETE FROM mail_outbox WHERE id=$1`, noted)
+			return err
+		})
 	}
 	subject, body := reminderSubject(level, iv.Number), ""
 	for tries := 0; ; tries++ {
@@ -271,14 +290,16 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		email, body = to, text
-		_ = tx.Rollback(recCtx)
 		if noted == 0 {
-			err = conn.QueryRow(recCtx,
+			err = tx.QueryRow(recCtx,
 				`INSERT INTO mail_outbox (kind, ref_id, person_id, level, recipient, subject, body, status, attempts, claimed_at)
 				 VALUES ('reminder',$1,$2,$3,$4,$5,$6,'sending',1,now()) RETURNING id`,
 				iv.ID, iv.PersonID, level, email, subject, body).Scan(&noted)
 		} else {
-			_, err = conn.Exec(recCtx, `UPDATE mail_outbox SET recipient=$2, body=$3 WHERE id=$1 AND status='sending'`, noted, email, body)
+			_, err = tx.Exec(recCtx, `UPDATE mail_outbox SET recipient=$2, body=$3 WHERE id=$1 AND status='sending'`, noted, email, body)
+		}
+		if err == nil {
+			err = tx.Commit(recCtx)
 		}
 		if isUniqueViolation(err) {
 			writeError(w, http.StatusConflict, "Für diese Rechnung ist bereits eine Mahnung unterwegs")
@@ -293,11 +314,18 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(deliveryCtx, 20*time.Second)
 	defer cancel()
-	if err := h.Mail.Send(mail.ForPerson(ctx, iv.PersonID), []string{email}, subject, body); err != nil {
+	sendErr := h.Mail.Send(mail.ForPerson(ctx, iv.PersonID), []string{email}, subject, body)
+	// Time of its own for the outcome: waiting for the locks may have used up the first.
+	outCtx, outCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+	defer outCancel()
+	recCtx = outCtx
+	if err := sendErr; err != nil {
 		slog.Error("remind invoice email failed", "invoice_id", iv.ID, "err", err)
 		if errors.Is(err, mail.ErrUncertain) {
 			_ = tx.Rollback(recCtx)
-			finishOutboxOn(recCtx, conn, noted, "failed", outboxUnclear)
+			settle(recCtx, func(ctx context.Context, q execer) error {
+				return finishOutboxOn(ctx, q, noted, "failed", outboxUnclear)
+			})
 			writeError(w, http.StatusBadGateway, "Zustellung unklar: Der Mailserver hat nach dem Absenden nicht geantwortet. Bitte prüfen, ob die Mail angekommen ist, und an der Rechnung unter „Versand“ entscheiden.")
 			return
 		}
@@ -338,7 +366,9 @@ func (h *Handler) RemindInvoice(w http.ResponseWriter, r *http.Request) {
 		// fehlgeschlagen" zu behaupten und den Betreiber zur Wiederholung einzuladen.
 		slog.Error("remind invoice: could not record reminder", "invoice_id", iv.ID, "level", level, "err", recErr)
 		_ = tx.Rollback(recCtx)
-		finishOutboxOn(recCtx, conn, noted, "sent", outboxUncounted)
+		settle(recCtx, func(ctx context.Context, q execer) error {
+			return finishOutboxOn(ctx, q, noted, "sent", outboxUncounted)
+		})
 		serverError(w, r, reminderLevelName(level)+" wurde versendet, konnte aber nicht festgehalten werden. "+
 			"Bitte NICHT erneut senden — der Kunde bekäme dieselbe Stufe ein zweites Mal. "+
 			"Mit „Ist angekommen“ an der Rechnung unter „Versand“ holen Sie den Eintrag nach.", recErr)

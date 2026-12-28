@@ -469,6 +469,44 @@ func TestReminderByHandNeedsOneConnection(t *testing.T) {
 	}
 }
 
+// The connection breaks while the mail is on its way: the outcome is still known, so it is
+// written over another one instead of leaving the invoice blocked.
+func TestReminderOutcomeSurvivesALostConnection(t *testing.T) {
+	h := testHandler(t)
+	ctx := t.Context()
+	_, iv := mailInvoiceFixture(t, h, "weg@example.com")
+	fake := &attachSender{before: func() {
+		var ended int
+		if err := h.Pool.QueryRow(ctx, `SELECT count(pg_terminate_backend(pid)) FROM pg_locks WHERE locktype='advisory' AND granted
+			AND ((classid::bigint << 32) | objid::bigint) = $1`, advisoryKey("parkrr.remind.invoice."+strconv.FormatInt(iv.ID, 10))).Scan(&ended); err != nil || ended != 1 {
+			t.Errorf("ended %d connections: %v", ended, err)
+		}
+	}}
+	h.Mail = fake
+	for _, c := range []struct {
+		err  error
+		code int
+		want string
+	}{
+		{errors.New("550 refused"), http.StatusBadGateway, ""},
+		{mail.ErrUncertain, http.StatusBadGateway, "failed true " + outboxUnclear},
+		{nil, http.StatusInternalServerError, "sent true " + outboxUncounted},
+	} {
+		fake.err = c.err
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		req.SetPathValue("id", strconv.FormatInt(iv.ID, 10))
+		h.RemindInvoice(rec, req)
+		got := scalar[string](t, h, `SELECT COALESCE(string_agg(concat_ws(' ', status, needs_review::text, last_error), ','), '') FROM mail_outbox WHERE ref_id=$1`, iv.ID)
+		if rec.Code != c.code || got != c.want {
+			t.Fatalf("%v: %d %s, queue %q, want %q", c.err, rec.Code, rec.Body.String(), got, c.want)
+		}
+		if _, err := h.Pool.Exec(ctx, `DELETE FROM mail_outbox WHERE ref_id=$1`, iv.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // A reminder still waiting in a restored backup: nobody knows when and where it went. Once
 // confirmed it counts from that day, without claiming an address.
 func TestConfirmRestoredReminder(t *testing.T) {

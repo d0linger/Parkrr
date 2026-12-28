@@ -441,24 +441,22 @@ func (h *Handler) markSent(ctx context.Context, row outboxRow, after func(contex
 
 func (h *Handler) finishOutbox(ctx context.Context, id int64, status, msg string) {
 	if err := h.withOutboxWrite(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		finishOutboxOn(ctx, tx, id, status, msg)
-		return nil
+		return finishOutboxOn(ctx, tx, id, status, msg)
 	}); err != nil {
 		slog.Warn("outbox: Abschluss nicht schreibbar", "id", id, "err", err)
 	}
 }
 
 // finishOutboxOn does it on a connection the caller already holds.
-func finishOutboxOn(ctx context.Context, q execer, id int64, status, msg string) {
-	if _, err := q.Exec(ctx,
+func finishOutboxOn(ctx context.Context, q execer, id int64, status, msg string) error {
+	_, err := q.Exec(ctx,
 		`UPDATE mail_outbox SET status=$2, last_error=$3,
 		        attachment=CASE WHEN $2 IN ('failed', 'sent') THEN NULL ELSE attachment END,
 		        sent_at=CASE WHEN $2='sent' THEN COALESCE(sent_at, now()) ELSE sent_at END,
 		        needs_review=($4 AND kind='reminder')
 		  WHERE id=$1 AND status='sending'`, id, status, msg,
-		msg == outboxUnclear || msg == outboxUncounted); err != nil {
-		slog.Warn("outbox: Abschluss nicht schreibbar", "id", id, "err", err)
-	}
+		msg == outboxUnclear || msg == outboxUncounted)
+	return err
 }
 
 // reminderStillDue checks that the queued level still fits. An empty reason means send,
