@@ -582,10 +582,14 @@ func confirmRestored(t *testing.T, status string) {
 			}
 		}
 		// The log names every date the entry had: the first one, and the one it was moved from.
-		dates := scalar[string](t, h, `SELECT string_agg(CASE WHEN changes->'reminder_sent_at' IS NULL THEN 'same'
-				WHEN changes->'reminder_sent_at'->>'old' IS NULL THEN 'first' ELSE 'moved' END, ' ' ORDER BY id)
-			FROM audit_log WHERE entity='invoice' AND action='remind' AND entity_id=$1`, iv.ID)
-		if want := map[bool]string{false: "first same", true: "first moved"}[twinFirst]; dates != want {
+		dates := scalar[string](t, h, `WITH d AS (SELECT a.id, a.changes ? 'reminder_sent_at' AS named,
+				(a.changes->'reminder_sent_at'->>'old')::timestamptz AS old, (a.changes->'reminder_sent_at'->>'new')::timestamptz AS new
+				FROM audit_log a WHERE a.entity='invoice' AND a.action='remind' AND a.entity_id=$1),
+			m AS (SELECT (SELECT sent_at FROM mail_outbox WHERE id=$2) AS twin, (SELECT sent_at FROM mail_outbox WHERE id=$3) AS restored)
+			SELECT string_agg(CASE WHEN NOT named THEN 'same'
+				WHEN old IS NULL AND new=restored THEN 'restored' WHEN old IS NULL AND new=twin THEN 'twin'
+				WHEN old=twin AND new=restored THEN 'twin>restored' ELSE 'wrong' END, ' ' ORDER BY d.id) FROM d, m`, iv.ID, twin, id)
+		if want := map[bool]string{false: "restored same", true: "twin twin>restored"}[twinFirst]; dates != want {
 			t.Fatalf("%s: audit entries %q, want %q", name, dates, want)
 		}
 		// Whatever the order: one level, counted from today, and no address claimed for it.

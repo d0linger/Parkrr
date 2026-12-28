@@ -79,6 +79,8 @@ der Implementierung („neue Spalte in export.go").
   wiederholt Parkrr sie nicht mehr von selbst. Sie steht als „Zustellung unklar“ in der
   Warteschlange, damit nichts doppelt ankommt. Bei einer Mahnung geht für diese Rechnung
   erst dann eine weitere hinaus, wenn Sie „Ist angekommen“ oder „Erneut senden“ wählen.
+  Ebenso bei Mahnungen, die in einer zurückgespielten Sicherung noch nicht zugestellt
+  waren: Bestätigt zählen sie ab diesem Tag, die Adresse bleibt unbekannt.
 - Das Anonymisieren leert auch Betreff und Adressen in der Mail-Warteschlange, für früher
   anonymisierte Personen einmalig beim Update.
 - Das Änderungsprotokoll zeigt die alten Werte einer Person, das Ein- und Ausschalten der
@@ -91,7 +93,8 @@ der Implementierung („neue Spalte in export.go").
 - `parkrr restore` bricht bei unbekannten Zusätzen ab, bevor es etwas ändert. Bisher wurde
   ein vertippter Schalter übergangen.
 - Ein fertiges Backup, das nur nicht geprüft werden konnte, bleibt liegen, bis das nächste
-  fertig ist. Geht der Platz aus, wird es für den nächsten Versuch frei gegeben.
+  fertig ist. Reicht der Platz nicht für beide, wird es gelöscht und die Sicherung gleich
+  noch einmal versucht. Das geplante S3-Backup hat jetzt seine eigene Zeit.
 - Bricht der Download einer CSV-Liste, eines Belegs oder der Steuerunterlagen ab, steht er
   als unvollständig im Änderungsprotokoll.
 - Speichern wird auch versucht, wenn der Browser sich für offline hält. Sperrt der Browser
