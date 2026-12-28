@@ -569,7 +569,8 @@ func confirmRestored(t *testing.T, status string) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("confirm: %d %s", rec.Code, rec.Body.String())
 	}
-	if !scalar[bool](t, h, `SELECT sent_to='' AND sent_at > now()-interval '1 minute' FROM invoice_reminders WHERE invoice_id=$1`, iv.ID) {
+	if !scalar[bool](t, h, `SELECT r.sent_to='' AND r.sent_at > now()-interval '1 minute' AND m.recipient='' AND m.sent_at=r.sent_at
+		FROM invoice_reminders r JOIN mail_outbox m ON m.ref_id=r.invoice_id WHERE r.invoice_id=$1`, iv.ID) || strings.Contains(rec.Body.String(), "vorher@") {
 		t.Fatal("the confirmation booked the time or address of the backup")
 	}
 }
@@ -633,7 +634,8 @@ func TestMigrationMarksOldUnclearReminders(t *testing.T) {
 	if _, err := h.Pool.Exec(ctx, `INSERT INTO mail_outbox (kind, ref_id, person_id, level, recipient, subject, body, status, last_error, claimed_at) VALUES
 		('reminder',$1,$4,1,'a@example.com','erste','','failed',$5,now()-interval '3 days'), ('reminder',$1,$4,1,'a@example.com','zweite','','failed',$5,now()-interval '2 days'),
 		('reminder',$1,$4,1,'a@example.com','abgelehnt','','failed','550',now()), ('reminder',$2,$4,1,'a@example.com','gezählt','','failed',$5,now()-interval '2 days'),
-		('reminder',$3,$4,3,'a@example.com','letzte Stufe wiederholt','','failed',$5,now()-interval '1 day')`,
+		('reminder',$3,$4,3,'a@example.com','letzte Stufe wiederholt','','failed',
+		 'Aus einer Sicherung wiederhergestellt, Zustellung unklar. Bitte prüfen und bei Bedarf erneut senden.',now()-interval '1 day')`,
 		open.ID, counted.ID, last.ID, pid, outboxUnclear); err != nil {
 		t.Fatal(err)
 	}
@@ -649,7 +651,8 @@ func TestMigrationMarksOldUnclearReminders(t *testing.T) {
 	if _, err := h.Pool.Exec(ctx, string(sql)); err != nil {
 		t.Fatal(err)
 	}
-	if got := scalar[string](t, h, `SELECT COALESCE(string_agg(subject, ',' ORDER BY id), '') FROM mail_outbox WHERE person_id=$1 AND needs_review`, pid); got != "zweite,letzte Stufe wiederholt" {
+	if got := scalar[string](t, h, `SELECT COALESCE(string_agg(subject || CASE WHEN claimed_at IS NULL THEN ' ohne Zeitpunkt' ELSE '' END, ',' ORDER BY id), '')
+		FROM mail_outbox WHERE person_id=$1 AND needs_review`, pid); got != "zweite,letzte Stufe wiederholt ohne Zeitpunkt" {
 		t.Fatalf("marked %q, want the latest unclear one of each invoice with none counted since", got)
 	}
 }

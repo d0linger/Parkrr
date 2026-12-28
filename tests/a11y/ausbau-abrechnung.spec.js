@@ -48,7 +48,7 @@ test('Rechnung: per Mail senden und Versandstand mit „Erneut senden“', async
 });
 
 test('Rechnung: eine Mahnung mit unklarer Zustellung lässt sich als angekommen vermerken', async ({ page }) => {
-  let confirmed = 0;
+  let confirmed = 0, recipient = 'demo0@example.invalid';
   const reminder = { id: 8, kind: 'reminder', level: 1, recipient: 'demo0@example.invalid', status: 'failed', attempts: 1, needs_review: true,
     last_error: 'Versand wurde unterbrochen, Zustellung unklar.', created_at: '2026-10-10T09:00:00Z', next_attempt_at: '2026-10-10T09:00:00Z' };
   await mockUI(page, { role: 'admin', overrides: { ...overrides, ...mailOn,
@@ -57,7 +57,7 @@ test('Rechnung: eine Mahnung mit unklarer Zustellung lässt sich als angekommen 
     '/mail-outbox/8/delivered': route => {
       expect(route.request().postDataJSON()).toEqual({ next_attempt_at: reminder.next_attempt_at });
       confirmed++;
-      return json({ sent_at: '2026-10-10T09:00:10Z' })(route);
+      return json({ sent_at: '2026-10-10T09:00:10Z', recipient })(route);
     } } });
   await open(page, 'invoices/1');
   const versand = page.locator('.invoice-mailings');
@@ -70,7 +70,8 @@ test('Rechnung: eine Mahnung mit unklarer Zustellung lässt sich als angekommen 
   expect(confirmed).toBe(1);
 
   // In the window of all mails the row itself has to follow, only the page behind it is drawn anew.
-  confirmed = 0;
+  // This one comes from a restored backup: nobody knows where it went.
+  confirmed = 0; recipient = '';
   await open(page, 'audit');
   await page.getByRole('button', { name: /E-Mail-Versand/ }).click();
   const row = page.locator('#modal .outbox-row');
@@ -78,6 +79,7 @@ test('Rechnung: eine Mahnung mit unklarer Zustellung lässt sich als angekommen 
   await row.getByRole('button', { name: 'Ist angekommen' }).click();
   await expect(row.locator('.badge')).toHaveText('zugestellt');
   await expect(row.getByRole('button')).toHaveCount(0);
+  await expect(row).toContainText('Adresse unbekannt · als angekommen vermerkt');
   await expect(row).toBeFocused();
   expect(confirmed).toBe(1);
 });

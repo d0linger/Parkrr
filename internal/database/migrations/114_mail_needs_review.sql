@@ -5,7 +5,10 @@ ALTER TABLE mail_outbox ADD COLUMN IF NOT EXISTS needs_review BOOLEAN NOT NULL D
 
 -- Per invoice the latest reminder that ended this way with none counted since, also
 -- when a later one was definitely not sent. The last level repeats, so counting is not enough.
-UPDATE mail_outbox SET needs_review = TRUE WHERE id IN (
+-- One from a restored backup loses its claim time: when and where it went is unknown.
+UPDATE mail_outbox SET needs_review = TRUE,
+       claimed_at = CASE WHEN last_error NOT LIKE 'Aus einer Sicherung%' THEN claimed_at END
+ WHERE id IN (
 SELECT max(o.id) FROM mail_outbox o
  WHERE o.kind = 'reminder' AND o.status IN ('failed', 'sent') AND o.recipient <> 'anonymisiert'
    AND (o.last_error LIKE '%Zustellung unklar%' OR o.last_error = 'Zugestellt, aber nicht vollständig verbucht')

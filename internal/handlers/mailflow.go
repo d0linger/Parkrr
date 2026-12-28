@@ -344,14 +344,14 @@ func (h *Handler) ConfirmOutbox(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "Die Mail wurde inzwischen verändert. Bitte neu laden.")
 		return
 	}
-	if _, err := tx.Exec(r.Context(),
-		`UPDATE mail_outbox SET status='sent', sent_at=$2, last_error='', needs_review=false, attachment=NULL WHERE id=$1`, id, sentAt); err != nil {
-		serverError(w, r, "could not confirm", err)
-		return
-	}
 	note := ""
 	if unknown { // counted from today, and no address is claimed
 		recipient, note = "", " (aus einer Sicherung, Zeitpunkt und Adresse unbekannt)"
+	}
+	if _, err := tx.Exec(r.Context(),
+		`UPDATE mail_outbox SET status='sent', sent_at=$2, recipient=$3, last_error='', needs_review=false, attachment=NULL WHERE id=$1`, id, sentAt, recipient); err != nil {
+		serverError(w, r, "could not confirm", err)
+		return
 	}
 	action, entity, entityID, summary := "update", "mail_outbox", id, "Mail von Hand als zugestellt bestätigt"
 	if kind == "reminder" && ref != nil {
@@ -383,7 +383,7 @@ func (h *Handler) ConfirmOutbox(w http.ResponseWriter, r *http.Request) {
 		serverError(w, r, "could not confirm", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sent_at": sentAt})
+	writeJSON(w, http.StatusOK, map[string]any{"sent_at": sentAt, "recipient": recipient})
 }
 
 // ---------- Mail-Automatik ----------

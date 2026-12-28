@@ -4284,10 +4284,11 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
     function outboxRow(m) {
         const [label, cls] = m.needs_review ? [m.status === 'sent' ? 'nicht verbucht' : 'Zustellung unklar', 'badge-reserved'] : OUTBOX_STATUS[m.status] || [m.status, ''];
         const what = m.kind === 'invoice' ? 'Rechnung als PDF' : m.kind === 'price_change' ? 'Preisanpassung' : m.kind === 'contract_end' ? 'Erinnerung an das Vertragsende' : (m.level === 1 ? 'Zahlungserinnerung' : m.level === 2 ? '1. Mahnung' : '2. Mahnung');
-        const when = m.sent_at ? 'zugestellt ' + fmtDateTime(m.sent_at) : m.status === 'queued' && m.attempts ? 'nächster Versuch ' + fmtDateTime(m.next_attempt_at) : 'eingereiht ' + fmtDateTime(m.created_at);
+        const unknown = m.status === 'sent' && !m.recipient; // aus einer Sicherung, von Hand bestätigt
+        const when = unknown ? 'als angekommen vermerkt ' + fmtDateTime(m.sent_at) : m.sent_at ? 'zugestellt ' + fmtDateTime(m.sent_at) : m.status === 'queued' && m.attempts ? 'nächster Versuch ' + fmtDateTime(m.next_attempt_at) : 'eingereiht ' + fmtDateTime(m.created_at);
         const row = el('div', { class: 'outbox-row' },
             el('div', {}, el('strong', {}, what), ' ', el('span', { class: 'badge ' + cls }, label),
-                el('div', { class: 'card-meta' }, 'an ' + esc(m.recipient) + ' · ' + when + (m.attempts > 1 ? ' · ' + m.attempts + ' Versuche' : ''))),
+                el('div', { class: 'card-meta' }, (unknown ? 'Adresse unbekannt' : 'an ' + esc(m.recipient)) + ' · ' + when + (m.attempts > 1 ? ' · ' + m.attempts + ' Versuche' : ''))),
             m.last_error ? el('div', { class: 'card-meta outbox-error' }, esc(m.last_error)) : null);
         // Die Zeile selbst mitziehen: im Fenster „E-Mail-Versand“ zeichnet render() nur die Seite dahinter neu.
         const act = (label, path, done, next) => row.append(el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: async (e) => {
@@ -4311,7 +4312,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
             }
         } }, label));
         if (canBill() && m.recipient !== 'anonymisiert') {
-            if (m.needs_review) act('Ist angekommen', '/delivered', 'Als zugestellt vermerkt', (res) => ({ status: 'sent', sent_at: res.sent_at }));
+            if (m.needs_review) act('Ist angekommen', '/delivered', 'Als zugestellt vermerkt', (res) => ({ status: 'sent', sent_at: res.sent_at, recipient: res.recipient }));
             if (m.status === 'failed') act('Erneut senden', '/retry', 'Erneut eingereiht', () => ({ status: 'queued', attempts: 0 }));
         }
         return row;
