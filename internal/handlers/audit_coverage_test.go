@@ -203,7 +203,8 @@ var auditIgnoredPerFunc = map[string]map[string]bool{
 	// an anonymization could not remove from the audit log again.
 	// The attachment is a copy of the stored invoice and goes after every delivery.
 	// The recipient is emptied when it is unknown; the entry says so, the log keeps no address.
-	"ConfirmOutbox": {"recipient": true, "last_error": true, "attachment": true},
+	// sent_to: likewise, in the reminder history.
+	"ConfirmOutbox": {"recipient": true, "sent_to": true, "last_error": true, "attachment": true},
 	// RemindInvoice notes the mail in the queue while it is on its way (finishOutbox). That
 	// state is not a change of the invoice; the audit entry names the reminder itself.
 	"RemindInvoice": {"recipient": true, "body": true, "status": true, "last_error": true, "attachment": true, "sent_at": true, "needs_review": true},

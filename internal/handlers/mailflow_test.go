@@ -553,36 +553,39 @@ func TestConfirmRestoredReminder(t *testing.T) {
 func confirmRestored(t *testing.T, status string) {
 	h := testHandler(t)
 	ctx := t.Context()
-	pid, iv := mailInvoiceFixture(t, h, "vorher@example.com")
-	id, err := enqueueMail(ctx, h.Pool, outboxRow{Kind: "reminder", RefID: &iv.ID, PersonID: &pid, Level: 1, Recipient: "vorher@example.com", Subject: "s", Body: "b"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The backup also held an earlier mail of the same level whose delivery was unclear.
-	twin := scalar[int64](t, h, `INSERT INTO mail_outbox (kind, ref_id, person_id, level, recipient, subject, body, status, needs_review)
-		VALUES ('reminder',$1,$2,1,'vorher@example.com','s','b','failed',true) RETURNING id`, iv.ID, pid)
-	attempt := scalar[time.Time](t, h, `UPDATE mail_outbox SET created_at=now()-interval '30 days', claimed_at=now()-interval '29 days', status=$2 WHERE id=$1 RETURNING next_attempt_at`, id, status)
-	if _, err := h.HoldRestoredMail(ctx); err != nil {
-		t.Fatal(err)
-	}
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"next_attempt_at":"`+attempt.Format(time.RFC3339Nano)+`"}`))
-	req.SetPathValue("id", strconv.FormatInt(id, 10))
-	h.ConfirmOutbox(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("confirm: %d %s", rec.Code, rec.Body.String())
-	}
-	if !scalar[bool](t, h, `SELECT r.sent_to='' AND r.sent_at > now()-interval '1 minute' AND m.recipient='' AND m.sent_at=r.sent_at
-		FROM invoice_reminders r JOIN mail_outbox m ON m.ref_id=r.invoice_id WHERE m.id=$1`, id) || strings.Contains(rec.Body.String(), "vorher@") {
-		t.Fatal("the confirmation booked the time or address of the backup")
-	}
-	attempt = scalar[time.Time](t, h, `SELECT next_attempt_at FROM mail_outbox WHERE id=$1`, twin)
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"next_attempt_at":"`+attempt.Format(time.RFC3339Nano)+`"}`))
-	req.SetPathValue("id", strconv.FormatInt(twin, 10))
-	h.ConfirmOutbox(rec, req)
-	if n := scalar[int](t, h, `SELECT count(*) FROM invoice_reminders WHERE invoice_id=$1`, iv.ID); rec.Code != http.StatusOK || n != 1 {
-		t.Fatalf("second mail of the level: %d %s, counted %d times", rec.Code, rec.Body.String(), n)
+	for name, twinFirst := range map[string]bool{"restored first": false, "restored last": true} {
+		pid, iv := mailInvoiceFixture(t, h, "vorher@example.com")
+		id, err := enqueueMail(ctx, h.Pool, outboxRow{Kind: "reminder", RefID: &iv.ID, PersonID: &pid, Level: 1, Recipient: "vorher@example.com", Subject: "s", Body: "b"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The backup also held an earlier mail of the same level whose delivery was unclear.
+		twin := scalar[int64](t, h, `INSERT INTO mail_outbox (kind, ref_id, person_id, level, recipient, subject, body, status, needs_review, claimed_at)
+			VALUES ('reminder',$1,$2,1,'vorher@example.com','s','b','failed',true, now()-interval '20 days') RETURNING id`, iv.ID, pid)
+		if _, err := h.Pool.Exec(ctx, `UPDATE mail_outbox SET created_at=now()-interval '30 days', claimed_at=now()-interval '29 days', status=$2 WHERE id=$1`, id, status); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.HoldRestoredMail(ctx); err != nil {
+			t.Fatal(err)
+		}
+		order := []int64{id, twin}
+		if twinFirst {
+			order = []int64{twin, id}
+		}
+		for _, mail := range order {
+			attempt := scalar[time.Time](t, h, `SELECT next_attempt_at FROM mail_outbox WHERE id=$1`, mail)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"next_attempt_at":"`+attempt.Format(time.RFC3339Nano)+`"}`))
+			req.SetPathValue("id", strconv.FormatInt(mail, 10))
+			if h.ConfirmOutbox(rec, req); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "vorher@") != (mail == twin) {
+				t.Fatalf("%s: confirm: %d %s", name, rec.Code, rec.Body.String())
+			}
+		}
+		// Whatever the order: one level, counted from today, and no address claimed for it.
+		if got := scalar[string](t, h, `SELECT count(*) || ' ' || bool_and(r.sent_to='' AND r.sent_at > now()-interval '1 minute' AND m.recipient='' AND m.sent_at=r.sent_at)
+			FROM invoice_reminders r JOIN mail_outbox m ON m.id=$1 WHERE r.invoice_id=m.ref_id`, id); got != "1 true" {
+			t.Fatalf("%s: %s, want one entry from the day of the confirmation", name, got)
+		}
 	}
 }
 

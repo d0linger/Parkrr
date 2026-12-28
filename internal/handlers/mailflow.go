@@ -377,6 +377,12 @@ func (h *Handler) ConfirmOutbox(w http.ResponseWriter, r *http.Request) {
 		}
 		if booked.RowsAffected() == 0 {
 			note += " (diese Stufe zählte bereits)"
+			// The wait for the next level starts with the later of the two.
+			if _, err := tx.Exec(r.Context(),
+				`UPDATE invoice_reminders SET sent_at=$3, sent_to=$4 WHERE invoice_id=$1 AND level=$2 AND sent_at < $3`, *ref, level, sentAt, recipient); err != nil {
+				serverError(w, r, "could not confirm", err)
+				return
+			}
 		}
 		action, entity, entityID, summary = "remind", "invoice", *ref, reminderLevelName(level)+" von Hand als zugestellt bestätigt"
 	}
