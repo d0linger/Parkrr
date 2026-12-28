@@ -17,12 +17,16 @@ export function createAPI({ sessionToken, handle, nextSequence, unreachableMessa
         // A request its caller has given up says nothing about the server. Its signal shows that, whatever
         // the reason is called.
         const gaveUp = (cause) => !!options?.signal?.aborted || cause?.name === 'AbortError';
+        // Offline before it went out and still so when it failed: then it never left (unsent). Other
+        // failures leave open whether the server got it. The flag alone says nothing, see request.
+        const offline = () => globalThis.navigator?.onLine === false;
+        const cutOff = offline();
         let response;
         try {
             response = await fetch(url, options);
         } catch (cause) {
             if (gaveUp(cause)) throw cause;
-            throw unreachable(cause);
+            throw Object.assign(unreachable(cause), cutOff && offline() ? { unsent: true } : {});
         }
         if (onReached) onReached();
         // The connection can still break after the headers: fetch has fulfilled by
@@ -52,7 +56,7 @@ export function createAPI({ sessionToken, handle, nextSequence, unreachableMessa
         promise.then(resolve, reject);
     }));
     const api = {
-        async request(method, path, body, headers = {}, rawJSON = false, signal = undefined, within = undefined) {
+        async request(method, path, body, headers = {}, rawJSON = false, signal = undefined, within = undefined, keepalive = false) {
             // No veto on navigator.onLine, here and in upload: the flag can be wrong while a route
             // to the server exists, and a request that cannot leave fails with a sentence.
             // Rejects unless this page's account is the one signed in, and with within unless that very
@@ -70,6 +74,7 @@ export function createAPI({ sessionToken, handle, nextSequence, unreachableMessa
             }
             if (method !== 'GET') options.headers['X-CSRF-Token'] = token;
             if (signal) options.signal = signal;
+            if (keepalive) options.keepalive = true; // goes on when the page is closed
             const sequence = nextSequence();
             return handle(await send('/api' + path, options), path, sequence,
                 { write: method !== 'GET', token, until: (lookup) => orAborted(lookup, signal) });
@@ -93,6 +98,6 @@ export function createAPI({ sessionToken, handle, nextSequence, unreachableMessa
     // Keep imported JSON intact so server validation can detect duplicate keys.
     api.postJSONText = (path, text) => api.request('POST', path, text, {}, true);
     api.put = (path, body, within) => api.request('PUT', path, body, {}, false, undefined, within);
-    api.del = (path, body, within) => api.request('DELETE', path, body, {}, false, undefined, within);
+    api.del = (path, body, within, keepalive) => api.request('DELETE', path, body, {}, false, undefined, within, keepalive);
     return api;
 }

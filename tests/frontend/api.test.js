@@ -7,7 +7,7 @@ const vm = require('node:vm');
 
 // Execute the shipped transport with isolated browser dependencies, not a copy.
 const source = fs.readFileSync(path.join(__dirname, '../../web/static/js/api.js'), 'utf8');
-function harness({ online = true, failure, refused, lookup = null } = {}) {
+function harness({ online = true, browser = { onLine: online }, whileSending = () => {}, failure, refused, lookup = null } = {}) {
     const calls = [];
     const handled = [];
     const reach = [];
@@ -15,10 +15,11 @@ function harness({ online = true, failure, refused, lookup = null } = {}) {
     let sequence = 0;
     const response = { ok: true, status: 200 };
     const createAPI = vm.runInNewContext(source.replace('export function createAPI', 'function createAPI') + '\ncreateAPI;', {
-        navigator: { onLine: online },
+        navigator: browser,
         fetch: async (url, options) => {
             calls.push({ url, options });
             steps.push('sent');
+            whileSending();
             if (failure) throw failure;
             return response;
         },
@@ -120,6 +121,32 @@ test('a write that cannot leave says so and does not enter the response handler'
     await assert.rejects(api.postJSONText('/reports/tax-import/preview', '{}'), error => error.network === true);
     assert.equal(handled.length, 0);
     assert.deepEqual(reach, ['down']);
+});
+
+// Then the caller may say that nothing was changed; after any other failure it has to ask the server.
+test('a request counts as never sent only when the browser was offline before it and still is', async () => {
+    const failure = new Error('synthetic network failure');
+    const unsent = async (before, after) => {
+        const browser = { onLine: before };
+        const { api, calls } = harness({ failure, browser, whileSending: () => { browser.onLine = after; } });
+        const error = await api.put('/halls/1', {}).then(() => assert.fail('resolved'), e => e);
+        assert.equal(error.network, true);
+        assert.equal(calls.length, 1); // tried all the same
+        return error.unsent === true;
+    };
+    assert.equal(await unsent(false, false), true);
+    assert.equal(await unsent(true, false), false); // cut off on the way: it may have arrived
+    assert.equal(await unsent(false, true), false);
+    assert.equal(await unsent(true, true), false);
+});
+
+test('only a delete that has to outlast the page is sent that way', async () => {
+    const { api, calls } = harness();
+    await api.del('/services/1', undefined, 'mark', true);
+    await api.del('/services/2', undefined, 'mark');
+    await api.put('/services/3', {});
+    assert.deepEqual(calls.map(call => call.options.keepalive), [true, undefined, undefined]);
+    assert.equal(calls[0].options.headers['X-CSRF-Token'], 'synthetic-csrf-token');
 });
 
 test('raw JSON preview propagates network failures for retry without a false success', async () => {

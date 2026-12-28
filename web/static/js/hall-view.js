@@ -59,13 +59,15 @@ const conflictText = (err) => (err && err.status === 409 && err.data && CONFLICT
 
 // What an error says about the write: no answer at all (a gateway's 404, 405 or 502 to 504 is none
 // either; the server gives its own as JSON), or one of the server itself, which can come after
-// everything was stored. Either way only the server knows what became of it.
+// everything was stored. Either way only the server knows what became of it. Not so without a connection:
+// then the request never left, and nothing was changed (unsent, api.js).
+const unsent = (err) => !!(err && err.unsent);
 const noAnswer = (err) => !err || !err.status || ([404, 405, 502, 503, 504].includes(err.status) && !(err.data && err.data.error));
-const unclear = (err) => noAnswer(err) || err.status >= 500;
-const silence = (err) => (noAnswer(err) ? 'Keine Antwort vom Server' : 'Der Server meldet einen Fehler');
+const unclear = (err) => !unsent(err) && (noAnswer(err) || err.status >= 500);
+const silence = (err) => (unsent(err) ? 'Keine Verbindung zum Server' : noAnswer(err) ? 'Keine Antwort vom Server' : 'Der Server meldet einen Fehler');
 // Whether the same request may go well the next time: the server could not be reached, had a failure of its
 // own or could not confirm the sign-in (412), unless that is another account's by now.
-const passing = (err) => unclear(err) || (err.status === 412 && !err.otherAccount);
+const passing = (err) => unsent(err) || unclear(err) || (err.status === 412 && !err.otherAccount);
 
 // How long something may be without an answer (ms) until nothing waits for it any more.
 const HANGS = 10000;
@@ -382,7 +384,7 @@ export function mountHallView(page, ctx) {
             else {
                 refused(what, (isGone(err) && 'Das gibt es inzwischen nicht mehr') || failText(err), mayGo(undo, err) ? undo : null);
                 // Maybe carried out, or what it was about is gone: the spot or the whole hall.
-                if (unclear(err) || isGone(err)) refresh({ quiet: true });
+                if (unsent(err) || unclear(err) || isGone(err)) refresh({ quiet: true });
             }
             return false;
         } finally { ended(work); }
@@ -1015,6 +1017,7 @@ export function mountHallView(page, ctx) {
                     // the rest of it is void. The code only chooses the words. 412: not carried out, since the
                     // sign-in is another account's, another one or was not confirmed; so it would be with the rest.
                     if (err && (err.status === 409 || err.status === 412)) { stopped = conflictText(err) || (err.status === 412 ? err.message : 'Der Plan wurde inzwischen geändert'); break; }
+                    if (unsent(err)) { stopped = silence(err); break; }
                     // No answer or an error of the server: it may have stored this placement all the same. The
                     // run stops here. Which write put a vehicle where the plan then shows it cannot
                     // be told, so it is not counted and never Undo's to delete.
@@ -1365,7 +1368,7 @@ export function mountHallView(page, ctx) {
         const fresh = await refresh({ quiet: true });
         if (!gone && !err.said && !moot()) {
             const none = silence(err) + '. ';
-            const why = was ? none + 'Es wurde nichts geändert' : !lost ? (conflictText(err) || (isGone(err) && HALL_GONE) || (older && OLDER) || (err.status === 409 ? 'Der Plan wurde inzwischen geändert' : failText(err))) + '. Es wurde nichts geändert'
+            const why = was ? none + 'Es wurde nichts geändert' : !lost ? (conflictText(err) || (isGone(err) && HALL_GONE) || (older && OLDER) || (err.status === 409 ? 'Der Plan wurde inzwischen geändert' : unsent(err) ? silence(err) : failText(err))) + '. Es wurde nichts geändert'
                 : none + 'Ob die Änderung gespeichert ist, zeigt der Plan';
             refused(what, why + reloaded(fresh), !unknown && mayGo(undo, err) ? undo : null);
         }
