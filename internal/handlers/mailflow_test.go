@@ -514,7 +514,16 @@ func TestLateReminderLeavesTheResendAlone(t *testing.T) {
 	ctx := t.Context()
 	_, iv := mailInvoiceFixture(t, h, "spaet@example.com")
 	fake := &attachSender{before: func() {
-		if _, err := h.Pool.Exec(ctx, `UPDATE mail_outbox SET next_attempt_at=now(), claimed_at=now() WHERE ref_id=$1 AND kind='reminder'`, iv.ID); err != nil {
+		// Held for review before the resend: as long as the sender lives, it counts, nobody else.
+		id := scalar[int64](t, h, `UPDATE mail_outbox SET status='failed', needs_review=true WHERE ref_id=$1 AND kind='reminder' RETURNING id`, iv.ID)
+		attempt := scalar[time.Time](t, h, `SELECT next_attempt_at FROM mail_outbox WHERE id=$1`, id)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"next_attempt_at":"`+attempt.Format(time.RFC3339Nano)+`"}`))
+		req.SetPathValue("id", strconv.FormatInt(id, 10))
+		if h.ConfirmOutbox(rec, req); rec.Code != http.StatusConflict {
+			t.Errorf("confirmed while its sender is still at work: %d", rec.Code)
+		}
+		if _, err := h.Pool.Exec(ctx, `UPDATE mail_outbox SET status='sending', needs_review=false, next_attempt_at=now(), claimed_at=now() WHERE ref_id=$1 AND kind='reminder'`, iv.ID); err != nil {
 			t.Error(err)
 		}
 	}}

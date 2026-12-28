@@ -355,6 +355,17 @@ func (h *Handler) ConfirmOutbox(w http.ResponseWriter, r *http.Request) {
 	}
 	action, entity, entityID, summary := "update", "mail_outbox", id, "Mail von Hand als zugestellt bestätigt"
 	if kind == "reminder" && ref != nil {
+		// Its sender holds this lock as long as it can still count the reminder itself.
+		var free bool
+		if err := tx.QueryRow(r.Context(), `SELECT pg_try_advisory_xact_lock($1)`,
+			advisoryKey("parkrr.remind.invoice."+strconv.FormatInt(*ref, 10))).Scan(&free); err != nil {
+			serverError(w, r, "could not confirm", err)
+			return
+		}
+		if !free {
+			writeError(w, http.StatusConflict, "Für diese Rechnung läuft bereits eine Mahnung")
+			return
+		}
 		if _, err := tx.Exec(r.Context(),
 			`INSERT INTO invoice_reminders (invoice_id, level, sent_to, sent_at) VALUES ($1,$2,$3,$4)`, *ref, level, recipient, sentAt); err != nil {
 			serverError(w, r, "could not confirm", err)

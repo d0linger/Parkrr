@@ -4307,7 +4307,7 @@ import { loadTaxReview, loadTaxImport, loadRevenueChart, loadHallView, loadHallE
                 toast(err.message || 'Nicht möglich', 'error');
                 // 409: Inzwischen hat jemand anderes entschieden. Dann den jetzigen Stand zeigen.
                 const now = err.status === 409 && (await api.get('/mail-outbox').catch(() => null) || []).find((x) => x.id === m.id);
-                if (now) follow(now); else btn.disabled = false;
+                if (now && row.isConnected) follow(now); else btn.disabled = false;
             }
         } }, label));
         if (canBill() && m.recipient !== 'anonymisiert') {
