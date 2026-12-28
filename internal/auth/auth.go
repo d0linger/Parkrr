@@ -24,6 +24,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/preining/parkrr/internal/models"
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 const (
@@ -696,7 +697,7 @@ func (m *Manager) RequireAuth(next http.Handler) http.Handler {
 		if errors.Is(err, errNoSession) {
 			// The code tells the app that this is certain. A 401 without it may come from a
 			// gateway, or from an older version, which also said so when its lookup failed.
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "not authenticated", "code": "no_session"})
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": usermsg.German("not authenticated"), "code": "no_session"})
 			return
 		}
 		if err != nil {

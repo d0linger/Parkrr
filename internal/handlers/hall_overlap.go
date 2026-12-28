@@ -12,6 +12,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 // Physical overlap of placements, checked on the server when the Hallenansicht
@@ -183,7 +185,7 @@ func (c *spotConflict) naming(field string, id int64) *spotConflict {
 
 // write answers the conflict: {"error", "code"?, "rev"?, <field>?}.
 func (c *spotConflict) write(w http.ResponseWriter) {
-	body := map[string]any{"error": c.msg}
+	body := map[string]any{"error": usermsg.German(c.msg)}
 	if c.code != "" {
 		body["code"] = c.code
 	}

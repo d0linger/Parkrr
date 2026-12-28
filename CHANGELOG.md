@@ -11,6 +11,19 @@ der Implementierung („neue Spalte in export.go").
 
 ## [Unreleased]
 
+### Kleinere Fehler: Meldungen, Abmelden, Downloads und Preise · 28. Dezember 2026
+
+- Meldungen des Servers erscheinen auf Deutsch. Bisher stand bei Ablehnungen und Fehlern
+  oft ein englischer Text wie „could not save“ oder „person not found“ in der App.
+- Exporte, PDFs und Sicherungen laufen nur unter dem Konto der Seite, auf der man sie
+  anklickt. Hat sich im selben Browser inzwischen jemand anderes angemeldet, startet der
+  Download nicht mehr unter dessen Namen, sondern die Seite sagt es.
+- Das Abmelden wird auch dann fertig, wenn die Datenbank langsam ist und die Seite nicht
+  mehr wartet. Bisher konnte die Sitzung in diesem Fall offen bleiben.
+- Ein Gefährt oder eine Pauschale speichern oder Gefährte importieren, während jemand die
+  Preise anpasst: Beides geht jetzt durch. Bisher konnte eines davon mit einem Fehler
+  abbrechen.
+
 ### Aktualisierte Bausteine · 28. Dezember 2026
 
 - Der Datenbanktreiber (pgx 5.14.1) schließt vier Sicherheitslücken. Drei betreffen

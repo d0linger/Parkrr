@@ -17,10 +17,10 @@ func TestRecoverPanics(t *testing.T) {
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("panicking handler: want 500, got %d", rec.Code)
 	}
-	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json; charset=utf-8" {
 		t.Errorf("want Content-Type application/json, got %q", ct)
 	}
-	if body := rec.Body.String(); body != `{"error":"internal server error"}` {
+	if body := rec.Body.String(); body != `{"error":"Auf dem Server ist ein Fehler aufgetreten"}`+"\n" {
 		t.Errorf("unexpected recovery body: %q", body)
 	}
 }

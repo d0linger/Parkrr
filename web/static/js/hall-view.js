@@ -47,9 +47,12 @@ const HALL_GONE = 'Diese Halle gibt es nicht mehr';
 const OLDER = 'Auf dem Server läuft inzwischen eine andere Version, bitte die Seite neu laden';
 // A server of an older version refuses what it does not know (400). The plan just loaded tells.
 // So does its answer when it cannot read the request at all: what this page sends is well-formed.
+// The English texts are those of a server from before it spoke German.
+const NO_SYMBOL = 'Dieses Symbol gibt es nicht mehr';
+const UNREAD = ['Der Server konnte die Anfrage nicht lesen. Bitte die Seite neu laden.', 'invalid request body'];
 const refusedText = (err, older) => {
-    if (err && err.message === 'invalid planner_symbol') return 'Dieses Symbol gibt es nicht mehr';
-    if (err && err.status === 400 && (older || err.message === 'invalid request body')) return OLDER;
+    if (err && [NO_SYMBOL, 'invalid planner_symbol'].includes(err.message)) return NO_SYMBOL;
+    if (err && err.status === 400 && (older || UNREAD.includes(err.message))) return OLDER;
     return (err && err.message) || 'Das hat nicht geklappt';
 };
 const conflictText = (err) => (err && err.status === 409 && err.data && CONFLICT[err.data.code]) || null;

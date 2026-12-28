@@ -18,6 +18,7 @@ import (
 
 	"github.com/preining/parkrr/internal/auth"
 	"github.com/preining/parkrr/internal/models"
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 // Stellplatz-/Hallen-Verwaltung (Garagenplaner) — a purely organizational spatial
@@ -376,7 +377,7 @@ func (h *Handler) UpdateHall(w http.ResponseWriter, r *http.Request) {
 			// Either the hall is gone or another session saved first.
 			var cur int
 			if h.Pool.QueryRow(r.Context(), `SELECT rev FROM halls WHERE id=$1`, id).Scan(&cur) == nil {
-				writeJSON(w, http.StatusConflict, map[string]any{"error": "the hall layout was changed in the meantime", "rev": cur})
+				writeJSON(w, http.StatusConflict, map[string]any{"error": usermsg.German("the hall layout was changed in the meantime"), "rev": cur})
 				return
 			}
 			writeError(w, http.StatusNotFound, "hall not found")
@@ -449,7 +450,7 @@ func (h *Handler) updateHallWithSpots(w http.ResponseWriter, r *http.Request, id
 		return
 	}
 	if len(moves) > maxLayoutSaveSpots {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "too many spots in one layout save",
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": usermsg.German("too many spots in one layout save"),
 			"code": "too_many_spots", "count": len(moves), "limit": maxLayoutSaveSpots})
 		return
 	}
@@ -592,7 +593,7 @@ func (h *Handler) UpdateHallSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rev != *req.Rev {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "the hall layout was changed in the meantime", "rev": rev})
+		writeJSON(w, http.StatusConflict, map[string]any{"error": usermsg.German("the hall layout was changed in the meantime"), "rev": rev})
 		return
 	}
 	if !isObject {

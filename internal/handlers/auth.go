@@ -11,6 +11,7 @@ import (
 
 	"github.com/preining/parkrr/internal/auth"
 	"github.com/preining/parkrr/internal/models"
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 // AuthHandler wires authentication endpoints to the auth Manager.
@@ -294,7 +295,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		if code == "" {
 			h.refundLogin(key, ip)
 			writeJSON(w, http.StatusUnauthorized, map[string]any{
-				"error":         "two-factor code required",
+				"error":         usermsg.German("two-factor code required"),
 				"totp_required": true,
 			})
 			return

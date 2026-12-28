@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 func (c *Controller) ServeStatus(w http.ResponseWriter, r *http.Request) {
@@ -46,5 +48,5 @@ func (c *Controller) ServeStatus(w http.ResponseWriter, r *http.Request) {
 
 func writeStatusError(w http.ResponseWriter, status int, message string) {
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": usermsg.German(message)})
 }

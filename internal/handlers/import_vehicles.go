@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/preining/parkrr/internal/models"
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 // Gefährte per CSV importieren (Ausbau 9). Derselbe Ablauf wie beim Personen-Import:
@@ -366,7 +367,7 @@ func (h *Handler) ImportVehicles(w http.ResponseWriter, r *http.Request) {
 		}
 		pv, err := h.validateVehicleRequest(ctx, req)
 		if err != nil {
-			fail(rowNo, err.Error())
+			fail(rowNo, usermsg.German(err.Error()))
 			continue
 		}
 		id, err := h.insertVehicleTx(r, tx, pv)

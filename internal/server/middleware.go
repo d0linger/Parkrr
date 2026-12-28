@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/preining/parkrr/internal/auth"
+	"github.com/preining/parkrr/internal/usermsg"
 )
 
 // statusRecorder captures the response status code for access logging.
@@ -251,9 +252,7 @@ func rateLimit(mgr *auth.Manager, perMin int, stop <-chan struct{}, next http.Ha
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !lim.allow(mgr.ClientIP(r)) {
 			w.Header().Set("Retry-After", "10")
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = w.Write([]byte(`{"error":"rate limit exceeded"}`))
+			writeJSONStatus(w, http.StatusTooManyRequests, map[string]string{"error": usermsg.German("rate limit exceeded")})
 			return
 		}
 		next.ServeHTTP(w, r)
