@@ -5069,22 +5069,25 @@ test('a tap in the middle of a vehicle that is away selects it', async ({ page }
 });
 
 // ---------- ohne Verbindung ----------
-// Ohne Netz geht nichts hinaus: Das steht fest, anders als bei einer Antwort, die ausbleibt. Dann heißt es
-// nicht, etwas sei vielleicht gespeichert oder weiter offen.
+// Fehlt das Netz, sagt der Hinweis das, statt ein Gefährt vielleicht gespeichert oder offen zu nennen. Ganz
+// sicher ist es nicht, also wird der Server gefragt, sobald er wieder da ist.
 async function offline(page, w, off) {
   await page.context().setOffline(off);
   w.gate = off ? async (n, route) => { await route.abort('internetdisconnected'); return true; } : null;
   w.failPlan = off;
+  const ask = '**/spots/batches/**';
+  if (off) await page.route(ask, (route) => route.abort('internetdisconnected')); else await page.unroute(ask);
 }
+const LATER = 'Bitte erneut versuchen, sobald sie wieder da ist';
 const NO_NET = 'Keine Verbindung zum Server', NOT_READ = ' – der Plan konnte nicht neu geladen werden';
-test('without a connection: a group move says that nothing was changed, and its undo is offered again', async ({ page }) => {
+test('without a connection: a group move says so, and its undo is offered again', async ({ page }) => {
   const w = world(); versioned(w); const start = standing(w), toast = page.locator('#toast');
   await open(page, w);
   await step(page, () => DO.group(page));
   const moved = standing(w);
   await offline(page, w, true);
   await page.keyboard.press('Control+z');
-  await expect(toast).toContainText(NO_NET + '. Es wurde nichts geändert');
+  await expect(toast).toContainText(NO_NET + '. ' + LATER);
   await offline(page, w, false);
   await expect(toast.locator('.toast-undo')).toBeVisible();
   expect(standing(w)).toEqual(moved);
@@ -5092,8 +5095,27 @@ test('without a connection: a group move says that nothing was changed, and its 
   await expect.poll(() => standing(w)).toEqual(start);
   await offline(page, w, true);
   await DO.group(page);
-  await expect(toast).toHaveText(NO_NET + '. Es wurde nichts geändert' + NOT_READ);
+  await expect(toast).toHaveText(NO_NET + '. ' + LATER + NOT_READ);
   expect(standing(w)).toEqual(start);
+});
+// Der Browser irrt sich: Er meldet kein Netz, die Änderung kommt trotzdem an, nur ihre Antwort nicht.
+test('without a connection, or so the browser says: a move that did arrive can still be taken back', async ({ page }) => {
+  const w = world(); versioned(w); const start = standing(w), toast = page.locator('#toast');
+  await open(page, w);
+  await offline(page, w, true);
+  w.gate = null; w.late = async (n, route) => { await route.abort(); return true; };
+  await DO.group(page);
+  await expect(toast).toContainText(NO_NET);
+  await expect(toast).not.toContainText('nichts geändert');
+  w.late = null;
+  expect(standing(w)).not.toEqual(start);
+  await offline(page, w, false);
+  await page.route('**/spots/batches/**', (route) => w.json(route, 200, { done: true, versions: Object.fromEntries(w.spots.map((s) => [s.id, s.updated_at])), placed: [], batch_epoch: w.epoch, batch_seq: 1 }));
+  // Die Ansicht liest selbst neu und fragt nach.
+  await expect(page.locator('.hv-offline')).toBeHidden();
+  await expect(page.locator('.hv-unarrange')).toBeVisible();
+  await page.locator('.hv-unarrange').click();
+  await expect.poll(() => standing(w)).toEqual(start);
 });
 test('without a connection: "Alle einstellen" stops and does not call a vehicle perhaps placed', async ({ page }) => {
   const w = world(); versioned(w);

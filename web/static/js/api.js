@@ -17,8 +17,8 @@ export function createAPI({ sessionToken, handle, nextSequence, unreachableMessa
         // A request its caller has given up says nothing about the server. Its signal shows that, whatever
         // the reason is called.
         const gaveUp = (cause) => !!options?.signal?.aborted || cause?.name === 'AbortError';
-        // Offline before it went out and still so when it failed: then it never left (unsent). Other
-        // failures leave open whether the server got it. The flag alone says nothing, see request.
+        // Offline before it went out and still so when it failed: the connection is what is missing, and the
+        // message may say so (offline). No proof that nothing arrived, for the flag can be wrong, see request.
         const offline = () => globalThis.navigator?.onLine === false;
         const cutOff = offline();
         let response;
@@ -26,7 +26,7 @@ export function createAPI({ sessionToken, handle, nextSequence, unreachableMessa
             response = await fetch(url, options);
         } catch (cause) {
             if (gaveUp(cause)) throw cause;
-            throw Object.assign(unreachable(cause), cutOff && offline() ? { unsent: true } : {});
+            throw Object.assign(unreachable(cause), cutOff && offline() ? { offline: true } : {});
         }
         if (onReached) onReached();
         // The connection can still break after the headers: fetch has fulfilled by

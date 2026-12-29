@@ -123,21 +123,21 @@ test('a write that cannot leave says so and does not enter the response handler'
     assert.deepEqual(reach, ['down']);
 });
 
-// Then the caller may say that nothing was changed; after any other failure it has to ask the server.
-test('a request counts as never sent only when the browser was offline before it and still is', async () => {
+// Then the caller may name the missing connection. Whether the server got the request it still has to ask.
+test('a failure counts as a missing connection only when the browser was offline before it and still is', async () => {
     const failure = new Error('synthetic network failure');
-    const unsent = async (before, after) => {
+    const offline = async (before, after) => {
         const browser = { onLine: before };
         const { api, calls } = harness({ failure, browser, whileSending: () => { browser.onLine = after; } });
         const error = await api.put('/halls/1', {}).then(() => assert.fail('resolved'), e => e);
         assert.equal(error.network, true);
         assert.equal(calls.length, 1); // tried all the same
-        return error.unsent === true;
+        return error.offline === true;
     };
-    assert.equal(await unsent(false, false), true);
-    assert.equal(await unsent(true, false), false); // cut off on the way: it may have arrived
-    assert.equal(await unsent(false, true), false);
-    assert.equal(await unsent(true, true), false);
+    assert.equal(await offline(false, false), true);
+    assert.equal(await offline(true, false), false); // cut off on the way: it may have arrived
+    assert.equal(await offline(false, true), false);
+    assert.equal(await offline(true, true), false);
 });
 
 test('only a delete that has to outlast the page is sent that way', async () => {

@@ -14,14 +14,16 @@ der Implementierung („neue Spalte in export.go").
 ### Seltene Fehler: Löschen, Formulare und Hallenplan · 28. Dezember 2026
 
 - Wer etwas löscht und den Tab schließt oder neu lädt, solange „Rückgängig“ noch dasteht:
-  Die Löschung wird jetzt ausgeführt. Bisher ging sie ohne Hinweis verloren.
+  Die Löschung wird jetzt noch abgeschickt. Bisher ging sie ohne Hinweis verloren. Lehnt der
+  Server sie ab oder beendet das Handy die App sofort, bleibt der Eintrag stehen; ein Blick in
+  die Liste beim nächsten Öffnen zeigt es.
 - Was gerade gelöscht wird, bleibt aus der Liste, auch wenn man die Seite wechselt und
   zurückkommt. Bisher stand es dann bis zum Ablauf wieder da.
 - Ein Formular, dessen Daten noch laden, geht nicht mehr auf, wenn man inzwischen auf einer
   anderen Seite ist.
 - Die Suche schließt sich, wenn man die Seite verlässt oder die Sitzung endet. Bisher blieb
   sie über der Anmeldung stehen.
-- Hallenplan ohne Internetverbindung: Es steht da, dass nichts geändert wurde. Bisher hieß
+- Hallenplan ohne Internetverbindung: Der Hinweis nennt die fehlende Verbindung. Bisher hieß
   es, ein Gefährt sei „vielleicht trotzdem gespeichert“ oder es sei offen.
 - Eine Person löschen oder anonymisieren, während jemand die Preise anpasst, und ein Gefährt
   duplizieren, während jemand die Person oder den Tarif ändert: Beides geht jetzt durch.
