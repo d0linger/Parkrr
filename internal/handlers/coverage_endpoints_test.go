@@ -289,9 +289,9 @@ func TestCoverageReactivateAndSpotDelete(t *testing.T) {
 	t.Cleanup(func() { purgeGarages(t, h, gid) })
 	hall := mkHall(t, h, gid, json.RawMessage(`{}`))
 	spot := mkSpot(t, h, hall.ID, "COV-DelP", json.RawMessage(`{}`))
-	del := callJSON(h, h.DeleteSpot, http.MethodDelete, "/api/spots/x", strconv.FormatInt(spot.ID, 10), nil)
-	mustNot5xx(t, del, "DeleteSpot")
-	if del.Code != http.StatusOK && del.Code != http.StatusNoContent {
-		t.Errorf("DeleteSpot: %d %s", del.Code, del.Body.String())
+	del := removeCall(h, hall.ID, spot.ID, "")
+	mustNot5xx(t, del, "BatchUpdateSpotGeometry")
+	if del.Code != http.StatusOK {
+		t.Errorf("BatchUpdateSpotGeometry: %d %s", del.Code, del.Body.String())
 	}
 }

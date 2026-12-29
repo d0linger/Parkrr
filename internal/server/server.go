@@ -413,9 +413,7 @@ func New(pool *pgxpool.Pool, authMgr *auth.Manager, wa *auth.WebAuthnService, ra
 	// Weg fürs Auto-Anordnen, damit ein Abbruch keine halbe Anordnung hinterlässt.
 	route("PUT /api/halls/{id}/spots/geometry", hall(hf(h.BatchUpdateSpotGeometry)))
 	route("POST /api/halls/{id}/spots/batches/{op}/settle", hall(hf(h.SettleSpotBatch)))
-	route("DELETE /api/spots/{id}", hall(hf(h.DeleteSpot)))
 	route("PUT /api/spots/{id}/vehicle", hall(hf(h.AssignSpotVehicle)))
-	route("DELETE /api/spots/{id}/vehicle", hall(hf(h.UnassignSpotVehicle)))
 	// Belegungshistorie: wer stand wann auf dem Platz / wo stand das Gefährt (Hundert 79).
 	route("GET /api/spots/{id}/history", authed(hf(h.SpotHistory)))
 	route("GET /api/vehicles/{id}/spot-history", authed(hf(h.VehicleSpotHistory)))

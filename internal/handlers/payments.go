@@ -77,11 +77,25 @@ func isRetryableTxError(err error) bool {
 // retryTx runs write in a transaction, and again when PostgreSQL rolled it back for a
 // deadlock or a serialization failure. write starts from nothing each time.
 func (h *Handler) retryTx(ctx context.Context, write func(tx pgx.Tx) error) error {
-	err := pgx.BeginFunc(ctx, h.Pool, write)
+	return h.retryTxAt(ctx, pgx.TxOptions{}, write)
+}
+
+// retryTxAt is retryTx with an isolation level of its own.
+func (h *Handler) retryTxAt(ctx context.Context, opts pgx.TxOptions, write func(tx pgx.Tx) error) error {
+	err := pgx.BeginTxFunc(ctx, h.Pool, opts, write)
 	for try := 0; isRetryableTxError(err) && try < 2; try++ {
-		err = pgx.BeginFunc(ctx, h.Pool, write)
+		err = pgx.BeginTxFunc(ctx, h.Pool, opts, write)
 	}
 	return err
+}
+
+// writeBusy answers 409 when others were in the way at every try (retryTx).
+func writeBusy(w http.ResponseWriter, err error) bool {
+	if !isRetryableTxError(err) {
+		return false
+	}
+	writeError(w, http.StatusConflict, "Hier ändert gerade jemand anderes etwas. Bitte in einem Moment noch einmal versuchen.")
+	return true
 }
 
 // lockVehiclesTx locks vehicles in id order, for a transaction that goes on to write them in

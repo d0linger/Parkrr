@@ -7,8 +7,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-
-	"github.com/preining/parkrr/internal/usermsg"
 )
 
 // Die Platz-Schreibwege (anlegen, ändern, Batch) nennen den
@@ -121,35 +119,24 @@ func TestDeleteSpotChecksLayoutRevision(t *testing.T) {
 	garage, _ := testGarage(t, h)
 	hall := testHall(t, h, garage, "Löschen", `{"Wm":20}`)
 	spot := testSpot(t, h, hall, "A", `{"x":1,"y":1,"w":2,"h":5,"rot":0}`)
-	del := func(query string) *httptest.ResponseRecorder {
-		return callJSONRaw(h, h.DeleteSpot, http.MethodDelete, "/api/spots/x"+query, strconv.FormatInt(spot, 10), "")
+	del := func(rev, more string) *httptest.ResponseRecorder {
+		return batchCall(h, hall, `{"hall_rev":`+rev+`,"remove":[{"id":`+idStr(spot)+more+`}]}`)
 	}
 	if c := callJSONRaw(h, h.UpdateHall, http.MethodPut, "/api/halls/x", strconv.FormatInt(hall, 10),
 		`{"name":"Löschen","geometry":{"Wm":21},"rev":0}`).Code; c != http.StatusOK {
 		t.Fatalf("layout save: %d", c)
 	}
-	for _, c := range []struct {
-		query, body string
-		code        int
-	}{
-		{"?hall_rev=0", `"code":"layout_changed"`, http.StatusConflict},
-		{"?hall_rev=0&expect_empty=1", `"code":"layout_changed"`, http.StatusConflict},
-		{"?hall_rev=", usermsg.German("invalid precondition"), http.StatusBadRequest},
-		{"?hall_rev", usermsg.German("invalid precondition"), http.StatusBadRequest},
-		{"?hall_rev=x", usermsg.German("invalid precondition"), http.StatusBadRequest},
-		{"?hall_rev=1&expect_empty=", usermsg.German("invalid precondition"), http.StatusBadRequest},
-	} {
-		w := del(c.query)
-		var n int
+	var n int
+	for _, more := range []string{"", `,"expect_empty":true`} {
+		w := del("0", more)
 		_ = h.Pool.QueryRow(ctx, `SELECT count(*) FROM spots WHERE id=$1`, spot).Scan(&n)
-		if w.Code != c.code || !strings.Contains(w.Body.String(), c.body) || n != 1 {
-			t.Fatalf("delete %s: %d %s, %d spots; want %d with %s and the spot kept", c.query, w.Code, w.Body.String(), n, c.code, c.body)
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"layout_changed"`) || n != 1 {
+			t.Fatalf("delete%s: %d %s, %d spots; want 409 layout_changed and the spot kept", more, w.Code, w.Body.String(), n)
 		}
 	}
-	if w := del("?hall_rev=1"); w.Code != http.StatusOK {
+	if w := del("1", ""); w.Code != http.StatusOK {
 		t.Fatalf("delete against the current layout: %d %s", w.Code, w.Body.String())
 	}
-	var n int
 	_ = h.Pool.QueryRow(ctx, `SELECT count(*) FROM spots WHERE id=$1`, spot).Scan(&n)
 	if n != 0 {
 		t.Fatal("the spot was not deleted")

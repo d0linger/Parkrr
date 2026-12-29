@@ -527,10 +527,31 @@ func (h *Handler) ApplyIndexation(w http.ResponseWriter, r *http.Request) {
 	if bs, err := h.loadBillingSettings(r.Context()); err == nil {
 		seller = trim(bs.SellerName)
 	}
+	// The owners the notices go to. They are taken before any vehicle, as a deletion or an
+	// anonymisation takes them: the other way round the two end in a deadlock.
+	// The vehicles in id order too, as whoever takes several does: the plan lists them by label.
+	owners, vehicles := []int64{}, []int64{}
+	for _, c := range plan.Categories {
+		if !want[c.CategoryID] || !c.Due {
+			continue
+		}
+		for _, v := range c.Vehicles {
+			vehicles = append(vehicles, v.VehicleID)
+			if notify {
+				owners = append(owners, v.PersonID)
+			}
+		}
+	}
 	changed, cats, mails := 0, 0, 0
 	err = pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
 		// All of them first, in id order: whoever else takes several does too (holdTariffs).
 		if _, err := tx.Exec(r.Context(), `SELECT 1 FROM categories WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE`, in.CategoryIDs); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(r.Context(), `SELECT 1 FROM persons WHERE id = ANY($1) ORDER BY id FOR SHARE`, owners); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(r.Context(), `SELECT 1 FROM vehicles WHERE id = ANY($1) ORDER BY id FOR SHARE`, vehicles); err != nil {
 			return err
 		}
 		for _, c := range plan.Categories {

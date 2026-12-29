@@ -1355,8 +1355,7 @@ func TestUpdateHallSettingsSizeCap(t *testing.T) {
 }
 
 // Löschen mit Vorbedingung (Undo des Platzierens): hat ein anderer den Platz
-// inzwischen versetzt oder neu belegt, bleibt er stehen. Ohne Angaben löscht die
-// Anfrage wie bisher.
+// inzwischen versetzt oder neu belegt, bleibt er stehen.
 func TestDeleteSpotPreconditions(t *testing.T) {
 	h := testHandler(t)
 	ctx := context.Background()
@@ -1398,9 +1397,7 @@ func TestDeleteSpotPreconditions(t *testing.T) {
 		t.Fatalf("plan does not carry spot %d with updated_at", spot)
 		return ""
 	}
-	del := func(query string) *httptest.ResponseRecorder {
-		return callJSONRaw(h, h.DeleteSpot, http.MethodDelete, "/api/spots/x"+query, strconv.FormatInt(spot, 10), "")
-	}
+	del := func(more string) *httptest.ResponseRecorder { return removeCall(h, hall, spot, more) }
 	kept := func(what string, w *httptest.ResponseRecorder, wantCode int, wantBody string) {
 		t.Helper()
 		if w.Code != wantCode || !strings.Contains(w.Body.String(), wantBody) {
@@ -1414,37 +1411,33 @@ func TestDeleteSpotPreconditions(t *testing.T) {
 	}
 	a, b := strconv.FormatInt(vidA, 10), strconv.FormatInt(vidB, 10)
 	setVehicle(vidA)
-	seen := "?expect_version=" + url.QueryEscape(planVersion())
+	seen := `,"expect_version":"` + planVersion() + `"`
 	// Ein anderer versetzt den Platz: das Undo des Platzierens nimmt ihn nicht weg.
 	if w := callJSONRaw(h, h.MoveSpot, http.MethodPost, "/api/spots/x/move", strconv.FormatInt(spot, 10),
 		`{"geometry":{"x":10,"y":1,"w":5,"h":2,"rot":0}}`); w.Code != http.StatusOK {
 		t.Fatalf("foreign move: %d", w.Code)
 	}
-	kept("delete of a spot that was moved since", del(seen+"&vehicle_id="+a), http.StatusConflict, `"code":"changed"`)
+	kept("delete of a spot that was moved since", del(seen+`,"vehicle_id":`+a), http.StatusConflict, `"code":"changed"`)
 	var onSpot *int64
 	_ = h.Pool.QueryRow(ctx, `SELECT spot_id FROM vehicles WHERE id=$1`, vidA).Scan(&onSpot)
 	if onSpot == nil || *onSpot != spot {
 		t.Fatalf("refused delete freed the vehicle: spot %v", onSpot)
 	}
 	// Stand aktuell, aber ein anderes Gefährt, oder keines, steht dort.
-	seen = "?expect_version=" + url.QueryEscape(planVersion())
+	seen = `,"expect_version":"` + planVersion() + `"`
 	setVehicle(vidB)
-	kept("delete with another vehicle on the spot", del(seen+"&vehicle_id="+a), http.StatusConflict, `"code":"changed"`)
-	kept("delete of a spot believed empty that is taken", del(seen+"&expect_empty=1"), http.StatusConflict, `"code":"changed"`)
-	kept("delete naming only the wrong vehicle", del("?vehicle_id="+a), http.StatusConflict, `"code":"changed"`)
+	kept("delete with another vehicle on the spot", del(seen+`,"vehicle_id":`+a), http.StatusConflict, `"code":"changed"`)
+	kept("delete of a spot believed empty that is taken", del(seen+`,"expect_empty":true`), http.StatusConflict, `"code":"changed"`)
+	kept("delete naming only the wrong vehicle", del(`,"vehicle_id":`+a), http.StatusConflict, `"code":"changed"`)
 	setVehicle(0)
-	kept("delete of a spot nobody stands on any more", del(seen+"&vehicle_id="+b), http.StatusConflict, `"code":"changed"`)
+	kept("delete of a spot nobody stands on any more", del(seen+`,"vehicle_id":`+b), http.StatusConflict, `"code":"changed"`)
 	// Eine unlesbare Vorbedingung ist keine fehlende.
-	kept("unreadable version", del("?expect_version=gestern"), http.StatusBadRequest, usermsg.German("invalid precondition"))
-	kept("unreadable vehicle", del(seen+"&vehicle_id=x"), http.StatusBadRequest, usermsg.German("invalid precondition"))
-	// Ein genannter, aber leerer Schlüssel auch nicht: sonst löschte er unbedingt.
-	for _, query := range []string{"?expect_version=", "?vehicle_id=", "?expect_empty=", "?expect_version", "?expect_empty=0",
-		seen + "&vehicle_id=", "?expect_version=&vehicle_id=" + b} {
-		kept("blank precondition "+query, del(query), http.StatusBadRequest, usermsg.German("invalid precondition"))
+	for _, more := range []string{`,"expect_version":"gestern"`, `,"expect_version":""`, `,"vehicle_id":"x"`, `,"expect_empty":""`} {
+		kept("unreadable precondition "+more, del(seen+more), http.StatusBadRequest, "")
 	}
 	// Unverändert: weg damit, das Gefährt ist frei, das Protokoll nennt den Platz.
 	setVehicle(vidB)
-	if w := del(seen + "&vehicle_id=" + b); w.Code != http.StatusOK {
+	if w := del(seen + `,"vehicle_id":` + b); w.Code != http.StatusOK {
 		t.Fatalf("delete of an unchanged spot: %d %s", w.Code, w.Body.String())
 	}
 	var n int
@@ -1455,12 +1448,10 @@ func TestDeleteSpotPreconditions(t *testing.T) {
 	if n != 0 || onSpot != nil || summary != "deleted spot D1" {
 		t.Fatalf("after the delete: %d spots, vehicle on %v, audit %q", n, onSpot, summary)
 	}
-	if c := del(seen + "&vehicle_id=" + b).Code; c != http.StatusNotFound {
-		t.Fatalf("conditional delete of a deleted spot: %d, want 404", c)
-	}
+	wantConflict(t, "removal of a spot that is gone", del(seen+`,"vehicle_id":`+b), "changed")
 	// Ein leerer Platz mit expect_empty, und ohne Angaben wie bisher.
 	spot = testSpot(t, h, hall, "D2", `{"x":1,"y":10,"w":5,"h":2,"rot":0}`)
-	if w := del("?expect_empty=1&expect_version=" + url.QueryEscape(planVersion())); w.Code != http.StatusOK {
+	if w := del(`,"expect_empty":true,"expect_version":"` + planVersion() + `"`); w.Code != http.StatusOK {
 		t.Fatalf("delete of an empty spot expected empty: %d %s", w.Code, w.Body.String())
 	}
 	spot = testSpot(t, h, hall, "D3", `{"x":1,"y":20,"w":5,"h":2,"rot":0}`)

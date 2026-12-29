@@ -5067,3 +5067,100 @@ test('a tap in the middle of a vehicle that is away selects it', async ({ page }
   await page.mouse.click(box.x + box.width * 0.2, box.y + box.height * 0.5);
   await expect(veh).toHaveClass(/is-sel/);
 });
+
+// ---------- ohne Verbindung ----------
+// Fehlt das Netz, sagt der Hinweis das, statt ein Gefährt vielleicht gespeichert oder offen zu nennen. Ganz
+// sicher ist es nicht, also wird der Server gefragt, sobald er wieder da ist.
+// answer: was er dann zu einer Änderung ohne Antwort sagt. Es steht bereit, bevor die Verbindung zurück ist,
+// denn die Ansicht liest und fragt von selbst.
+async function offline(page, w, off, answer = () => ({ done: false })) {
+  const ask = '**/spots/batches/**';
+  if (off) await page.context().setOffline(true);
+  await page.unroute(ask);
+  await page.route(ask, (route) => (off ? route.abort('internetdisconnected') : w.json(route, 200, { batch_epoch: ++w.epoch, batch_seq: 0, ...answer() })));
+  w.gate = off ? async (n, route) => { await route.abort('internetdisconnected'); return true; } : null;
+  w.failPlan = off;
+  if (!off) await page.context().setOffline(false);
+}
+const LATER = 'Bitte erneut versuchen, sobald sie wieder da ist';
+const NO_NET = 'Keine Verbindung zum Server', NOT_READ = ' – der Plan konnte nicht neu geladen werden';
+test('without a connection: a group move says so, and its undo is offered again', async ({ page }) => {
+  const w = world(); versioned(w); const start = standing(w), toast = page.locator('#toast');
+  await open(page, w);
+  await step(page, () => DO.group(page));
+  const moved = standing(w);
+  await offline(page, w, true);
+  await page.keyboard.press('Control+z');
+  await expect(toast).toContainText(NO_NET + '. ' + LATER);
+  // Erst die Antwort abwarten: Mit der Frage gilt nicht mehr, was vorher begonnen wurde, auch kein neuer Druck.
+  const answered = page.waitForResponse('**/spots/batches/**');
+  await offline(page, w, false);
+  await answered;
+  await expect(page.locator('.hv-offline')).toBeHidden();
+  await expect(toast.locator('.toast-undo')).toBeVisible();
+  expect(standing(w)).toEqual(moved);
+  await page.keyboard.press('Control+z');
+  await expect.poll(() => standing(w)).toEqual(start);
+  await offline(page, w, true);
+  await DO.group(page);
+  await expect(toast).toHaveText(NO_NET + '. ' + LATER + NOT_READ);
+  expect(standing(w)).toEqual(start);
+});
+// Der Browser irrt sich: Er meldet kein Netz, die Änderung kommt trotzdem an, nur ihre Antwort nicht.
+test('without a connection, or so the browser says: a move that did arrive can still be taken back', async ({ page }) => {
+  const w = world(); versioned(w); const start = standing(w), toast = page.locator('#toast');
+  await open(page, w);
+  await offline(page, w, true);
+  w.gate = null; w.late = async (n, route) => { await route.abort(); return true; };
+  await DO.group(page);
+  await expect(toast).toContainText(NO_NET);
+  await expect(toast).not.toContainText('nichts geändert');
+  w.late = null;
+  expect(standing(w)).not.toEqual(start);
+  await offline(page, w, false, () => ({ done: true, versions: Object.fromEntries(w.spots.map((x) => [x.id, x.updated_at])), placed: [] }));
+  // Die Ansicht liest selbst neu und fragt nach.
+  await expect(page.locator('.hv-offline')).toBeHidden();
+  await expect(page.locator('.hv-unarrange')).toBeVisible();
+  await page.locator('.hv-unarrange').click();
+  await expect.poll(() => standing(w)).toEqual(start);
+});
+test('without a connection: "Alle einstellen" stops and does not call a vehicle perhaps placed', async ({ page }) => {
+  const w = world(); versioned(w);
+  await open(page, w);
+  w.unplaced.push(extra(4, 'Demo MG'));
+  await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+  await page.reload();
+  await expect(page.locator('#page')).toHaveAttribute('aria-busy', 'false');
+  await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
+  await page.locator('.hv-all').click();
+  const dlg = page.locator('dialog[open]').first();
+  await expect(dlg).toContainText('Alle 2 Gefährte');
+  await offline(page, w, true);
+  await dlg.getByRole('button', { name: 'Einstellen' }).click();
+  await expect(page.locator('#toast')).toHaveText(NO_NET + '. 0 von 2 Gefährten eingestellt' + NOT_READ);
+});
+test('without a connection: the undo of placements says what stays, and goes through later', async ({ page }) => {
+  const w = world(); versioned(w); const start = standing(w), toast = page.locator('#toast');
+  w.unplaced.push(extra(4, 'Demo MG'));
+  await open(page, w);
+  await runAll(page, 2);
+  await expect(toast).toHaveText('2 Gefährte eingestellt' + AGAIN);
+  await offline(page, w, true);
+  await page.keyboard.press('Control+z');
+  await expect(toast).toHaveText('Einstellen von 2 Gefährten zurücknehmen: ' + NO_NET + '. 2 Gefährte konnten nicht zurückgenommen werden' + AGAIN);
+  await offline(page, w, false);
+  await page.keyboard.press('Control+z');
+  await expect.poll(() => standing(w)).toEqual(start);
+});
+test('without a connection: a step whose undo did not go out does not hold up the one before', async ({ page }) => {
+  const w = world(); versioned(w); const start = standing(w), toast = page.locator('#toast');
+  await open(page, w);
+  await step(page, () => DO.move(page));
+  await offline(page, w, true);
+  await page.keyboard.press('Control+z');
+  await expect(toast).toContainText('Keine Verbindung zum Server');
+  await expect(toast).not.toContainText('offen');
+  await offline(page, w, false);
+  await page.keyboard.press('Control+z');
+  await expect.poll(() => standing(w)).toEqual(start);
+});

@@ -122,14 +122,14 @@ test('Eine hier bestätigte Löschung läuft nicht unter dem Konto, das sich inz
 // Bis der Hinweis abläuft, wartet eine Löschung. Bestätigt ist sie für die Sitzung von eben, nicht für
 // die nächste, auch wenn sich dasselbe Konto anmeldet.
 test('Eine bestätigte Löschung geht auf keine neue Sitzung über, auch nicht auf eine desselben Kontos', async ({ page }) => {
-  const v = overrides['/vehicles'][0], toast = page.locator('#toast'), left = 'Nicht ausgeführt, weil die Sitzung vorher endete: Gefährt löschen';
-  const button = page.locator('#page').getByRole('button', { name: v.label + ' löschen', exact: true });
+  const [v, w] = overrides['/vehicles'], toast = page.locator('#toast'), left = 'Nicht ausgeführt, weil die Sitzung vorher endete: Gefährt löschen';
+  const del = x => page.locator('#page').getByRole('button', { name: x.label + ' löschen', exact: true }), button = del(v);
   await page.clock.install();
-  const server = await serve(page, { ['/vehicles/' + v.id + '/delete-check']: { deletable: true }, ['/vehicles/' + v.id]: json({ status: 'deleted' }) });
+  const server = await serve(page, { ['/vehicles/' + v.id + '/delete-check']: { deletable: true }, ['/vehicles/' + w.id + '/delete-check']: { deletable: true }, ['/vehicles/' + v.id]: json({ status: 'deleted' }) });
   const deletes = () => server.sent.filter(([, method]) => method === 'DELETE');
   await open(page, 'vehicles');
   await page.clock.pauseAt(Date.now() + 60000); // ab hier vergeht Zeit nur mit runFor
-  const confirm = async () => {
+  const confirm = async (button = del(v)) => {
     await button.click();
     await page.locator('#confirm-ok').click();
     await expect(toast).toContainText('Gefährt wird gelöscht');
@@ -153,10 +153,11 @@ test('Eine bestätigte Löschung geht auf keine neue Sitzung über, auch nicht a
   await page.clock.runFor(5000);
   await expect(toast).toHaveText('Gelöscht');
   expect(deletes()).toEqual([['anna', 'DELETE', '/vehicles/' + v.id]]);
+  await expect(button).toBeHidden(); // gelöscht, auch wenn die Liste es noch nennt
   // Endet sie ganz, sagt der Hinweis auch das, und nicht nur, dass niemand angemeldet ist.
   await settled(page);
   await page.clock.runFor(10000);
-  await confirm();
+  await confirm(del(w));
   await server.signIn(null);
   await page.clock.runFor(5000);
   await expect(page.locator('#login-view')).toBeVisible();
@@ -1115,4 +1116,15 @@ for (const [width, height, count] of [[360, 740, 1], [320, 568, 2]]) test('Auf d
   const { violations } = await new AxeBuilder({ page }).include('.offline-banner').analyze();
   expect(violations.map(x => x.id)).toEqual([]);
 });
+});
+
+test('Endet die Sitzung, während die Suche offen ist, geht sie zu und verdeckt die Anmeldung nicht', async ({ page }) => {
+  const server = await serve(page);
+  await open(page, 'persons');
+  await page.keyboard.press('Control+k');
+  await expect(page.locator('#cmdk')).toBeVisible();
+  await server.signIn(null);
+  await page.locator('.cmdk-input').fill('berger');
+  await expect(page.locator('#login-username')).toBeVisible();
+  await expect(page.locator('#cmdk')).toHaveCount(0);
 });

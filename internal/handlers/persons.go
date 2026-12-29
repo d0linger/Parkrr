@@ -472,7 +472,7 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var openLoans string
-	err := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
+	err := h.retryTx(r.Context(), func(tx pgx.Tx) error {
 		var e error
 		openLoans, e = h.deletePersonTx(r, tx, id, in.ExpectVehicleIDs, nil)
 		return e
@@ -484,6 +484,9 @@ func (h *Handler) DeletePerson(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "person not found")
+			return
+		}
+		if writeBusy(w, err) {
 			return
 		}
 		serverError(w, r, "could not delete person", err)
@@ -661,7 +664,7 @@ func (h *Handler) AnonymizePerson(w http.ResponseWriter, r *http.Request) {
 		Attachments int `json:"attachments"`
 	}
 	var retained retainedLegacy
-	txErr := pgx.BeginFunc(r.Context(), h.Pool, func(tx pgx.Tx) error {
+	txErr := h.retryTx(r.Context(), func(tx pgx.Tx) error {
 		var e error
 		if retained.Signatures, retained.Attachments, e = anonymizePersonTx(r.Context(), tx, id); e != nil {
 			return e
@@ -691,6 +694,9 @@ func (h *Handler) AnonymizePerson(w http.ResponseWriter, r *http.Request) {
 		default:
 			serverError(w, r, "could not anonymize person", errors.New("person changed while anonymizing"))
 		}
+		return
+	}
+	if writeBusy(w, txErr) {
 		return
 	}
 	if txErr != nil {

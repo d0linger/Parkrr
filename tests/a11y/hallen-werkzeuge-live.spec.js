@@ -996,7 +996,8 @@ test('the previous place does not take a vehicle off the spot someone else gave 
   await withHall(page, context, [[1, 1], [7, 1]], async ({ call, hall, plan, vehicles, where }) => {
     const toast = page.locator('#toast'), id = vehicles[0].id;
     const old = (await plan()).spots.find((s) => s.vehicle_id === id);
-    await call('DELETE', '/spots/' + old.id + '/vehicle');
+    // Abgeholt und wieder da: Der Platz bleibt leer zurück.
+    for (const status of ['collected', 'stored']) await call('POST', '/vehicles/' + id + '/status', { status });
     await openHall(page, hall.id);
     await page.locator('.hv-tab', { hasText: 'Nicht platziert' }).click();
     await page.locator('.hv-row', { hasText: 'W1 ' }).click();
@@ -1048,7 +1049,7 @@ test('the place kept for a vehicle that is away can be given up on its own, the 
     await page.locator('.pl-veh[data-spot="' + place.id + '"]').click();
     await page.locator('.hv-act-remove').click();
     await expect(toast).toContainText('gehalten, das nur kurz weg ist', { timeout: 15000 });
-    await call('DELETE', '/spots/' + place.id + '?expect_version=' + encodeURIComponent(place.updated_at), undefined, [409]);
+    await call('PUT', '/halls/' + hall.id + '/spots/geometry', { remove: [{ id: place.id, expect_version: place.updated_at, expect_empty: true }] }, [409]);
     expect((await plan()).spots.map((s) => s.id)).toEqual([place.id]);
     expect(before[freed]).toBeTruthy();
   });

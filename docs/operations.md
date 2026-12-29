@@ -596,6 +596,11 @@ proxy forwards to the host IP or clients use the app directly. **Without** a pro
   or the host IP · **Forward Port** `8080` · **Websockets** not needed
 - **SSL** tab: Let's Encrypt certificate, enable *Force SSL* + *HTTP/2*.
   NPM sets `X-Forwarded-Proto`/`X-Forwarded-For` automatically.
+- **Cache Assets** stays off. With it on, the proxy keeps scripts, styles and
+  images for about half an hour under their address and ignores what Parkrr says
+  about caching, errors included: one stored while an update swaps the container
+  can keep a file the app needs away for that long. Parkrr sets its own cache
+  headers, and the app keeps its files itself.
 
 For direct access on the Docker network, put both containers on the same network
 and remove the `ports:` block of the `app` service in `docker-compose.yml`.
