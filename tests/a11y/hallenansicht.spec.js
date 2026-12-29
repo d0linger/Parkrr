@@ -5071,12 +5071,16 @@ test('a tap in the middle of a vehicle that is away selects it', async ({ page }
 // ---------- ohne Verbindung ----------
 // Fehlt das Netz, sagt der Hinweis das, statt ein Gefährt vielleicht gespeichert oder offen zu nennen. Ganz
 // sicher ist es nicht, also wird der Server gefragt, sobald er wieder da ist.
-async function offline(page, w, off) {
-  await page.context().setOffline(off);
+// answer: was er dann zu einer Änderung ohne Antwort sagt. Es steht bereit, bevor die Verbindung zurück ist,
+// denn die Ansicht liest und fragt von selbst.
+async function offline(page, w, off, answer = () => ({ done: false })) {
+  const ask = '**/spots/batches/**';
+  if (off) await page.context().setOffline(true);
+  await page.unroute(ask);
+  await page.route(ask, (route) => (off ? route.abort('internetdisconnected') : w.json(route, 200, { batch_epoch: ++w.epoch, batch_seq: 0, ...answer() })));
   w.gate = off ? async (n, route) => { await route.abort('internetdisconnected'); return true; } : null;
   w.failPlan = off;
-  const ask = '**/spots/batches/**';
-  if (off) await page.route(ask, (route) => route.abort('internetdisconnected')); else await page.unroute(ask);
+  if (!off) await page.context().setOffline(false);
 }
 const LATER = 'Bitte erneut versuchen, sobald sie wieder da ist';
 const NO_NET = 'Keine Verbindung zum Server', NOT_READ = ' – der Plan konnte nicht neu geladen werden';
@@ -5088,7 +5092,11 @@ test('without a connection: a group move says so, and its undo is offered again'
   await offline(page, w, true);
   await page.keyboard.press('Control+z');
   await expect(toast).toContainText(NO_NET + '. ' + LATER);
+  // Erst die Antwort abwarten: Mit der Frage gilt nicht mehr, was vorher begonnen wurde, auch kein neuer Druck.
+  const answered = page.waitForResponse('**/spots/batches/**');
   await offline(page, w, false);
+  await answered;
+  await expect(page.locator('.hv-offline')).toBeHidden();
   await expect(toast.locator('.toast-undo')).toBeVisible();
   expect(standing(w)).toEqual(moved);
   await page.keyboard.press('Control+z');
@@ -5109,8 +5117,7 @@ test('without a connection, or so the browser says: a move that did arrive can s
   await expect(toast).not.toContainText('nichts geändert');
   w.late = null;
   expect(standing(w)).not.toEqual(start);
-  await offline(page, w, false);
-  await page.route('**/spots/batches/**', (route) => w.json(route, 200, { done: true, versions: Object.fromEntries(w.spots.map((s) => [s.id, s.updated_at])), placed: [], batch_epoch: w.epoch, batch_seq: 1 }));
+  await offline(page, w, false, () => ({ done: true, versions: Object.fromEntries(w.spots.map((x) => [x.id, x.updated_at])), placed: [] }));
   // Die Ansicht liest selbst neu und fragt nach.
   await expect(page.locator('.hv-offline')).toBeHidden();
   await expect(page.locator('.hv-unarrange')).toBeVisible();
